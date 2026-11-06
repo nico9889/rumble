@@ -12,7 +12,7 @@ name = "rumble"
 path = "src/main.rs"
 
 [dependencies]
-mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "d3769cec20b8541e7ff7d7bcf913c00dcb4c0c98" }
+mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "67c1594d12a8160292cd10891d0ce659c6dc0586" }
 # STEP 5.9: moved off crates.io (frozen at 0.2.2, the last version ever published there) onto `git`.
 # None of the three below carry an explicit `rev =`, even though that was the original intent —
 # verified it doesn't work, the same way for both repos: `gpui-component`'s own manifest depends on

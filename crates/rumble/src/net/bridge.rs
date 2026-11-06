@@ -5,7 +5,7 @@ use mumble_client::connection::{Connection, Event};
 use mumble_client::handshake::{HandshakeError, HandshakeOutcome};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp::reject::RejectType;
-use mumble_client::mumble_proto::tcp::{ChannelRemove, ChannelState, PermissionDenied, ServerConfig, TextMessage, UserRemove, UserState};
+use mumble_client::mumble_proto::tcp::{permission_denied, ChannelRemove, ChannelState, PermissionDenied, ServerConfig, TextMessage, UserRemove, UserState};
 use mumble_client::ping;
 use mumble_client::tcp::MessageType;
 use mumble_client::voice::CryptSetupUpdate;
@@ -1197,7 +1197,17 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 };
                 if let Err(e) = result {
-                    break Some(e.to_string());
+                    if e.is_fatal() {
+                        break Some(e.to_string());
+                    }
+                    // A rejected send never reached the wire and the connection is intact: report it
+                    // the way the server's own `TextTooLong` denial is reported and carry on.
+                    tracing::warn!("send refused locally: {e}");
+                    let denied = PermissionDenied {
+                        r#type: Some(permission_denied::DenyType::TextTooLong as i32),
+                        ..Default::default()
+                    };
+                    let _ = events.send(NetEvent::PermissionDenied(denied)).await;
                 }
             }
         }
