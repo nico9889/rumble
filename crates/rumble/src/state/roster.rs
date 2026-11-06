@@ -1,0 +1,1514 @@
+//! Channel tree + user roster (PLAN.md STEP 4): folds `ChannelState`/`ChannelRemove`/`UserState`/
+//! `UserRemove` deltas from `net::NetEvent` into a queryable tree, and — for *live* updates only, never
+//! the initial handshake burst — decides which notification sound (if any) each change should play.
+//!
+//! The sound-triage logic is a direct port of the original Qt client's decision tree
+//! (`MainWindow::msgUserState`/`msgUserRemove` in `mumble/src/mumble/Messages.cpp`), trimmed to just the
+//! "which `SoundEvent` fires" decision — the original's log *text* isn't reproduced here (that's
+//! STEP 5's chat/log UI), and a few original branches don't apply: `Recording`/plain suppression aren't
+//! in this STEP's [`SoundEvent`](crate::sound::SoundEvent) set (no recording feature yet — PLAN.md's
+//! post-v1 STEP 13), and the `pDst == pSrc` ("moved by themselves" vs "moved by a third party") split in
+//! the original's channel-move branch only changes log *text*, never the chosen `MsgType`/sound, so it's
+//! dropped here without changing behavior.
+//!
+//! Unlike the original Qt client (a single-threaded event loop where `pSelf == nullptr` during the
+//! initial sync burst is the only thing suppressing a flood of `UserJoin` sounds while connecting to a
+//! busy server), `librumble`'s handshake already fully separates the initial burst
+//! (`HandshakeOutcome::channel_states`/`user_states`, folded via the plain `apply_*` methods below) from
+//! the live post-`ServerSync` event stream (folded via the `*_with_sounds` methods) — so there's no
+//! interleaving to guard against, and no equivalent of the original's `qmIgnore` counter/
+//! `NotificationSoundBlocker` is needed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use mumble_client::mumble_proto::tcp::{ChannelState, UserRemove, UserState};
+
+use crate::sound::SoundEvent;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Channel {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub name: String,
+    pub position: i32,
+    pub temporary: bool,
+    pub links: BTreeSet<u32>,
+}
+
+impl Channel {
+    fn new(id: u32) -> Self {
+        Self { id, parent: None, name: String::new(), position: 0, temporary: false, links: BTreeSet::new() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub session: u32,
+    pub name: String,
+    pub channel_id: u32,
+    pub mute: bool,
+    pub deaf: bool,
+    pub suppress: bool,
+    pub self_mute: bool,
+    pub self_deaf: bool,
+    pub priority_speaker: bool,
+    pub listening_channels: BTreeSet<u32>,
+    /// Avatar image bytes (STEP 5.2, `UserState.texture` on the wire), shown in the roster in place of
+    /// the generic user icon when present. Only the *inline* case is handled: if the server instead sends
+    /// just `texture_hash` (large avatars, negotiated via a separate `RequestBlob` round-trip — see
+    /// `mumble/proto/MumbleTCP.proto`'s `UserState`/`RequestBlob` messages), this stays `None` and the
+    /// roster falls back to the generic icon rather than fetching the blob — no `RequestBlob` plumbing
+    /// exists yet in `librumble`'s `Connection`. `Arc<[u8]>` rather than `Vec<u8>` (same choice as
+    /// `chat::model::Image::bytes`) so `RosterView::render`'s per-frame `Roster` snapshot clone doesn't
+    /// deep-copy every online user's avatar bytes on every re-render.
+    pub texture: Option<Arc<[u8]>>,
+    /// STEP 6b: whether this user is currently transmitting voice — for the local user, driven by the
+    /// push-to-talk edge itself; for everyone else, by their jitter buffer's talk-spurt boundaries
+    /// (`JitterBuffer::take_talking_changes`). Not wire state (`UserState` has no such field), so
+    /// `apply_user_state` never touches it.
+    pub talking: bool,
+    /// STEP 8.1: the user's certificate hash (`UserState.hash` on the wire), `None` for a certificate-less
+    /// (anonymous) connection. Keys `state::Settings::local_user_prefs` — Local Mute/Ignore/Nickname are
+    /// persisted per certificate, matching the original client's buddy-list-style identity, not per
+    /// session (a session id is only valid for the current connection).
+    pub cert_hash: Option<String>,
+}
+
+impl User {
+    fn new(session: u32) -> Self {
+        Self {
+            session,
+            name: String::new(),
+            channel_id: 0,
+            mute: false,
+            deaf: false,
+            suppress: false,
+            self_mute: false,
+            self_deaf: false,
+            priority_speaker: false,
+            listening_channels: BTreeSet::new(),
+            texture: None,
+            talking: false,
+            cert_hash: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    Channel(u32),
+    User(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Row {
+    pub depth: usize,
+    pub kind: RowKind,
+}
+
+/// The three independent per-channel sets [`Roster::visible_rows`] needs — bundled into one struct
+/// (rather than three separate `&BTreeSet<u32>` parameters threaded through the recursive
+/// `push_channel_rows`) since STEP 8.1 grew this from one filter (`collapsed`) to three.
+#[derive(Debug, Clone, Copy)]
+pub struct RowFilters<'a> {
+    pub collapsed: &'a BTreeSet<u32>,
+    pub hidden: &'a BTreeSet<u32>,
+    pub pinned: &'a BTreeSet<u32>,
+}
+
+/// A notification sound paired with the human-readable log line that should accompany it (STEP 5.5) —
+/// what [`Roster::apply_user_state_with_events`]/[`Roster::apply_user_remove_with_events`] return
+/// instead of a bare `SoundEvent`. `message` mirrors the original client's `Log::log` calls in
+/// `MainWindow::msgUserState`/`msgUserRemove` (`mumble/src/mumble/Messages.cpp`) — every branch that
+/// plays a sound in the original also logs text there, so `message` is `Some` in every case this port
+/// produces one; the `Option` exists for forward-compatibility with a future sound-only event, not
+/// because any current branch needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterEvent {
+    pub sound: SoundEvent,
+    pub message: Option<String>,
+}
+
+/// The channel tree + user roster, folded from the network bridge's events. `my_session` is `None`
+/// until `NetEvent::ServerConnected` arrives — used both to tell "this is me" apart from other users
+/// (self-vs-other sound triage) and as the initial-sync guard (mirroring `pSelf == nullptr` in the
+/// original, see the module doc).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Roster {
+    pub my_session: Option<u32>,
+    pub channels: BTreeMap<u32, Channel>,
+    pub users: BTreeMap<u32, User>,
+}
+
+impl Roster {
+    /// The local user's current channel (STEP 5's chat compose box targets this by default — there's no
+    /// per-message target picker yet, matching PLAN.md's STEP 5 scope of "send/receive, scrollback"
+    /// without an explicit multi-target routing UI). `None` before the local user's own `UserState`
+    /// has arrived (or before `my_session` itself is known).
+    pub fn my_channel_id(&self) -> Option<u32> {
+        self.users.get(&self.my_session?).map(|u| u.channel_id)
+    }
+
+    /// Silently upserts a `ChannelState` delta — only the fields actually present in `cs` are applied,
+    /// per the wire protocol's delta semantics (a later `ChannelState` for the same channel may only
+    /// touch `name`, leaving every other field unset). Used for both the initial handshake burst and
+    /// every later live `ChannelState` (channel creation/rename/move/link never play a sound, so there's
+    /// no `_with_sounds` counterpart — see the module doc).
+    pub fn apply_channel_state(&mut self, cs: &ChannelState) {
+        let Some(id) = cs.channel_id else { return };
+        let channel = self.channels.entry(id).or_insert_with(|| Channel::new(id));
+        if cs.parent.is_some() {
+            channel.parent = cs.parent;
+        }
+        if let Some(name) = &cs.name {
+            channel.name = name.clone();
+        }
+        if let Some(position) = cs.position {
+            channel.position = position;
+        }
+        if let Some(temporary) = cs.temporary {
+            channel.temporary = temporary;
+        }
+        if !cs.links.is_empty() {
+            channel.links = cs.links.iter().copied().collect();
+        }
+        for added in &cs.links_add {
+            channel.links.insert(*added);
+        }
+        for removed in &cs.links_remove {
+            channel.links.remove(removed);
+        }
+    }
+
+    /// Removes `channel_id` and its whole subtree — mirrors the original client's own `UserModel::
+    /// removeChannel(c, onlyIfUnoccupied=true)` (`UserModel.cpp:1510-1550`), verified against source
+    /// rather than assumed: a well-behaved server never sends `ChannelRemove` for a channel that still
+    /// has a user anywhere under it (checked recursively there, `ModelItem::iUsers`), and cascades the
+    /// removal to every descendant channel when it does apply. Returns `false` (removing nothing) if a
+    /// user is found in the subtree, for the caller to treat exactly like the original's own reaction
+    /// (`MainWindow::msgChannelRemove`: log a critical error, then disconnect) instead of silently
+    /// reparenting orphans or leaving `parent`/`channel_id` fields dangling — this was the actual bug
+    /// found in review: the channel entry was removed with no thought for child channels' `parent` or
+    /// users' `channel_id` still pointing at it.
+    pub fn apply_channel_remove(&mut self, channel_id: u32) -> bool {
+        let subtree = self.channel_subtree(channel_id);
+        if self.users.values().any(|u| subtree.contains(&u.channel_id)) {
+            return false;
+        }
+        for id in &subtree {
+            self.channels.remove(id);
+        }
+        true
+    }
+
+    /// `channel_id` plus every descendant channel, walked iteratively (an explicit stack, not
+    /// recursion) — the channel tree's shape is server-controlled, same pathological-depth concern as
+    /// [`Self::push_channel_rows`]'s own doc, so this must not risk a stack overflow either.
+    fn channel_subtree(&self, channel_id: u32) -> BTreeSet<u32> {
+        let mut subtree = BTreeSet::new();
+        let mut stack = vec![channel_id];
+        while let Some(id) = stack.pop() {
+            if !subtree.insert(id) {
+                continue; // already visited — cheap guard against a cyclical `parent` chain
+            }
+            stack.extend(self.channels.values().filter(|c| c.parent == Some(id)).map(|c| c.id));
+        }
+        subtree
+    }
+
+    /// Silently upserts a `UserState` delta, with no sound triage — used only for the initial handshake
+    /// burst (see the module doc). Mirrors the original's `if (!msg.has_name()) return;` guard: a
+    /// session never seen before is ignored unless this delta carries a name.
+    pub fn apply_user_state(&mut self, us: &UserState) {
+        let Some(session) = us.session else { return };
+        if !self.users.contains_key(&session) && us.name.is_none() {
+            return;
+        }
+        let user = self.users.entry(session).or_insert_with(|| User::new(session));
+        if let Some(name) = &us.name {
+            user.name = name.clone();
+        }
+        if let Some(channel_id) = us.channel_id {
+            user.channel_id = channel_id;
+        }
+        if let Some(v) = us.mute {
+            user.mute = v;
+        }
+        if let Some(v) = us.deaf {
+            user.deaf = v;
+        }
+        if let Some(v) = us.suppress {
+            user.suppress = v;
+        }
+        if let Some(v) = us.self_mute {
+            user.self_mute = v;
+        }
+        if let Some(v) = us.self_deaf {
+            user.self_deaf = v;
+        }
+        if let Some(v) = us.priority_speaker {
+            user.priority_speaker = v;
+        }
+        if let Some(hash) = &us.hash {
+            user.cert_hash = if hash.is_empty() { None } else { Some(hash.clone()) };
+        }
+        if let Some(texture) = &us.texture {
+            // The server also uses an empty `texture` delta to mean "avatar cleared" (matching the
+            // original client's own handling) — not just "field not present on the wire" (that's
+            // `us.texture: None`, handled by this whole `if let` not running at all).
+            user.texture = if texture.is_empty() { None } else { Some(Arc::from(texture.as_slice())) };
+        }
+        for added in &us.listening_channel_add {
+            user.listening_channels.insert(*added);
+        }
+        for removed in &us.listening_channel_remove {
+            user.listening_channels.remove(removed);
+        }
+    }
+
+    pub fn apply_user_remove(&mut self, session: u32) {
+        self.users.remove(&session);
+    }
+
+    /// STEP 6b: folds a `NetEvent::TalkingChanged`. Silent no-op for a session this port has no
+    /// record of — same "unknown session, don't panic" precedent as [`Self::apply_user_remove`] (a
+    /// `TalkingChanged{false}` can plausibly arrive right after the user's own `UserRemove` already
+    /// dropped them from `self.users`, e.g. a departure mid-spurt).
+    pub fn apply_talking(&mut self, session: u32, talking: bool) {
+        if let Some(user) = self.users.get_mut(&session) {
+            user.talking = talking;
+        }
+    }
+
+    /// Raw display-name lookup, `None` for a session this port has no record of — the primitive every
+    /// name lookup in the crate (`main.rs`'s sender resolution, `ui::chat`'s/`ui::roster`'s badges and
+    /// rows) should call instead of re-deriving `self.users.get(&session).map(|u| u.name.clone())`.
+    /// [`user_name`](Self::user_name) builds this module's own chat-log placeholder text on top.
+    pub fn user_display_name(&self, session: u32) -> Option<&str> {
+        self.users.get(&session).map(|u| u.name.as_str())
+    }
+
+    /// Raw display-name lookup, `None` for a channel id this port has no record of — see
+    /// [`user_display_name`](Self::user_display_name)'s doc, same reasoning for channels.
+    pub fn channel_display_name(&self, channel_id: u32) -> Option<&str> {
+        self.channels.get(&channel_id).map(|c| c.name.as_str())
+    }
+
+    /// Display name for a user, falling back to a placeholder for a session this port has no record of
+    /// (shouldn't happen for a session named in a delta about to be folded, but a stale/out-of-order
+    /// reference elsewhere shouldn't panic or produce an empty string).
+    fn user_name(&self, session: u32) -> String {
+        self.user_display_name(session).unwrap_or("someone").to_string()
+    }
+
+    /// Display name for a channel, falling back to a placeholder for an id this port has no record of.
+    fn channel_name(&self, channel_id: u32) -> String {
+        self.channel_display_name(channel_id).map(str::to_string).unwrap_or_else(|| format!("channel {channel_id}"))
+    }
+
+    /// Display name for a `UserState`/`UserRemove` actor — `None` means server-initiated (no human
+    /// actor), matching the original's `Log::formatClientUser(nullptr, ...)` → "the server" fallback
+    /// (`mumble/src/mumble/Log.cpp`).
+    fn actor_name(&self, actor: Option<u32>) -> String {
+        match actor {
+            Some(session) => self.user_name(session),
+            None => "the server".to_string(),
+        }
+    }
+
+    /// `true` if `a` and `b` are the same channel, or linked to each other (`Channel::links`, checked in
+    /// both directions since which side of a link exchange gets its `links_add` isn't guaranteed from
+    /// this client's perspective) — the original's `Channel::allLinks().contains(...)` scope used by the
+    /// mute/deaf/recording branches.
+    fn channel_or_linked(&self, a: u32, b: u32) -> bool {
+        a == b
+            || self.channels.get(&a).is_some_and(|c| c.links.contains(&b))
+            || self.channels.get(&b).is_some_and(|c| c.links.contains(&a))
+    }
+
+    /// Folds a *live* `UserState` delta (post-`ServerSync` only — see the module doc) and returns the
+    /// notification sound(s) and matching log line(s), if any, it should trigger — a direct port of
+    /// `MainWindow::msgUserState`'s decision tree, including its log text (`mumble/src/mumble/
+    /// Messages.cpp`). Was `apply_user_state_with_sounds` (sound only) through STEP 5.4; STEP 5.5 folds
+    /// the original's `Log::log(...)` calls into the same branches instead of tracking them separately
+    /// (they're gated by the exact same conditions in the original, so a second pass over this decision
+    /// tree would just be this one, duplicated).
+    pub fn apply_user_state_with_events(&mut self, us: &UserState) -> Vec<RosterEvent> {
+        let Some(session) = us.session else { return Vec::new() };
+        let existed_before = self.users.contains_key(&session);
+        if !existed_before && us.name.is_none() {
+            return Vec::new();
+        }
+        let before = self.users.get(&session).cloned();
+
+        self.apply_user_state(us);
+
+        let mut events = Vec::new();
+        let Some(my_session) = self.my_session else { return events }; // pre-sync guard, see module doc
+
+        let dst = self.users.get(&session).expect("just folded above").clone();
+        let is_dst_self = session == my_session;
+        let is_src_self = us.actor == Some(my_session);
+        // Whether the *target* moved/toggled themself, i.e. the original's `pDst == pSrc` — distinct
+        // from `is_src_self`/`is_dst_self` (which compare each side to *me*), needed for the log text's
+        // "X did this to themselves" vs. "X did this to Y" wording in several branches below.
+        let acted_on_self = us.actor == Some(session);
+        let my_channel = self.users.get(&my_session).map(|u| u.channel_id);
+        let old_channel = before.as_ref().map(|u| u.channel_id);
+
+        // 2a (new user) / 2b (channel move of an existing user).
+        if !existed_before {
+            if my_channel == Some(dst.channel_id) {
+                events.push(RosterEvent {
+                    sound: SoundEvent::ChannelJoinConnect,
+                    message: Some(format!("{} connected and entered channel.", dst.name)),
+                });
+            } else {
+                events.push(RosterEvent { sound: SoundEvent::UserJoin, message: Some(format!("{} connected.", dst.name)) });
+            }
+        } else if let Some(new_channel) = us.channel_id {
+            if Some(new_channel) != old_channel {
+                if is_dst_self {
+                    if is_src_self {
+                        events.push(RosterEvent {
+                            sound: SoundEvent::SelfChannelJoin,
+                            message: Some(format!("You joined {}.", self.channel_name(new_channel))),
+                        });
+                    } else {
+                        events.push(RosterEvent {
+                            sound: SoundEvent::SelfChannelJoinOther,
+                            message: Some(format!(
+                                "You were moved to {} by {}.",
+                                self.channel_name(new_channel),
+                                self.actor_name(us.actor)
+                            )),
+                        });
+                    }
+                } else if is_src_self {
+                    // I moved someone — always logs, even between two channels neither mine.
+                    let sound = if Some(new_channel) == my_channel { SoundEvent::ChannelJoin } else { SoundEvent::ChannelLeave };
+                    events.push(RosterEvent {
+                        sound,
+                        message: Some(format!("You moved {} to {}.", dst.name, self.channel_name(new_channel))),
+                    });
+                } else if Some(new_channel) == my_channel || old_channel == my_channel {
+                    // A third party moved into/out of my own channel.
+                    let sound = if Some(new_channel) == my_channel { SoundEvent::ChannelJoin } else { SoundEvent::ChannelLeave };
+                    let message = if acted_on_self {
+                        if Some(new_channel) == my_channel {
+                            format!("{} entered channel.", dst.name)
+                        } else {
+                            format!("{} moved to {}.", dst.name, self.channel_name(new_channel))
+                        }
+                    } else {
+                        let actor = self.actor_name(us.actor);
+                        if Some(new_channel) == my_channel {
+                            let from = old_channel.map(|c| self.channel_name(c)).unwrap_or_default();
+                            format!("{} moved in from {from} by {actor}.", dst.name)
+                        } else {
+                            format!("{} moved to {} by {actor}.", dst.name, self.channel_name(new_channel))
+                        }
+                    };
+                    events.push(RosterEvent { sound, message: Some(message) });
+                }
+            }
+        }
+
+        // 2c: channel listening add/remove, scoped to "it's me" or "it's my current channel" (strict
+        // equality, unlike the mute/deaf family below — the original doesn't expand this to linked
+        // channels). `add` dedupes against the pre-fold listening set, matching the original's
+        // `isListening` check; `remove` has no equivalent dedupe in the original.
+        let was_listening = |channel_id: u32| before.as_ref().is_some_and(|u| u.listening_channels.contains(&channel_id));
+        for channel_id in &us.listening_channel_add {
+            if was_listening(*channel_id) {
+                continue;
+            }
+            if is_dst_self {
+                events.push(RosterEvent {
+                    sound: SoundEvent::ChannelListeningAdd,
+                    message: Some(format!("You started listening to {}.", self.channel_name(*channel_id))),
+                });
+            } else if my_channel == Some(*channel_id) {
+                events.push(RosterEvent {
+                    sound: SoundEvent::ChannelListeningAdd,
+                    message: Some(format!("{} started listening to your channel.", dst.name)),
+                });
+            }
+        }
+        for channel_id in &us.listening_channel_remove {
+            if is_dst_self {
+                events.push(RosterEvent {
+                    sound: SoundEvent::ChannelListeningRemove,
+                    message: Some(format!("You stopped listening to {}.", self.channel_name(*channel_id))),
+                });
+            } else if my_channel == Some(*channel_id) {
+                events.push(RosterEvent {
+                    sound: SoundEvent::ChannelListeningRemove,
+                    message: Some(format!("{} stopped listening to your channel.", dst.name)),
+                });
+            }
+        }
+
+        // 2d: rename, unscoped (any user, anywhere) — silent for a brand-new user, since its saved name
+        // already matches (nothing to compare against otherwise).
+        if let Some(new_name) = &us.name {
+            if let Some(old_name) = before.as_ref().map(|u| &u.name) {
+                if !old_name.is_empty() && old_name != new_name {
+                    let message = if acted_on_self {
+                        format!("{old_name} renamed to {new_name}.")
+                    } else {
+                        format!("{old_name} renamed to {new_name} by {}.", self.actor_name(us.actor))
+                    };
+                    events.push(RosterEvent { sound: SoundEvent::UserRenamed, message: Some(message) });
+                }
+            }
+        }
+
+        // 2e: self-mute/self-deafen of *another* user, strictly same-channel (not linked), never for
+        // myself — all three sub-cases (mute, deaf, unmute+undeafen) share one sound.
+        if (us.self_mute.is_some() || us.self_deaf.is_some()) && !is_dst_self && my_channel == Some(dst.channel_id) {
+            let message = if dst.self_mute && dst.self_deaf {
+                format!("{} is now muted and deafened.", dst.name)
+            } else if dst.self_mute {
+                format!("{} is now muted.", dst.name)
+            } else {
+                format!("{} is now unmuted.", dst.name)
+            };
+            events.push(RosterEvent { sound: SoundEvent::OtherSelfMute, message: Some(message) });
+        }
+
+        // 2g/2h: priority-speaker and server-side mute/deaf/suppress share one "am I involved" gate —
+        // same channel, linked channel, or I'm the actor — but *not* the same self/other → sound
+        // mapping: priority-speaker distinguishes "I toggled my own" (`YouMuted`) from "someone else
+        // toggled mine" (`YouMutedOther`); mute/deaf/suppress collapses both into `YouMuted` whenever
+        // I'm the target, regardless of who the actor was.
+        let in_scope = is_src_self || my_channel.is_some_and(|mc| self.channel_or_linked(dst.channel_id, mc));
+
+        if us.priority_speaker.is_some() && in_scope {
+            // `assumed` reads the *new* value (`us.priority_speaker`) — the original instead reads the
+            // (at that point still pre-update) `pDst->bPrioritySpeaker`, i.e. the *old* value; since the
+            // update always flips the flag, "new value is true" and "old value was false" are the same
+            // condition, so this is equivalent without needing `before`'s own priority-speaker bit
+            // (which this port doesn't even track — see `User`'s fields).
+            let assumed = us.priority_speaker == Some(true);
+            let (sound, message) = if acted_on_self && is_src_self {
+                let text =
+                    if assumed { "You assumed priority speaker status.".to_string() } else { "You revoked your priority speaker status.".to_string() };
+                (SoundEvent::YouMuted, text)
+            } else if !is_src_self && is_dst_self {
+                let actor = self.actor_name(us.actor);
+                let text = if assumed { format!("{actor} gave you priority speaker status.") } else { format!("{actor} revoked your priority speaker status.") };
+                (SoundEvent::YouMutedOther, text)
+            } else if is_src_self && !acted_on_self {
+                let text = if assumed {
+                    format!("You gave priority speaker status to {}.", dst.name)
+                } else {
+                    format!("You revoked priority speaker status for {}.", dst.name)
+                };
+                (SoundEvent::YouMutedOther, text)
+            } else if acted_on_self && !is_src_self {
+                let actor = self.actor_name(us.actor);
+                let text = if assumed { format!("{actor} assumed priority speaker status.") } else { format!("{actor} revoked own priority speaker status.") };
+                (SoundEvent::OtherMutedOther, text)
+            } else {
+                let actor = self.actor_name(us.actor);
+                let text = if assumed {
+                    format!("{actor} gave priority speaker status to {}.", dst.name)
+                } else {
+                    format!("{actor} revoked priority speaker status for {}.", dst.name)
+                };
+                (SoundEvent::OtherMutedOther, text)
+            };
+            events.push(RosterEvent { sound, message: Some(message) });
+        }
+
+        if in_scope {
+            let sound = if is_dst_self {
+                SoundEvent::YouMuted
+            } else if is_src_self {
+                SoundEvent::YouMutedOther
+            } else {
+                SoundEvent::OtherMutedOther
+            };
+            let actor = self.actor_name(us.actor);
+
+            if us.mute.is_some() || us.deaf.is_some() {
+                if us.mute.is_some() && us.deaf.is_some() && dst.mute == dst.deaf {
+                    // Both went true ("muted and deafened") or both went false ("unmuted and
+                    // undeafened") together: one combined line in the original, one event here too.
+                    let message = if is_dst_self {
+                        if dst.mute { format!("You were muted and deafened by {actor}.") } else { format!("You were unmuted and undeafened by {actor}.") }
+                    } else if is_src_self {
+                        if dst.mute { format!("You muted and deafened {}.", dst.name) } else { format!("You unmuted and undeafened {}.", dst.name) }
+                    } else if dst.mute {
+                        format!("{} muted and deafened by {actor}.", dst.name)
+                    } else {
+                        format!("{} unmuted and undeafened by {actor}.", dst.name)
+                    };
+                    events.push(RosterEvent { sound, message: Some(message) });
+                } else {
+                    if us.mute.is_some() {
+                        let message = if is_dst_self {
+                            if dst.mute { format!("You were muted by {actor}.") } else { format!("You were unmuted by {actor}.") }
+                        } else if is_src_self {
+                            if dst.mute { format!("You muted {}.", dst.name) } else { format!("You unmuted {}.", dst.name) }
+                        } else if dst.mute {
+                            format!("{} muted by {actor}.", dst.name)
+                        } else {
+                            format!("{} unmuted by {actor}.", dst.name)
+                        };
+                        events.push(RosterEvent { sound, message: Some(message) });
+                    }
+                    if us.deaf.is_some() && !dst.deaf {
+                        let message = if is_dst_self {
+                            format!("You were undeafened by {actor}.")
+                        } else if is_src_self {
+                            format!("You undeafened {}.", dst.name)
+                        } else {
+                            format!("{} undeafened by {actor}.", dst.name)
+                        };
+                        events.push(RosterEvent { sound, message: Some(message) });
+                    }
+                }
+            }
+            // Suppress changes that accompany a channel move are silent for other users (the server
+            // clears suppress on every move, which would otherwise spam) — but always logged for myself.
+            if us.suppress.is_some() && (is_dst_self || us.channel_id.is_none()) {
+                let message = if is_dst_self {
+                    if dst.suppress {
+                        "You were suppressed.".to_string()
+                    } else if us.channel_id.is_some() {
+                        "You were unsuppressed.".to_string()
+                    } else {
+                        format!("You were unsuppressed by {actor}.")
+                    }
+                } else if is_src_self {
+                    if dst.suppress { format!("You suppressed {}.", dst.name) } else { format!("You unsuppressed {}.", dst.name) }
+                } else if dst.suppress {
+                    format!("{} suppressed by {actor}.", dst.name)
+                } else {
+                    format!("{} unsuppressed by {actor}.", dst.name)
+                };
+                events.push(RosterEvent { sound, message: Some(message) });
+            }
+        }
+
+        events
+    }
+
+    /// Folds a *live* `UserRemove` and returns the notification sound plus matching log line — a port
+    /// of `MainWindow::msgUserRemove`'s decision tree, including its log text (`mumble/src/mumble/
+    /// Messages.cpp`). Was `apply_user_remove_with_sounds` (sound only) through STEP 5.4.
+    pub fn apply_user_remove_with_events(&mut self, ur: &UserRemove) -> Vec<RosterEvent> {
+        let session = ur.session;
+        let before = self.users.get(&session).cloned();
+        self.apply_user_remove(session);
+
+        let Some(my_session) = self.my_session else { return Vec::new() };
+        let Some(before) = before else { return Vec::new() };
+
+        let is_dst_self = session == my_session;
+        let is_src_self = ur.actor == Some(my_session);
+        let banned = ur.ban.unwrap_or(false);
+        let reason = ur.reason.clone().unwrap_or_default();
+
+        let (sound, message) = if is_dst_self {
+            let actor = self.actor_name(ur.actor);
+            let message = if banned {
+                format!("You were kicked and banned from the server by {actor}: {reason}.")
+            } else {
+                format!("You were kicked from the server by {actor}: {reason}.")
+            };
+            (SoundEvent::YouKicked, message)
+        } else if ur.actor.is_some() {
+            let actor = self.actor_name(ur.actor);
+            let sound = if is_src_self { SoundEvent::YouKicked } else { SoundEvent::UserKicked };
+            let message = if banned {
+                format!("{} was kicked and banned from the server by {actor}: {reason}.", before.name)
+            } else {
+                format!("{} was kicked from the server by {actor}: {reason}.", before.name)
+            };
+            (sound, message)
+        } else {
+            let my_channel = self.users.get(&my_session).map(|u| u.channel_id);
+            if my_channel.is_some_and(|mc| self.channel_or_linked(before.channel_id, mc)) {
+                (SoundEvent::ChannelLeaveDisconnect, format!("{} left channel and disconnected.", before.name))
+            } else {
+                (SoundEvent::UserLeave, format!("{} disconnected.", before.name))
+            }
+        };
+        vec![RosterEvent { sound, message: Some(message) }]
+    }
+
+    /// Flattens the channel tree into depth-tagged rows for the UI (STEP 4's custom row renderer — see
+    /// `ui::roster`), depth-first, each channel's users listed before its sub-channels (mirrors the
+    /// original's default `bUserTop = true`, `mumble/src/mumble/Settings.h:245`). `collapsed`/`hidden`/
+    /// `pinned` are all UI-owned state (not part of `Roster` itself, so they survive a `set_items`-style
+    /// roster refresh): `collapsed` hides a channel's *contents* but keeps its own row; `hidden` (STEP
+    /// 8.1's channel context-menu "Hide") skips the channel's row too, recursively, same as if it (and
+    /// everything under it) didn't exist; `pinned` (STEP 8.1's "Pin") sorts a channel before its unpinned
+    /// siblings, otherwise preserving the normal position/name order.
+    pub fn visible_rows(&self, filters: RowFilters) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let mut roots: Vec<&Channel> = self.channels.values().filter(|c| c.parent.is_none()).collect();
+        roots.sort_by_cached_key(|c| channel_order_key(c, filters.pinned));
+        for root in roots {
+            self.push_channel_rows(root.id, 0, filters, &mut rows);
+        }
+        rows
+    }
+
+    /// Iterative (an explicit stack, not recursion): the channel tree's shape is entirely
+    /// server-controlled (`apply_channel_state` never validates `parent`/depth), so unbounded
+    /// call-stack recursion here would risk a stack overflow on a pathologically deep chain from a
+    /// malicious or buggy server — a real depth risk, distinct from (and not fixed by) the fact that a
+    /// true cycle can't happen since traversal only ever starts from root channels.
+    ///
+    /// Pushing each channel's sorted children in *reverse* onto the stack is what keeps the output
+    /// order identical to the naive recursive version: popping (LIFO) then visits them in ascending
+    /// order, and each child's whole subtree is fully drained (its own children land on top of the
+    /// stack before the next sibling is ever popped) before the next sibling is visited — exactly the
+    /// "each channel's users before its sub-channels, one sub-channel's whole subtree before the next"
+    /// depth-first shape [`Self::visible_rows`]'s doc describes.
+    fn push_channel_rows(&self, channel_id: u32, depth: usize, filters: RowFilters, rows: &mut Vec<Row>) {
+        let mut stack = vec![(channel_id, depth)];
+        while let Some((channel_id, depth)) = stack.pop() {
+            if filters.hidden.contains(&channel_id) {
+                continue;
+            }
+            rows.push(Row { depth, kind: RowKind::Channel(channel_id) });
+            if filters.collapsed.contains(&channel_id) {
+                continue;
+            }
+
+            let mut users: Vec<&User> = self.users.values().filter(|u| u.channel_id == channel_id).collect();
+            users.sort_by_cached_key(|u| user_order_key(u));
+            for user in users {
+                rows.push(Row { depth: depth + 1, kind: RowKind::User(user.session) });
+            }
+
+            let mut children: Vec<&Channel> = self.channels.values().filter(|c| c.parent == Some(channel_id)).collect();
+            children.sort_by_cached_key(|c| channel_order_key(c, filters.pinned));
+            stack.extend(children.into_iter().rev().map(|c| (c.id, depth + 1)));
+        }
+    }
+}
+
+/// Same sibling order as the original's `Channel::lessThan` (`mumble/src/Channel.cpp:177-182`), minus
+/// its locale-aware collation (no such dependency in this workspace yet — plain case-insensitive
+/// comparison, case-sensitive tiebreak, is a reasonable approximation; see the STEP 4 summary). A sort
+/// key rather than a comparator, so `sort_by_cached_key` lowercases each channel's name once instead of
+/// on every pairwise comparison.
+fn channel_order_key(c: &Channel, pinned: &BTreeSet<u32>) -> (bool, i32, String, String) {
+    // `!pinned.contains(...)`: `false` sorts before `true`, so a pinned channel (the `!...` is `false`)
+    // sorts ahead of an unpinned one (`true`) — everything after that first element is the normal
+    // position/name tiebreak, unchanged for two channels with the same pinned-ness.
+    (!pinned.contains(&c.id), c.position, c.name.to_lowercase(), c.name.clone())
+}
+
+/// The original's `User::lessThan` (`mumble/src/User.cpp:20-34`): deliberately *not* locale-aware (the
+/// original's own comment: locale-aware comparison of user names would make sort order inconsistent
+/// across clients with different locales), case-insensitive first, case-sensitive tiebreak. A sort key
+/// for the same `sort_by_cached_key` reason as [`channel_order_key`].
+fn user_order_key(u: &User) -> (String, String) {
+    (u.name.to_lowercase(), u.name.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_state(session: u32) -> UserState {
+        UserState { session: Some(session), ..Default::default() }
+    }
+
+    /// The pre-STEP-5.5 sound-triage tests only care about `SoundEvent`, not the log text that now
+    /// rides alongside it — this strips `RosterEvent` back down to what they originally asserted on.
+    fn sounds_of(events: &[RosterEvent]) -> Vec<SoundEvent> {
+        events.iter().map(|e| e.sound).collect()
+    }
+
+    /// My own session is 1, in channel 0 ("Root"); channel 1 ("Other") is a sibling-less child of Root.
+    fn synced_roster() -> Roster {
+        let mut roster = Roster::default();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), name: Some("Root".into()), ..Default::default() });
+        roster.apply_channel_state(&ChannelState {
+            channel_id: Some(1),
+            parent: Some(0),
+            name: Some("Other".into()),
+            ..Default::default()
+        });
+        roster.apply_user_state(&UserState { session: Some(1), name: Some("me".into()), channel_id: Some(0), ..Default::default() });
+        roster.my_session = Some(1);
+        roster
+    }
+
+    #[test]
+    fn my_channel_id_reflects_the_local_users_current_channel() {
+        assert_eq!(synced_roster().my_channel_id(), Some(0));
+    }
+
+    #[test]
+    fn my_channel_id_is_none_before_my_session_is_known() {
+        assert_eq!(Roster::default().my_channel_id(), None);
+    }
+
+    // -- plain (silent) fold ---------------------------------------------------------------------
+
+    #[test]
+    fn apply_channel_state_ignores_a_delta_for_an_unrelated_field() {
+        let mut roster = Roster::default();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), name: Some("Root".into()), position: Some(3), ..Default::default() });
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), name: Some("Renamed".into()), ..Default::default() });
+
+        let channel = &roster.channels[&0];
+        assert_eq!(channel.name, "Renamed");
+        assert_eq!(channel.position, 3); // untouched by the second, name-only delta
+    }
+
+    #[test]
+    fn apply_channel_state_links_add_and_remove_are_incremental() {
+        let mut roster = Roster::default();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), links: vec![1, 2], ..Default::default() });
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), links_add: vec![3], links_remove: vec![1], ..Default::default() });
+
+        assert_eq!(roster.channels[&0].links, BTreeSet::from([2, 3]));
+    }
+
+    #[test]
+    fn apply_channel_remove_removes_the_channel() {
+        let mut roster = Roster::default();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), ..Default::default() });
+        assert!(roster.apply_channel_remove(0));
+        assert!(roster.channels.is_empty());
+    }
+
+    #[test]
+    fn apply_channel_remove_cascades_to_empty_child_channels() {
+        let mut roster = Roster::default();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), ..Default::default() });
+        roster.apply_channel_state(&ChannelState { channel_id: Some(1), parent: Some(0), ..Default::default() });
+        roster.apply_channel_state(&ChannelState { channel_id: Some(2), parent: Some(1), ..Default::default() });
+
+        assert!(roster.apply_channel_remove(0));
+
+        assert!(roster.channels.is_empty(), "removing a channel must cascade to its whole (empty) subtree");
+    }
+
+    #[test]
+    fn apply_channel_remove_refuses_a_channel_still_occupied_by_a_user() {
+        let mut roster = Roster::default();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), ..Default::default() });
+        roster.apply_channel_state(&ChannelState { channel_id: Some(1), parent: Some(0), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(5), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+
+        // A user sits in a *descendant* channel, not channel 0 itself — still refused, matching the
+        // original's recursive `ModelItem::iUsers` check over the whole subtree, not just the one
+        // named channel.
+        assert!(!roster.apply_channel_remove(0), "must refuse removal: a user is still in the subtree");
+        assert_eq!(roster.channels.len(), 2, "nothing should be removed when the removal is refused");
+    }
+
+    #[test]
+    fn apply_user_state_ignores_an_unnamed_brand_new_session() {
+        let mut roster = Roster::default();
+        roster.apply_user_state(&UserState { session: Some(5), channel_id: Some(0), ..Default::default() });
+        assert!(roster.users.is_empty());
+    }
+
+    #[test]
+    fn apply_user_state_delta_only_touches_present_fields() {
+        let mut roster = Roster::default();
+        roster.apply_user_state(&UserState { session: Some(5), name: Some("alice".into()), mute: Some(true), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(5), self_deaf: Some(true), ..Default::default() });
+
+        let user = &roster.users[&5];
+        assert_eq!(user.name, "alice");
+        assert!(user.mute); // untouched by the second delta
+        assert!(user.self_deaf);
+    }
+
+    #[test]
+    fn apply_user_remove_removes_the_user() {
+        let mut roster = Roster::default();
+        roster.apply_user_state(&UserState { session: Some(5), name: Some("alice".into()), ..Default::default() });
+        roster.apply_user_remove(5);
+        assert!(roster.users.is_empty());
+    }
+
+    // -- visible_rows -----------------------------------------------------------------------------
+
+    #[test]
+    fn visible_rows_lists_users_before_sub_channels_and_respects_collapse() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+
+        let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &BTreeSet::new(), pinned: &BTreeSet::new() });
+        assert_eq!(
+            rows,
+            vec![
+                Row { depth: 0, kind: RowKind::Channel(0) },
+                Row { depth: 1, kind: RowKind::User(1) },
+                Row { depth: 1, kind: RowKind::Channel(1) },
+                Row { depth: 2, kind: RowKind::User(2) },
+            ]
+        );
+
+        let collapsed = BTreeSet::from([1]);
+        let rows = roster.visible_rows(RowFilters { collapsed: &collapsed, hidden: &BTreeSet::new(), pinned: &BTreeSet::new() });
+        assert_eq!(
+            rows,
+            vec![Row { depth: 0, kind: RowKind::Channel(0) }, Row { depth: 1, kind: RowKind::User(1) }, Row { depth: 1, kind: RowKind::Channel(1) }]
+        );
+    }
+
+    #[test]
+    fn visible_rows_hide_skips_the_channel_and_everything_under_it() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+
+        let hidden = BTreeSet::from([1]);
+        let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &hidden, pinned: &BTreeSet::new() });
+        assert_eq!(rows, vec![Row { depth: 0, kind: RowKind::Channel(0) }, Row { depth: 1, kind: RowKind::User(1) }]);
+    }
+
+    #[test]
+    fn visible_rows_pin_sorts_a_channel_before_its_unpinned_siblings() {
+        let mut roster = synced_roster(); // channel 1 ("Other") already a child of Root
+        roster.apply_channel_state(&ChannelState { channel_id: Some(2), parent: Some(0), name: Some("Alpha".into()), ..Default::default() });
+
+        // Alphabetically "Alpha" (2) would sort before "Other" (1) — pin 1 to prove pinned wins first.
+        let pinned = BTreeSet::from([1]);
+        let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &BTreeSet::new(), pinned: &pinned });
+        let channel_rows: Vec<u32> =
+            rows.into_iter().filter_map(|r| match r.kind { RowKind::Channel(id) => Some(id), RowKind::User(_) => None }).collect();
+        assert_eq!(channel_rows, vec![0, 1, 2], "pinned channel 1 must sort before unpinned channel 2 despite alphabetical order");
+    }
+
+    #[test]
+    fn visible_rows_orders_users_case_insensitively() {
+        let mut roster = synced_roster(); // "me" already in channel 0
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("Bob".into()), channel_id: Some(0), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(3), name: Some("Alice".into()), channel_id: Some(0), ..Default::default() });
+
+        let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &BTreeSet::new(), pinned: &BTreeSet::new() });
+        let user_rows: Vec<u32> = rows
+            .into_iter()
+            .filter_map(|r| match r.kind {
+                RowKind::User(session) => Some(session),
+                RowKind::Channel(_) => None,
+            })
+            .collect();
+        assert_eq!(user_rows, vec![3, 2, 1]); // Alice, Bob, me
+    }
+
+    #[test]
+    fn visible_rows_does_not_stack_overflow_on_a_pathologically_deep_channel_chain() {
+        // Nothing in the wire protocol bounds channel-tree depth — `apply_channel_state` never
+        // validates `parent` either, so a malicious/buggy server could send a chain this deep for real.
+        // `push_channel_rows` used to recurse one call-stack frame per level; this depth is well past
+        // where that would have overflowed the thread stack before the iterative rewrite.
+        let mut roster = Roster::default();
+        const DEPTH: u32 = 20_000;
+        for id in 0..DEPTH {
+            let parent = if id == 0 { None } else { Some(id - 1) };
+            roster.apply_channel_state(&ChannelState { channel_id: Some(id), parent, ..Default::default() });
+        }
+
+        let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &BTreeSet::new(), pinned: &BTreeSet::new() });
+
+        assert_eq!(rows.len(), DEPTH as usize, "every channel in the chain must still produce exactly one row");
+        assert_eq!(rows.last(), Some(&Row { depth: DEPTH as usize - 1, kind: RowKind::Channel(DEPTH - 1) }), "depth-first order must reach all the way down");
+    }
+
+    // -- sound triage: UserState --------------------------------------------------------------------
+
+    #[test]
+    fn pre_sync_folds_silently_and_returns_no_sounds() {
+        let mut roster = Roster::default(); // my_session still None
+        let sounds = roster.apply_user_state_with_events(&UserState { session: Some(5), name: Some("alice".into()), ..Default::default() });
+        assert!(sounds.is_empty());
+        assert!(roster.users.contains_key(&5)); // still folded
+    }
+
+    #[test]
+    fn new_user_in_my_channel_plays_channel_join_connect() {
+        let mut roster = synced_roster();
+        let sounds = roster.apply_user_state_with_events(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelJoinConnect]);
+    }
+
+    #[test]
+    fn new_user_elsewhere_plays_user_join() {
+        let mut roster = synced_roster();
+        let sounds = roster.apply_user_state_with_events(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::UserJoin]);
+    }
+
+    #[test]
+    fn i_move_myself_plays_self_channel_join() {
+        let mut roster = synced_roster();
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { session: Some(1), actor: Some(1), channel_id: Some(1), ..user_state(1) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::SelfChannelJoin]);
+    }
+
+    #[test]
+    fn server_moves_me_plays_self_channel_join_other() {
+        let mut roster = synced_roster();
+        let sounds = roster.apply_user_state_with_events(&UserState { channel_id: Some(1), ..user_state(1) }); // no actor: server-initiated
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::SelfChannelJoinOther]);
+    }
+
+    #[test]
+    fn someone_else_moves_me_plays_self_channel_join_other() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(9), channel_id: Some(1), ..user_state(1) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::SelfChannelJoinOther]);
+    }
+
+    #[test]
+    fn i_move_another_user_into_my_channel_plays_channel_join() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(1), channel_id: Some(0), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelJoin]);
+    }
+
+    #[test]
+    fn i_move_another_user_out_of_my_channel_plays_channel_leave() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(1), channel_id: Some(1), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelLeave]);
+    }
+
+    #[test]
+    fn i_move_another_user_between_two_channels_neither_mine_still_plays_channel_leave() {
+        let mut roster = synced_roster();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(2), parent: Some(0), name: Some("Third".into()), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(1), channel_id: Some(2), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelLeave]);
+    }
+
+    #[test]
+    fn third_party_moves_into_my_channel_plays_channel_join() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), channel_id: Some(1), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(9), channel_id: Some(0), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelJoin]);
+    }
+
+    #[test]
+    fn third_party_moves_between_two_channels_neither_mine_is_silent() {
+        let mut roster = synced_roster();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(2), parent: Some(0), name: Some("Third".into()), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), channel_id: Some(1), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(9), channel_id: Some(2), ..user_state(2) });
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn moving_to_the_same_channel_is_silent() {
+        let mut roster = synced_roster();
+        let sounds = roster.apply_user_state_with_events(&UserState { channel_id: Some(0), ..user_state(1) });
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn rename_plays_user_renamed() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { name: Some("bobby".into()), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::UserRenamed]);
+    }
+
+    #[test]
+    fn a_brand_new_users_first_name_does_not_play_user_renamed() {
+        let mut roster = synced_roster();
+        let sounds = roster.apply_user_state_with_events(&UserState { name: Some("bob".into()), channel_id: Some(1), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::UserJoin]); // not UserRenamed
+    }
+
+    #[test]
+    fn other_self_mutes_in_my_channel_plays_other_self_mute() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { self_mute: Some(true), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::OtherSelfMute]);
+    }
+
+    #[test]
+    fn other_self_mutes_elsewhere_is_silent() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { self_mute: Some(true), ..user_state(2) });
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn my_own_self_mute_echo_plays_no_other_self_mute_sound() {
+        let mut roster = synced_roster();
+        let sounds = roster.apply_user_state_with_events(&UserState { self_mute: Some(true), ..user_state(1) });
+        assert!(sounds.is_empty()); // SelfMute/Unmute is the local-UI-action's job, never the server echo
+    }
+
+    #[test]
+    fn listening_add_for_myself_plays_channel_listening_add() {
+        let mut roster = synced_roster();
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { listening_channel_add: vec![1], ..user_state(1) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelListeningAdd]);
+    }
+
+    #[test]
+    fn listening_add_dedupes_against_already_listening() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { listening_channel_add: vec![1], ..user_state(1) });
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { listening_channel_add: vec![1], ..user_state(1) });
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn listening_add_for_another_user_to_my_channel_plays_channel_listening_add() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { listening_channel_add: vec![0], ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelListeningAdd]);
+    }
+
+    #[test]
+    fn listening_add_for_another_user_to_another_channel_is_silent() {
+        let mut roster = synced_roster();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(2), parent: Some(0), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { listening_channel_add: vec![2], ..user_state(2) });
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn listening_remove_has_no_dedupe_and_plays_channel_listening_remove() {
+        let mut roster = synced_roster();
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { listening_channel_remove: vec![1], ..user_state(1) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelListeningRemove]);
+    }
+
+    #[test]
+    fn priority_speaker_i_toggle_my_own_plays_you_muted() {
+        let mut roster = synced_roster();
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(1), priority_speaker: Some(true), ..user_state(1) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::YouMuted]);
+    }
+
+    #[test]
+    fn priority_speaker_i_toggle_someone_elses_plays_you_muted_other() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { actor: Some(1), priority_speaker: Some(true), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::YouMutedOther]);
+    }
+
+    #[test]
+    fn priority_speaker_someone_toggles_mine_plays_you_muted_other() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), channel_id: Some(0), ..Default::default() });
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { actor: Some(9), priority_speaker: Some(true), ..user_state(1) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::YouMutedOther]);
+    }
+
+    #[test]
+    fn priority_speaker_third_party_toggles_another_third_party_in_my_channel_plays_other_muted_other() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), channel_id: Some(0), ..Default::default() });
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { actor: Some(9), priority_speaker: Some(true), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::OtherMutedOther]);
+    }
+
+    #[test]
+    fn mute_and_deafen_together_going_true_plays_one_sound() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { actor: Some(1), mute: Some(true), deaf: Some(true), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::YouMutedOther]);
+    }
+
+    #[test]
+    fn mute_and_deafen_together_going_false_plays_one_sound() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState {
+            session: Some(2),
+            name: Some("bob".into()),
+            channel_id: Some(0),
+            mute: Some(true),
+            deaf: Some(true),
+            ..Default::default()
+        });
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(1), mute: Some(false), deaf: Some(false), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::YouMutedOther]);
+    }
+
+    #[test]
+    fn mute_true_with_deaf_explicitly_undone_plays_two_sounds() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState {
+            session: Some(2),
+            name: Some("bob".into()),
+            channel_id: Some(0),
+            deaf: Some(true),
+            ..Default::default()
+        });
+        // Server sets mute=true while also clearing a pre-existing deaf=true: two log-worthy changes.
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(1), mute: Some(true), deaf: Some(false), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::YouMutedOther, SoundEvent::YouMutedOther]);
+    }
+
+    #[test]
+    fn mute_out_of_scope_is_silent() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), channel_id: Some(1), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(9), mute: Some(true), ..user_state(2) });
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn mute_in_a_linked_channel_is_in_scope() {
+        let mut roster = synced_roster();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), links_add: vec![1], ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(9), mute: Some(true), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::OtherMutedOther]);
+    }
+
+    #[test]
+    fn suppress_on_myself_logs_even_with_a_channel_change() {
+        let mut roster = synced_roster();
+        let sounds =
+            roster.apply_user_state_with_events(&UserState { channel_id: Some(1), suppress: Some(true), ..user_state(1) });
+        // channel-move (SelfChannelJoinOther) and suppress (YouMuted) both fire from this one delta.
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::SelfChannelJoinOther, SoundEvent::YouMuted]);
+    }
+
+    #[test]
+    fn suppress_on_another_user_with_a_channel_change_is_silent() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState {
+            actor: Some(1),
+            channel_id: Some(1),
+            suppress: Some(true),
+            ..user_state(2)
+        });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelLeave]); // suppress itself stays silent
+    }
+
+    #[test]
+    fn suppress_on_another_user_without_a_channel_change_logs() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        let sounds = roster.apply_user_state_with_events(&UserState { actor: Some(1), suppress: Some(true), ..user_state(2) });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::YouMutedOther]);
+    }
+
+    // -- sound triage: UserRemove -------------------------------------------------------------------
+
+    #[test]
+    fn i_am_kicked_plays_you_kicked() {
+        let mut roster = synced_roster();
+        let sounds = roster.apply_user_remove_with_events(&UserRemove { session: 1, actor: Some(9), ..Default::default() });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::YouKicked]);
+    }
+
+    #[test]
+    fn i_kick_someone_plays_you_kicked() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        let sounds = roster.apply_user_remove_with_events(&UserRemove { session: 2, actor: Some(1), ..Default::default() });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::YouKicked]);
+    }
+
+    #[test]
+    fn third_party_kicks_third_party_plays_user_kicked() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), channel_id: Some(0), ..Default::default() });
+        let sounds = roster.apply_user_remove_with_events(&UserRemove { session: 2, actor: Some(9), ..Default::default() });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::UserKicked]);
+    }
+
+    #[test]
+    fn ban_does_not_change_the_sound() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), channel_id: Some(0), ..Default::default() });
+        let sounds =
+            roster.apply_user_remove_with_events(&UserRemove { session: 2, actor: Some(9), ban: Some(true), ..Default::default() });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::UserKicked]);
+    }
+
+    #[test]
+    fn voluntary_disconnect_from_my_channel_plays_channel_leave_disconnect() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        let sounds = roster.apply_user_remove_with_events(&UserRemove { session: 2, ..Default::default() });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelLeaveDisconnect]);
+    }
+
+    #[test]
+    fn voluntary_disconnect_elsewhere_plays_user_leave() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let sounds = roster.apply_user_remove_with_events(&UserRemove { session: 2, ..Default::default() });
+        assert_eq!(sounds_of(&sounds), vec![SoundEvent::UserLeave]);
+    }
+
+    #[test]
+    fn removing_an_unknown_session_is_silent_and_does_not_panic() {
+        let mut roster = synced_roster();
+        let sounds = roster.apply_user_remove_with_events(&UserRemove { session: 99, actor: Some(1), ..Default::default() });
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn apply_talking_sets_and_clears_the_flag() {
+        let mut roster = synced_roster();
+        roster.apply_talking(1, true);
+        assert!(roster.users.get(&1).unwrap().talking);
+
+        roster.apply_talking(1, false);
+        assert!(!roster.users.get(&1).unwrap().talking);
+    }
+
+    #[test]
+    fn apply_talking_on_an_unknown_session_is_silent_and_does_not_panic() {
+        let mut roster = synced_roster();
+        roster.apply_talking(99, true);
+        assert!(!roster.users.contains_key(&99));
+    }
+
+    #[test]
+    fn user_remove_before_sync_is_silent() {
+        let mut roster = Roster::default();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        let sounds = roster.apply_user_remove_with_events(&UserRemove { session: 2, actor: Some(1), ..Default::default() });
+        assert!(sounds.is_empty());
+        assert!(!roster.users.contains_key(&2)); // still folded
+    }
+
+    // -- log message text (STEP 5.5) -----------------------------------------------------------------
+    //
+    // The sound-triage tests above only ever check `sounds_of(&events)`; these check `.message`
+    // against the original client's exact wording (`Messages.cpp`) for one representative case per
+    // category, rather than re-testing every branch's sound *and* text (the sound side is already
+    // covered above, and the text follows the identical branch conditions — see this function's doc).
+
+    fn messages_of(events: &[RosterEvent]) -> Vec<String> {
+        events.iter().filter_map(|e| e.message.clone()).collect()
+    }
+
+    #[test]
+    fn new_user_message_text() {
+        let mut roster = synced_roster();
+        let events = roster.apply_user_state_with_events(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        assert_eq!(messages_of(&events), vec!["bob connected and entered channel."]);
+
+        let mut roster = synced_roster();
+        let events = roster.apply_user_state_with_events(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        assert_eq!(messages_of(&events), vec!["bob connected."]);
+    }
+
+    #[test]
+    fn self_channel_move_message_text() {
+        let mut roster = synced_roster();
+        let events =
+            roster.apply_user_state_with_events(&UserState { session: Some(1), actor: Some(1), channel_id: Some(1), ..user_state(1) });
+        assert_eq!(messages_of(&events), vec!["You joined Other."]);
+
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), ..Default::default() });
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(9), channel_id: Some(1), ..user_state(1) });
+        assert_eq!(messages_of(&events), vec!["You were moved to Other by admin."]);
+    }
+
+    #[test]
+    fn i_move_another_user_message_text() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(1), channel_id: Some(0), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["You moved bob to Root."]);
+    }
+
+    #[test]
+    fn third_party_enters_my_channel_by_themselves_message_text() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let events =
+            roster.apply_user_state_with_events(&UserState { actor: Some(2), channel_id: Some(0), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["bob entered channel."]);
+    }
+
+    #[test]
+    fn third_party_moved_into_my_channel_by_someone_else_message_text() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), ..Default::default() });
+        let events =
+            roster.apply_user_state_with_events(&UserState { actor: Some(9), channel_id: Some(0), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["bob moved in from Other by admin."]);
+    }
+
+    #[test]
+    fn rename_message_text_with_and_without_a_third_party_actor() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        // Renamed by an actor other than themselves.
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(1), name: Some("bobby".into()), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["bob renamed to bobby by me."]);
+
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        // Renamed by themselves (actor == target).
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(2), name: Some("bobby".into()), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["bob renamed to bobby."]);
+    }
+
+    #[test]
+    fn other_self_mute_message_text() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        let events = roster.apply_user_state_with_events(&UserState { self_mute: Some(true), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["bob is now muted."]);
+    }
+
+    #[test]
+    fn priority_speaker_message_text_for_each_of_the_five_relationships() {
+        // 1) I toggle my own.
+        let mut roster = synced_roster();
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(1), priority_speaker: Some(true), ..user_state(1) });
+        assert_eq!(messages_of(&events), vec!["You assumed priority speaker status."]);
+
+        // 2) Someone else toggles mine.
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), ..Default::default() });
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(9), priority_speaker: Some(true), ..user_state(1) });
+        assert_eq!(messages_of(&events), vec!["admin gave you priority speaker status."]);
+
+        // 3) I toggle someone else's.
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(1), priority_speaker: Some(true), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["You gave priority speaker status to bob."]);
+
+        // 4) A third party toggles their own, in my channel.
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(2), priority_speaker: Some(true), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["bob assumed priority speaker status."]);
+
+        // 5) A third party toggles another third party's, both in my channel.
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), ..Default::default() });
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(9), priority_speaker: Some(true), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["admin gave priority speaker status to bob."]);
+    }
+
+    #[test]
+    fn mute_message_text_for_each_of_the_three_relationships() {
+        // Target == me.
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), ..Default::default() });
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(9), mute: Some(true), ..user_state(1) });
+        assert_eq!(messages_of(&events), vec!["You were muted by admin."]);
+
+        // Actor == me.
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(1), mute: Some(true), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["You muted bob."]);
+
+        // Neither me — third party on third party in my channel.
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), ..Default::default() });
+        let events = roster.apply_user_state_with_events(&UserState { actor: Some(9), mute: Some(true), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["bob muted by admin."]);
+    }
+
+    #[test]
+    fn mute_and_deafen_together_message_text() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        let events =
+            roster.apply_user_state_with_events(&UserState { actor: Some(1), mute: Some(true), deaf: Some(true), ..user_state(2) });
+        assert_eq!(messages_of(&events), vec!["You muted and deafened bob."]);
+    }
+
+    #[test]
+    fn suppress_message_text() {
+        let mut roster = synced_roster();
+        // Also moves channel in the same delta (mirrors `suppress_on_myself_logs_even_with_a_channel_
+        // change` above) — both the move and the suppress produce their own event/message.
+        let events = roster.apply_user_state_with_events(&UserState { channel_id: Some(1), suppress: Some(true), ..user_state(1) });
+        assert_eq!(messages_of(&events), vec!["You were moved to Other by the server.", "You were suppressed."]);
+    }
+
+    #[test]
+    fn listening_add_message_text() {
+        let mut roster = synced_roster();
+        let events = roster.apply_user_state_with_events(&UserState { listening_channel_add: vec![1], ..user_state(1) });
+        assert_eq!(messages_of(&events), vec!["You started listening to Other."]);
+    }
+
+    #[test]
+    fn kicked_without_ban_message_text() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), ..Default::default() });
+        let events =
+            roster.apply_user_remove_with_events(&UserRemove { session: 2, actor: Some(9), reason: Some("spam".into()), ..Default::default() });
+        assert_eq!(messages_of(&events), vec!["bob was kicked from the server by admin: spam."]);
+    }
+
+    #[test]
+    fn kicked_and_banned_message_text() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(9), name: Some("admin".into()), ..Default::default() });
+        let events = roster.apply_user_remove_with_events(&UserRemove {
+            session: 2,
+            actor: Some(9),
+            reason: Some("abuse".into()),
+            ban: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(messages_of(&events), vec!["bob was kicked and banned from the server by admin: abuse."]);
+    }
+
+    #[test]
+    fn voluntary_disconnect_message_text() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        let events = roster.apply_user_remove_with_events(&UserRemove { session: 2, ..Default::default() });
+        assert_eq!(messages_of(&events), vec!["bob left channel and disconnected."]);
+
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
+        let events = roster.apply_user_remove_with_events(&UserRemove { session: 2, ..Default::default() });
+        assert_eq!(messages_of(&events), vec!["bob disconnected."]);
+    }
+}

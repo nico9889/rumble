@@ -1,0 +1,95 @@
+//! Application state shared between the network bridge and the UI. STEP 2 introduces the first
+//! slice: connection lifecycle. STEP 4 adds the channel/user roster (`roster` submodule). STEP 5 adds
+//! chat scrollback (`chat` submodule).
+
+mod chat;
+mod key_combo;
+mod preferences;
+mod roster;
+mod settings;
+mod shortcuts;
+mod window_geometry;
+
+pub use chat::{format_permission_denied, format_timestamp, ChatLog, ChatMessage, MessageScope};
+pub use key_combo::KeyCombo;
+pub use preferences::LinkWarningPreference;
+pub use roster::{Roster, RosterEvent, Row, RowFilters, RowKind, User};
+pub use settings::{LocalUserPrefs, SettingsStore};
+pub use shortcuts::{ShortcutAction, TriggerKind};
+pub use window_geometry::WindowGeometry;
+
+use crate::net::NetEvent;
+
+/// Basic connected/disconnected/error state (PLAN.md STEP 2), folded from the network bridge's
+/// [`NetEvent`] stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ConnectionState {
+    #[default]
+    Disconnected,
+    Connected,
+    Error(String),
+}
+
+impl ConnectionState {
+    /// Folds one [`NetEvent`] into the next connection state. Roster-shaped events (`ChannelState` and
+    /// friends) don't affect connection state — that's `Roster::apply_*`'s job, driven separately from
+    /// the same event stream (see `main.rs`).
+    pub fn apply(&mut self, event: &NetEvent) {
+        match event {
+            NetEvent::ServerConnected { .. } => *self = ConnectionState::Connected,
+            NetEvent::ServerDisconnected { reason: None } => *self = ConnectionState::Disconnected,
+            NetEvent::ServerDisconnected { reason: Some(reason) } => *self = ConnectionState::Error(reason.clone()),
+            NetEvent::ChannelState(_)
+            | NetEvent::ChannelRemove(_)
+            | NetEvent::UserState(_)
+            | NetEvent::UserRemove(_)
+            | NetEvent::InitialSyncComplete
+            | NetEvent::PermissionDenied(_)
+            | NetEvent::TextMessage(_)
+            | NetEvent::ServerConfig(_)
+            | NetEvent::VoiceUnavailable { .. }
+            | NetEvent::UdpStateChanged { .. }
+            | NetEvent::TalkingChanged { .. }
+            | NetEvent::WelcomeText(_)
+            | NetEvent::CertificateUntrusted { .. } => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starts_disconnected() {
+        assert_eq!(ConnectionState::default(), ConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn server_connected_transitions_to_connected() {
+        let mut state = ConnectionState::Disconnected;
+        state.apply(&NetEvent::ServerConnected { session: 7 });
+        assert_eq!(state, ConnectionState::Connected);
+    }
+
+    #[test]
+    fn clean_disconnect_transitions_to_disconnected() {
+        let mut state = ConnectionState::Connected;
+        state.apply(&NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(state, ConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn disconnect_with_a_reason_transitions_to_error() {
+        let mut state = ConnectionState::Connected;
+        state.apply(&NetEvent::ServerDisconnected { reason: Some("connection reset".into()) });
+        assert_eq!(state, ConnectionState::Error("connection reset".into()));
+    }
+
+    #[test]
+    fn talking_changed_does_not_affect_connection_state() {
+        let mut state = ConnectionState::Connected;
+        state.apply(&NetEvent::TalkingChanged { session: 1, talking: true });
+        assert_eq!(state, ConnectionState::Connected);
+    }
+}

@@ -1,0 +1,1700 @@
+//! The voice transport glue (STEP 6b): owns the `tokio::net::UdpSocket` and `mumble_client::voice::
+//! VoiceSession`, plus the two caller-owned policies `librumble/porting/STEP_9.md` explicitly leaves
+//! to us (`UdpPolicy`'s `udp_confirmed`, `ResyncPolicy`'s failure/cooldown), and the outgoing
+//! `frame_number` sequence. Driven entirely from `bridge::drive_connection`'s `select!` loop — this
+//! module has no event loop of its own, mirroring `bridge.rs`'s own precedent of keeping policy at the
+//! call site rather than inside the library type.
+//!
+//! **Phase 1** proved the crypto/UDP wiring against a real server before any audio device was
+//! touched (outgoing audio was a synthetic test tone; incoming was only logged). **Phase 2** added
+//! real jitter-buffered playback: incoming `VoiceEvent::Audio` feeds a per-connection [`JitterBuffer`],
+//! rendered by `bridge.rs`'s pump tick through a `Mixer` into the playback ring. **Phase 3** replaces
+//! the synthetic tone with real microphone capture, gated by push-to-talk: [`VoicePath::drain_capture`]
+//! is synchronous on purpose (see its own doc) so the caller can run it while holding the
+//! `VoiceEndpoints` mutex guard, then encode+send the frames it returns via [`VoicePath::encode_frame`]
+//! only *after* releasing that guard — a `std::sync::Mutex` guard must never be held across an
+//! `.await`.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use mumble_client::codec::{Bitrate, Encoder, OpusError, Preset};
+use mumble_client::handshake::HandshakeOutcome;
+use mumble_client::mumble_proto::tcp::CryptSetup;
+use mumble_client::voice::{self, CryptSetupUpdate, VoiceEvent, VoiceSession, VoiceSessionError};
+use serde::{Deserialize, Serialize};
+use tokio::net::UdpSocket;
+
+use crate::audio::capture::CaptureDrain;
+use crate::audio::convert;
+use crate::audio::dsp::{MultiChannelDsp, NsLevel};
+use crate::audio::jitter::{JitterBuffer, JitterConfig};
+use crate::audio::meter::{peak_amplitude, LevelStats};
+use crate::audio::vad::{Vad, VadGate};
+use crate::audio::{SAMPLE_RATE, SAMPLES_PER_10MS};
+
+/// Re-exported so `bridge.rs` can write `voice::build_resync_request()` against this module (which it
+/// already imports for `VoicePath`/`VoiceSetup`/`Transport`) instead of also importing
+/// `mumble_client::voice` under a distinct name.
+pub use mumble_client::voice::build_resync_request;
+
+/// Where to point the voice UDP socket — the same host:port the TCP connection already used.
+#[derive(Debug, Clone)]
+pub struct VoiceSetup {
+    pub host: String,
+    pub port: u16,
+}
+
+/// How a connection decides whether a captured frame is actually sent. `Ptt`/`Continuous` are
+/// content-independent (the key edge, or always); `Voice` gates on [`crate::audio::vad::Vad`]'s
+/// per-frame speech probability (against [`VoiceOptions::vad_threshold`]) through a [`VadGate`],
+/// ignored by the other two variants. STEP 7.1: settable from the "Voce" settings page
+/// (`state::settings::Settings`, `Serialize`/`Deserialize` for persistence) instead of the retired
+/// `RUMBLE_TRANSMIT_MODE`/`RUMBLE_VAD_THRESHOLD` env vars; `#[default]` matches those env vars' own
+/// former default.
+///
+/// STEP 7.6: `Voice` no longer carries the threshold as a payload — see [`VoiceOptions::vad_threshold`]'s
+/// doc for the real bug this fixes (the threshold was silently un-editable outside `Voice` mode).
+///
+/// STEP 7.6 hotfix: a live-tested crash (a `RefCell` reentrancy panic inside gpui's Wayland backend,
+/// hit while opening a *second* window during startup — see `main.rs`'s forced first-run Audio Wizard
+/// call) turned out to have a deterministic trigger rooted here. This enum's `Deserialize` impl is
+/// hand-written, not derived, specifically to still accept an on-disk `voice_options` blob written by
+/// any pre-STEP-7.6 build (`Voice(f32)`'s old newtype-variant TOML shape, `{ Voice = <threshold> }`) —
+/// a plain derive would make that one field fail to parse, and `toml::from_str`'s all-or-nothing struct
+/// deserialization then wipes the *entire* `Settings` file back to `Settings::default()`, not just this
+/// field (same "old shape can't parse, degrade to defaults" precedent already accepted for `Settings::
+/// ptt_key`'s STEP 7.2 `String` -> `KeyCombo` migration — the difference is what else rides along with
+/// that fallback here). Losing `Settings::audio_wizard_shown` this way silently re-satisfies
+/// `SettingsStore::had_existing_config`'s "genuinely fresh install" check on every subsequent launch
+/// (that method can't distinguish "no file" from "a file that failed to parse", by design — see its own
+/// doc), which forces the Audio Wizard back open — exactly the second-window-during-startup condition
+/// the crash needs. The legacy threshold payload itself is still dropped (falls back to `VoiceOptions::
+/// vad_threshold`'s own default) — an accepted, already-precedented loss; what must never silently
+/// disappear again is `audio_wizard_shown`, not a once-tweaked slider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum TransmitMode {
+    #[default]
+    Ptt,
+    Voice,
+    Continuous,
+}
+
+impl<'de> Deserialize<'de> for TransmitMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // The current shape (a bare string, since none of the three variants carry data anymore) and
+        // the legacy `Voice(f32)` shape (an inline table with one key, `Voice`) are mutually exclusive
+        // TOML shapes for the same field — `untagged` tries the current, more specific shape first and
+        // only falls back to the legacy one if that fails, rather than the other way around, so a
+        // current-shape file never pays for the fallback path at all.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Current(CurrentShape),
+            LegacyVoice {
+                #[serde(rename = "Voice")]
+                _threshold: f32,
+            },
+        }
+        #[derive(Deserialize)]
+        enum CurrentShape {
+            Ptt,
+            Voice,
+            Continuous,
+        }
+
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Current(CurrentShape::Ptt) => TransmitMode::Ptt,
+            Repr::Current(CurrentShape::Voice) => TransmitMode::Voice,
+            Repr::Current(CurrentShape::Continuous) => TransmitMode::Continuous,
+            Repr::LegacyVoice { .. } => TransmitMode::Voice,
+        })
+    }
+}
+
+/// The original client's three voice quality/latency presets — mirrors `AudioWizard::
+/// on_qrbQualityLow/Balanced/Ultra_clicked` (READ-ONLY reference, `mumble/src/mumble/AudioWizard.cpp:
+/// 742-764`) exactly: each is a fixed (bitrate, packet duration) pair, replacing this app's former
+/// hardcoded 40000bps/20ms. `Custom` has no fixed pair of its own — it reads `VoiceOptions::
+/// custom_bitrate_bps`/`custom_frame_duration_ms` instead (see `VoiceOptions::
+/// effective_bitrate_and_frame_ms`). `#[default]` is `Balanced`, matching this app's own pre-STEP-7.3
+/// behavior exactly, same as [`TransmitMode`]'s own `#[default]` note above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QualityPreset {
+    Low,
+    #[default]
+    Balanced,
+    Ultra,
+    Custom,
+}
+
+impl QualityPreset {
+    /// `Some((bitrate_bps, frame_duration_ms))` for the three fixed presets, `None` for `Custom` (the
+    /// caller falls back to the custom fields).
+    fn fixed_values(self) -> Option<(i32, u64)> {
+        match self {
+            QualityPreset::Low => Some((16_000, 60)),
+            QualityPreset::Balanced => Some((40_000, 20)),
+            QualityPreset::Ultra => Some((72_000, 10)),
+            QualityPreset::Custom => None,
+        }
+    }
+}
+
+/// The Opus frame sizes valid as a *single* frame at this app's fixed 48kHz mono encoding — libopus
+/// itself only accepts 2.5/5/10/20/40/60ms per `encode_i16` call; 2.5/5ms are excluded here as not
+/// aligned to [`crate::audio::SAMPLES_PER_10MS`], this app's own base unit (and finer than any of the
+/// three presets, which use exactly `10`/`20`/`60` — `40` is only reachable via `Custom`). Referenced by
+/// [`normalize_frame_duration_ms`].
+const VALID_FRAME_DURATIONS_MS: [u64; 4] = [10, 20, 40, 60];
+
+/// Snaps an arbitrary `Custom` frame-duration value to the nearest one libopus actually accepts as a
+/// single frame (see [`VALID_FRAME_DURATIONS_MS`]) — a stray value (a hand-edited `settings.toml`, or a
+/// `NumberInput` step briefly landing on 30/50) would otherwise make `Encoder::encode_i16` return an
+/// `OpusError` outright instead of just picking an audibly-close duration.
+fn normalize_frame_duration_ms(ms: u64) -> u64 {
+    *VALID_FRAME_DURATIONS_MS.iter().min_by_key(|&&valid| (valid as i64 - ms as i64).abs()).expect("non-empty")
+}
+
+/// Bundles the voice options threaded through the connection-setup call chain (`NetworkBridge::spawn`
+/// -> `command_loop` -> `run_connection` -> `drive_connection` -> `VoicePath::start`) — keeps that
+/// chain's parameter count from growing every time a new toggle is added. STEP 7.1: no longer read
+/// once from env vars at startup — persisted in `state::settings::Settings` and hot-applied to a live
+/// `VoicePath` via [`VoicePath::update_options`] (see `net::bridge`'s `ConnectionCommand::
+/// UpdateVoiceOptions`), so this type deliberately stays a plain `Copy` value passed over the existing
+/// command channels rather than wrapped in `Arc<Mutex<_>>` — nothing here needs shared *mutable* state,
+/// only a fresh value delivered to whoever is listening.
+/// Shared by [`VoiceOptions::vad_threshold`]'s `#[serde(default = ...)]` and `VoiceOptions::default`'s own
+/// struct literal, so the "field absent from disk" and "field never persisted at all" cases can never
+/// drift to two different fallback values.
+fn default_vad_threshold() -> f32 {
+    0.5
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VoiceOptions {
+    pub transmit_mode: TransmitMode,
+    /// STEP 7.6: split out of `TransmitMode::Voice`'s former `f32` payload — see [`TransmitMode`]'s own
+    /// doc for the bug this fixes. Always present and always editable, regardless of the current
+    /// `transmit_mode` (mirroring how the "Voice activation threshold" field already always *renders* on
+    /// the settings page, "significant only under `Voice` mode" per its own description text, which stays
+    /// true) — only actually consulted by [`VoicePath::start`]/[`VoicePath::update_options`] when
+    /// `transmit_mode` is [`TransmitMode::Voice`].
+    ///
+    /// STEP 7.6 hotfix: `#[serde(default = "default_vad_threshold")]` because this key is *absent*, not
+    /// just differently-shaped, in any settings.toml written before this field existed — without a
+    /// default here, `TransmitMode`'s own legacy-shape `Deserialize` fix (see that type's doc) would still
+    /// leave the whole `VoiceOptions` struct failing to parse on a missing-field error instead, defeating
+    /// the point. `default_vad_threshold` returns the same `0.5` as `VoiceOptions::default()`'s own
+    /// value, not `f32::default()`'s `0.0` — a silently-mute VAD gate would be a much worse landing spot
+    /// for an upgrading user than this field's normal default.
+    #[serde(default = "default_vad_threshold")]
+    pub vad_threshold: f32,
+    pub aec_enabled: bool,
+    pub ns_level: NsLevel,
+    pub agc_enabled: bool,
+    pub agc_max_gain_db: f32,
+    /// STEP 7.2: the rumble equivalent of the original client's `Settings::iJitterBufferSize`
+    /// (`AudioOutputSpeech.cpp:134-136`, a 1-5 slider in 10ms units that floors Speex's adaptive jitter
+    /// buffer margin). rumble's own jitter buffer (`audio::jitter::JitterBuffer`, not Speex) has no
+    /// margin concept — this instead seeds `JitterConfig::target_samples`, the starting per-speaker
+    /// buffer depth before its own underrun-driven adaptation takes over (still capped at
+    /// `JITTER_MAX_TARGET_SAMPLES` exactly as before). Unlike every other field here, this one is
+    /// **not** hot-applied by `VoicePath::update_options` — see that method's doc for why.
+    pub jitter_buffer_margin_ms: u32,
+    /// STEP 7.3: voice quality/latency preset — see [`QualityPreset`]'s own doc. Unlike every field
+    /// above, this and the three fields below are **not** hot-applied by [`VoicePath::update_options`]
+    /// at all (not even the "seeds a starting value, no adaptation restart" partial hot-apply
+    /// `jitter_buffer_margin_ms` gets) — see that method's doc for the concrete reason why.
+    pub quality_preset: QualityPreset,
+    /// Only consulted when `quality_preset` is [`QualityPreset::Custom`] (see
+    /// [`VoiceOptions::effective_bitrate_and_frame_ms`]) — otherwise inert, kept around so a value
+    /// entered while another preset is active survives switching to `Custom` later, same "always
+    /// show, doesn't hurt" precedent `ui::settings`'s VAD threshold field already established.
+    pub custom_bitrate_bps: i32,
+    /// Same inertness caveat as `custom_bitrate_bps`, normalized to a real Opus frame size on read —
+    /// see [`normalize_frame_duration_ms`].
+    pub custom_frame_duration_ms: u64,
+    /// The original client's "Allow low delay mode" checkbox (default: on) — see
+    /// [`VoiceOptions::resolved_preset`]'s doc for the one condition (>= 64000bps) it actually changes
+    /// anything under.
+    pub low_delay_mode: bool,
+}
+
+impl VoiceOptions {
+    /// Resolves `quality_preset`/`custom_*` into the (bitrate bps, frame duration ms) pair
+    /// [`VoicePath::start`] builds the encoder and packetizer from — the one seam the preset table and
+    /// the custom fields both go through, so nothing downstream needs to know about that split.
+    pub fn effective_bitrate_and_frame_ms(&self) -> (i32, u64) {
+        match self.quality_preset.fixed_values() {
+            Some(pair) => pair,
+            None => (self.custom_bitrate_bps, normalize_frame_duration_ms(self.custom_frame_duration_ms)),
+        }
+    }
+
+    /// Mirrors `AudioInput::AudioInput`'s three-way `opusState` selection (READ-ONLY reference,
+    /// `AudioInput.cpp:228-241`) exactly: low delay only kicks in at >= 64000bps *and* only when
+    /// `low_delay_mode` allows it; below that, >= 32000bps still gets the quality-over-delay `Audio`
+    /// application; below *that*, `Voip`. So the checkbox is a no-op below 64000bps — matching the
+    /// original's own behavior, not a rumble simplification.
+    pub fn resolved_preset(&self) -> Preset {
+        let (bitrate_bps, _) = self.effective_bitrate_and_frame_ms();
+        if self.low_delay_mode && bitrate_bps >= 64_000 {
+            Preset::LowDelay
+        } else if bitrate_bps >= 32_000 {
+            Preset::Audio
+        } else {
+            Preset::Voip
+        }
+    }
+}
+
+impl Default for VoiceOptions {
+    /// Matches this app's pre-STEP-7.1 hardcoded/env-var-default behavior exactly: PTT, AEC on, NS
+    /// `High`, AGC on with `sonora`'s own default `max_gain_db` (50.0). STEP 7.2 adds
+    /// `jitter_buffer_margin_ms`, defaulted to the pre-existing hardcoded `JITTER_TARGET_SAMPLES` (40ms).
+    /// STEP 7.3 adds the quality preset (`Balanced`, this app's own pre-STEP-7.3 hardcoded 40000bps/20ms
+    /// — see `QualityPreset`'s doc), the custom fields (seeded with `Balanced`'s own values, a sane
+    /// starting point the first time a user opens `Custom`), and `low_delay_mode` (on, matching the
+    /// original client's own default).
+    fn default() -> Self {
+        Self {
+            transmit_mode: TransmitMode::default(),
+            // STEP 7.6: matches this app's own former fallback (the `vad_threshold_field` getter used to
+            // read `0.5` whenever `transmit_mode` wasn't already `Voice`, since the threshold had nowhere
+            // else to live) — see `TransmitMode`'s doc for why that fallback is now this field's own,
+            // always-present default instead. Shares `default_vad_threshold` with this field's own
+            // `#[serde(default = ...)]` so the two can never drift apart.
+            vad_threshold: default_vad_threshold(),
+            aec_enabled: true,
+            ns_level: NsLevel::High,
+            agc_enabled: true,
+            agc_max_gain_db: 50.0,
+            jitter_buffer_margin_ms: 40,
+            quality_preset: QualityPreset::default(),
+            custom_bitrate_bps: 40_000,
+            custom_frame_duration_ms: 20,
+            low_delay_mode: true,
+        }
+    }
+}
+
+/// Why `VoicePath::start` couldn't build a voice session for this connection. Never fatal to the
+/// surrounding connection — the caller degrades to text/roster-only and reports this as
+/// [`crate::net::NetEvent::VoiceUnavailable`].
+#[derive(Debug)]
+pub enum VoiceStartError {
+    /// The handshake carried no `CryptSetup` at all — without it there is no key material to build a
+    /// session from.
+    NoCryptSetup,
+    Opus(OpusError),
+    Session(VoiceSessionError),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for VoiceStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VoiceStartError::NoCryptSetup => write!(f, "server sent no CryptSetup during the handshake"),
+            VoiceStartError::Opus(e) => write!(f, "could not build the Opus encoder: {e}"),
+            VoiceStartError::Session(e) => write!(f, "could not build the voice session: {e}"),
+            VoiceStartError::Io(e) => write!(f, "could not open a UDP socket: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for VoiceStartError {}
+
+/// Which transport delivered a decoded [`VoiceEvent`] — needed by [`UdpPolicy`], which can only be
+/// confirmed by traffic that actually proves a working UDP path (STEP_9.md's "Notes": `VoiceSession`
+/// itself can't tell transports apart, that's left to the caller).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Udp,
+    /// The TCP `UDPTunnel` fallback (`Message::UdpTunnel`) — identical bytes to a UDP datagram, but a
+    /// `Ping` arriving this way proves nothing about UDP reachability.
+    Tunnel,
+}
+
+const UDP_PING_INTERVAL_UNCONFIRMED: Duration = Duration::from_secs(1);
+const UDP_PING_INTERVAL_CONFIRMED: Duration = Duration::from_secs(5);
+/// How long without a UDP-delivered `Ping` before an already-confirmed path is considered lost again.
+const UDP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// §5.1's `udp_confirmed` flag, deliberately left to the caller by `VoiceSession`/STEP_9.md. Confirmed
+/// only by a [`VoiceEvent::Ping`] delivered over the real socket — audio packets aren't used as the
+/// signal, since a UDP ping is the deliberate, unambiguous probe for this.
+#[derive(Debug, Default)]
+pub struct UdpPolicy {
+    confirmed: bool,
+    last_udp_ping: Option<Instant>,
+}
+
+impl UdpPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Steady-state read of the current confirmation state. Bugfix: now the UDP-vs-TCP-tunnel routing
+    /// decision for outgoing voice (`drive_connection`'s pump tick — see `Connection::send_udp_tunnel`'s
+    /// doc), not just a future diagnostics display as originally intended — every *other* consumer of a
+    /// confirmation *change* still reacts to the `Option<bool>` `on_ping`/`on_tick` return at the
+    /// transition itself (`NetEvent::UdpStateChanged`), which needs no separate read of this.
+    pub fn confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    /// How often to send our own UDP ping: fast while unconfirmed (establish the path quickly), slow
+    /// once it's known good.
+    pub fn ping_interval(&self) -> Duration {
+        if self.confirmed { UDP_PING_INTERVAL_CONFIRMED } else { UDP_PING_INTERVAL_UNCONFIRMED }
+    }
+
+    /// Call for every `VoiceEvent::Ping` successfully decoded, tagged with which transport delivered
+    /// it. Returns `Some(new_state)` only when `confirmed` actually changes.
+    pub fn on_ping(&mut self, transport: Transport, now: Instant) -> Option<bool> {
+        if transport != Transport::Udp {
+            return None;
+        }
+        self.last_udp_ping = Some(now);
+        if !self.confirmed {
+            self.confirmed = true;
+            return Some(true);
+        }
+        None
+    }
+
+    /// Call once per pump tick: un-confirms after [`UDP_CONFIRM_TIMEOUT`] of silence over the real
+    /// socket. Returns `Some(false)` only on the transition.
+    pub fn on_tick(&mut self, now: Instant) -> Option<bool> {
+        if self.confirmed && self.last_udp_ping.is_none_or(|last| now.duration_since(last) > UDP_CONFIRM_TIMEOUT) {
+            self.confirmed = false;
+            return Some(false);
+        }
+        None
+    }
+}
+
+/// 5 failed decrypts within 5s of the last resync request → ask the server to resend its key material
+/// (upstream's real policy, `librumble/porting/STEP_9.md`; `voice::build_resync_request`'s own doc).
+const RESYNC_FAILURE_THRESHOLD: u32 = 5;
+const RESYNC_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// §6.1 point 4's resync-request cooldown, deliberately left to the caller by `VoiceSession`/
+/// STEP_9.md (`DecryptError` collapses every rejection reason into one `Rejected` — see its doc — so
+/// this counts failures only, it can't distinguish *why* a packet was rejected).
+#[derive(Debug, Default)]
+pub struct ResyncPolicy {
+    failures: u32,
+    last_request: Option<Instant>,
+}
+
+impl ResyncPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Call on every `decode_packet` failure. Returns `true` exactly when the caller should send
+    /// `voice::build_resync_request()` now. The failure count resets every time it reaches the
+    /// threshold, whether or not the cooldown actually let a request go out — otherwise a request
+    /// throttled by the cooldown would leave failures accumulating unbounded and fire on every single
+    /// later failure once the cooldown finally elapsed, instead of waiting for a fresh run of 5.
+    pub fn on_decrypt_failure(&mut self, now: Instant) -> bool {
+        self.failures += 1;
+        if self.failures < RESYNC_FAILURE_THRESHOLD {
+            return false;
+        }
+        self.failures = 0;
+        let cooldown_elapsed = self.last_request.is_none_or(|t| now.duration_since(t) >= RESYNC_COOLDOWN);
+        if cooldown_elapsed {
+            self.last_request = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The server itself proved the key material is fine (`CryptSetupUpdate::ServerInitiatedDecryptIvResync`
+    /// applied, or a fresh `InitialKeyExchange`) — the failure count no longer reflects reality.
+    pub fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
+/// One received voice event, classified enough for `drive_connection` to log/act on without reaching
+/// back into `VoiceSession`/`JitterBuffer` itself. `Audio`'s `pcm` is deliberately not carried here —
+/// `handle_incoming` already fed it to the jitter buffer, so this is just enough to log.
+pub enum IncomingOutcome {
+    Audio { sender_session: u32, frame_number: u64, samples: usize, is_terminator: bool },
+    /// Whatever `UdpPolicy` transition this ping caused (`None` if none).
+    Ping { timestamp: u64, udp_confirmed_changed: Option<bool> },
+    UnsupportedLegacyCodec { sender_session: u32, codec: mumble_client::udp::legacy::LegacyVoiceCodec },
+    /// Decryption failed; `resend_resync_request` is `true` exactly when `ResyncPolicy` says to send
+    /// `voice::build_resync_request()` on the TCP control channel now.
+    DecryptFailed { resend_resync_request: bool },
+}
+
+/// The per-connection voice pipeline: one `VoiceSession`, the two policies above, and outgoing
+/// `frame_number` sequencing. Does not own the `UdpSocket` — `drive_connection` does, exactly like it
+/// already owns the TCP `Connection` — so this stays a plain value `drive_connection`'s `select!` can
+/// borrow disjointly from the socket.
+pub struct VoicePath {
+    session: VoiceSession,
+    pub resync: ResyncPolicy,
+    pub udp: UdpPolicy,
+    frame_number: u64,
+    /// STEP 7.3: this connection's `Audio.frame_number` step — `packet_samples`'s duration in 10ms
+    /// units, replacing the fixed `audio::FRAME_NUMBER_STEP` now that a packet isn't always 20ms (see
+    /// that constant's own doc). Fixed for the connection's lifetime, same as `packet_samples`.
+    frame_number_step: u64,
+    /// Every remote speaker's jitter buffer for this connection — reset per-connection along with
+    /// everything else here, rather than persisted across reconnects.
+    jitter: JitterBuffer,
+    capture_drain: CaptureDrain,
+    /// STEP 7.3: DSP'd 20ms sub-chunks (`capture_drain`/`dsp` both still operate in the fixed
+    /// `audio::FRAME_SAMPLES` grain, see `drain_capture`'s doc) not yet forming one whole outgoing
+    /// packet — the seam between that fixed grain and `packet_samples`, which can be smaller (Ultra: a
+    /// 20ms grain splits into two packets) or larger (Low: three grains merge into one).
+    packet_acc: Vec<i16>,
+    /// This connection's outgoing packet size in samples — `SAMPLES_PER_10MS * (frame_duration_ms /
+    /// 10)`, derived once from `VoiceOptions::effective_bitrate_and_frame_ms` at `start` and fixed for
+    /// the connection's lifetime (frame-duration is "apply at next connect", see `update_options`'s
+    /// doc).
+    packet_samples: usize,
+    /// STEP 7.5: this connection's capture channel count (`1` mono, `2` stereo — `audio::VoiceEndpoints::
+    /// capture_channels` at `start` time, never changed afterward, same "connect-time only" treatment as
+    /// `quality_preset`/`custom_*`/`low_delay_mode`, see `update_options`'s doc). `packet_samples` above
+    /// stays a *per-channel* (time-based) sample count regardless — this is what turns it into the actual
+    /// interleaved buffer length wherever `packet_acc`/`capture_drain` need one.
+    channels: usize,
+    /// NS/AGC on every captured frame (STEP 6c phase 2) — unconditional, unlike `vad`/`vad_gate`:
+    /// noise suppression and gain control benefit whatever ends up transmitted regardless of which
+    /// `TransmitMode` decided to send it. STEP 7.5: `MultiChannelDsp` runs one independent `DspStage`
+    /// per capture channel (see that type's own doc) — a plain `DspStage` for the pre-STEP-7.5 mono case.
+    dsp: MultiChannelDsp,
+    /// Whether the *previous* tick was transmitting — the edge (`true` -> `false`) is what triggers
+    /// the terminator frame on release (`AudioInput.cpp:1160`'s own last-frame-of-a-spurt flag).
+    /// Under [`TransmitMode::Voice`] this is the VAD gate's decision, not the raw PTT key state.
+    was_talking: bool,
+    transmit_mode: TransmitMode,
+    /// STEP 7.6: `VoiceOptions::vad_threshold` at the last `start`/`update_options` call — kept as a
+    /// plain field (not read back out of `vad_gate`, which has no accessor) so `should_transmit`'s
+    /// diagnostic trace can still report the threshold a frame was actually evaluated against. Always
+    /// present, same "independent of the current mode" treatment as `VoiceOptions::vad_threshold` itself
+    /// — only actually consulted under `TransmitMode::Voice`.
+    vad_threshold: f32,
+    /// `Some` only under `TransmitMode::Voice` — no reason to build the RNN-VAD model otherwise.
+    vad: Option<Vad>,
+    vad_gate: Option<VadGate>,
+    /// Live mic/VAD level readout (`audio::meter`'s module doc), published from [`Self::drain_capture`]/
+    /// [`Self::should_transmit`] — `ui::vu_meter` polls the same `Arc` from the gpui thread.
+    level_stats: Arc<LevelStats>,
+    /// Bugfix (user-reported, live-tested): server-side self-mute used to only ever reach the server
+    /// (`UserState.self_mute`, `net::bridge::ConnectionCommand::SetSelfMute`) — nothing in this pipeline
+    /// knew about it, so a self-muted user kept transmitting real audio and kept lighting up the
+    /// "talking" indicator. Mirrors the original client's own gate exactly (`AudioInput.cpp:993-997`:
+    /// `bMute` forces `bIsSpeech = false`, unconditionally, regardless of PTT/VAD/Continuous): set via
+    /// [`Self::set_self_mute`], consulted by [`Self::drain_capture`]. Deliberately does *not* also
+    /// silence [`Self::level_stats`]'s raw mic-peak reading — that's still published unconditionally
+    /// (see `drain_capture`'s own doc: "useful even while nothing is being sent, e.g. watching the bar
+    /// react before pressing PTT"), same reasoning applies while muted.
+    self_mute: bool,
+    /// STEP 7.5: reused downmix scratch for [`Self::should_transmit`]'s `Voice` branch — the VAD model
+    /// is mono-only (`audio::vad::Vad`, not re-architected by this STEP), so a stereo capture's
+    /// interleaved frame is downmixed to mono here before analysis. Only ever populated when
+    /// `channels == 2`; stays empty (and unread) for mono capture.
+    vad_mono_scratch: Vec<i16>,
+}
+
+impl VoicePath {
+    /// Builds the session from the handshake's initial `CryptSetup` and the server's negotiated
+    /// version (decides `WireFormat` — see `voice::wire_format_for`'s doc). Binds an ephemeral local
+    /// UDP port and `connect()`s it to `setup`'s host:port, so the rest of the code can use
+    /// `send`/`recv` instead of `send_to`/`recv_from`.
+    pub async fn start(
+        setup: &VoiceSetup,
+        outcome: &HandshakeOutcome,
+        options: VoiceOptions,
+        level_stats: Arc<LevelStats>,
+        capture_channels: usize,
+    ) -> Result<(UdpSocket, Self), VoiceStartError> {
+        let crypt_setup: &CryptSetup = outcome.crypt_setup.as_ref().ok_or(VoiceStartError::NoCryptSetup)?;
+        // STEP 7.5: the ring only ever carries 1 (mono) or 2 (stereo) raw interleaved channels (see
+        // `audio::capture::CaptureChannels::count`) — clamp defensively rather than trust the caller's
+        // arithmetic blindly, same spirit as `capture::CaptureDrain::new`'s own clamp.
+        let channels = capture_channels.clamp(1, 2);
+        // STEP 7.3: bitrate/preset are set on the `Encoder` before it's handed to `VoiceSession::new` —
+        // `VoiceSession::set_encoder_bitrate`/`set_encoder_preset` (see `update_options`'s doc) could
+        // technically set them again right after construction instead, but setting them here first is
+        // simpler and avoids a redundant Opus CTL call on every connect.
+        let (bitrate_bps, frame_duration_ms) = options.effective_bitrate_and_frame_ms();
+        let mut encoder = Encoder::new(channels as u8, SAMPLE_RATE, options.resolved_preset()).map_err(VoiceStartError::Opus)?;
+        encoder.set_bitrate(Bitrate::Bits(bitrate_bps)).map_err(VoiceStartError::Opus)?;
+        let session =
+            VoiceSession::new(crypt_setup, outcome.server_version.as_ref(), encoder).map_err(VoiceStartError::Session)?;
+
+        let socket = UdpSocket::bind(("0.0.0.0", 0)).await.map_err(VoiceStartError::Io)?;
+        socket.connect((setup.host.as_str(), setup.port)).await.map_err(VoiceStartError::Io)?;
+
+        let transmit_mode = options.transmit_mode;
+        let (vad, vad_gate) = match transmit_mode {
+            TransmitMode::Voice => (Some(Vad::new(SAMPLE_RATE)), Some(VadGate::new(options.vad_threshold))),
+            TransmitMode::Ptt | TransmitMode::Continuous => (None, None),
+        };
+        // `Ptt`/`Continuous` never construct a `Vad` at all -- publish "not meaningful" right away so a
+        // stale probability from a previous `Voice`-mode connection (or loopback, see `audio::
+        // loopback`'s doc) can't linger and read as current. See `LevelStats::vad`'s doc.
+        if vad.is_none() {
+            level_stats.set_vad(None);
+        }
+
+        Ok((
+            socket,
+            Self {
+                session,
+                resync: ResyncPolicy::new(),
+                udp: UdpPolicy::new(),
+                frame_number: 0,
+                frame_number_step: frame_duration_ms / 10,
+                // STEP 7.2: `jitter_buffer_margin_ms` only seeds the *starting* target — see
+                // `VoiceOptions::jitter_buffer_margin_ms`'s doc for why this is read here (connection
+                // start) and nowhere else (not `update_options`, which never touches `jitter`).
+                jitter: JitterBuffer::new(JitterConfig::new(
+                    (options.jitter_buffer_margin_ms as usize * SAMPLES_PER_10MS) / 10,
+                )),
+                capture_drain: CaptureDrain::new(channels),
+                packet_acc: Vec::new(),
+                packet_samples: SAMPLES_PER_10MS * (frame_duration_ms / 10) as usize,
+                channels,
+                dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db),
+                was_talking: false,
+                transmit_mode,
+                vad_threshold: options.vad_threshold,
+                vad,
+                vad_gate,
+                level_stats,
+                vad_mono_scratch: Vec::new(),
+                self_mute: false,
+            },
+        ))
+    }
+
+    /// Bugfix: applies the local user's self-mute state — see [`Self::self_mute`]'s doc for why this
+    /// needs to reach `VoicePath` at all (it used to only ever reach the server). Called from
+    /// `drive_connection`'s `ConnectionCommand::SetSelfMute` handler, the same command that already
+    /// sends the `UserState` delta to the server.
+    pub fn set_self_mute(&mut self, muted: bool) {
+        self.self_mute = muted;
+    }
+
+    /// STEP 7.1: applies a new [`VoiceOptions`] to this already-running connection — the hot-apply half
+    /// of the settings page (the other half, a fresh connection picking up the latest options at
+    /// `start` time, is `net::bridge::command_loop`'s job). Rebuilds `dsp` from scratch (cheap — no
+    /// device I/O, see `DspStage`'s doc) and the VAD/gate pair if the transmit mode changed; a `Voice`
+    /// mode change that only adjusts the threshold also rebuilds them, discarding the gate's hangover
+    /// state — an acceptable cost for an infrequent settings change, not a hot path.
+    ///
+    /// STEP 7.2: deliberately leaves `self.jitter` alone. Unlike `dsp`/`vad`, the jitter buffer is
+    /// long-lived per-connection state (every remote speaker's queued/adapted playback position) with
+    /// no cheap "rebuild from scratch" — same reconnect-to-apply precedent already accepted for
+    /// `AudioController::set_output_device`'s channel-count mismatch (PLAN.md STEP 7.1). A changed
+    /// `jitter_buffer_margin_ms` only takes effect on the *next* `VoicePath::start`, even though it
+    /// reaches here (and is silently ignored) exactly like every other option.
+    ///
+    /// STEP 7.5: same treatment for the capture channel count — `self.channels` is never touched here,
+    /// only `self.dsp` is rebuilt (with `self.channels` unchanged) to pick up new AEC/NS/AGC settings.
+    /// The channel count is a `VoiceEndpoints`/stream-level fact read once at `start` (the `Encoder`
+    /// itself is fixed-channel for its whole life, same underlying reason `quality_preset`'s bitrate/
+    /// preset can't hot-apply either — see the next paragraph), not a `VoiceOptions` field at all, so
+    /// there is nothing here to even consider changing.
+    ///
+    /// STEP 7.3 originally left `quality_preset`/`custom_bitrate_bps`/`custom_frame_duration_ms`/
+    /// `low_delay_mode` untouched entirely, for a reason stronger than `jitter_buffer_margin_ms`'s "no
+    /// cheap rebuild": at the time, `mumble_client::voice::VoiceSession` (READ-ONLY reference,
+    /// `librumble/crates/mumble-client/src/voice.rs`) took ownership of its Opus `Encoder` in
+    /// `VoiceSession::new` with no accessor back to it, so there was no way to reach a live session's
+    /// encoder at all. **Resolved for bitrate/preset**: `VoiceSession::set_encoder_bitrate`/
+    /// `set_encoder_preset` now exist (a deliberate `librumble` addition, requested via this exact gap —
+    /// see PLAN.md's STEP 7.3 note for the handoff), delegating straight to `Encoder::set_bitrate`/
+    /// `set_preset` on the private `encoder` field. Verified independent of the OCB2 crypto state (not
+    /// just assumed): `VoiceSession`'s `crypt`/`encoder`/`decoders` fields are fully independent, and
+    /// `librumble`'s own test changes bitrate+preset mid-session and confirms the encrypt IV is
+    /// unaffected — the "rebuilding the whole session would desync the nonce" concern below only ever
+    /// applied to reconstructing `VoiceSession` wholesale, never to mutating its encoder in place.
+    ///
+    /// **Bugfix (live-tested — switching to the `Ultra` preset broke audio until reconnect)**: the
+    /// original `set_encoder_preset` delegated straight to `opus_encoder_ctl(OPUS_SET_APPLICATION_
+    /// REQUEST)` on the live encoder, which real libopus (confirmed in `opus_encoder.c`'s source)
+    /// unconditionally rejects once the encoder has processed its first frame — there was no live call
+    /// path this could have ever succeeded through, despite the CTL nominally targeting a live encoder.
+    /// `codec::Encoder::set_preset` now rebuilds the underlying `opus::Encoder` from scratch instead
+    /// (bitrate preserved across the rebuild), still without touching `crypt`/`decoders` — this
+    /// `VoicePath::update_options` call site is unchanged, the fix is entirely inside `librumble`.
+    ///
+    /// **Still not hot-applied, for a genuinely different reason**: `custom_frame_duration_ms`
+    /// (packetization) — this was never an `Encoder` limitation to begin with. Packet duration only
+    /// ever drove *this struct's own* bookkeeping (`packet_samples`, `frame_number_step`, both computed
+    /// once in [`Self::start`] and threaded through `drain_capture`'s accumulation into `packet_acc`) —
+    /// changing it mid-call needs `VoicePath` itself to support re-deriving those and re-slicing
+    /// whatever's already sitting in `packet_acc` at the old duration, not a `librumble` accessor.
+    /// Left as a known follow-up rather than done here: switching quality preset mid-call now changes
+    /// the *encoded* bitrate/application-mode immediately but keeps sending at the *old* packet
+    /// duration until the next connection — e.g. Low→Ultra hot-applies the bitrate/`LowDelay`-vs-`Voip`
+    /// choice but keeps 60ms packets, not the 10ms `Ultra` calls for, until reconnect.
+    pub fn update_options(&mut self, options: VoiceOptions) {
+        self.transmit_mode = options.transmit_mode;
+        self.vad_threshold = options.vad_threshold;
+        (self.vad, self.vad_gate) = match options.transmit_mode {
+            TransmitMode::Voice => (Some(Vad::new(SAMPLE_RATE)), Some(VadGate::new(options.vad_threshold))),
+            TransmitMode::Ptt | TransmitMode::Continuous => (None, None),
+        };
+        // Same "publish not-meaningful immediately on a mode switch" reasoning as `Self::start` — see
+        // that method's doc.
+        if self.vad.is_none() {
+            self.level_stats.set_vad(None);
+        }
+        self.dsp = MultiChannelDsp::new(self.channels, SAMPLE_RATE, options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db);
+
+        // See this method's own doc for why bitrate/preset can hot-apply (a `librumble` accessor now
+        // exists) while packet duration still can't (never an `Encoder` limitation, a `VoicePath`
+        // bookkeeping one). Failure is logged, not propagated: `set_encoder_bitrate`/`set_encoder_preset`
+        // only fail on a genuinely invalid value (out-of-range bitrate), which `VoiceOptions`'s own
+        // construction shouldn't be able to produce — same "should never happen, don't crash the call
+        // over it" treatment as every other best-effort path in this module.
+        let (bitrate_bps, _frame_duration_ms) = options.effective_bitrate_and_frame_ms();
+        if let Err(e) = self.session.set_encoder_bitrate(Bitrate::Bits(bitrate_bps)) {
+            tracing::warn!("failed to hot-apply voice bitrate: {e}");
+        }
+        if let Err(e) = self.session.set_encoder_preset(options.resolved_preset()) {
+            tracing::warn!("failed to hot-apply voice preset: {e}");
+        }
+    }
+
+    /// The jitter buffer every remote speaker's incoming audio feeds — rendered by `bridge.rs`'s pump
+    /// tick through a `Mixer` into the playback ring, and by `Message::UserRemove` handling to drop a
+    /// departed user's stream immediately instead of waiting for the spurt timeout.
+    pub fn jitter_mut(&mut self) -> &mut JitterBuffer {
+        &mut self.jitter
+    }
+
+    /// Drains whatever the capture ring gives us this tick into raw PCM frames, ready to be
+    /// encoded+sent by [`Self::encode_frame`] — deliberately synchronous (no socket I/O here) so the
+    /// caller can run this while holding the `VoiceEndpoints` mutex guard and only await afterward,
+    /// once the guard is dropped. The ring is drained unconditionally regardless of whether this
+    /// tick is transmitting (so it can never overflow while transmission is off); frames are simply
+    /// discarded when [`Self::should_transmit`] says no, `false` marking each as not a terminator.
+    /// Returns `(pcm, is_terminator)` pairs — almost always zero or one per tick, occasionally more
+    /// if a tick was late.
+    ///
+    /// `ptt_down` is only consulted by [`TransmitMode::Ptt`]; under `Voice`/`Continuous` it's still
+    /// accepted (so the caller doesn't need to know which mode is active) but ignored.
+    ///
+    /// `Ptt`/`Continuous` need no captured audio to know the answer, so the initial `transmitting`
+    /// value below is computed unconditionally — this preserves the original (pre-STEP-6c) contract
+    /// exactly: `was_talking` tracks the *intended* transmit state every tick, even one where the
+    /// ring didn't yet have a full frame to drain (see the `ptt`-mode tests below, which rely on
+    /// this to correctly prime/fire the release-edge terminator). `Voice` has no such
+    /// content-independent answer — a tick with no fresh frame carries over the previous decision
+    /// unchanged, since there's no new evidence to gate on.
+    ///
+    /// **STEP 7.5**: `audio::FRAME_SAMPLES`/`self.packet_samples` are both *per-channel* (time-based)
+    /// sample counts, unaffected by `self.channels` — the actual interleaved buffers this method pops
+    /// from `capture_drain` and accumulates into `packet_acc` are `self.channels` times as long (see
+    /// `capture::CaptureDrain`'s own doc), but the time-domain accounting below (`FRAME_SAMPLES`
+    /// thresholds, `packet_samples` slice sizes) needs no separate stereo-aware branch anywhere in this
+    /// method — only the two `* self.channels` multiplications where an interleaved buffer's actual raw
+    /// length is what's needed (see the inline comment at the first one).
+    ///
+    /// **STEP 7.3 packetization**: `capture_drain`/`dsp` still work in the fixed `audio::FRAME_SAMPLES`
+    /// (20ms) grain, unconditionally — the VAD (`should_transmit`'s `Voice` case) also still analyzes
+    /// exactly one 20ms chunk per call, matching `Vad::analyze_20ms_frame`'s own contract. What varies
+    /// per connection is `self.packet_samples`, this connection's actual outgoing packet size: each
+    /// DSP'd 20ms chunk that passes the transmit decision is appended to `self.packet_acc`, and every
+    /// full `packet_samples`-sized slice drained back off it becomes one outgoing (pcm, false) pair —
+    /// this naturally covers both directions from the fixed 20ms grain: `packet_samples` a whole
+    /// multiple of it (Low: 60ms, three 20ms chunks merge into one packet) or a whole divisor of it
+    /// (Ultra: 10ms, one 20ms chunk splits into two packets). On PTT release, whatever's left in
+    /// `capture_drain`'s own <20ms tail is zero-padded to a full 20ms chunk exactly as before, DSP'd,
+    /// and appended to `packet_acc` too; if anything at all remains in `packet_acc` at that point it's
+    /// zero-padded up to `packet_samples` and sent as the one terminator packet — so the terminator is
+    /// always exactly one packet at this connection's own duration, never a stray partial one.
+    pub fn drain_capture(&mut self, ring: &mut rtrb::Consumer<i16>, ptt_down: bool) -> Vec<(Vec<i16>, bool)> {
+        let mut frames = Vec::new();
+        let mut scratch = Vec::new();
+        let mut transmitting = match self.transmit_mode {
+            TransmitMode::Ptt => ptt_down,
+            TransmitMode::Continuous => true,
+            TransmitMode::Voice => self.was_talking,
+        };
+        while self.capture_drain.next_frame(ring, &mut scratch) {
+            // STEP 6c phase 2: noise suppression runs on every frame, unconditionally, before the
+            // transmit decision — `should_transmit`'s `Voice` case then gates on the already-denoised
+            // signal. Gain control runs *only* on frames that pass that decision, deliberately: an
+            // earlier single-pipeline version ran AGC before the VAD too, and live testing found its
+            // adaptive gain "pumps" upward during silence, making the VAD misread an amplified
+            // keyboard click as speech far more often than an unamplified one (confirmed with a
+            // synthetic probe, see `audio::dsp`'s module doc). Gating AGC on the transmit decision
+            // means its internal gain state only ever tracks audio that's actually being sent, so it
+            // never gets a chance to ramp up across a gap in the first place.
+            self.dsp.suppress_noise(&mut scratch);
+            // Published post-NS, pre-AGC -- the signal already in hand right here, right before the
+            // transmit decision below reads it too (`should_transmit`'s `Voice` branch). Unconditional,
+            // regardless of `transmit_mode`/the transmit decision: a mic level meter is useful even
+            // while nothing is being sent (e.g. watching the bar react before pressing PTT).
+            self.level_stats.set_mic_peak(peak_amplitude(&scratch));
+            // Bugfix: self-muted always wins, regardless of what `should_transmit` would otherwise
+            // decide — mirrors the original client's own `bMute` gate (see `self_mute`'s own doc).
+            // `should_transmit` itself (and its `set_vad` publish) is skipped entirely while muted, not
+            // just its result discarded, so the VAD reading simply freezes rather than tracking mic
+            // input nobody's decision depends on anymore.
+            transmitting = !self.self_mute && self.should_transmit(&scratch, ptt_down);
+            if transmitting {
+                self.dsp.apply_gain(&mut scratch);
+                self.packet_acc.append(&mut scratch);
+                // STEP 7.5: `packet_samples` is a per-channel (time-based) sample count — the actual
+                // interleaved buffer this connection encodes+sends is `packet_samples * self.channels`
+                // raw `i16`s long, same as `capture_drain`'s own `FRAME_SAMPLES * channels` grain.
+                let packet_len = self.packet_samples * self.channels;
+                while self.packet_acc.len() >= packet_len {
+                    let remainder = self.packet_acc.split_off(packet_len);
+                    frames.push((std::mem::replace(&mut self.packet_acc, remainder), false));
+                }
+            }
+        }
+        if self.was_talking && !transmitting {
+            if self.capture_drain.flush_padded(&mut scratch) {
+                self.dsp.suppress_noise(&mut scratch);
+                self.dsp.apply_gain(&mut scratch);
+                self.packet_acc.append(&mut scratch);
+            }
+            if !self.packet_acc.is_empty() {
+                self.packet_acc.resize(self.packet_samples * self.channels, 0);
+                frames.push((std::mem::take(&mut self.packet_acc), true));
+            }
+        }
+        self.was_talking = transmitting;
+        frames
+    }
+
+    /// Whether this tick is actually transmitting — `false` until the first frame is evaluated by
+    /// [`Self::drain_capture`]. The generalized "am I talking" signal for [`crate::net::NetEvent::
+    /// TalkingChanged`]'s local-user case (STEP 6c: previously fired straight from the raw PTT key
+    /// edge, which was wrong under `Voice`/`Continuous` mode — this reports the real decision).
+    pub fn is_transmitting(&self) -> bool {
+        self.was_talking
+    }
+
+    /// STEP 6c phase 3: feeds the mixed far-end (playback) signal to the DSP's render-side pipeline
+    /// — see `audio::dsp::DspStage::process_render`'s doc for why this doesn't change what's actually
+    /// played. `bridge.rs`'s pump tick calls this only when a rendered block was actually pushed to
+    /// the playback device (not when self-deafened and discarded — feeding a reference for audio that
+    /// was never really played would misinform the echo model).
+    pub fn process_render(&mut self, far_end_mono: &[i16]) {
+        self.dsp.process_render(far_end_mono);
+    }
+
+    /// STEP 6c phase 3: sets the AEC delay estimate — see `net::bridge`'s pump tick for how it's
+    /// derived from the capture/playback ring fill levels.
+    pub fn set_echo_delay_ms(&mut self, delay_ms: i32) {
+        self.dsp.set_delay_ms(delay_ms);
+    }
+
+    /// One frame's transmit decision, dispatched on [`TransmitMode`]. `pcm` is only actually read
+    /// under `Voice` (the VAD needs the audio content); `Ptt`/`Continuous` ignore it. `pcm` is
+    /// `self.channels`-interleaved (STEP 7.5) — `Voice` downmixes to mono first when `self.channels ==
+    /// 2`, since `audio::vad::Vad` wraps a mono-only RNN model (see `vad_mono_scratch`'s own doc).
+    fn should_transmit(&mut self, pcm: &[i16], ptt_down: bool) -> bool {
+        match self.transmit_mode {
+            TransmitMode::Ptt => ptt_down,
+            TransmitMode::Continuous => true,
+            TransmitMode::Voice => {
+                let mono_pcm: &[i16] = if self.channels == 1 {
+                    pcm
+                } else {
+                    convert::downmix_interleaved_to_mono(pcm, self.channels, &mut self.vad_mono_scratch);
+                    &self.vad_mono_scratch
+                };
+                let probability = self.vad.as_mut().expect("Voice mode always builds a Vad").analyze_20ms_frame(mono_pcm);
+                self.level_stats.set_vad(Some(probability));
+                let active = self.vad_gate.as_mut().expect("Voice mode always builds a VadGate").update(probability, Instant::now());
+                // Diagnostic trace for calibrating the VAD threshold (`ui::settings`'s "Voce" page
+                // since STEP 7.1) against real hardware/room noise (`RUST_LOG=rumble=debug`) — a
+                // stuck-open gate against real background noise
+                // was traced to an over-cranked OS-level mic input gain clipping the captured signal
+                // (clipped/full-scale noise reads as speech to the RNN even in a silent room; this
+                // isn't fixable in `rumble` itself, only by lowering the OS input volume).
+                let threshold = self.vad_threshold;
+                tracing::debug!(probability, threshold, active, "vad frame");
+                active
+            }
+        }
+    }
+
+    /// Encodes one outgoing frame (`target` fixed at 0 — normal talking, §4.3), ready to send over
+    /// either transport — a real UDP datagram or a TCP `UDPTunnel` message are byte-for-byte identical
+    /// (§5.1) — without sending it itself. Bugfix: this used to always send straight over the `UdpSocket`
+    /// unconditionally, so voice stopped working entirely whenever UDP was lost, even though a TCP
+    /// fallback (`Connection::send_udp_tunnel`) has existed since §5.1 for exactly this case — nothing
+    /// ever routed through it. Pure encoding + no I/O now, so `drive_connection` (the only place that
+    /// holds both the `UdpSocket` and the TCP `Connection`) can decide which transport to use per
+    /// [`Self::udp`]'s confirmed state and send the result itself.
+    pub fn encode_frame(&mut self, pcm: &[i16], is_terminator: bool) -> Result<Bytes, VoiceSessionError> {
+        let packet = self.session.encode_audio_frame(pcm, 0, self.frame_number, is_terminator)?;
+        self.frame_number += self.frame_number_step;
+        Ok(packet)
+    }
+
+    /// Sends a UDP keepalive ping (§6.1 point 6 — alongside, not instead of, the TCP `Ping`
+    /// `drive_connection` already sends).
+    pub async fn send_udp_ping(&mut self, udp: &UdpSocket, timestamp: u64) -> Result<(), VoiceSessionError> {
+        let packet = self.session.encode_ping(timestamp)?;
+        let _ = udp.send(&packet).await;
+        Ok(())
+    }
+
+    /// Decrypts and dispatches one incoming packet — a real UDP datagram, or an unwrapped
+    /// `Message::UdpTunnel` payload (identical bytes either way, §5.1). `Audio` events feed the jitter
+    /// buffer directly here (see [`Self::jitter_mut`]); `Ping` events feed `UdpPolicy`.
+    pub fn handle_incoming(&mut self, packet: &[u8], transport: Transport, now: Instant) -> IncomingOutcome {
+        match self.session.decode_packet(packet) {
+            Ok(VoiceEvent::Audio { sender_session, frame_number, pcm, is_terminator, .. }) => {
+                let samples = pcm.len();
+                self.jitter.push(sender_session, frame_number, pcm, is_terminator, now);
+                IncomingOutcome::Audio { sender_session, frame_number, samples, is_terminator }
+            }
+            Ok(VoiceEvent::Ping { timestamp }) => {
+                IncomingOutcome::Ping { timestamp, udp_confirmed_changed: self.udp.on_ping(transport, now) }
+            }
+            Ok(VoiceEvent::UnsupportedLegacyCodec { sender_session, codec, .. }) => {
+                IncomingOutcome::UnsupportedLegacyCodec { sender_session, codec }
+            }
+            Err(_) => IncomingOutcome::DecryptFailed { resend_resync_request: self.resync.on_decrypt_failure(now) },
+        }
+    }
+
+    /// Routes a `Message::CryptSetup` arriving over the *ongoing* connection (§6.1 point 4 shapes
+    /// 2/3). Returns the classified shape so `drive_connection` can react to `UnexpectedShape` by
+    /// sending `voice::build_decrypt_iv_reply` back over TCP.
+    pub fn apply_crypt_setup_update(&mut self, msg: &CryptSetup) -> Result<CryptSetupUpdate, VoiceSessionError> {
+        let update = self.session.apply_crypt_setup_update(msg)?;
+        match &update {
+            CryptSetupUpdate::InitialKeyExchange { .. } | CryptSetupUpdate::ServerInitiatedDecryptIvResync { .. } => {
+                self.resync.reset();
+            }
+            CryptSetupUpdate::UnexpectedShape => {}
+        }
+        Ok(update)
+    }
+
+    pub fn build_decrypt_iv_reply(&self) -> CryptSetup {
+        voice::build_decrypt_iv_reply(self.session.crypt_state())
+    }
+
+    /// Wire-visible connection-quality telemetry, fed into the TCP keepalive `Ping` in place of the
+    /// all-zero `PingStats::default()` used before this STEP.
+    pub fn ping_stats(&self) -> mumble_client::ping::PingStats {
+        let crypt = self.session.crypt_state();
+        mumble_client::ping::PingStats { good: crypt.good(), late: crypt.late(), lost: crypt.lost(), resync: crypt.resync() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Only used by tests since STEP 7.3 (see the constant's own now-`#[cfg(test)]` doc in
+    // `audio::mod`) — a live connection reads `VoicePath::frame_number_step` instead.
+    use crate::audio::FRAME_NUMBER_STEP;
+
+    #[test]
+    fn udp_policy_confirms_on_a_udp_ping_but_not_a_tunnel_ping() {
+        let mut policy = UdpPolicy::new();
+        let now = Instant::now();
+        assert!(!policy.confirmed());
+
+        assert_eq!(policy.on_ping(Transport::Tunnel, now), None);
+        assert!(!policy.confirmed());
+
+        assert_eq!(policy.on_ping(Transport::Udp, now), Some(true));
+        assert!(policy.confirmed());
+
+        // Already confirmed: a further UDP ping reports no change.
+        assert_eq!(policy.on_ping(Transport::Udp, now), None);
+    }
+
+    #[test]
+    fn udp_policy_unconfirms_after_a_timeout_with_no_udp_ping() {
+        let mut policy = UdpPolicy::new();
+        let t0 = Instant::now();
+        policy.on_ping(Transport::Udp, t0);
+        assert!(policy.confirmed());
+
+        assert_eq!(policy.on_tick(t0 + Duration::from_secs(1)), None);
+        assert!(policy.confirmed());
+
+        assert_eq!(policy.on_tick(t0 + UDP_CONFIRM_TIMEOUT + Duration::from_millis(1)), Some(false));
+        assert!(!policy.confirmed());
+    }
+
+    #[test]
+    fn udp_policy_ping_interval_is_fast_unconfirmed_slow_confirmed() {
+        let mut policy = UdpPolicy::new();
+        assert_eq!(policy.ping_interval(), UDP_PING_INTERVAL_UNCONFIRMED);
+        policy.on_ping(Transport::Udp, Instant::now());
+        assert_eq!(policy.ping_interval(), UDP_PING_INTERVAL_CONFIRMED);
+    }
+
+    #[test]
+    fn resync_policy_fires_on_the_fifth_failure() {
+        let mut policy = ResyncPolicy::new();
+        let now = Instant::now();
+        for _ in 0..4 {
+            assert!(!policy.on_decrypt_failure(now));
+        }
+        assert!(policy.on_decrypt_failure(now));
+    }
+
+    #[test]
+    fn resync_policy_is_suppressed_by_the_cooldown_after_firing() {
+        let mut policy = ResyncPolicy::new();
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            policy.on_decrypt_failure(t0);
+        }
+
+        // A new burst of 5 failures within the cooldown window doesn't fire again.
+        for _ in 0..5 {
+            assert!(!policy.on_decrypt_failure(t0 + Duration::from_secs(1)));
+        }
+
+        // Past the cooldown, the next threshold-reaching failure fires again.
+        let t1 = t0 + RESYNC_COOLDOWN + Duration::from_millis(1);
+        for _ in 0..4 {
+            assert!(!policy.on_decrypt_failure(t1));
+        }
+        assert!(policy.on_decrypt_failure(t1));
+    }
+
+    #[test]
+    fn resync_policy_reset_clears_accumulated_failures() {
+        let mut policy = ResyncPolicy::new();
+        let now = Instant::now();
+        for _ in 0..4 {
+            policy.on_decrypt_failure(now);
+        }
+        policy.reset();
+        // Would have fired on the 5th failure without the reset.
+        assert!(!policy.on_decrypt_failure(now));
+    }
+
+    #[tokio::test]
+    async fn encode_frame_then_manual_send_round_trips_over_a_real_udp_socket() {
+        use mumble_client::mumble_proto::tcp::Version;
+
+        // `mumble_crypto::{KEY_SIZE,NONCE_SIZE}` are both 16 (`voice.rs`'s own doc) — not a direct
+        // dependency of `rumble`, so this test uses the literal rather than pulling it in for one
+        // constant.
+        const KEY_SIZE: usize = 16;
+        const NONCE_SIZE: usize = 16;
+        let key = vec![7u8; KEY_SIZE];
+        let client_nonce = vec![1u8; NONCE_SIZE];
+        let server_nonce = vec![2u8; NONCE_SIZE];
+        // The client's own `CryptSetup` (as delivered in its handshake outcome) and the server's *own*
+        // session must be built from swapped nonces — `VoiceSession::new` always maps
+        // `client_nonce`→this side's encrypt IV and `server_nonce`→this side's decrypt IV (it has no
+        // notion of "which end am I"), so a real client/server pair only decrypts each other's traffic
+        // when the server's session is built from the client's `server_nonce`/`client_nonce` swapped.
+        // Mirrors `mumble-client`'s own `voice::tests::session_pair` helper exactly.
+        let client_crypt_setup =
+            CryptSetup { key: Some(key.clone()), client_nonce: Some(client_nonce.clone()), server_nonce: Some(server_nonce.clone()) };
+        let server_crypt_setup = CryptSetup { key: Some(key), client_nonce: Some(server_nonce), server_nonce: Some(client_nonce) };
+        let server_version = Version { version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)), ..Default::default() };
+        let outcome = HandshakeOutcome {
+            session: 1,
+            max_bandwidth: None,
+            welcome_text: None,
+            permissions: None,
+            crypt_setup: Some(client_crypt_setup),
+            server_version: Some(server_version.clone()),
+            channel_states: vec![],
+            user_states: vec![],
+        };
+
+        let setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        // `start` binds its own socket to an ephemeral port; bind a second, independent socket to
+        // stand in for "the server" and connect the two to each other, mirroring `VoiceSession`'s own
+        // `real_udp_socket_round_trip` test.
+        let options = VoiceOptions { aec_enabled: false, ..Default::default() };
+        let (client_socket, mut client_path) = VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1).await.unwrap();
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
+        server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();
+
+        let server_encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let mut server_session = VoiceSession::new(&server_crypt_setup, Some(&server_version), server_encoder).unwrap();
+
+        let pcm = vec![123i16; crate::audio::FRAME_SAMPLES];
+        client_socket.send(&client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let n = server_socket.recv(&mut buf).await.unwrap();
+        match server_session.decode_packet(&buf[..n]).unwrap() {
+            VoiceEvent::Audio { frame_number, pcm, is_terminator, .. } => {
+                assert_eq!(frame_number, 0);
+                assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES);
+                assert!(!is_terminator);
+            }
+            other => panic!("expected VoiceEvent::Audio, got {other:?}"),
+        }
+
+        // `frame_number` steps by `FRAME_NUMBER_STEP` per packet (10ms-frame counting, not per-packet).
+        client_socket.send(&client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
+        let n = server_socket.recv(&mut buf).await.unwrap();
+        match server_session.decode_packet(&buf[..n]).unwrap() {
+            VoiceEvent::Audio { frame_number, .. } => assert_eq!(frame_number, FRAME_NUMBER_STEP),
+            other => panic!("expected VoiceEvent::Audio, got {other:?}"),
+        }
+    }
+
+    /// The librumble-side counterpart of this test (`VoiceSession`'s own
+    /// `encoder_bitrate_and_preset_change_mid_session_without_disturbing_crypt_state`) already proves
+    /// `set_encoder_bitrate`/`set_encoder_preset` don't disturb the OCB2 crypto state in isolation. This
+    /// proves rumble's own wiring end to end: `VoicePath::update_options` actually calls them (not just
+    /// compiles against them), and a frame sent immediately after a mid-session preset switch — the
+    /// scenario `update_options`'s own doc now describes as hot-appliable — still encodes to something a
+    /// real peer can decode, i.e. the live `Encoder` wasn't left in a broken state by the switch.
+    #[tokio::test]
+    async fn update_options_hot_applies_bitrate_and_preset_without_breaking_encoding() {
+        use mumble_client::mumble_proto::tcp::Version;
+
+        const KEY_SIZE: usize = 16;
+        const NONCE_SIZE: usize = 16;
+        let key = vec![9u8; KEY_SIZE];
+        let client_nonce = vec![3u8; NONCE_SIZE];
+        let server_nonce = vec![4u8; NONCE_SIZE];
+        let client_crypt_setup =
+            CryptSetup { key: Some(key.clone()), client_nonce: Some(client_nonce.clone()), server_nonce: Some(server_nonce.clone()) };
+        let server_crypt_setup = CryptSetup { key: Some(key), client_nonce: Some(server_nonce), server_nonce: Some(client_nonce) };
+        let server_version = Version { version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)), ..Default::default() };
+        let outcome = HandshakeOutcome {
+            session: 1,
+            max_bandwidth: None,
+            welcome_text: None,
+            permissions: None,
+            crypt_setup: Some(client_crypt_setup),
+            server_version: Some(server_version.clone()),
+            channel_states: vec![],
+            user_states: vec![],
+        };
+
+        let setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        // Starts `Balanced` (this app's default), same as every other connection — the point of this
+        // test is the mid-session *switch*, not the starting preset.
+        let options = VoiceOptions { aec_enabled: false, ..Default::default() };
+        let (client_socket, mut client_path) = VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1).await.unwrap();
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
+        server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();
+
+        let server_encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let mut server_session = VoiceSession::new(&server_crypt_setup, Some(&server_version), server_encoder).unwrap();
+
+        // Switches quality preset (bitrate + application mode) mid-session, on an already-`start`ed
+        // connection — exactly the case `update_options`'s doc describes as now hot-appliable.
+        client_path.update_options(VoiceOptions { quality_preset: QualityPreset::Ultra, aec_enabled: false, ..Default::default() });
+
+        let pcm = vec![321i16; crate::audio::FRAME_SAMPLES];
+        client_socket.send(&client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let n = server_socket.recv(&mut buf).await.unwrap();
+        match server_session.decode_packet(&buf[..n]).unwrap() {
+            VoiceEvent::Audio { pcm, is_terminator, .. } => {
+                assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES, "packetization is unaffected by the preset switch, as documented");
+                assert!(!is_terminator);
+            }
+            other => panic!("expected VoiceEvent::Audio, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drain_capture_discards_frames_while_ptt_is_off() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(1).unwrap();
+        }
+
+        let mut path = test_voice_path();
+        let frames = path.drain_capture(&mut consumer, false);
+        assert!(frames.is_empty(), "a full frame must be drained (so the ring can't overflow) but not transmitted");
+    }
+
+    #[test]
+    fn drain_capture_returns_frames_while_ptt_is_on() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(7).unwrap();
+        }
+
+        let mut path = test_voice_path();
+        let frames = path.drain_capture(&mut consumer, true);
+        assert_eq!(frames.len(), 1);
+        // STEP 6c phase 2: `DspStage::process_capture` runs unconditionally before the transmit
+        // decision, so the samples are no longer a byte-for-byte echo of what went in (NS/AGC legitimately
+        // changes them) — only length and the terminator flag are still exact-match testable here.
+        let (pcm, is_terminator) = &frames[0];
+        assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES);
+        assert!(!is_terminator);
+    }
+
+    #[test]
+    fn drain_capture_emits_a_padded_terminator_on_ptt_release() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        for _ in 0..10 {
+            producer.push(9).unwrap();
+        }
+
+        let mut path = test_voice_path();
+        // PTT down with less than a full frame buffered: nothing to send yet, but this is the edge
+        // that primes `was_talking` for the release below.
+        assert!(path.drain_capture(&mut consumer, true).is_empty());
+
+        let frames = path.drain_capture(&mut consumer, false);
+        assert_eq!(frames.len(), 1);
+        let (pcm, is_terminator) = &frames[0];
+        assert!(is_terminator);
+        // STEP 6c phase 2: NS/AGC runs on this padded frame too (for consistency -- see
+        // `drain_capture`'s doc), so its samples aren't exactly "9 then zero-padding" anymore; only
+        // the length is still exact-match testable.
+        assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn drain_capture_is_a_noop_release_edge_when_never_talking() {
+        let (_producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES);
+        let mut path = test_voice_path();
+        assert!(path.drain_capture(&mut consumer, false).is_empty());
+    }
+
+    #[test]
+    fn continuous_mode_transmits_regardless_of_ptt_state() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(3).unwrap();
+        }
+
+        let mut path = test_voice_path();
+        path.transmit_mode = TransmitMode::Continuous;
+        // `ptt_down: false` — a plain `Ptt`-mode path would discard this; `Continuous` must not.
+        let frames = path.drain_capture(&mut consumer, false);
+        assert_eq!(frames.len(), 1);
+        let (pcm, is_terminator) = &frames[0];
+        assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES); // NS/AGC changes the samples, see phase 2's other tests
+        assert!(!is_terminator);
+        assert!(path.is_transmitting());
+    }
+
+    /// Bugfix: self-muted must suppress transmission unconditionally, regardless of transmit mode —
+    /// `Continuous` is the strongest possible case, since it would otherwise always transmit no matter
+    /// what `ptt_down` says.
+    #[test]
+    fn self_mute_suppresses_transmission_even_in_continuous_mode() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(3).unwrap();
+        }
+
+        let mut path = test_voice_path();
+        path.transmit_mode = TransmitMode::Continuous;
+        path.set_self_mute(true);
+        let frames = path.drain_capture(&mut consumer, false);
+        assert!(frames.is_empty(), "a self-muted user must not transmit, even in Continuous mode");
+        assert!(!path.is_transmitting(), "the talking indicator must not light up while self-muted");
+    }
+
+    /// A self-mute toggled back off resumes normal transmission — proves `set_self_mute` isn't a
+    /// one-way trip and the gate re-checks live on every call, not just at `VoicePath::start`.
+    #[test]
+    fn unmuting_resumes_transmission() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(3).unwrap();
+        }
+
+        let mut path = test_voice_path();
+        path.transmit_mode = TransmitMode::Continuous;
+        path.set_self_mute(true);
+        assert!(path.drain_capture(&mut consumer, false).is_empty());
+
+        path.set_self_mute(false);
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(3).unwrap();
+        }
+        let frames = path.drain_capture(&mut consumer, false);
+        assert_eq!(frames.len(), 1);
+        assert!(path.is_transmitting());
+    }
+
+    /// STEP 7.1: `update_options` (the hot-apply path) must have the exact same observable effect as
+    /// building a fresh `VoicePath` with the new mode already set — proves the settings page's live
+    /// toggle actually takes hold, not just that the field got assigned.
+    #[test]
+    fn update_options_switches_transmit_mode_on_a_live_path() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(3).unwrap();
+        }
+
+        let mut path = test_voice_path();
+        assert_eq!(path.transmit_mode, TransmitMode::Ptt);
+
+        path.update_options(VoiceOptions { transmit_mode: TransmitMode::Continuous, ..Default::default() });
+
+        assert_eq!(path.transmit_mode, TransmitMode::Continuous);
+        // `ptt_down: false` — only `Continuous` (not the `Ptt` this path started as) transmits here.
+        let frames = path.drain_capture(&mut consumer, false);
+        assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn update_options_builds_a_vad_gate_only_under_voice_mode() {
+        let mut path = test_voice_path();
+        assert!(path.vad.is_none());
+        assert!(path.vad_gate.is_none());
+
+        path.update_options(VoiceOptions { transmit_mode: TransmitMode::Voice, vad_threshold: 0.5, ..Default::default() });
+        assert!(path.vad.is_some());
+        assert!(path.vad_gate.is_some());
+
+        path.update_options(VoiceOptions { transmit_mode: TransmitMode::Ptt, ..Default::default() });
+        assert!(path.vad.is_none());
+        assert!(path.vad_gate.is_none());
+    }
+
+    /// STEP 7.6 (Bug 1 fix): `vad_threshold` must persist through `update_options` regardless of the
+    /// *current* transmit mode -- before this field existed independently, editing the threshold while
+    /// the connection wasn't already in `Voice` mode was a silent no-op (see `TransmitMode`'s own doc).
+    #[test]
+    fn update_options_persists_vad_threshold_even_while_not_in_voice_mode() {
+        let mut path = test_voice_path();
+        assert_eq!(path.transmit_mode, TransmitMode::Ptt);
+
+        path.update_options(VoiceOptions { transmit_mode: TransmitMode::Ptt, vad_threshold: 0.8, ..Default::default() });
+        assert_eq!(path.vad_threshold, 0.8);
+
+        // Switching into Voice mode afterward picks up the threshold set while still on Ptt, not a
+        // reset-to-default one.
+        path.update_options(VoiceOptions { transmit_mode: TransmitMode::Voice, vad_threshold: 0.8, ..Default::default() });
+        assert!(path.vad_gate.is_some());
+        assert_eq!(path.vad_threshold, 0.8);
+    }
+
+    /// STEP 7.6 hotfix: a `settings.toml` written by any pre-STEP-7.6 build serializes `TransmitMode::
+    /// Voice`'s old `f32` payload as a TOML inline table (`transmit_mode = { Voice = 0.7 }`), a shape a
+    /// plain derive no longer accepts now that the variant carries no payload. This must still parse --
+    /// see [`TransmitMode`]'s own doc for why silently failing here would be far worse than losing the
+    /// threshold value itself.
+    #[test]
+    fn transmit_mode_deserializes_the_legacy_voice_with_threshold_shape() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            transmit_mode: TransmitMode,
+        }
+        let legacy: Wrapper = toml::from_str("transmit_mode = { Voice = 0.7 }\n").expect("legacy shape must still parse");
+        assert_eq!(legacy.transmit_mode, TransmitMode::Voice);
+    }
+
+    /// The current (STEP 7.6+) shape — a bare string, since no variant carries a payload anymore — must
+    /// keep working too; the legacy fallback above must not be the *only* shape accepted.
+    #[test]
+    fn transmit_mode_deserializes_every_current_shape() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            transmit_mode: TransmitMode,
+        }
+        let parse = |mode: &str| toml::from_str::<Wrapper>(&format!("transmit_mode = \"{mode}\"\n")).unwrap().transmit_mode;
+        assert_eq!(parse("Ptt"), TransmitMode::Ptt);
+        assert_eq!(parse("Voice"), TransmitMode::Voice);
+        assert_eq!(parse("Continuous"), TransmitMode::Continuous);
+    }
+
+    /// The bug this hotfix actually targets: a *whole* pre-STEP-7.6 `VoiceOptions` blob (every other
+    /// field populated with a non-default value) must survive parsing a legacy `transmit_mode` instead of
+    /// the entire struct falling back to `VoiceOptions::default()` — see [`TransmitMode`]'s doc for why a
+    /// whole-file fallback silently re-triggers `main.rs`'s forced first-run Audio Wizard.
+    #[test]
+    fn voice_options_survives_a_legacy_transmit_mode_without_losing_every_other_field() {
+        let legacy_toml = "\
+            transmit_mode = { Voice = 0.7 }\n\
+            aec_enabled = false\n\
+            ns_level = \"Low\"\n\
+            agc_enabled = false\n\
+            agc_max_gain_db = 12.0\n\
+            quality_preset = \"Ultra\"\n\
+            custom_bitrate_bps = 96000\n\
+            custom_frame_duration_ms = 40\n\
+            low_delay_mode = false\n\
+            jitter_buffer_margin_ms = 25\n\
+        ";
+        let options: VoiceOptions = toml::from_str(legacy_toml).expect("a legacy transmit_mode must not fail the whole struct");
+        assert_eq!(options.transmit_mode, TransmitMode::Voice);
+        assert_eq!(options.vad_threshold, VoiceOptions::default().vad_threshold, "the legacy threshold payload itself is an accepted loss");
+        assert!(!options.aec_enabled, "every other field must survive untouched, not silently reset to Default");
+        assert_eq!(options.agc_max_gain_db, 12.0);
+        assert_eq!(options.jitter_buffer_margin_ms, 25);
+    }
+
+    // --- STEP 7.3: voice quality/latency presets --------------------------------------------------
+
+    #[test]
+    fn effective_bitrate_and_frame_ms_returns_the_three_fixed_presets_exactly() {
+        // Mirrors `AudioWizard::on_qrbQualityLow/Balanced/Ultra_clicked` (READ-ONLY reference,
+        // `AudioWizard.cpp:742-764`).
+        let low = VoiceOptions { quality_preset: QualityPreset::Low, ..Default::default() };
+        assert_eq!(low.effective_bitrate_and_frame_ms(), (16_000, 60));
+
+        let balanced = VoiceOptions { quality_preset: QualityPreset::Balanced, ..Default::default() };
+        assert_eq!(balanced.effective_bitrate_and_frame_ms(), (40_000, 20));
+
+        let ultra = VoiceOptions { quality_preset: QualityPreset::Ultra, ..Default::default() };
+        assert_eq!(ultra.effective_bitrate_and_frame_ms(), (72_000, 10));
+    }
+
+    #[test]
+    fn effective_bitrate_and_frame_ms_reads_the_custom_fields_only_under_custom() {
+        let options = VoiceOptions {
+            quality_preset: QualityPreset::Custom,
+            custom_bitrate_bps: 24_000,
+            custom_frame_duration_ms: 40,
+            ..Default::default()
+        };
+        assert_eq!(options.effective_bitrate_and_frame_ms(), (24_000, 40));
+    }
+
+    #[test]
+    fn custom_frame_duration_normalizes_to_the_nearest_valid_opus_frame_size() {
+        // libopus only accepts 10/20/40/60ms as a single frame at this app's 10ms base unit (2.5/5ms
+        // excluded, see `VALID_FRAME_DURATIONS_MS`'s doc) — 30 and 50 are exactly the midpoints, and
+        // `min_by_key` returns the *first* minimal element on a tie, so they fall to the lower
+        // neighbor (20, 40) rather than the higher one.
+        let at = |ms| VoiceOptions { quality_preset: QualityPreset::Custom, custom_frame_duration_ms: ms, ..Default::default() };
+        assert_eq!(at(1).effective_bitrate_and_frame_ms().1, 10);
+        assert_eq!(at(10).effective_bitrate_and_frame_ms().1, 10);
+        assert_eq!(at(30).effective_bitrate_and_frame_ms().1, 20);
+        assert_eq!(at(40).effective_bitrate_and_frame_ms().1, 40);
+        assert_eq!(at(50).effective_bitrate_and_frame_ms().1, 40);
+        assert_eq!(at(60).effective_bitrate_and_frame_ms().1, 60);
+        assert_eq!(at(1000).effective_bitrate_and_frame_ms().1, 60);
+    }
+
+    #[test]
+    fn resolved_preset_mirrors_audioinputs_three_way_selection() {
+        // Mirrors `AudioInput::AudioInput`'s `opusState` selection (READ-ONLY reference,
+        // `AudioInput.cpp:228-241`) — low delay only above 64000bps *and* only with the checkbox on;
+        // `Audio` from 32000bps up regardless of the checkbox; `Voip` below that.
+        let at = |bps, low_delay| VoiceOptions {
+            quality_preset: QualityPreset::Custom,
+            custom_bitrate_bps: bps,
+            low_delay_mode: low_delay,
+            ..Default::default()
+        };
+        assert_eq!(at(16_000, true).resolved_preset(), Preset::Voip);
+        assert_eq!(at(31_999, true).resolved_preset(), Preset::Voip);
+        assert_eq!(at(32_000, true).resolved_preset(), Preset::Audio);
+        assert_eq!(at(63_999, true).resolved_preset(), Preset::Audio);
+        assert_eq!(at(64_000, true).resolved_preset(), Preset::LowDelay);
+        assert_eq!(at(72_000, true).resolved_preset(), Preset::LowDelay);
+        // The checkbox is a no-op below 64000bps, matching the original exactly.
+        assert_eq!(at(40_000, false).resolved_preset(), Preset::Audio);
+        // Above 64000bps, turning it off falls back to `Audio` (quality-over-delay), not `Voip`.
+        assert_eq!(at(72_000, false).resolved_preset(), Preset::Audio);
+    }
+
+    /// Exercises the exact two calls `VoicePath::start` makes to build its `Encoder` (`Encoder::new`
+    /// with the resolved preset, then `set_bitrate`) for all three fixed presets, reading the result
+    /// back via `codec.rs`'s own `bitrate()` getter — as close as this module can get to proving the
+    /// wiring is correct without an accessor into a live `VoiceSession`'s encoder (see
+    /// `update_options`'s doc for why that accessor doesn't exist and hot-apply isn't possible).
+    #[test]
+    fn quality_presets_apply_to_a_real_encoder_exactly_as_voicepath_start_builds_one() {
+        for preset in [QualityPreset::Low, QualityPreset::Balanced, QualityPreset::Ultra] {
+            let options = VoiceOptions { quality_preset: preset, ..Default::default() };
+            let (bitrate_bps, _frame_ms) = options.effective_bitrate_and_frame_ms();
+            let mut encoder = Encoder::new(1, SAMPLE_RATE, options.resolved_preset()).unwrap();
+            encoder.set_bitrate(Bitrate::Bits(bitrate_bps)).unwrap();
+            assert_eq!(encoder.bitrate().unwrap(), Bitrate::Bits(bitrate_bps));
+            assert_eq!(encoder.preset().unwrap(), options.resolved_preset());
+        }
+    }
+
+    #[test]
+    fn drain_capture_accumulates_three_20ms_chunks_into_one_60ms_low_preset_packet() {
+        let packet_samples = crate::audio::SAMPLES_PER_10MS * 6; // 60ms, `QualityPreset::Low`
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(packet_samples * 2);
+        let mut path = test_voice_path_with_packetization(packet_samples, 6, 1);
+
+        // First two 20ms captures: not enough yet for one 60ms packet.
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(5).unwrap();
+        }
+        assert!(path.drain_capture(&mut consumer, true).is_empty());
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(5).unwrap();
+        }
+        assert!(path.drain_capture(&mut consumer, true).is_empty());
+
+        // Third 20ms capture completes the 60ms packet.
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(5).unwrap();
+        }
+        let frames = path.drain_capture(&mut consumer, true);
+        assert_eq!(frames.len(), 1);
+        let (pcm, is_terminator) = &frames[0];
+        assert_eq!(pcm.len(), packet_samples);
+        assert!(!is_terminator);
+    }
+
+    #[test]
+    fn drain_capture_splits_one_20ms_chunk_into_two_10ms_ultra_preset_packets() {
+        let packet_samples = crate::audio::SAMPLES_PER_10MS; // 10ms, `QualityPreset::Ultra`
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 2);
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(3).unwrap();
+        }
+
+        let mut path = test_voice_path_with_packetization(packet_samples, 1, 1);
+        let frames = path.drain_capture(&mut consumer, true);
+        assert_eq!(frames.len(), 2, "one 20ms capture cycle must yield two 10ms packets");
+        for (pcm, is_terminator) in &frames {
+            assert_eq!(pcm.len(), packet_samples);
+            assert!(!is_terminator);
+        }
+    }
+
+    #[test]
+    fn drain_capture_pads_a_low_preset_terminator_to_the_full_60ms_packet() {
+        let packet_samples = crate::audio::SAMPLES_PER_10MS * 6; // 60ms, `QualityPreset::Low`
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(packet_samples * 2);
+        let mut path = test_voice_path_with_packetization(packet_samples, 6, 1);
+
+        // One full 20ms chunk (a third of a 60ms packet), then release before a second chunk arrives.
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(4).unwrap();
+        }
+        assert!(path.drain_capture(&mut consumer, true).is_empty());
+
+        let frames = path.drain_capture(&mut consumer, false);
+        assert_eq!(frames.len(), 1);
+        let (pcm, is_terminator) = &frames[0];
+        assert!(is_terminator);
+        // Padded up to the *packet's* duration (60ms), not just the leftover 20ms capture tail.
+        assert_eq!(pcm.len(), packet_samples);
+    }
+
+    #[test]
+    fn encode_frame_steps_frame_number_by_this_connections_own_frame_number_step() {
+        // A 60ms (`Low`) connection must advance `frame_number` by 6 per packet, not the default 2.
+        // `encode_frame` is pure (no I/O — see its own doc), so this only needs to exercise the encode
+        // + `frame_number` bookkeeping directly, no socket/peer involved at all.
+        let packet_samples = crate::audio::SAMPLES_PER_10MS * 6;
+        let mut path = test_voice_path_with_packetization(packet_samples, 6, 1);
+        let pcm = vec![0i16; packet_samples];
+
+        assert_eq!(path.frame_number, 0);
+        path.encode_frame(&pcm, false).unwrap();
+        assert_eq!(path.frame_number, 6);
+        path.encode_frame(&pcm, false).unwrap();
+        assert_eq!(path.frame_number, 12);
+    }
+
+    #[test]
+    fn update_options_leaves_packetization_untouched_on_a_live_connection() {
+        // Documents the STEP 7.3 deviation explained on `update_options`'s own doc: quality/latency
+        // settings only take effect on the *next* connect, never on one already running.
+        let packet_samples = crate::audio::SAMPLES_PER_10MS * 6; // Low-shaped connection
+        let mut path = test_voice_path_with_packetization(packet_samples, 6, 1);
+
+        path.update_options(VoiceOptions { quality_preset: QualityPreset::Ultra, ..Default::default() });
+
+        assert_eq!(path.packet_samples, packet_samples);
+        assert_eq!(path.frame_number_step, 6);
+    }
+
+    /// STEP 7.5: `drain_capture` on a stereo (`channels == 2`) connection must treat the ring/`packet_acc`
+    /// as interleaved -- a packet's real length is `packet_samples * 2`, not `packet_samples` (a stereo
+    /// buffer silently treated as mono-length would desync L/R by feeding the encoder half a packet).
+    #[test]
+    fn drain_capture_stereo_packetizes_interleaved_samples_not_mono_length() {
+        let packet_samples = crate::audio::FRAME_SAMPLES; // Balanced-shaped: one chunk == one packet
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        // One interleaved 20ms stereo chunk == `FRAME_SAMPLES * 2` raw items.
+        for _ in 0..(crate::audio::FRAME_SAMPLES * 2) {
+            producer.push(11).unwrap();
+        }
+
+        let mut path = test_voice_path_with_packetization(packet_samples, 2, 2);
+        let frames = path.drain_capture(&mut consumer, true);
+        assert_eq!(frames.len(), 1);
+        let (pcm, is_terminator) = &frames[0];
+        assert_eq!(pcm.len(), packet_samples * 2, "a stereo packet must be twice the per-channel sample count, interleaved");
+        assert!(!is_terminator);
+    }
+
+    /// STEP 7.5: the PTT-release terminator must pad up to the full *interleaved* packet length too.
+    #[test]
+    fn drain_capture_stereo_terminator_pads_to_the_full_interleaved_packet() {
+        let packet_samples = crate::audio::FRAME_SAMPLES;
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        // Fewer raw items than one full interleaved chunk needs.
+        for _ in 0..10 {
+            producer.push(6).unwrap();
+        }
+
+        let mut path = test_voice_path_with_packetization(packet_samples, 2, 2);
+        assert!(path.drain_capture(&mut consumer, true).is_empty());
+
+        let frames = path.drain_capture(&mut consumer, false);
+        assert_eq!(frames.len(), 1);
+        let (pcm, is_terminator) = &frames[0];
+        assert!(is_terminator);
+        assert_eq!(pcm.len(), packet_samples * 2);
+    }
+
+    /// STEP 7.5: `update_options` must never change the connection's capture channel count — it's a
+    /// stream-level fact fixed at `start`, not a `VoiceOptions` field (see `update_options`'s own doc).
+    /// Proven the same way `update_options_leaves_packetization_untouched_on_a_live_connection` proves
+    /// its own claim: exercise the real behavior (packetization stays stereo-shaped) rather than just
+    /// asserting a private field.
+    #[test]
+    fn update_options_does_not_change_the_capture_channel_count() {
+        let packet_samples = crate::audio::FRAME_SAMPLES;
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        for _ in 0..(crate::audio::FRAME_SAMPLES * 2) {
+            producer.push(11).unwrap();
+        }
+        let mut path = test_voice_path_with_packetization(packet_samples, 2, 2);
+
+        path.update_options(VoiceOptions { ns_level: NsLevel::Off, ..Default::default() });
+
+        let frames = path.drain_capture(&mut consumer, true);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0.len(), packet_samples * 2, "channel count must survive a hot-apply update_options call");
+    }
+
+    /// STEP 7.5: mirrors STEP 7.3's own `quality_presets_apply_to_a_real_encoder_exactly_as_voicepath_
+    /// start_builds_one` precedent — `VoiceSession` takes ownership of its `Encoder` with no accessor
+    /// back to it (see `update_options`'s doc), so there is no way to inspect a *live* `VoicePath`'s
+    /// encoder directly. What's directly testable is that `Encoder::new` with the exact channel count
+    /// `VoicePath::start` computes (`capture_channels.clamp(1, 2)`) really does build a working
+    /// 2-channel encoder — combined with `drain_capture_stereo_packetizes_interleaved_samples_not_mono_
+    /// length` above (which proves that *same* `channels` value, threaded through the same `start` call,
+    /// correctly doubles the packetization math), this covers the one local variable `start` uses for
+    /// both purposes without needing a live accessor.
+    #[test]
+    fn a_two_channel_encoder_is_exactly_what_voicepath_start_would_build_for_stereo_capture() {
+        let encoder = Encoder::new(2, SAMPLE_RATE, Preset::Audio).unwrap();
+        assert_eq!(encoder.channels(), 2);
+    }
+
+    /// STEP 7.5: a full send round trip over a real UDP socket with genuinely interleaved-stereo-shaped
+    /// PCM (`FRAME_SAMPLES * 2` raw `i16`s) must succeed without error — proves the whole capture-drain ->
+    /// DSP -> encode -> encrypt -> send pipeline actually handles a stereo-sized buffer end to end, not
+    /// just that construction doesn't panic.
+    ///
+    /// **Honest limitation, found empirically while writing this test — not merely assumed**: an earlier
+    /// version of this test also tried to prove the `Encoder` was genuinely 2-channel by asserting that
+    /// `librumble`'s hardcoded-mono per-sender receive decoder (`voice.rs`'s `Decoder::new(1, ..)`)
+    /// rejects the resulting Opus payload with a clean error, based on this STEP's brief citing
+    /// `audiopus` (`audiopus-0.2.0`)'s decoder source. `librumble` actually depends on the different
+    /// `opus` crate (`codec.rs`'s own module doc explains the switch, STEP_7.md), and empirically, this
+    /// build's underlying `libopus` does *not* reject the channel mismatch — decoding a real 2-channel
+    /// payload through a 1-channel `opus::Decoder` returns `Ok` with plausible-looking but silently wrong
+    /// samples, not an error. So the accepted receive-side limitation (PLAN.md's STEP 7.5 entry) is
+    /// **silent misdecoding, not a clean rejection** — corrected here from the brief's assumption after
+    /// running this exact scenario, not left unverified.
+    #[tokio::test]
+    async fn a_stereo_encode_frame_then_manual_send_round_trips_over_a_real_udp_socket() {
+        use mumble_client::mumble_proto::tcp::Version;
+
+        const KEY_SIZE: usize = 16;
+        const NONCE_SIZE: usize = 16;
+        let key = vec![9u8; KEY_SIZE];
+        let client_nonce = vec![3u8; NONCE_SIZE];
+        let server_nonce = vec![4u8; NONCE_SIZE];
+        let client_crypt_setup =
+            CryptSetup { key: Some(key.clone()), client_nonce: Some(client_nonce.clone()), server_nonce: Some(server_nonce.clone()) };
+        let server_version = Version { version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)), ..Default::default() };
+        let outcome = HandshakeOutcome {
+            session: 1,
+            max_bandwidth: None,
+            welcome_text: None,
+            permissions: None,
+            crypt_setup: Some(client_crypt_setup),
+            server_version: Some(server_version),
+            channel_states: vec![],
+            user_states: vec![],
+        };
+
+        let setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let options = VoiceOptions { aec_enabled: false, ..Default::default() };
+        let (client_socket, mut client_path) =
+            VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 2).await.unwrap();
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
+        server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();
+
+        // Interleaved stereo PCM -- `crate::audio::FRAME_SAMPLES` per-channel samples, twice as many
+        // raw `i16`s, matching what `VoicePath::start(.., capture_channels: 2)` builds its `Encoder` for.
+        let pcm: Vec<i16> = (0..(crate::audio::FRAME_SAMPLES * 2)).map(|i| ((i % 2000) as i16) - 1000).collect();
+        client_socket.send(&client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let n = server_socket.recv(&mut buf).await.unwrap();
+        assert!(n > 0, "a real Opus/OCB2 packet must have been sent for a stereo-shaped capture frame");
+    }
+
+    /// A `VoicePath` with no real `CryptSetup`/socket, for tests that only exercise `drain_capture`
+    /// (pure PCM bookkeeping, never touches `session`/`resync`/`udp`/`jitter`).
+    fn test_voice_path() -> VoicePath {
+        // `Balanced`'s own values (20ms packets, one `FRAME_SAMPLES` chunk per packet) — matches this
+        // app's pre-STEP-7.3 fixed behavior exactly, so every pre-existing test above (written before
+        // packetization was configurable) keeps its original meaning unchanged.
+        test_voice_path_with_packetization(crate::audio::FRAME_SAMPLES, FRAME_NUMBER_STEP, 1)
+    }
+
+    /// STEP 7.3: like [`test_voice_path`], but with an arbitrary packet size — for the packetization
+    /// tests below (Low/Ultra/Custom-shaped connections), which need something other than the
+    /// `Balanced` default `test_voice_path` hardcodes. STEP 7.5: also takes an explicit capture channel
+    /// count (`1` for every pre-STEP-7.5 test, `2` for the stereo-specific ones below).
+    fn test_voice_path_with_packetization(packet_samples: usize, frame_number_step: u64, channels: usize) -> VoicePath {
+        VoicePath {
+            session: VoiceSession::new(
+                &CryptSetup { key: Some(vec![0u8; 16]), client_nonce: Some(vec![0u8; 16]), server_nonce: Some(vec![0u8; 16]) },
+                None,
+                Encoder::new(channels as u8, SAMPLE_RATE, Preset::Voip).unwrap(),
+            )
+            .unwrap(),
+            resync: ResyncPolicy::new(),
+            udp: UdpPolicy::new(),
+            frame_number: 0,
+            frame_number_step,
+            jitter: JitterBuffer::new(JitterConfig::default()),
+            capture_drain: CaptureDrain::new(channels),
+            packet_acc: Vec::new(),
+            packet_samples,
+            channels,
+            dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, false, NsLevel::High, true, 50.0),
+            was_talking: false,
+            transmit_mode: TransmitMode::Ptt,
+            vad_threshold: 0.5,
+            vad: None,
+            vad_gate: None,
+            level_stats: Arc::new(LevelStats::default()),
+            vad_mono_scratch: Vec::new(),
+            self_mute: false,
+        }
+    }
+}

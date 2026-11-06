@@ -1,0 +1,2143 @@
+use std::thread;
+use std::time::Instant;
+
+use mumble_client::connection::{Connection, Event};
+use mumble_client::handshake::{HandshakeError, HandshakeOutcome};
+use mumble_client::message::Message;
+use mumble_client::mumble_proto::tcp::reject::RejectType;
+use mumble_client::mumble_proto::tcp::{ChannelRemove, ChannelState, PermissionDenied, ServerConfig, TextMessage, UserRemove, UserState};
+use mumble_client::ping;
+use mumble_client::tcp::MessageType;
+use mumble_client::voice::CryptSetupUpdate;
+use mumble_client::{handshake, tls};
+use rustls_pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, UdpSocket};
+
+use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
+use crate::identity::ClientCertificate;
+use crate::net::client_cert_tls;
+use crate::net::trust_store::{self, TrustStore};
+use crate::net::voice::{self, Transport, VoicePath, VoiceSetup};
+pub use crate::net::voice::{QualityPreset, TransmitMode, VoiceOptions};
+
+/// Parameters needed to open a connection — `ui::server_list` builds this from a `servers::Favorite`
+/// (STEP 8) plus its resolved password/identity, same shape needed since STEP 2.
+///
+/// `Debug` is hand-implemented (not derived) to avoid ever printing `password` in plaintext — same
+/// reasoning as `identity::ClientCertificate`'s own hand-written `Debug`, which this struct's
+/// `identity` field already gets for free. `PartialEq` so `NetEvent::CertificateUntrusted` can carry
+/// one of these as plain retry data.
+#[derive(Clone, PartialEq)]
+pub struct ConnectParams {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: Option<String>,
+    /// Presented as a TLS client-authentication certificate when set (STEP 3) — see
+    /// `client_cert_tls`'s module doc. `None` connects anonymously, same as STEP 2.
+    pub identity: Option<ClientCertificate>,
+}
+
+impl std::fmt::Debug for ConnectParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectParams")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("identity", &self.identity)
+            .finish()
+    }
+}
+
+/// Commands the UI side sends into the network thread, addressed to the bridge itself (as opposed to
+/// [`ConnectionCommand`], addressed to whichever connection is currently active).
+#[derive(Debug, Clone)]
+pub enum NetCommand {
+    Connect(ConnectParams),
+    Disconnect,
+    /// STEP 7.1: updates the `VoiceOptions` `command_loop` hands to *future* connections — the
+    /// "settings survive a reconnect" half of hot-apply. The "already-connected" half is
+    /// `ConnectionCommand::UpdateVoiceOptions`, sent separately (see `NetworkBridge::
+    /// set_voice_options`, which sends both): `command_loop` only holds the `NetCommand` receiver, not
+    /// a sender into the per-connection `ConnectionCommand` channel, so one update can't reach both
+    /// consumers through a single send.
+    UpdateVoiceOptions(VoiceOptions),
+    /// STEP 7.2: updates the self-loopback ("echo test") settings — see `audio::loopback`'s module
+    /// doc. Handled entirely by `command_loop` itself (unlike every other `NetCommand`, this one needs
+    /// no active connection at all): it drives `command_loop`'s own loopback pump timer and, via
+    /// `NetworkBridge::set_loopback_options`'s dual send, also reaches the currently active connection
+    /// (if any) as `ConnectionCommand::SetLoopbackEnabled` so it can suspend its own capture/playback
+    /// while loopback owns both rings — see that variant's doc.
+    SetLoopbackOptions(LoopbackOptions),
+    /// STEP 8.3: the user accepted an unknown/changed server certificate shown in response to
+    /// `NetEvent::CertificateUntrusted` — persists `digest` as trusted for `params.host`/`params.port`
+    /// (so this exact certificate matches silently from now on) and then connects with `params`,
+    /// exactly like `Connect`. A separate variant rather than reusing `Connect` after a side-channel
+    /// persist call: keeps `net::trust_store::TrustStore` reachable only from this thread (see that
+    /// module's doc), with no direct UI-thread access to it at all.
+    AcceptCertificateAndConnect { digest: [u8; trust_store::DIGEST_LEN], params: ConnectParams },
+}
+
+/// Commands the UI side sends to the *currently active* connection (STEP 4): moving the local user to
+/// another channel, and muting/deafening the local user. There are no dedicated `Connection` methods for
+/// these (`mumble-client`'s §10 design keeps that type free of business logic — see `bridge.rs`'s own
+/// doc), so `drive_connection` builds and sends the `UserState` deltas itself via `Connection::send_raw`.
+/// Sent while disconnected are silently dropped (`try_send` on a channel nobody is reading yet).
+///
+/// `SendTextMessage` (STEP 5) is the one exception with a dedicated `Connection` method
+/// (`send_text_message`) rather than a hand-built `send_raw` delta — see that method's doc.
+/// `channel_id`-only: STEP 5's compose box always targets the local user's current channel (see
+/// `state::Roster::my_channel_id`) — kept unchanged rather than folded into STEP 8.1's
+/// `SendChannelMessage`/`SendPrivateMessage` below, since the compose box's "current channel" target
+/// never needs a `session` list or a `tree_id` recursive flag.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnectionCommand {
+    MoveToChannel(u32),
+    SetSelfMute(bool),
+    SetSelfDeaf(bool),
+    SendTextMessage { channel_id: u32, html: String },
+    /// STEP 6b: push-to-talk edge from the UI (a key held/released while the rumble window has
+    /// focus — gpui 0.2.2 has no global-hotkey API, verified by reading its source, so this only
+    /// works while the window is focused). The network thread, not the UI, owns the consequences:
+    /// `frame_number` sequencing and the terminator frame that ends a talk spurt on release (see
+    /// `net::voice::VoicePath::drain_capture`). A no-op if disconnected or if no capture device was
+    /// opened at startup.
+    SetPushToTalk(bool),
+    /// STEP 7.1: applies a new `VoiceOptions` to the currently active connection's `VoicePath`
+    /// immediately (`net::voice::VoicePath::update_options`) — the "already connected" half of
+    /// hot-apply, see `NetCommand::UpdateVoiceOptions`'s doc for the other half. A no-op if
+    /// disconnected or if no voice path is active (same as every other `ConnectionCommand`).
+    UpdateVoiceOptions(VoiceOptions),
+    /// STEP 7.2: whether the self-loopback ("echo test") path is enabled — sent alongside
+    /// `NetCommand::SetLoopbackOptions` (see that variant's doc). While `true`, the pump tick in
+    /// `drive_connection` skips its own capture-drain/send *and* its own incoming-audio mixer render:
+    /// both this connection's `VoicePath` and `audio::loopback::LoopbackController` (owned by
+    /// `command_loop`) would otherwise fight over the same single-consumer capture ring and
+    /// single-producer playback ring (`audio::VoiceEndpoints`, only one of each exists). **Accepted
+    /// trade-off**: while an echo test is running, you won't hear other speakers on this connection
+    /// (their audio still arrives and queues in this connection's own jitter buffer, just unrendered,
+    /// same "queue caps, then drops" behavior as being self-deafened) and toggling loopback while
+    /// connected has a brief (bounded by channel latency, not a fixed delay) window where this flag
+    /// and `command_loop`'s own loopback state haven't both settled yet — cosmetic at worst (a
+    /// momentary audio glitch), not a correctness issue, since both sides only ever touch the shared
+    /// rings behind their existing `Mutex` guard.
+    SetLoopbackEnabled(bool),
+    /// STEP 8.1: kicks `session` off the server with `reason` (`UserRemove`, `ban: Some(false)`). The
+    /// server, not this client, enforces the `Kick|Ban|Write` ACL permission this requires — no local
+    /// permission-tracking exists yet (PLAN.md's STEP 8.1 entry: "no-silent-degradation," a rejected
+    /// action surfaces as a visible chat error the same way `PermissionDenied` already does).
+    KickUser { session: u32, reason: String },
+    /// STEP 8.1: "Move Here" — moves *another* user (`session`) into `channel_id` (in practice, always
+    /// the local user's own current channel). Distinct from `MoveToChannel`, which only ever targets
+    /// `my_session`; this needs its own variant since the target session differs from the sender.
+    /// Requires the `Move` ACL permission — same no-tracking, server-rejects-with-visible-error
+    /// approach as every other admin action here.
+    MoveUserToChannel { session: u32, channel_id: u32 },
+    /// STEP 8.1: kicks *and* bans `session` (`UserRemove`, `ban: Some(true)`) — the simplified ban this
+    /// STEP offers (reason only, no IP/duration/existing-ban-list management; that's the full
+    /// `BanDialog`, deferred to STEP 11 per PLAN.md).
+    BanUser { session: u32, reason: String },
+    /// STEP 8.1: server-side mute/deafen toggle for another user (admin action, `UserState` targeting
+    /// their `session` — distinct from `SetSelfMute`/`SetSelfDeaf`, which always target `my_session`).
+    SetUserMute { session: u32, muted: bool },
+    SetUserDeaf { session: u32, deafened: bool },
+    /// STEP 8.1: toggles priority-speaker status for `session` (`UserState.priority_speaker`).
+    SetPrioritySpeaker { session: u32, enabled: bool },
+    /// STEP 8.1: starts/stops listening to `channel_id` from the local user's own session
+    /// (`UserState.listening_channel_add`/`listening_channel_remove`, always targeting `my_session` —
+    /// this is "I am now listening," never something done to another user). No dedicated tree node for
+    /// listened channels yet (PLAN.md's STEP 8.1 entry defers that) — just the roster channel menu's
+    /// checkmark toggle.
+    ToggleChannelListening { channel_id: u32, listening: bool },
+    /// STEP 8.1: a private 1:1 (or small-group, mirroring the wire format's `repeated session`) message
+    /// — distinct from `SendTextMessage`, which only ever targets a channel. `html` is already-composed
+    /// markup, same convention as `SendTextMessage`.
+    SendPrivateMessage { sessions: Vec<u32>, html: String },
+    /// STEP 8.1: a message to an arbitrary channel (not necessarily the local user's current one,
+    /// unlike `SendTextMessage`) via the channel context menu, with an optional "tree" (recursive to
+    /// sub-channels, `TextMessage.tree_id`) flag.
+    SendChannelMessage { channel_id: u32, html: String, recursive: bool },
+    /// STEP 8.1: Local Mute — silences `session`'s incoming voice for this client only, never sent to
+    /// the server (no wire message exists for it; it's the same category of purely-local state as
+    /// `state::Settings::local_user_prefs`, just the *real-time-audio* half of it, kept here because
+    /// `drive_connection` is the single owner of the `JitterBuffer`/`Mixer` this needs to reach — see
+    /// PLAN.md's STEP 8.1 entry on why this is a plain `HashSet<u32>` here, not a new `Arc<Mutex<_>>`).
+    SetLocalMute { session: u32, muted: bool },
+    /// STEP 8.1: Local Volume — scales `session`'s incoming voice for this client only, same purely-local
+    /// category as `SetLocalMute` (no wire message, `drive_connection`-owned state). `volume`'s meaningful
+    /// default is `1.0`, not `0.0` — see `state::settings::LocalUserPrefs::local_volume`'s doc.
+    SetLocalVolume { session: u32, volume: f32 },
+}
+
+/// Events the network thread reports back to the UI side, meant to be read from a `cx.spawn` task on
+/// the gpui executor. STEP 4 forwards the channel/user roster deltas `Connection::next_event` decodes —
+/// both the initial handshake burst (replayed once right after `ServerConnected`) and every later
+/// live update — plus `PermissionDenied`. STEP 5 adds `TextMessage`.
+///
+/// `ChannelState`/`UserState` carries no tag distinguishing "this is part of the initial burst" from
+/// "this is a genuinely live update" — both come through the same variant. [`InitialSyncComplete`]
+/// exists solely to give the consumer that boundary: fold every `ChannelState`/`UserState` received
+/// *before* it with `Roster`'s plain (silent) `apply_*` methods, and every one received *after* it with
+/// the sound-aware `apply_*_with_sounds` methods — mirroring the original client's `pSelf == nullptr`
+/// guard (see `state::roster`'s module doc) without needing that null-session check on this side, since
+/// `ServerConnected`'s session is already known by the time this arrives.
+///
+/// [`InitialSyncComplete`]: NetEvent::InitialSyncComplete
+#[derive(Debug, Clone, PartialEq)]
+pub enum NetEvent {
+    /// `session` is the local user's own session ID (`HandshakeOutcome::session`), needed by the state
+    /// layer to tell "this is me" apart from other users in the roster.
+    ServerConnected { session: u32 },
+    ServerDisconnected { reason: Option<String> },
+    ChannelState(ChannelState),
+    ChannelRemove(ChannelRemove),
+    UserState(UserState),
+    UserRemove(UserRemove),
+    /// The initial handshake roster burst has been fully replayed; every `ChannelState`/`UserState`
+    /// from here on is a live update. See the enum doc.
+    InitialSyncComplete,
+    PermissionDenied(PermissionDenied),
+    TextMessage(TextMessage),
+    /// STEP 5.7: server-wide settings (`allow_html`, message/image size limits, …), sent once early in
+    /// the session (right after the initial roster burst on a real server). `librumble` now decodes
+    /// the full message catalog up front (see `mumble_client::message`'s doc — this used to be missing
+    /// entirely, discovered while diagnosing a reported "images from other clients never show up" bug:
+    /// the original client's own image-paste path silently refuses to send anything at all when
+    /// `allow_html` is false, `mumble/src/mumble/CustomElements.cpp`'s `sendImagesFromMimeData` —
+    /// invisible to any receiver, `rumble` included, with no way to tell the difference from a receive
+    /// bug without this).
+    ServerConfig(ServerConfig),
+    /// STEP 6b: the voice path couldn't start for this connection (no `CryptSetup` in the handshake,
+    /// UDP bind failure, an Opus encoder build failure). Non-fatal — the text/roster connection is
+    /// unaffected; surfaced as a chat system message the same way `ServerDisconnected`'s `reason` and
+    /// `PermissionDenied` already are.
+    VoiceUnavailable { reason: String },
+    /// STEP 6b: whether a real UDP path to the server has been confirmed — flips `true` on the first
+    /// `VoiceEvent::Ping` received over the actual socket (§5.1's `udp_confirmed`, whose policy
+    /// `librumble/porting/STEP_9.md` explicitly leaves to this caller; a ping arriving through the TCP
+    /// `UDPTunnel` fallback proves nothing about UDP reachability and is deliberately not counted).
+    /// Bugfix: used to also mean "voice can't be sent at all" while unconfirmed — no longer true,
+    /// `drive_connection`'s pump tick now falls back to `Connection::send_udp_tunnel` while unconfirmed
+    /// (see that method's doc), just at worse latency than real UDP.
+    UdpStateChanged { confirmed: bool },
+    /// Who is currently transmitting — folded into `state::Roster::apply_talking` so the roster can
+    /// highlight speakers (and the basis for STEP 7's Talking UI). For the local user, fired from
+    /// `VoicePath::is_transmitting`'s own edge (STEP 6c: previously fired straight from the raw PTT
+    /// key edge — wrong once `TransmitMode::Voice`/`Continuous` exist, since actual transmission no
+    /// longer always matches the key state); for everyone else, from the jitter buffer's own
+    /// talk-spurt boundaries (`JitterBuffer::take_talking_changes` — first frame in, or a
+    /// terminator/timeout out).
+    TalkingChanged { session: u32, talking: bool },
+    /// Bugfix (user-reported: "connecting to a server never shows its welcome message"): the server's
+    /// welcome text, from whichever of `ServerSync.welcome_text` (handshake, `HandshakeOutcome` —
+    /// already decoded by `librumble`, just never read by `rumble`) or `ServerConfig.welcome_text`
+    /// (may arrive instead/again shortly after, same as the original client's own `MainWindow::
+    /// msgServerSync`/`msgServerConfig`, both of which log it if present) actually carries a non-empty
+    /// value first. Admins often put rich HTML in this field, so `main.rs` sanitizes it the same way an
+    /// incoming chat message is, rather than showing raw tags.
+    WelcomeText(String),
+    /// STEP 8.3: the server presented a certificate that doesn't match what's pinned for this
+    /// `host:port` (`net::trust_store::TrustStore`) — either never seen before (`previous_digest:
+    /// None`) or changed since (`Some`). Mirrors the original client's own reaction, verified against
+    /// source (`ServerHandler::setSslErrors`/`MainWindow::serverDisconnected`,
+    /// `ServerHandler.cpp:550-593`/`MainWindow.cpp:3709-3761`): the connection attempt has *already*
+    /// failed by the time this fires (no handshake proceeds past this check) — this is a fail-fast +
+    /// reconnect-after-accept design, not a paused-in-place handshake, matching the original's own
+    /// shape (it doesn't resume the stalled handshake either, it reconnects via `on_Reconnect_timeout`
+    /// after `Database::setDigest`). `retry` is this exact attempt's `ConnectParams` (its own `host`/
+    /// `port` fields are this event's `host`/`port` too — not repeated as separate fields here), handed
+    /// back unchanged so accepting can re-`connect` with them (via `NetCommand::
+    /// AcceptCertificateAndConnect`) without the UI needing to separately remember what was tried.
+    CertificateUntrusted {
+        /// Raw DER bytes of the presented leaf certificate — not just its digest, so the trust prompt
+        /// can parse and show Subject/Issuer/validity/SAN details (`ui::cert_trust`'s "Certificate
+        /// details" section), mirroring the original's own `ViewCert`.
+        presented_cert_der: Vec<u8>,
+        presented_digest: [u8; trust_store::DIGEST_LEN],
+        previous_digest: Option<[u8; trust_store::DIGEST_LEN]>,
+        retry: ConnectParams,
+    },
+}
+
+/// Owns the dedicated Tokio runtime thread (PLAN.md's "Async runtime" constraint) and the command
+/// channels into it. Dropping this closes the command channels and joins the thread.
+pub struct NetworkBridge {
+    commands: async_channel::Sender<NetCommand>,
+    connection_commands: async_channel::Sender<ConnectionCommand>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+/// Bundles the two live audio-thread handles every connection-level function below needs — both always
+/// sourced together from the same `audio::AudioController` (`main.rs`'s construction, `NetworkBridge::
+/// spawn`'s own parameters) and passed downward unchanged from there. Grouped into one value purely to
+/// keep this module's already-long connection-setup parameter lists (`NetworkBridge::spawn`'s own doc:
+/// `ConnectParams`-> `command_loop` -> `run_connection` -> `drive_connection` -> `VoicePath::start`) from
+/// growing past clippy's `too_many_arguments` limit now that STEP 7.2's VU-meter plumbing adds
+/// `level_stats` alongside `endpoints` — not a speculative abstraction, a direct response to that limit.
+/// `Clone` is cheap: an `Option<Arc<_>>` and an `Arc<_>`, never a deep copy.
+#[derive(Clone)]
+struct AudioHandles {
+    endpoints: Option<std::sync::Arc<std::sync::Mutex<crate::audio::VoiceEndpoints>>>,
+    level_stats: std::sync::Arc<crate::audio::meter::LevelStats>,
+}
+
+impl NetworkBridge {
+    /// Spawns the network thread and returns the bridge alongside the event receiver the UI side
+    /// should read from. `voice_endpoints` is the capture/playback rings `audio::AudioController`
+    /// opened at startup (`None` if no audio device is available) — already `Arc<Mutex<_>>`-wrapped by
+    /// its owner (STEP 7.1: `AudioController` needs that same `Arc` itself, to splice in new rings on
+    /// a device hot-swap, so it — not this constructor — is the one place that creates it now) so it
+    /// outlives any individual connection task and survives an `abort()` cleanly (a plain
+    /// move-in-and-back-out would strand it on an aborted task).
+    pub fn spawn(
+        voice_endpoints: Option<std::sync::Arc<std::sync::Mutex<crate::audio::VoiceEndpoints>>>,
+        voice_options: VoiceOptions,
+        level_stats: Option<std::sync::Arc<crate::audio::meter::LevelStats>>,
+    ) -> (Self, async_channel::Receiver<NetEvent>) {
+        let (command_tx, command_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (connection_command_tx, connection_command_rx) = async_channel::unbounded();
+
+        // Normalized to a plain `Arc` (never `Option`) once here, so every downstream signature
+        // (`command_loop`, `run_connection`, `drive_connection`, `VoicePath::start`,
+        // `LoopbackController::new`) can hold and publish to it unconditionally instead of re-checking
+        // `Option` at every call site -- a session with no audio device gets a harmless unread instance
+        // (`LevelStats` is cheap `Default`, see its own doc), same "degrade, don't propagate `Option`
+        // everywhere" precedent already used for `voice_endpoints`/`mixer` elsewhere in this module.
+        let audio = AudioHandles { endpoints: voice_endpoints, level_stats: level_stats.unwrap_or_default() };
+
+        let thread = thread::Builder::new()
+            .name("rumble-net".to_string())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build dedicated Tokio runtime for the network thread");
+                runtime.block_on(command_loop(command_rx, event_tx, connection_command_rx, audio, voice_options));
+            })
+            .expect("spawn dedicated network thread");
+
+        (
+            Self { commands: command_tx, connection_commands: connection_command_tx, thread: Some(thread) },
+            event_rx,
+        )
+    }
+
+    pub fn connect(&self, params: ConnectParams) {
+        let _ = self.commands.try_send(NetCommand::Connect(params));
+    }
+
+    /// STEP 8.3: called from `ui::cert_trust`'s Accept button — see `NetCommand::
+    /// AcceptCertificateAndConnect`'s doc.
+    pub fn accept_certificate_and_connect(&self, digest: [u8; trust_store::DIGEST_LEN], params: ConnectParams) {
+        let _ = self.commands.try_send(NetCommand::AcceptCertificateAndConnect { digest, params });
+    }
+
+    /// STEP 8: called from `ui::server_list`'s Disconnect action and `ui::roster`'s toolbar button —
+    /// the natural counterpart to `connect`.
+    pub fn disconnect(&self) {
+        let _ = self.commands.try_send(NetCommand::Disconnect);
+    }
+
+    /// Asks the active connection to move the local user to `channel_id`. A no-op if disconnected.
+    pub fn move_to_channel(&self, channel_id: u32) {
+        tracing::debug!(channel_id, "move_to_channel requested");
+        let _ = self.connection_commands.try_send(ConnectionCommand::MoveToChannel(channel_id));
+    }
+
+    /// Asks the active connection to set the local user's self-mute flag. A no-op if disconnected.
+    pub fn set_self_mute(&self, mute: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetSelfMute(mute));
+    }
+
+    /// Asks the active connection to set the local user's self-deafen flag. A no-op if disconnected.
+    pub fn set_self_deaf(&self, deaf: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetSelfDeaf(deaf));
+    }
+
+    /// Asks the active connection to send a chat message to `channel_id`. `html` is already-composed
+    /// markup (`chat::markdown_to_html`/`chat::plain_to_html` output) — this method doesn't compose or
+    /// sanitize it. A no-op if disconnected.
+    pub fn send_text_message(&self, channel_id: u32, html: String) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SendTextMessage { channel_id, html });
+    }
+
+    /// Asks the active connection to start/stop transmitting captured audio. A no-op if disconnected
+    /// or if no capture device was opened at startup — see `ConnectionCommand::SetPushToTalk`.
+    pub fn set_push_to_talk(&self, down: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetPushToTalk(down));
+    }
+
+    /// STEP 7.1: applies new voice/DSP settings immediately. Sends to *both* command channels — see
+    /// `NetCommand::UpdateVoiceOptions`'s doc for why one send can't reach both consumers: `command_loop`
+    /// remembers `options` for the next connection, and (if a connection is active right now) its
+    /// `VoicePath` picks it up on this same tick via `ConnectionCommand::UpdateVoiceOptions`.
+    pub fn set_voice_options(&self, options: VoiceOptions) {
+        let _ = self.commands.try_send(NetCommand::UpdateVoiceOptions(options));
+        let _ = self.connection_commands.try_send(ConnectionCommand::UpdateVoiceOptions(options));
+    }
+
+    /// STEP 7.2: enables/reconfigures the self-loopback ("echo test") path — see `audio::loopback`'s
+    /// module doc. Same dual-send shape as `set_voice_options`: `NetCommand::SetLoopbackOptions`
+    /// reaches `command_loop`'s own loopback pump (the connection-independent half — this works with
+    /// no active connection at all), `ConnectionCommand::SetLoopbackEnabled` reaches whatever
+    /// connection is active right now, if any, so it can suspend its own capture/playback while
+    /// loopback owns both rings.
+    pub fn set_loopback_options(&self, options: LoopbackOptions) {
+        let _ = self.commands.try_send(NetCommand::SetLoopbackOptions(options));
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetLoopbackEnabled(options.enabled));
+    }
+
+    /// STEP 8.1: kicks `session` off the server. A no-op if disconnected; the server enforces whether
+    /// this client is actually allowed to (see `ConnectionCommand::KickUser`'s doc).
+    pub fn kick_user(&self, session: u32, reason: String) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::KickUser { session, reason });
+    }
+
+    /// STEP 8.1: "Move Here" — moves another user into `channel_id`. A no-op if disconnected; the
+    /// server enforces the `Move` ACL permission.
+    pub fn move_user_to_channel(&self, session: u32, channel_id: u32) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::MoveUserToChannel { session, channel_id });
+    }
+
+    /// STEP 8.1: kicks and bans `session` (simplified — reason only, see `ConnectionCommand::BanUser`).
+    pub fn ban_user(&self, session: u32, reason: String) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::BanUser { session, reason });
+    }
+
+    /// STEP 8.1: server-side mutes/unmutes another user (admin action).
+    pub fn set_user_mute(&self, session: u32, muted: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetUserMute { session, muted });
+    }
+
+    /// STEP 8.1: server-side deafens/undeafens another user (admin action).
+    pub fn set_user_deaf(&self, session: u32, deafened: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetUserDeaf { session, deafened });
+    }
+
+    /// STEP 8.1: toggles priority-speaker status for `session`.
+    pub fn set_priority_speaker(&self, session: u32, enabled: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetPrioritySpeaker { session, enabled });
+    }
+
+    /// STEP 8.1: starts/stops listening to `channel_id` from the local user's own session.
+    pub fn toggle_channel_listening(&self, channel_id: u32, listening: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::ToggleChannelListening { channel_id, listening });
+    }
+
+    /// STEP 8.1: sends a private message to one or more sessions. `html` is already-composed markup,
+    /// same convention as `send_text_message`.
+    pub fn send_private_message(&self, sessions: Vec<u32>, html: String) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SendPrivateMessage { sessions, html });
+    }
+
+    /// STEP 8.1: sends a message to `channel_id` (not necessarily the local user's current channel),
+    /// optionally recursive to its sub-channels ("tree").
+    pub fn send_channel_message(&self, channel_id: u32, html: String, recursive: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SendChannelMessage { channel_id, html, recursive });
+    }
+
+    /// STEP 8.1: Local Mute — silences `session`'s incoming voice for this client only, purely local
+    /// state (see `ConnectionCommand::SetLocalMute`'s doc). A no-op if disconnected, same as every
+    /// other `ConnectionCommand` — there's no locally-muted state to keep while no connection (and thus
+    /// no `JitterBuffer`) exists.
+    pub fn set_local_mute(&self, session: u32, muted: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetLocalMute { session, muted });
+    }
+
+    /// STEP 8.1: Local Volume — scales `session`'s incoming voice for this client only, purely local
+    /// state (see `ConnectionCommand::SetLocalVolume`'s doc). A no-op if disconnected.
+    pub fn set_local_volume(&self, session: u32, volume: f32) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetLocalVolume { session, volume });
+    }
+}
+
+impl Drop for NetworkBridge {
+    fn drop(&mut self) {
+        self.commands.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Translates the live `VoiceOptions` into the `audio::`-only primitives `audio::loopback::
+/// LoopbackController` needs (STEP 7.6, Bug 4 fix) — the one place that's allowed to know about both
+/// `net::voice::TransmitMode` and `audio::loopback::LoopbackDspOptions`, since `audio::loopback` itself
+/// stays deliberately free of any `net::` dependency (see that module's own doc).
+fn loopback_dsp_options(voice_options: &VoiceOptions) -> LoopbackDspOptions {
+    LoopbackDspOptions {
+        aec_enabled: voice_options.aec_enabled,
+        ns_level: voice_options.ns_level,
+        agc_enabled: voice_options.agc_enabled,
+        agc_max_gain_db: voice_options.agc_max_gain_db,
+        voice_activation_enabled: matches!(voice_options.transmit_mode, TransmitMode::Voice),
+    }
+}
+
+/// Runs on the dedicated Tokio runtime for the bridge's whole lifetime: processes one command at a
+/// time, running at most one connection task concurrently. Starting a new `Connect` while one is
+/// already active aborts the previous task without emitting a `ServerDisconnected` for it — `ui::
+/// server_list` (STEP 8) always disconnects explicitly before connecting elsewhere, so this edge case
+/// stays simple rather than needing its own event. Drains any `ConnectionCommand`s left over from a
+/// previous connection before starting the new one, so e.g. a stale `MoveToChannel` from a just-aborted
+/// connection can't leak into the next one.
+///
+/// STEP 7.2: also owns the self-loopback ("echo test") pump — deliberately here, not inside
+/// `drive_connection`, since this function (unlike that one) runs for the app's whole lifetime
+/// regardless of connection state and already holds `voice_endpoints`, the one thing
+/// `audio::loopback::LoopbackController` needs. `loopback` is built lazily the first time it's needed
+/// and dropped once loopback is disabled again — see `LoopbackController::new`'s doc for why that
+/// rebuild is cheap.
+async fn command_loop(
+    commands: async_channel::Receiver<NetCommand>,
+    events: async_channel::Sender<NetEvent>,
+    connection_commands: async_channel::Receiver<ConnectionCommand>,
+    audio: AudioHandles,
+    mut voice_options: VoiceOptions,
+) {
+    let mut active: Option<tokio::task::JoinHandle<()>> = None;
+    let mut loopback_options = LoopbackOptions::default();
+    let mut loopback: Option<LoopbackController> = None;
+
+    // Same cadence as `drive_connection`'s own `voice_pump_timer` — the loopback path is meant to
+    // behave like an ordinary voice connection's pump tick, just without a connection.
+    let mut loopback_pump_timer = tokio::time::interval(std::time::Duration::from_millis(crate::audio::FRAME_MS));
+    loopback_pump_timer.tick().await;
+
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Ok(command) = command else { break };
+                match command {
+                    NetCommand::Connect(params) => {
+                        active = Some(spawn_connection(params, active.take(), &connection_commands, events.clone(), voice_options, audio.clone()));
+                    }
+                    NetCommand::AcceptCertificateAndConnect { digest, params } => {
+                        // Persisted before connecting, not after: `run_connection`'s own digest check
+                        // re-reads the store fresh (see its doc), so the retry must already see this
+                        // accepted digest as trusted, or it would just fail the exact same check again.
+                        TrustStore::open().accept(&params.host, params.port, digest);
+                        active = Some(spawn_connection(params, active.take(), &connection_commands, events.clone(), voice_options, audio.clone()));
+                    }
+                    NetCommand::Disconnect => {
+                        if let Some(handle) = active.take() {
+                            handle.abort();
+                            let _ = events.send(NetEvent::ServerDisconnected { reason: None }).await;
+                        }
+                    }
+                    // STEP 7.1: only remembered here, for whatever connection starts *next* — reaching
+                    // the currently active one (if any) is `ConnectionCommand::UpdateVoiceOptions`'s
+                    // job, sent separately by `NetworkBridge::set_voice_options` (this plain owned
+                    // local has no sender into that other channel to relay it itself, see
+                    // `NetCommand::UpdateVoiceOptions`'s doc).
+                    NetCommand::UpdateVoiceOptions(options) => {
+                        voice_options = options;
+                        if let Some(controller) = loopback.as_mut() {
+                            controller.update_dsp(loopback_dsp_options(&options));
+                        }
+                    }
+                    NetCommand::SetLoopbackOptions(options) => {
+                        loopback_options = options;
+                        if !options.enabled {
+                            loopback = None;
+                        }
+                    }
+                }
+            }
+            _ = loopback_pump_timer.tick(), if loopback_options.enabled && audio.endpoints.is_some() => {
+                let endpoints = audio.endpoints.as_ref().unwrap();
+                let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let playback_channels = guard.playback_channels;
+                let capture_channels = guard.capture_channels;
+                let controller = loopback.get_or_insert_with(|| {
+                    LoopbackController::new(capture_channels, playback_channels, loopback_dsp_options(&voice_options), audio.level_stats.clone())
+                });
+                let crate::audio::VoiceEndpoints { capture, playback, .. } = &mut *guard;
+                controller.tick(capture, playback, loopback_options, Instant::now());
+            }
+        }
+    }
+}
+
+/// Aborts whichever connection task `previous` names (if any) and its stale `ConnectionCommand`
+/// backlog, then spawns a fresh one — the shared shape `NetCommand::Connect` and
+/// `AcceptCertificateAndConnect` both need, factored out since it's identical either way.
+fn spawn_connection(
+    params: ConnectParams,
+    previous: Option<tokio::task::JoinHandle<()>>,
+    connection_commands: &async_channel::Receiver<ConnectionCommand>,
+    events: async_channel::Sender<NetEvent>,
+    voice_options: VoiceOptions,
+    audio: AudioHandles,
+) -> tokio::task::JoinHandle<()> {
+    if let Some(handle) = previous {
+        handle.abort();
+    }
+    while connection_commands.try_recv().is_ok() {}
+    tokio::task::spawn(run_connection(params, events, connection_commands.clone(), voice_options, audio))
+}
+
+/// Connects over TCP+TLS and runs the handshake — the one part of this module that talks to a real
+/// socket and therefore isn't covered by `cargo test` (see `drive_connection`'s tests for the part
+/// that is). Mirrors `mumble-client`'s own `live_compat` example.
+async fn run_connection(
+    params: ConnectParams,
+    events: async_channel::Sender<NetEvent>,
+    connection_commands: async_channel::Receiver<ConnectionCommand>,
+    voice_options: VoiceOptions,
+    audio: AudioHandles,
+) {
+    tracing::debug!(
+        "connecting to {}:{} as {:?}{}",
+        params.host,
+        params.port,
+        params.username,
+        if params.identity.is_some() { " with a client certificate" } else { " anonymously" }
+    );
+
+    let tcp = match TcpStream::connect((params.host.as_str(), params.port)).await {
+        Ok(tcp) => tcp,
+        Err(e) => {
+            let reason = format!("TCP connect to {}:{} failed: {e}", params.host, params.port);
+            tracing::warn!("{reason}");
+            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
+            return;
+        }
+    };
+    if let Err(e) = tcp.set_nodelay(true) {
+        let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
+        return;
+    }
+    tracing::debug!("TCP connected, starting TLS");
+
+    let server_name = match ServerName::try_from(params.host.clone()) {
+        Ok(name) => name,
+        Err(e) => {
+            let reason = format!("invalid server hostname {:?}: {e}", params.host);
+            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
+            return;
+        }
+    };
+
+    // Both branches return the same `tokio_rustls::client::TlsStream<TcpStream>` type, so the rest of
+    // the function doesn't need to know which path was taken.
+    let tls_result = match &params.identity {
+        Some(identity) => client_cert_tls::connect(tcp, server_name, identity).await,
+        None => tls::connect(tcp, server_name).await,
+    };
+    let stream = match tls_result {
+        Ok(stream) => stream,
+        Err(e) => {
+            let reason = format!("TLS handshake failed: {e}");
+            tracing::warn!("{reason}");
+            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
+            return;
+        }
+    };
+    tracing::debug!("TLS established, checking the server certificate against the trust store");
+
+    // STEP 8.3: TLS certificate pinning (`net::trust_store`'s own doc has the full design). Both TLS
+    // paths above produce the same `TlsStream` type, so `mumble_client::tls::peer_certificates` reads
+    // the presented chain regardless of which one actually ran the handshake — no need for a second,
+    // `client_cert_tls`-specific accessor. A missing/empty chain is treated as a mismatch (fail
+    // closed): `rustls` cannot complete a client-side TLS handshake with zero server certificates, so
+    // this is unreachable in practice, not a real case to special-case around.
+    let leaf_der = tls::peer_certificates(&stream).and_then(|chain| chain.first()).map(|cert| cert.as_ref().to_vec()).unwrap_or_default();
+    let presented_digest = trust_store::digest_of(&leaf_der);
+    let (trusted, previous_digest) = TrustStore::open().check(&params.host, params.port, &presented_digest);
+    if !trusted {
+        tracing::warn!(
+            host = %params.host, port = params.port,
+            "server certificate not trusted ({})",
+            if previous_digest.is_some() { "changed since last connection" } else { "first time seen" }
+        );
+        let _ = events
+            .send(NetEvent::CertificateUntrusted { presented_cert_der: leaf_der, presented_digest, previous_digest, retry: params })
+            .await;
+        return;
+    }
+    tracing::debug!("certificate trusted, starting Mumble handshake");
+
+    let client_info = handshake::ClientInfo {
+        release: format!("rumble/{}", env!("CARGO_PKG_VERSION")),
+        os: std::env::consts::OS.to_string(),
+        os_version: std::env::consts::ARCH.to_string(),
+        ..Default::default()
+    };
+    let credentials =
+        handshake::Credentials { username: params.username, password: params.password, tokens: vec![] };
+
+    let (connection, outcome) = match Connection::from_stream(stream, &client_info, &credentials).await {
+        Ok(result) => result,
+        Err(e) => {
+            tracing::warn!("handshake failed connecting to {}:{}: {e}", params.host, params.port);
+            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(describe_handshake_error(&e)) }).await;
+            return;
+        }
+    };
+    tracing::debug!("handshake complete, session {}", outcome.session);
+
+    let voice_setup = VoiceSetup { host: params.host.clone(), port: params.port };
+    drive_connection(connection, outcome, &events, connection_commands, Some(voice_setup), voice_options, audio).await;
+}
+
+/// Curates a handshake failure into a message fit for the chat log — mirrors `MainWindow::msgReject`'s
+/// `switch` (`mumble/src/mumble/Messages.cpp`) for the reject types it special-cases (wrong password,
+/// invalid/taken username, unverifiable account); every other case — a `Reject` type the original
+/// doesn't special-case either, or a non-`Reject` framing/decode failure — falls back to the reject's own
+/// `reason` field or the error's own `Display`, same as the original's `default:` branch falling back to
+/// `msg.reason()`.
+///
+/// **The bug this exists to fix**: before this, a wrong password (or any other handshake rejection)
+/// wasn't shown to the user *at all* — `main.rs`'s `NetEvent::ServerDisconnected` handling discarded
+/// `reason` entirely (`{ .. }`), and even the string this produces was a bare Rust-`Debug`-formatted
+/// `Reject { type: Some(WrongServerPw), reason: Some("...") }` blob, not something a user reading it
+/// would recognize as "wrong password". Diagnosed by reading `HandshakeError`'s `Display` impl and
+/// `Connection::from_stream`'s error propagation directly (`librumble/crates/mumble-client/src/
+/// handshake.rs`) rather than guessing from the symptom alone.
+fn describe_handshake_error(error: &HandshakeError) -> String {
+    let HandshakeError::Rejected(reject) = error else {
+        return error.to_string();
+    };
+    let reject_type = reject.r#type.and_then(|t| RejectType::try_from(t).ok());
+    let reason = match reject_type {
+        Some(RejectType::InvalidUsername) => {
+            "According to the server's configuration, your username is considered invalid.".to_string()
+        }
+        Some(RejectType::UsernameInUse) => "Username in use.".to_string(),
+        Some(RejectType::WrongUserPw) => "Wrong certificate or password.".to_string(),
+        Some(RejectType::WrongServerPw) => "Wrong password.".to_string(),
+        Some(RejectType::AuthenticatorFail) => {
+            "Your account information can not be verified currently. Please try again later.".to_string()
+        }
+        _ => reject.reason.clone().unwrap_or_else(|| "Connection rejected by the server.".to_string()),
+    };
+    format!("Server connection rejected: {reason}")
+}
+
+/// Reports the connection as established, replays the handshake's initial channel/user roster burst
+/// (§6.1 point 3 — `HandshakeOutcome::channel_states`/`user_states`), then loops on the ongoing event
+/// stream (periodic keepalive `Ping`, `Connection::next_event`, and incoming `ConnectionCommand`s) until
+/// the server closes the connection, an error occurs, or the task is aborted by a `Disconnect` command.
+/// Generic over the transport so it's testable with `tokio::io::duplex` instead of a real socket, unlike
+/// `run_connection`'s TCP+TLS setup.
+async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut connection: Connection<S>,
+    outcome: HandshakeOutcome,
+    events: &async_channel::Sender<NetEvent>,
+    connection_commands: async_channel::Receiver<ConnectionCommand>,
+    voice_setup: Option<VoiceSetup>,
+    voice_options: VoiceOptions,
+    audio: AudioHandles,
+) {
+    let my_session = outcome.session;
+    let _ = events.send(NetEvent::ServerConnected { session: my_session }).await;
+    // Bugfix: `HandshakeOutcome::welcome_text` was already decoded by `librumble` (`ServerSync.
+    // welcome_text`) but never read — see `NetEvent::WelcomeText`'s doc.
+    if let Some(welcome_text) = outcome.welcome_text.as_deref().filter(|text| !text.is_empty()) {
+        let _ = events.send(NetEvent::WelcomeText(welcome_text.to_string())).await;
+    }
+
+    // STEP 6b: built from `&outcome` before the roster-burst replay below moves `outcome.channel_states`/
+    // `user_states` out by value. `voice_setup` is `None` for every `tokio::io::duplex`-based test
+    // below and whenever `run_connection` didn't ask for voice at all — `udp_socket`/`voice_path` then
+    // stay `None` for the connection's whole lifetime, and every `select!` branch below that touches
+    // them is gated on `.is_some()` so it's simply never polled (`tokio::select!`'s `if` guard), not
+    // merely a no-op.
+    // STEP 7.5: the capture ring's channel count (`1` mono, `2` stereo — real or duplicated-from-mono,
+    // see `audio::capture::CaptureChannels`'s doc) is a stream-level fact read once here, the same way
+    // `playback_channels` is read just below for `Mixer` — `1` when there's no audio device at all
+    // (`voice_path` still starts in that case; it just never gets fed any real capture, same as before
+    // this STEP), never a `VoiceOptions` field (see `VoicePath::update_options`'s doc for why).
+    let capture_channels = audio
+        .endpoints
+        .as_ref()
+        .map(|endpoints| endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).capture_channels)
+        .unwrap_or(1);
+    let (udp_socket, mut voice_path): (Option<UdpSocket>, Option<VoicePath>) = match voice_setup {
+        Some(setup) => match VoicePath::start(&setup, &outcome, voice_options, audio.level_stats.clone(), capture_channels).await {
+            Ok((socket, path)) => (Some(socket), Some(path)),
+            Err(e) => {
+                let reason = e.to_string();
+                tracing::warn!("voice path unavailable: {reason}");
+                let _ = events.send(NetEvent::VoiceUnavailable { reason }).await;
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
+    let mut udp_recv_buf = [0u8; 2048];
+
+    // STEP 6b: `Mixer` is sized from the output device's own channel count (`audio::AudioController`'s
+    // doc) — `None` whenever no voice I/O was available at startup, in which case the pump tick below
+    // simply never touches capture/playback (same "state stays None, branch does nothing" pattern as
+    // `voice_path`/`udp_socket` above).
+    let mut mixer = audio.endpoints.as_ref().map(|endpoints| {
+        let channels = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).playback_channels;
+        crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, channels)
+    });
+    let mut playback_block: Vec<f32> = Vec::new();
+    // STEP 6c phase 3: reused across ticks like `playback_block` -- the far-end reference signal fed
+    // to `VoicePath::process_render`, converted from `Mixer::last_rendered_mono`'s `f32` to the `i16`
+    // the DSP pipeline works in.
+    let mut far_end_scratch: Vec<i16> = Vec::new();
+    let mut ptt_down = false;
+    let mut self_deaf = false;
+    // STEP 7.2: `true` while the self-loopback ("echo test") path owns the shared capture/playback
+    // rings instead of this connection — see `ConnectionCommand::SetLoopbackEnabled`'s doc.
+    let mut loopback_active = false;
+    // STEP 6c: the local user's last-reported `NetEvent::TalkingChanged` value, so the pump tick
+    // below only sends on an actual edge — mirrors how the jitter buffer only reports remote
+    // speakers' talk-spurt *boundaries*, not their steady-state per tick.
+    let mut reported_local_talking = false;
+    // STEP 8.1: Local Mute — sessions whose incoming voice `Mixer::render` skips, owned entirely by
+    // this connection task (no `Arc<Mutex<_>>`, see `ConnectionCommand::SetLocalMute`'s doc). Reset
+    // implicitly on reconnect (a fresh `drive_connection` call starts a fresh empty set) — Local Mute
+    // is keyed by session, which is only valid for the connection it was assigned in; the *persisted*
+    // per-certificate preference (`state::Settings::local_user_prefs`) is what the UI re-applies as
+    // this set is rebuilt from `NetEvent::UserState`'s `hash` on each reconnect.
+    let mut locally_muted: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // STEP 8.1: Local Volume — same session-scoped, reconnect-reset, UI-reapplied shape as
+    // `locally_muted` just above (see `ConnectionCommand::SetLocalVolume`'s doc). A session absent here
+    // plays at unity gain; only non-default entries are ever inserted (see the match arm below).
+    let mut local_volumes: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
+
+    for channel_state in outcome.channel_states {
+        let _ = events.send(NetEvent::ChannelState(channel_state)).await;
+    }
+    for user_state in outcome.user_states {
+        let _ = events.send(NetEvent::UserState(user_state)).await;
+    }
+    let _ = events.send(NetEvent::InitialSyncComplete).await;
+
+    let mut ping_timer = tokio::time::interval(ping::PING_INTERVAL);
+    ping_timer.tick().await; // the first tick fires immediately; the handshake just completed
+    let mut timestamp: u64 = 0;
+
+    // STEP 6b: drains capture, encodes+sends whatever's ready, and refills the playback ring, every
+    // `audio::FRAME_MS`. Ticks even with no voice path (`if voice_path.is_some()` below gates whether
+    // it does anything), same pattern as `ping_timer`.
+    let mut voice_pump_timer = tokio::time::interval(std::time::Duration::from_millis(crate::audio::FRAME_MS));
+    voice_pump_timer.tick().await;
+    // STEP 6b: drives both `UdpPolicy::on_tick` (unconfirm-on-timeout) and, once the interval it
+    // reports has elapsed, an outgoing UDP keepalive `Ping` (§6.1 point 6) — ticks at the fastest rate
+    // `UdpPolicy::ping_interval` can ever report (1s unconfirmed) and the arm itself decides whether
+    // enough time has actually passed for the slower confirmed rate.
+    let mut udp_ping_timer = tokio::time::interval(std::time::Duration::from_secs(1));
+    udp_ping_timer.tick().await;
+    let mut last_udp_ping_sent: Option<Instant> = None;
+    let mut udp_ping_timestamp: u64 = 0;
+
+    let reason = 'connection: loop {
+        tokio::select! {
+            _ = ping_timer.tick() => {
+                let stats = voice_path.as_ref().map(VoicePath::ping_stats).unwrap_or_default();
+                timestamp += 1;
+                if let Err(e) = connection.send_ping(timestamp, &stats).await {
+                    break Some(e.to_string());
+                }
+            }
+            _ = voice_pump_timer.tick(), if voice_path.is_some() => {
+                let path = voice_path.as_mut().unwrap();
+
+                // STEP 6b: capture drain + playback render both happen here, synchronously, while
+                // holding the `VoiceEndpoints` mutex guard -- `drain_capture`/`Mixer::render` never
+                // await, so the guard is dropped before the `socket.send` below, never held across an
+                // `.await` (a `std::sync::Mutex` guard must not be). The playback refill only happens
+                // if there's room for a full block: the ring's own fill level *is* the playback
+                // device's consumption clock, observed from this safe (non-realtime-thread) side, so
+                // skipping a render when the ring is already full enough makes this pump's refill rate
+                // converge on the device rate by itself (see `net::voice`'s and `audio::playback`'s
+                // module docs).
+                // STEP 7.2: while loopback owns the shared rings (`loopback_active`), this connection's
+                // own capture-drain/send *and* incoming-audio render both stand down entirely — see
+                // `ConnectionCommand::SetLoopbackEnabled`'s doc for why (one physical ring pair, one
+                // writer at a time) and its accepted trade-offs.
+                let capture_frames = if loopback_active {
+                    Vec::new()
+                } else if let Some(endpoints) = audio.endpoints.as_ref() {
+                    let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let frames = path.drain_capture(&mut guard.capture, ptt_down);
+
+                    if let Some(mixer) = mixer.as_mut() {
+                        let block_len = guard.playback_channels * crate::audio::FRAME_SAMPLES;
+                        if guard.playback.slots() >= block_len {
+                            mixer.render(path.jitter_mut(), Instant::now(), &mut playback_block, &locally_muted, &local_volumes);
+                            // Deafened: still render (so the jitter buffer keeps draining normally
+                            // and remote speakers still correctly report talking/not-talking) but
+                            // discard the mixed audio instead of pushing it to the device -- silence,
+                            // without letting each speaker's queue build up a backlog while deaf.
+                            if !self_deaf {
+                                let _ = guard.playback.push_partial_slice(&playback_block);
+
+                                // STEP 6c phase 3: feeds the AEC's render-side pipeline with exactly
+                                // what was just pushed to the device -- the mono pre-interleave mix
+                                // (`Mixer::last_rendered_mono`'s doc explains why that tap point, not
+                                // the per-device-channel expansion). Only when actually played: a
+                                // self-deafened block never reaches the speaker, so there's no real
+                                // echo to model and feeding it as one would misinform the estimate.
+                                far_end_scratch.clear();
+                                far_end_scratch
+                                    .extend(mixer.last_rendered_mono().iter().map(|&s| crate::audio::convert::saturate_to_i16(s)));
+                                path.process_render(&far_end_scratch);
+
+                                // Delay estimate: `sonora`'s own doc defines this as
+                                // `(t_render - t_analyze) + (t_process - t_capture)`, approximated
+                                // here from each ring's current fill level (how much buffered audio
+                                // still separates "decided" from "device") plus a fixed margin for
+                                // device I/O latency neither ring accounts for. Recomputed every tick
+                                // -- it's not a constant, it tracks the actual buffered depth, which
+                                // drifts with device/scheduling jitter.
+                                const DEVICE_IO_MARGIN_MS: f64 = 20.0;
+                                let playback_fill_ms = guard.playback.slots() as f64
+                                    / (crate::audio::SAMPLE_RATE as f64 * guard.playback_channels as f64)
+                                    * 1000.0;
+                                let capture_fill_ms = guard.capture.slots() as f64 / crate::audio::SAMPLE_RATE as f64 * 1000.0;
+                                let delay_ms = (playback_fill_ms + capture_fill_ms + DEVICE_IO_MARGIN_MS).round() as i32;
+                                path.set_echo_delay_ms(delay_ms);
+                            }
+                        }
+                    }
+                    frames
+                } else {
+                    Vec::new()
+                };
+
+                let socket = udp_socket.as_ref().unwrap();
+                for (pcm, is_terminator) in capture_frames {
+                    let packet = match path.encode_frame(&pcm, is_terminator) {
+                        Ok(packet) => packet,
+                        Err(e) => {
+                            tracing::warn!("voice encode failed: {e}");
+                            continue;
+                        }
+                    };
+                    // Bugfix: this used to always go straight to the UDP socket regardless of
+                    // confirmed state, so voice silently stopped working entirely whenever real UDP
+                    // was lost (e.g. a restrictive NAT/firewall) — even though the TCP `UDPTunnel`
+                    // fallback (`Connection::send_udp_tunnel`) has existed since STEP 6b for exactly
+                    // this case (same bytes either way, §5.1), nothing ever routed through it.
+                    // `path.udp`'s own ping loop (the `udp_ping_timer` arm below) keeps probing UDP
+                    // regardless of which transport is currently carrying audio, so this reverts to
+                    // UDP automatically the moment it's confirmed again. A dropped UDP datagram stays
+                    // best-effort (never fatal, matching real-world UDP semantics); a failed tunnel
+                    // write is a broken TCP stream — same fatal treatment as every other `connection.*`
+                    // call in this loop, since a partial write corrupts the frame boundary for
+                    // everything sent after it.
+                    if path.udp.confirmed() {
+                        let _ = socket.send(&packet).await;
+                    } else if let Err(e) = connection.send_udp_tunnel(&packet).await {
+                        // Labeled: this `break` is inside the `for` loop above, not directly inside
+                        // the outer `'connection: loop` — an unlabeled `break` here would only exit
+                        // the `for`, silently continuing the connection with a broken TCP stream.
+                        break 'connection Some(e.to_string());
+                    }
+                }
+
+                // STEP 6c: the local user's talking indicator now follows `VoicePath`'s actual
+                // transmit decision (`ptt_down` under `TransmitMode::Ptt`, the VAD gate under
+                // `Voice`, always-on under `Continuous`) rather than the raw PTT key edge -- those
+                // stopped being the same thing the moment `Voice`/`Continuous` existed. Only sent on
+                // an actual change, same "edge, not steady-state" precedent as the remote-speaker
+                // loop just below.
+                let now_talking = path.is_transmitting();
+                if now_talking != reported_local_talking {
+                    reported_local_talking = now_talking;
+                    let _ = events.send(NetEvent::TalkingChanged { session: my_session, talking: now_talking }).await;
+                }
+
+                // Remote speakers' talk-spurt boundaries -- accumulated by `JitterBuffer::push`
+                // independently of whether a render happened to run this tick (see its own doc), so
+                // this drains every tick regardless of the `voice_endpoints`/`mixer` branch above.
+                for (session, talking) in path.jitter_mut().take_talking_changes() {
+                    let _ = events.send(NetEvent::TalkingChanged { session, talking }).await;
+                }
+            }
+            _ = udp_ping_timer.tick(), if voice_path.is_some() => {
+                let (socket, path) = (udp_socket.as_ref().unwrap(), voice_path.as_mut().unwrap());
+                let now = Instant::now();
+                if let Some(confirmed) = path.udp.on_tick(now) {
+                    let _ = events.send(NetEvent::UdpStateChanged { confirmed }).await;
+                }
+                if last_udp_ping_sent.is_none_or(|sent| now.duration_since(sent) >= path.udp.ping_interval()) {
+                    udp_ping_timestamp += 1;
+                    if let Err(e) = path.send_udp_ping(socket, udp_ping_timestamp).await {
+                        tracing::warn!("voice ping failed: {e}");
+                    }
+                    last_udp_ping_sent = Some(now);
+                }
+            }
+            result = async { udp_socket.as_ref().unwrap().recv(&mut udp_recv_buf).await }, if udp_socket.is_some() => {
+                match result {
+                    Ok(n) => {
+                        let path = voice_path.as_mut().unwrap();
+                        let resend_resync = handle_voice_incoming(path, &udp_recv_buf[..n], Transport::Udp, events).await;
+                        if resend_resync {
+                            let reply = voice::build_resync_request();
+                            if let Err(e) = connection.send_raw(MessageType::CryptSetup, &reply).await {
+                                break Some(e.to_string());
+                            }
+                        }
+                    }
+                    // A UDP error is never fatal to the connection — the TCP control channel is
+                    // unaffected.
+                    Err(e) => tracing::warn!("UDP recv failed: {e}"),
+                }
+            }
+            event = connection.next_event() => match event {
+                Ok(Event::Message(message)) => match *message {
+                    Message::ChannelState(channel_state) => {
+                        let _ = events.send(NetEvent::ChannelState(channel_state)).await;
+                    }
+                    Message::ChannelRemove(channel_remove) => {
+                        let _ = events.send(NetEvent::ChannelRemove(channel_remove)).await;
+                    }
+                    Message::UserState(user_state) => {
+                        let _ = events.send(NetEvent::UserState(user_state)).await;
+                    }
+                    Message::UserRemove(user_remove) => {
+                        // A departed user's `session` is exactly the `sender_session` their voice
+                        // packets carried — drop their jitter buffer now instead of waiting out
+                        // `SPURT_TIMEOUT` on a stream that will never receive its terminator.
+                        if let Some(path) = voice_path.as_mut() {
+                            path.jitter_mut().remove_speaker(user_remove.session);
+                        }
+                        let _ = events.send(NetEvent::UserRemove(user_remove)).await;
+                    }
+                    Message::PermissionDenied(permission_denied) => {
+                        let _ = events.send(NetEvent::PermissionDenied(permission_denied)).await;
+                    }
+                    Message::TextMessage(text_message) => {
+                        let _ = events.send(NetEvent::TextMessage(text_message)).await;
+                    }
+                    Message::ServerConfig(server_config) => {
+                        tracing::debug!(allow_html = ?server_config.allow_html, "server config received");
+                        // Bugfix: `ServerConfig.welcome_text` is the other place the original client
+                        // reads the welcome text from (`MainWindow::msgServerConfig`, alongside
+                        // `msgServerSync`) — see `NetEvent::WelcomeText`'s doc for why both matter.
+                        if let Some(welcome_text) = server_config.welcome_text.as_deref().filter(|text| !text.is_empty()) {
+                            let _ = events.send(NetEvent::WelcomeText(welcome_text.to_string())).await;
+                        }
+                        let _ = events.send(NetEvent::ServerConfig(server_config)).await;
+                    }
+                    // §6.1 point 4 shapes 2/3 arriving over the *ongoing* connection (shape 1, the
+                    // initial key exchange, was already consumed by `Connection::from_stream`). Shape
+                    // 3 (`UnexpectedShape`) requires a reply carrying our own current encrypt IV
+                    // (`Messages.cpp:1096-1098`).
+                    Message::CryptSetup(crypt_setup) => {
+                        if let Some(path) = voice_path.as_mut() {
+                            match path.apply_crypt_setup_update(&crypt_setup) {
+                                Ok(CryptSetupUpdate::UnexpectedShape) => {
+                                    let reply = path.build_decrypt_iv_reply();
+                                    if let Err(e) = connection.send_raw(MessageType::CryptSetup, &reply).await {
+                                        break Some(e.to_string());
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => tracing::warn!("bad CryptSetup: {e}"),
+                            }
+                        }
+                    }
+                    // Receive-only tunnel fallback — free per §5.1 (identical bytes to a UDP
+                    // datagram). Sending through the tunnel is NOT possible this STEP: the payload is
+                    // raw bytes, `Connection::send_raw` requires `M: prost::Message`, and `Connection`
+                    // exposes no `&mut S` — see `NetEvent::UdpStateChanged`'s doc.
+                    Message::UdpTunnel(payload) => {
+                        if let Some(path) = voice_path.as_mut() {
+                            let resend_resync = handle_voice_incoming(path, &payload, Transport::Tunnel, events).await;
+                            if resend_resync {
+                                let reply = voice::build_resync_request();
+                                if let Err(e) = connection.send_raw(MessageType::CryptSetup, &reply).await {
+                                    break Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    // Version/Authenticate/Ping/Reject/ServerSync only matter during the handshake
+                    // (already consumed by `Connection::from_stream`). Everything else here is now
+                    // decoded by `librumble` (STEP 5.7's dependency — see `mumble_client::message`'s
+                    // doc) but not yet something `rumble` itself has a use for: `BanList`/`Acl`/
+                    // `ContextAction(Modify)`/`UserList`/`VoiceTarget`/`PermissionQuery`/`RequestBlob`/
+                    // `SuggestConfig`/`PluginDataTransmission` are all later-STEP admin/plugin
+                    // territory, `QueryUsers`/`CodecVersion`/`UserStats` have no current consumer
+                    // either. `Other` is any wire type outside the known catalog.
+                    Message::Version(_)
+                    | Message::Authenticate(_)
+                    | Message::Ping(_)
+                    | Message::Reject(_)
+                    | Message::ServerSync(_)
+                    | Message::BanList(_)
+                    | Message::Acl(_)
+                    | Message::QueryUsers(_)
+                    | Message::ContextActionModify(_)
+                    | Message::ContextAction(_)
+                    | Message::UserList(_)
+                    | Message::VoiceTarget(_)
+                    | Message::PermissionQuery(_)
+                    | Message::CodecVersion(_)
+                    | Message::UserStats(_)
+                    | Message::RequestBlob(_)
+                    | Message::SuggestConfig(_)
+                    | Message::PluginDataTransmission(_)
+                    | Message::Other(_) => {}
+                },
+                Ok(Event::Closed) => break None,
+                Err(e) => break Some(e.to_string()),
+            },
+            command = connection_commands.recv() => {
+                let Ok(command) = command else { continue };
+                let result = match command {
+                    ConnectionCommand::MoveToChannel(channel_id) => {
+                        let user_state =
+                            UserState { session: Some(my_session), channel_id: Some(channel_id), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::SetSelfMute(mute) => {
+                        // Bugfix: this used to only ever reach the server — see `VoicePath::self_mute`'s
+                        // doc for why a self-muted user kept actually transmitting.
+                        if let Some(path) = voice_path.as_mut() {
+                            path.set_self_mute(mute);
+                        }
+                        let user_state = UserState { session: Some(my_session), self_mute: Some(mute), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::SetSelfDeaf(deaf) => {
+                        self_deaf = deaf;
+                        let user_state = UserState { session: Some(my_session), self_deaf: Some(deaf), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::SendTextMessage { channel_id, html } => {
+                        let text_message = TextMessage { channel_id: vec![channel_id], message: html, ..Default::default() };
+                        connection.send_text_message(&text_message).await
+                    }
+                    ConnectionCommand::SetPushToTalk(down) => {
+                        // STEP 6c: no longer sends `NetEvent::TalkingChanged` directly -- under
+                        // `TransmitMode::Ptt` the very next `voice_pump_timer` tick (at most
+                        // `FRAME_MS` away) reports the real edge once `drain_capture` observes it;
+                        // under `Voice`/`Continuous` this flag doesn't drive transmission at all, so
+                        // reporting it here would have been misleading.
+                        ptt_down = down;
+                        Ok(())
+                    }
+                    ConnectionCommand::UpdateVoiceOptions(options) => {
+                        // A no-op if no voice path is active (e.g. no audio device was opened at
+                        // startup) — same "settings apply where they can, silently skip where they
+                        // can't" precedent as every other `ConnectionCommand` while disconnected.
+                        if let Some(path) = voice_path.as_mut() {
+                            path.update_options(options);
+                        }
+                        Ok(())
+                    }
+                    ConnectionCommand::SetLoopbackEnabled(enabled) => {
+                        loopback_active = enabled;
+                        Ok(())
+                    }
+                    ConnectionCommand::KickUser { session, reason } => {
+                        let user_remove = UserRemove { session, reason: Some(reason), ban: Some(false), ..Default::default() };
+                        connection.send_raw(MessageType::UserRemove, &user_remove).await
+                    }
+                    ConnectionCommand::MoveUserToChannel { session, channel_id } => {
+                        let user_state = UserState { session: Some(session), channel_id: Some(channel_id), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::BanUser { session, reason } => {
+                        let user_remove = UserRemove { session, reason: Some(reason), ban: Some(true), ..Default::default() };
+                        connection.send_raw(MessageType::UserRemove, &user_remove).await
+                    }
+                    ConnectionCommand::SetUserMute { session, muted } => {
+                        let user_state = UserState { session: Some(session), mute: Some(muted), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::SetUserDeaf { session, deafened } => {
+                        let user_state = UserState { session: Some(session), deaf: Some(deafened), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::SetPrioritySpeaker { session, enabled } => {
+                        let user_state = UserState { session: Some(session), priority_speaker: Some(enabled), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::ToggleChannelListening { channel_id, listening } => {
+                        let user_state = if listening {
+                            UserState { session: Some(my_session), listening_channel_add: vec![channel_id], ..Default::default() }
+                        } else {
+                            UserState { session: Some(my_session), listening_channel_remove: vec![channel_id], ..Default::default() }
+                        };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::SendPrivateMessage { sessions, html } => {
+                        let text_message = TextMessage { session: sessions, message: html, ..Default::default() };
+                        connection.send_text_message(&text_message).await
+                    }
+                    ConnectionCommand::SendChannelMessage { channel_id, html, recursive } => {
+                        let text_message = if recursive {
+                            TextMessage { tree_id: vec![channel_id], message: html, ..Default::default() }
+                        } else {
+                            TextMessage { channel_id: vec![channel_id], message: html, ..Default::default() }
+                        };
+                        connection.send_text_message(&text_message).await
+                    }
+                    ConnectionCommand::SetLocalMute { session, muted } => {
+                        if muted {
+                            locally_muted.insert(session);
+                        } else {
+                            locally_muted.remove(&session);
+                        }
+                        Ok(())
+                    }
+                    ConnectionCommand::SetLocalVolume { session, volume } => {
+                        if (volume - 1.0).abs() < f32::EPSILON {
+                            local_volumes.remove(&session);
+                        } else {
+                            local_volumes.insert(session, volume);
+                        }
+                        Ok(())
+                    }
+                };
+                if let Err(e) = result {
+                    break Some(e.to_string());
+                }
+            }
+        }
+    };
+
+    tracing::debug!("disconnected: {}", reason.as_deref().unwrap_or("clean disconnect"));
+    let _ = events.send(NetEvent::ServerDisconnected { reason }).await;
+}
+
+/// Decrypts and dispatches one incoming voice packet (a real UDP datagram, or an unwrapped
+/// `Message::UdpTunnel` payload). `path.handle_incoming` already fed any `Audio` event straight into
+/// its jitter buffer (rendered by the pump tick, see `drive_connection`'s `voice_pump_timer` arm) —
+/// this just logs and reports `UdpPolicy` confirmation changes as a `NetEvent`. Returns whether the
+/// caller should now send `voice::build_resync_request()` over the TCP control channel — left to the
+/// caller since only it holds the `Connection` to send on.
+async fn handle_voice_incoming(
+    path: &mut VoicePath,
+    packet: &[u8],
+    transport: Transport,
+    events: &async_channel::Sender<NetEvent>,
+) -> bool {
+    match path.handle_incoming(packet, transport, Instant::now()) {
+        voice::IncomingOutcome::Audio { sender_session, frame_number, samples, is_terminator } => {
+            tracing::debug!(sender_session, frame_number, samples, is_terminator, "voice frame received");
+            false
+        }
+        voice::IncomingOutcome::Ping { timestamp, udp_confirmed_changed } => {
+            tracing::debug!(timestamp, ?transport, "voice ping received");
+            if let Some(confirmed) = udp_confirmed_changed {
+                let _ = events.send(NetEvent::UdpStateChanged { confirmed }).await;
+            }
+            false
+        }
+        // `mumble-client`'s `legacy-udp` feature is on by default and not disabled by `rumble`'s
+        // dependency declaration, so this variant is always compiled in here.
+        voice::IncomingOutcome::UnsupportedLegacyCodec { sender_session, codec } => {
+            tracing::debug!(sender_session, ?codec, "unsupported legacy voice codec");
+            false
+        }
+        voice::IncomingOutcome::DecryptFailed { resend_resync_request } => {
+            tracing::warn!(?transport, "voice packet decrypt failed");
+            resend_resync_request
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_client_info() -> handshake::ClientInfo {
+        handshake::ClientInfo { release: "rumble-test".into(), os: "Linux".into(), os_version: "6.0".into(), ..Default::default() }
+    }
+
+    fn test_credentials() -> handshake::Credentials {
+        handshake::Credentials { username: "rumble-test".into(), password: None, tokens: vec![] }
+    }
+
+    fn rejected(reject_type: Option<RejectType>, reason: Option<&str>) -> HandshakeError {
+        HandshakeError::Rejected(mumble_client::mumble_proto::tcp::Reject {
+            r#type: reject_type.map(|t| t as i32),
+            reason: reason.map(String::from),
+        })
+    }
+
+    #[test]
+    fn wrong_server_password_produces_a_recognizable_message() {
+        assert_eq!(
+            describe_handshake_error(&rejected(Some(RejectType::WrongServerPw), None)),
+            "Server connection rejected: Wrong password."
+        );
+    }
+
+    #[test]
+    fn wrong_user_password_or_certificate_produces_a_recognizable_message() {
+        assert_eq!(
+            describe_handshake_error(&rejected(Some(RejectType::WrongUserPw), None)),
+            "Server connection rejected: Wrong certificate or password."
+        );
+    }
+
+    #[test]
+    fn username_in_use_produces_a_recognizable_message() {
+        assert_eq!(
+            describe_handshake_error(&rejected(Some(RejectType::UsernameInUse), None)),
+            "Server connection rejected: Username in use."
+        );
+    }
+
+    #[test]
+    fn unrecognized_reject_type_falls_back_to_the_servers_own_reason() {
+        assert_eq!(
+            describe_handshake_error(&rejected(Some(RejectType::ServerFull), Some("come back later"))),
+            "Server connection rejected: come back later"
+        );
+    }
+
+    #[test]
+    fn unrecognized_reject_type_with_no_reason_falls_back_to_a_generic_message() {
+        assert_eq!(
+            describe_handshake_error(&rejected(None, None)),
+            "Server connection rejected: Connection rejected by the server."
+        );
+    }
+
+    /// A commands receiver with its sender kept alive for the test's duration — `drive_connection`'s
+    /// `select!` would otherwise see an immediately-`Err` `recv()` on a closed channel and spin.
+    fn test_connection_commands() -> (async_channel::Sender<ConnectionCommand>, async_channel::Receiver<ConnectionCommand>)
+    {
+        async_channel::unbounded()
+    }
+
+    #[tokio::test]
+    async fn drive_connection_replies_to_an_unexpected_crypt_setup_shape_over_tcp() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+
+            // The handshake's initial key exchange (§6.1 point 4 shape 1) -- must arrive before
+            // `ServerSync` to be captured into `HandshakeOutcome::crypt_setup` (`handshake.rs`'s own
+            // read loop only accumulates state before that point).
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::CryptSetup,
+                &mumble_client::mumble_proto::tcp::CryptSetup {
+                    key: Some(vec![1u8; 16]),
+                    client_nonce: Some(vec![2u8; 16]),
+                    server_nonce: Some(vec![3u8; 16]),
+                },
+            )
+            .await
+            .unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+
+            // §6.1 point 4 shape 3: neither `key`+`client_nonce`+`server_nonce` nor just
+            // `server_nonce` -- an all-empty `CryptSetup` classifies as `UnexpectedShape`, which the
+            // client should answer with its own current encrypt IV as `client_nonce`.
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::CryptSetup,
+                &mumble_client::mumble_proto::tcp::CryptSetup::default(),
+            )
+            .await
+            .unwrap();
+
+            match mumble_client::message::read_message(&mut server_io).await.unwrap() {
+                Message::CryptSetup(reply) => {
+                    assert!(reply.key.is_none());
+                    assert!(reply.server_nonce.is_none());
+                    assert_eq!(reply.client_nonce.as_ref().map(Vec::len), Some(16));
+                }
+                other => panic!("expected a CryptSetup reply, got {other:?}"),
+            }
+
+            drop(server_io);
+        });
+
+        // Deliberately *not* awaited here: the server task blocks on reading the client's reply,
+        // which only `drive_connection` below produces -- awaiting it now (before that runs) would
+        // deadlock. `tokio::spawn` already started it running concurrently in the background; it's
+        // joined below, once `drive_connection` has actually had a chance to react.
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        let voice_setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    #[tokio::test]
+    async fn drive_connection_reports_connect_then_clean_disconnect() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            drop(server_io); // clean EOF
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        server.await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// Bugfix: `ServerSync.welcome_text` (already decoded by `librumble` into `HandshakeOutcome`, never
+    /// read by `rumble` before this) must surface as a `NetEvent::WelcomeText`, right after
+    /// `ServerConnected`.
+    #[tokio::test]
+    async fn drive_connection_reports_a_nonempty_welcome_text_from_the_handshake() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync {
+                    session: Some(7),
+                    welcome_text: Some("<b>hi</b>".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        server.await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::WelcomeText("<b>hi</b>".to_string()));
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// An empty (but present, `Some("")`) welcome text must not produce a `NetEvent::WelcomeText` at
+    /// all — mirrors the original client's own `!str.isEmpty()` guard (`Messages.cpp:137`/`202`).
+    #[tokio::test]
+    async fn drive_connection_does_not_report_an_empty_welcome_text() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), welcome_text: Some(String::new()), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        server.await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        // No WelcomeText in between — straight to InitialSyncComplete.
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// `ServerConfig.welcome_text` (arriving over the ongoing connection, not just the handshake) must
+    /// also surface — the original client reads it from both places (`msgServerSync`/`msgServerConfig`).
+    #[tokio::test]
+    async fn drive_connection_reports_a_welcome_text_arriving_via_server_config() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerConfig,
+                &mumble_client::mumble_proto::tcp::ServerConfig { welcome_text: Some("hello".to_string()), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::WelcomeText("hello".to_string()));
+        match events_rx.recv().await.unwrap() {
+            NetEvent::ServerConfig(config) => assert_eq!(config.welcome_text.as_deref(), Some("hello")),
+            other => panic!("expected ServerConfig, got {other:?}"),
+        }
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    #[tokio::test]
+    async fn drive_connection_reports_disconnect_with_a_reason_on_stream_error() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync::default(),
+            )
+            .await
+            .unwrap();
+            // A frame tagged as a known, decoded type (`Ping`) whose payload isn't valid protobuf:
+            // triggers `MessageError::Decode`, unlike a mid-frame EOF (which `next_event` treats as a
+            // clean `Closed`, not an error).
+            mumble_client::tcp::write_frame(&mut server_io, mumble_client::tcp::MessageType::Ping as u16, &[0xFF, 0xFF])
+                .await
+                .unwrap();
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        server.await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 0 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        match events_rx.recv().await.unwrap() {
+            NetEvent::ServerDisconnected { reason: Some(_) } => {}
+            other => panic!("expected ServerDisconnected with a reason, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_connection_replays_the_initial_handshake_roster_burst() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ChannelState,
+                &mumble_client::mumble_proto::tcp::ChannelState {
+                    channel_id: Some(0),
+                    name: Some("Root".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::UserState,
+                &mumble_client::mumble_proto::tcp::UserState {
+                    session: Some(7),
+                    name: Some("alice".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        server.await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        match events_rx.recv().await.unwrap() {
+            NetEvent::ChannelState(cs) => assert_eq!(cs.name.as_deref(), Some("Root")),
+            other => panic!("expected ChannelState, got {other:?}"),
+        }
+        match events_rx.recv().await.unwrap() {
+            NetEvent::UserState(us) => assert_eq!(us.name.as_deref(), Some("alice")),
+            other => panic!("expected UserState, got {other:?}"),
+        }
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    #[tokio::test]
+    async fn drive_connection_forwards_live_roster_and_permission_denied_updates() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::UserState,
+                &mumble_client::mumble_proto::tcp::UserState { session: Some(9), channel_id: Some(3), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::UserRemove,
+                &mumble_client::mumble_proto::tcp::UserRemove { session: 9, ..Default::default() },
+            )
+            .await
+            .unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ChannelRemove,
+                &mumble_client::mumble_proto::tcp::ChannelRemove { channel_id: 3 },
+            )
+            .await
+            .unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::PermissionDenied,
+                &mumble_client::mumble_proto::tcp::PermissionDenied { reason: Some("no".into()), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        server.await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        match events_rx.recv().await.unwrap() {
+            NetEvent::UserState(us) => assert_eq!(us.channel_id, Some(3)),
+            other => panic!("expected UserState, got {other:?}"),
+        }
+        match events_rx.recv().await.unwrap() {
+            NetEvent::UserRemove(ur) => assert_eq!(ur.session, 9),
+            other => panic!("expected UserRemove, got {other:?}"),
+        }
+        match events_rx.recv().await.unwrap() {
+            NetEvent::ChannelRemove(cr) => assert_eq!(cr.channel_id, 3),
+            other => panic!("expected ChannelRemove, got {other:?}"),
+        }
+        match events_rx.recv().await.unwrap() {
+            NetEvent::PermissionDenied(pd) => assert_eq!(pd.reason.as_deref(), Some("no")),
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    #[tokio::test]
+    async fn connection_command_move_to_channel_is_sent_as_a_user_state_delta() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+
+            // The next message the client writes should be the UserState delta `MoveToChannel` produces.
+            match mumble_client::message::read_message(&mut server_io).await.unwrap() {
+                Message::UserState(user_state) => {
+                    assert_eq!(user_state.session, Some(7));
+                    assert_eq!(user_state.channel_id, Some(12));
+                    assert_eq!(user_state.self_mute, None);
+                }
+                other => panic!("expected UserState, got {other:?}"),
+            }
+
+            drop(server_io); // ends the client's `next_event` loop with a clean EOF
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        commands_tx.send(ConnectionCommand::MoveToChannel(12)).await.unwrap();
+
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    #[tokio::test]
+    async fn connection_command_send_text_message_is_sent_as_a_text_message() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+
+            match mumble_client::message::read_message(&mut server_io).await.unwrap() {
+                Message::TextMessage(text_message) => {
+                    assert_eq!(text_message.channel_id, vec![3]);
+                    assert_eq!(text_message.message, "<b>hi</b>");
+                }
+                other => panic!("expected TextMessage, got {other:?}"),
+            }
+
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        commands_tx.send(ConnectionCommand::SendTextMessage { channel_id: 3, html: "<b>hi</b>".into() }).await.unwrap();
+
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// STEP 8.1: `ConnectionCommand::KickUser` is sent as a `UserRemove` with `ban: Some(false)`.
+    #[tokio::test]
+    async fn connection_command_kick_user_is_sent_as_a_user_remove_with_ban_false() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+
+            match mumble_client::message::read_message(&mut server_io).await.unwrap() {
+                Message::UserRemove(user_remove) => {
+                    assert_eq!(user_remove.session, 9);
+                    assert_eq!(user_remove.reason.as_deref(), Some("spamming"));
+                    assert_eq!(user_remove.ban, Some(false));
+                }
+                other => panic!("expected UserRemove, got {other:?}"),
+            }
+
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        commands_tx.send(ConnectionCommand::KickUser { session: 9, reason: "spamming".into() }).await.unwrap();
+
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// STEP 8.1: `ConnectionCommand::MoveUserToChannel` targets the given `session`, distinct from
+    /// `MoveToChannel` (which always targets `my_session`).
+    #[tokio::test]
+    async fn connection_command_move_user_to_channel_targets_the_given_session() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+
+            match mumble_client::message::read_message(&mut server_io).await.unwrap() {
+                Message::UserState(user_state) => {
+                    assert_eq!(user_state.session, Some(9));
+                    assert_eq!(user_state.channel_id, Some(0));
+                }
+                other => panic!("expected UserState, got {other:?}"),
+            }
+
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        commands_tx.send(ConnectionCommand::MoveUserToChannel { session: 9, channel_id: 0 }).await.unwrap();
+
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// STEP 8.1: `ConnectionCommand::BanUser` is the same wire shape as `KickUser` with `ban: Some(true)`.
+    #[tokio::test]
+    async fn connection_command_ban_user_is_sent_as_a_user_remove_with_ban_true() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+
+            match mumble_client::message::read_message(&mut server_io).await.unwrap() {
+                Message::UserRemove(user_remove) => {
+                    assert_eq!(user_remove.session, 9);
+                    assert_eq!(user_remove.ban, Some(true));
+                }
+                other => panic!("expected UserRemove, got {other:?}"),
+            }
+
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        commands_tx.send(ConnectionCommand::BanUser { session: 9, reason: "abuse".into() }).await.unwrap();
+
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// STEP 8.1: `ConnectionCommand::SetUserMute` targets the given `session`, never `my_session` —
+    /// the distinction from `SetSelfMute` that makes this an admin action on someone else.
+    #[tokio::test]
+    async fn connection_command_set_user_mute_targets_the_given_session_not_my_session() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+
+            match mumble_client::message::read_message(&mut server_io).await.unwrap() {
+                Message::UserState(user_state) => {
+                    assert_eq!(user_state.session, Some(9));
+                    assert_eq!(user_state.mute, Some(true));
+                    assert_eq!(user_state.self_mute, None);
+                }
+                other => panic!("expected UserState, got {other:?}"),
+            }
+
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        commands_tx.send(ConnectionCommand::SetUserMute { session: 9, muted: true }).await.unwrap();
+
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// STEP 8.1: `ConnectionCommand::ToggleChannelListening` always targets the local user's own
+    /// session (`my_session`) — "I am now listening," never something done to another user.
+    #[tokio::test]
+    async fn connection_command_toggle_channel_listening_targets_my_session() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+
+            match mumble_client::message::read_message(&mut server_io).await.unwrap() {
+                Message::UserState(user_state) => {
+                    assert_eq!(user_state.session, Some(7));
+                    assert_eq!(user_state.listening_channel_add, vec![12]);
+                    assert!(user_state.listening_channel_remove.is_empty());
+                }
+                other => panic!("expected UserState, got {other:?}"),
+            }
+
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        commands_tx.send(ConnectionCommand::ToggleChannelListening { channel_id: 12, listening: true }).await.unwrap();
+
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// STEP 8.1: `ConnectionCommand::SendPrivateMessage` populates `TextMessage.session`, never
+    /// `channel_id` — the wire-level distinction between a private message and a channel one.
+    #[tokio::test]
+    async fn connection_command_send_private_message_targets_sessions_not_a_channel() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+
+            match mumble_client::message::read_message(&mut server_io).await.unwrap() {
+                Message::TextMessage(text_message) => {
+                    assert_eq!(text_message.session, vec![9]);
+                    assert!(text_message.channel_id.is_empty());
+                    assert_eq!(text_message.message, "hi there");
+                }
+                other => panic!("expected TextMessage, got {other:?}"),
+            }
+
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        commands_tx.send(ConnectionCommand::SendPrivateMessage { sessions: vec![9], html: "hi there".into() }).await.unwrap();
+
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// STEP 8.1: `ConnectionCommand::SendChannelMessage { recursive: true, .. }` populates `tree_id`
+    /// instead of `channel_id` — the wire-level "also send to sub-channels" flag.
+    #[tokio::test]
+    async fn connection_command_send_channel_message_recursive_sets_tree_id() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+
+            match mumble_client::message::read_message(&mut server_io).await.unwrap() {
+                Message::TextMessage(text_message) => {
+                    assert_eq!(text_message.tree_id, vec![3]);
+                    assert!(text_message.channel_id.is_empty());
+                }
+                other => panic!("expected TextMessage, got {other:?}"),
+            }
+
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        commands_tx
+            .send(ConnectionCommand::SendChannelMessage { channel_id: 3, html: "hi all".into(), recursive: true })
+            .await
+            .unwrap();
+
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// STEP 7.1: `ConnectionCommand::UpdateVoiceOptions` reaching a connection that actually has a live
+    /// `VoicePath` (unlike every other test above, which passes `voice_setup: None`) must not error or
+    /// hang the connection — proves the wiring in `drive_connection`'s `connection_commands` arm
+    /// actually calls `VoicePath::update_options` instead of, say, mismatching a type and failing to
+    /// compile only for the `None` path tests to hide it. `VoicePath::update_options`'s own effect on
+    /// `TransmitMode`/DSP config is unit-tested directly in `net::voice`.
+    #[tokio::test]
+    async fn connection_command_update_voice_options_does_not_disrupt_a_live_voice_path() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::CryptSetup,
+                &mumble_client::mumble_proto::tcp::CryptSetup {
+                    key: Some(vec![1u8; 16]),
+                    client_nonce: Some(vec![2u8; 16]),
+                    server_nonce: Some(vec![3u8; 16]),
+                },
+            )
+            .await
+            .unwrap();
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            drop(server_io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        commands_tx
+            .send(ConnectionCommand::UpdateVoiceOptions(VoiceOptions { transmit_mode: TransmitMode::Continuous, ..Default::default() }))
+            .await
+            .unwrap();
+
+        let voice_setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        server.await.unwrap();
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+}

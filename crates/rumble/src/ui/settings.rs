@@ -1,0 +1,1780 @@
+//! Settings window (PLAN.md STEP 7.1): identity management, audio device selection, voice/DSP knobs,
+//! and key bindings — the first real settings surface `rumble` has (STEP 7's `SettingsStore` only ever
+//! backed one toggle). Built on `gpui_component::setting::Settings` (sidebar + pages + search, never
+//! used before in this project — the library's own purpose-built widget for exactly this kind of
+//! screen, discovered reading the vendored source rather than assumed from outside docs, same "read the
+//! source first" precedent as every other `gpui-component` integration in this codebase). STEP 7.2 split
+//! the push-to-talk key binding off the "Voice" page onto its own "Shortcuts" page, matching the
+//! original Mumble client's own structure (`MainWindow.cpp`/`GlobalShortcut.cpp`: shortcuts are their
+//! own config page, separate from Audio).
+//!
+//! **Singleton window, wrapped in `Root`**: unlike `ui::talking_ui`/`ui::image_viewer` (custom chrome,
+//! no `Root`), the `setting::Settings` widget's `Input`/`NumberInput`/dropdown fields are
+//! `gpui-component` interactive widgets that reach for the window root as a `Root` internally (see
+//! `ui::mod`'s established convention, first hit by `Input` in STEP 5) — this window uses a normal
+//! `TitleBar` + `Root::new` exactly like the main window, which also means it gets a working native
+//! close/minimize/maximize for free, no custom chrome needed (unlike the Talking UI/image viewer, which
+//! predate that realization and had to build their own).
+//!
+//! **Hot-apply, not "restart to take effect"**: every field's `set_value` closure updates
+//! `state::SettingsStore` (persisted immediately, same pattern as `set_show_talking_ui`) *and* pushes
+//! the change live — `net::NetworkBridge::set_voice_options` for the "Voice" page,
+//! `audio::AudioController::set_input_device`/`set_output_device` for the "Audio Devices" page. See
+//! PLAN.md's STEP 7.1 entry for why this doesn't need `Arc<Mutex<_>>` anywhere. **Exceptions**: the
+//! "Voice" page's jitter buffer margin field (STEP 7.2) and its four "Quality & latency" fields (STEP
+//! 7.3: preset, custom bitrate/frame duration, low delay mode) all still persist and reach `net_bridge`
+//! like every other field, but `net::voice::VoicePath::update_options` deliberately ignores all five on
+//! an already-active connection — see that method's doc — so they only take hold on the *next* connect
+//! (jitter's reason is "no cheap rebuild"; the quality/latency four's is stronger — there is no
+//! accessor into a live connection's Opus encoder at all).
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use gpui::{
+    div, prelude::*, px, size, Anchor, App, AsyncApp, Bounds, Context, Entity, Global, IntoElement, PathPromptOptions, Render, SharedString,
+    Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::dialog::DialogButtonProps;
+use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings as SettingsView};
+use gpui_component::{
+    h_flex, v_flex, ActiveTheme, AxisExt, Disableable, Icon, IconName, Root, Sizable, Theme, ThemeRegistry, TitleBar, WindowExt,
+};
+
+use crate::audio::capture::CaptureChannels;
+use crate::audio::dsp::NsLevel;
+use crate::audio::loopback::LoopbackOptions;
+use crate::audio::{self, AudioController};
+use crate::identity::{self, IdentityStore, StoredIdentity};
+use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
+use crate::servers::{Favorite, FavoritesStore};
+use crate::state::{KeyCombo, ShortcutAction, SettingsStore};
+use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
+use crate::ui::vu_meter::VuMeter;
+
+#[derive(Default)]
+struct SettingsWindowState {
+    handle: Option<WindowHandle<Root>>,
+}
+
+impl Global for SettingsWindowState {}
+
+/// Opens the settings window, or brings it to the front if already open — the one entry point
+/// `ui::app_menu`'s new "Settings..." item calls into.
+pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, cx: &mut App) {
+    if let Some(handle) = cx.default_global::<SettingsWindowState>().handle {
+        if handle.update(cx, |_, window, _cx| window.activate_window()).is_ok() {
+            return;
+        }
+        cx.default_global::<SettingsWindowState>().handle = None;
+    }
+
+    let bounds = Bounds::centered(None, size(px(720.0), px(560.0)), cx);
+    let result = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitleBar::title_bar_options()),
+            window_decorations: Some(WindowDecorations::Client),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let settings_window = cx.new(|cx| SettingsWindow::new(net_bridge.clone(), audio_controller.clone(), window, cx));
+            cx.new(|cx| Root::new(settings_window, window, cx))
+        },
+    );
+
+    if let Ok(handle) = result {
+        cx.default_global::<SettingsWindowState>().handle = Some(handle);
+    }
+}
+
+struct SettingsWindow {
+    net_bridge: Rc<NetworkBridge>,
+    audio_controller: Option<Rc<RefCell<AudioController>>>,
+    identity_store: Option<IdentityStore>,
+    identities: Vec<StoredIdentity>,
+    /// STEP 8 fix: the "Use system Keychain for saved passwords" toggle used to live in
+    /// `ui::server_list` itself, the one place that also let a user pick which favorite to connect to —
+    /// moved here to match every other storage-location toggle (`use_keychain_for_identities` above),
+    /// none of which live next to the thing they protect either. `favorites_store`/`favorites` exist on
+    /// this window purely to drive that toggle's migration, same shape as `identity_store`/`identities`
+    /// above; `ui::server_list::ServerListWindow` keeps its own separate `FavoritesStore` for actually
+    /// saving/connecting/resolving passwords.
+    favorites_store: FavoritesStore,
+    favorites: Vec<Favorite>,
+    /// A dedicated error slot for the "Servers" page's Keychain toggle — kept separate from
+    /// `last_error` (identity/audio) so a failed favorites migration never shows up mislabeled on an
+    /// unrelated page.
+    servers_error: Option<String>,
+    /// STEP 9: one `KeystrokeCapture` per `ShortcutAction`, built once here (not re-created per render
+    /// like other settings fields' plain closures) since each owns real entity state — recording in
+    /// progress, its own focus handle/subscriptions — that a fresh closure invocation on every render
+    /// must not reset. See `ui::keystroke_capture`'s own doc. Replaces STEP 7.2's single dedicated
+    /// `ptt_capture` field now that every action (PTT included) binds through the same mechanism.
+    shortcut_captures: BTreeMap<ShortcutAction, Entity<KeystrokeCapture>>,
+    /// STEP 7.2 (VU-meter): live mic/VAD level widget, built once here (same "owns real entity state,
+    /// don't rebuild per render" reasoning as `ptt_capture` — this one owns a self-perpetuating polling
+    /// loop, see `ui::vu_meter`'s doc). Embedded once on the "Voice" page, in the "Transmission" group
+    /// near the VAD threshold field — that's what the meter's VAD bar is actually for. STEP 7.6 (Bug 3
+    /// fix): used to also be embedded a second time in the "Loopback test" group via `Entity::clone`, for
+    /// no reason (same live meter, same poll loop, just rendered twice) — removed from there, kept only
+    /// here. `None` when no audio device is available at all (`audio_controller` is `None`) — there's no
+    /// `LevelStats` to poll in that case.
+    vu_meter: Option<Entity<VuMeter>>,
+    /// Surfaced from the last failed identity/device action (a device that disappeared, a corrupt
+    /// backup file, …) — shown at the top of the affected page rather than only logged, since this
+    /// window is the one place a user actively troubleshooting audio/identity issues is looking.
+    last_error: Option<String>,
+    /// STEP 9 follow-up: the Appearance page's theme picker split into "Bundled"/"User" sections,
+    /// computed once here rather than on every render — `SettingsWindow::render` re-runs every page
+    /// builder unconditionally on *any* re-render (including the Voice page's VU-meter ticking ~50
+    /// times a second while that tab is open), and neither list changes for the life of this window
+    /// (`load_user_themes` above is itself only ever called once, at construction).
+    theme_bundled: Vec<SharedString>,
+    theme_user: Vec<SharedString>,
+}
+
+impl SettingsWindow {
+    fn new(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // STEP 9 follow-up: re-scans the user themes folder every time this window opens, so a theme
+        // dropped in since the last time Settings was open (or since startup) shows up on the Appearance
+        // page without needing to restart the app — see `load_user_themes`'s own doc.
+        load_user_themes(cx);
+
+        let identity_store = IdentityStore::open().ok();
+        // STEP 7.7: seeds `identity_store`'s `use_keychain` flag from the persisted toggle (`open()`
+        // itself always starts `false` — see `IdentityStore::open`'s doc) and, in the same call,
+        // opportunistically finishes migrating any identity left in the "wrong" format by an
+        // interrupted previous migration or a toggle flipped in an earlier session — see
+        // `IdentityStore::migrate_all`'s own doc for why this is the "at first access" half of STEP
+        // 7.7's design (the other half being the explicit toggle flip below).
+        let mut last_error = None;
+        if let Some(store) = identity_store.as_ref() {
+            let use_keychain = cx.global::<SettingsStore>().settings().use_keychain_for_identities;
+            match store.migrate_all(use_keychain) {
+                Ok(outcome) => {
+                    reconcile_active_identity_path(&outcome.migrated, cx);
+                    if !outcome.all_succeeded() {
+                        last_error = Some(migration_failure_message(&outcome, "identity", "identities"));
+                    }
+                }
+                Err(e) => last_error = Some(format!("Unable to migrate identities: {e}")),
+            }
+        }
+        let identities = identity_store.as_ref().and_then(|s| s.list().ok()).unwrap_or_default();
+
+        // STEP 8 fix: same "at first access" self-heal as the identity migration above, now that the
+        // Keychain toggle for favorites lives here too instead of `ui::server_list`.
+        let favorites_store = FavoritesStore::open();
+        let use_keychain_for_servers = cx.global::<SettingsStore>().settings().use_keychain_for_servers;
+        let mut favorites = cx.global::<SettingsStore>().settings().favorites.clone();
+        let mut servers_error = None;
+        let outcome = favorites_store.migrate_all(&favorites, use_keychain_for_servers);
+        if outcome.all_succeeded() {
+            if !outcome.migrated.is_empty() {
+                favorites = merge_migrated_favorites(&favorites, outcome.migrated);
+                cx.global_mut::<SettingsStore>().set_favorites(favorites.clone());
+            }
+        } else {
+            servers_error = Some(migration_failure_message(&outcome, "server", "servers"));
+        }
+
+        let entity = cx.entity();
+        let shortcut_captures = ShortcutAction::ALL
+            .into_iter()
+            .map(|action| {
+                let initial = cx.global::<SettingsStore>().settings().shortcuts.get(&action).cloned().unwrap_or_default();
+                let capture = cx.new(|cx| KeystrokeCapture::new(initial, make_shortcut_on_change(action, entity.clone()), window, cx));
+                (action, capture)
+            })
+            .collect();
+        let vu_meter = audio_controller.as_ref().map(|c| cx.new(|cx| VuMeter::new(c.borrow().level_stats(), cx)));
+
+        // STEP 9 follow-up: computed once (see the fields' own doc) — `load_user_themes` above has
+        // already loaded everything there is to split by this point.
+        let bundled_names = &cx.global::<BundledThemeNames>().0;
+        let mut theme_bundled = Vec::new();
+        let mut theme_user = Vec::new();
+        for theme in ThemeRegistry::global(cx).sorted_themes() {
+            if bundled_names.contains(&theme.name) {
+                theme_bundled.push(theme.name.clone());
+            } else {
+                theme_user.push(theme.name.clone());
+            }
+        }
+
+        Self {
+            net_bridge,
+            audio_controller,
+            identity_store,
+            identities,
+            favorites_store,
+            favorites,
+            servers_error,
+            shortcut_captures,
+            vu_meter,
+            last_error,
+            theme_bundled,
+            theme_user,
+        }
+    }
+
+    fn refresh_identities(&mut self) {
+        self.identities = self.identity_store.as_ref().and_then(|s| s.list().ok()).unwrap_or_default();
+    }
+
+    /// STEP 9: re-syncs one shortcut row's *displayed* value from `SettingsStore` without going through
+    /// a real capture — used both to revert a row the user canceled reassigning away from (nothing was
+    /// persisted in that path, so this just redraws the pre-capture value already in the store) and to
+    /// refresh the "loser" row after a *different* row's confirmed reassignment took its binding away.
+    fn sync_shortcut_capture(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
+        let combo = cx.global::<SettingsStore>().settings().shortcuts.get(&action).cloned().unwrap_or_default();
+        if let Some(capture) = self.shortcut_captures.get(&action) {
+            capture.update(cx, |capture, cx| capture.set_value(combo, cx));
+        }
+    }
+}
+
+/// STEP 9: builds the `on_change` callback for one Shortcuts-page row. A captured combo already bound
+/// to a *different* action opens a confirmation `AlertDialog` (single-owner-per-combo, reassigning
+/// requires an explicit confirm — see PLAN.md's STEP 9 entry); confirming clears the old owner and
+/// binds the new one, canceling reverts this row's display via `sync_shortcut_capture` (nothing was
+/// ever persisted in that path). No conflict — the common case — just binds immediately.
+fn make_shortcut_on_change(action: ShortcutAction, entity: Entity<SettingsWindow>) -> impl Fn(KeyCombo, &mut Window, &mut App) + 'static {
+    move |combo, window, cx| {
+        let shortcuts = cx.global::<SettingsStore>().settings().shortcuts.clone();
+        let conflict = shortcuts.iter().find(|(&other, existing)| other != action && **existing == combo).map(|(&other, _)| other);
+
+        let Some(other) = conflict else {
+            cx.global_mut::<SettingsStore>().bind_shortcut(action, combo);
+            return;
+        };
+
+        let combo_label = format_combo(&combo);
+        let entity_for_ok = entity.clone();
+        let entity_for_cancel = entity.clone();
+        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+            let combo = combo.clone();
+            let entity_for_ok = entity_for_ok.clone();
+            let entity_for_cancel = entity_for_cancel.clone();
+            alert
+                .confirm()
+                .title("Shortcut already in use")
+                .description(format!("{combo_label} is already bound to \"{}\". Reassign it to \"{}\"?", other.label(), action.label()))
+                .on_ok(move |_, _window, cx| {
+                    cx.global_mut::<SettingsStore>().unbind_shortcut(other);
+                    cx.global_mut::<SettingsStore>().bind_shortcut(action, combo.clone());
+                    entity_for_ok.update(cx, |this, cx| this.sync_shortcut_capture(other, cx));
+                    true
+                })
+                .on_cancel(move |_, _window, cx| {
+                    entity_for_cancel.update(cx, |this, cx| this.sync_shortcut_capture(action, cx));
+                    true
+                })
+        });
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+
+        v_flex()
+            .size_full()
+            .child(TitleBar::new().child(div().text_sm().child("Settings")))
+            .child(
+                div().flex_1().overflow_hidden().child(
+                    SettingsView::new("rumble-settings")
+                        .page(identity_page(self, entity.clone(), cx))
+                        .page(servers_page(self, entity.clone(), cx))
+                        .page(audio_devices_page(self, entity.clone(), cx))
+                        .page(voice_page(self, entity.clone(), cx))
+                        .page(shortcuts_page(self, entity.clone(), cx))
+                        .page(appearance_page(self, entity, cx)),
+                ),
+            )
+            // Fix: `Root::render` doesn't mount the Dialog layer itself — see `main.rs`'s
+            // `RumbleWindow::render` for the full explanation. Without this, "Create new identity" and
+            // "Import from file"'s password prompt (this window's two `window.open_dialog` calls) never
+            // actually appeared, silently.
+            .children(Root::render_dialog_layer(window, cx))
+    }
+}
+
+/// STEP 7.7: after a migration renames identity files (`.p12` <-> `.cert`), repoints
+/// `Settings::active_identity_path` at the new path if it was pointing at whichever one just moved —
+/// otherwise the "(active)" marker in `identity_page`'s listing (and, eventually, STEP 8/9's connect
+/// flow) would silently point at a file that no longer exists.
+fn reconcile_active_identity_path(migrated: &[identity::MigratedIdentity], cx: &mut App) {
+    let Some(active) = cx.global::<SettingsStore>().settings().active_identity_path.clone() else { return };
+    if let Some(m) = migrated.iter().find(|m| m.old_path == active) {
+        cx.global_mut::<SettingsStore>().set_active_identity_path(Some(m.new_path.clone()));
+    }
+}
+
+/// A user-facing message for a failed [`crate::migration::MigrationOutcome`] (identities or favorites —
+/// both are type aliases over the same generic outcome, see `crate::migration`'s own doc) — `migrate_all`
+/// is atomic in both cases, so a non-empty `failures` list means nothing at all was changed, not just
+/// "some were skipped"; the message says so explicitly rather than leaving the user to guess what moved.
+/// `singular`/`plural` name whatever's being migrated ("identity"/"identities", "server"/"servers").
+fn migration_failure_message<T, E: std::fmt::Display>(
+    outcome: &crate::migration::MigrationOutcome<T, E>,
+    singular: &str,
+    plural: &str,
+) -> String {
+    let detail = outcome.failures.first().map(|e| e.to_string()).unwrap_or_default();
+    let count = outcome.failures.len();
+    let noun = if count == 1 { singular } else { plural };
+    format!("Unable to migrate {count} {noun} — nothing was changed: {detail}")
+}
+
+fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
+    let active_path = cx.global::<SettingsStore>().settings().active_identity_path.clone();
+
+    let entity_for_keychain_toggle = entity.clone();
+    let storage_group = SettingGroup::new().title("Storage").item(
+        SettingItem::new(
+            "Use system Keychain",
+            SettingField::switch(
+                |cx: &App| cx.global::<SettingsStore>().settings().use_keychain_for_identities,
+                move |enabled: bool, cx: &mut App| {
+                    entity_for_keychain_toggle.update(cx, |this, cx| {
+                        if let Some(store) = this.identity_store.as_ref() {
+                            match store.migrate_all(enabled) {
+                                Ok(outcome) if outcome.all_succeeded() => {
+                                    reconcile_active_identity_path(&outcome.migrated, cx);
+                                    cx.global_mut::<SettingsStore>().set_use_keychain_for_identities(enabled);
+                                    this.last_error = None;
+                                }
+                                // `migrate_all` is atomic (see its own doc): on failure nothing on disk,
+                                // in the Keychain, or in `IdentityStore`'s own internal flag changed —
+                                // not persisting the toggle here is enough to "un-flip" the switch back
+                                // to its previous position, since it always reads its displayed value
+                                // straight from `SettingsStore` on every render.
+                                Ok(outcome) => this.last_error = Some(migration_failure_message(&outcome, "identity", "identities")),
+                                Err(e) => this.last_error = Some(format!("Unable to migrate identities: {e}")),
+                            }
+                        }
+                        this.refresh_identities();
+                        cx.notify();
+                    });
+                },
+            ),
+        )
+        .description(
+            "Store each identity's private key in the operating system's Keychain instead of a plain file. Existing identities are migrated immediately when you flip this switch, all at once — if even one fails (e.g. the Keychain isn't reachable), nothing is changed and the switch reverts, with an error shown on this page.",
+        ),
+    );
+
+    let mut group = SettingGroup::new().title("Saved identities");
+    if let Some(error) = this.last_error.clone() {
+        group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(cx.theme().danger).child(error.clone())));
+    }
+    if this.identity_store.is_none() {
+        group = group.item(SettingItem::render(|_, _, cx| {
+            div().text_sm().text_color(cx.theme().muted_foreground).child("Unable to open the identity store.")
+        }));
+    }
+
+    for stored in this.identities.clone() {
+        let is_active = active_path.as_deref() == Some(stored.path.as_path());
+        let entity_for_select = entity.clone();
+        let entity_for_delete = entity.clone();
+        let path_for_select = stored.path.clone();
+        let path_for_delete = stored.path.clone();
+        let label = stored.identity.label.clone();
+
+        group = group.item(SettingItem::render(move |_, _, cx| {
+            let path_for_select = path_for_select.clone();
+            let path_for_delete = path_for_delete.clone();
+            let entity_for_select = entity_for_select.clone();
+            let entity_for_delete = entity_for_delete.clone();
+            h_flex()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(Icon::new(IconName::CircleUser).text_color(cx.theme().muted_foreground))
+                        .child(label.clone())
+                        .when(is_active, |this| {
+                            this.child(div().text_xs().text_color(cx.theme().success).child("(active)"))
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Button::new("select").small().label("Use this identity").disabled(is_active).on_click(
+                            move |_, _, cx| {
+                                cx.global_mut::<SettingsStore>().set_active_identity_path(Some(path_for_select.clone()));
+                                entity_for_select.update(cx, |_, cx| cx.notify());
+                            },
+                        ))
+                        .child(Button::new("delete").small().danger().label("Delete").on_click(
+                            move |_, _, cx| {
+                                entity_for_delete.update(cx, |this, cx| {
+                                    if let Some(store) = this.identity_store.as_ref() {
+                                        if let Err(e) = store.delete(&path_for_delete) {
+                                            this.last_error = Some(format!("Unable to delete identity: {e}"));
+                                        } else {
+                                            if cx.global::<SettingsStore>().settings().active_identity_path.as_deref() == Some(path_for_delete.as_path()) {
+                                                cx.global_mut::<SettingsStore>().set_active_identity_path(None);
+                                            }
+                                            this.last_error = None;
+                                        }
+                                    }
+                                    this.refresh_identities();
+                                    cx.notify();
+                                });
+                            },
+                        )),
+                )
+                .into_any_element()
+        }));
+    }
+
+    let entity_for_create = entity.clone();
+    let entity_for_import = entity.clone();
+    let backup_available = identity::find_official_backup();
+    group = group.item(SettingItem::render(move |_, _, _cx| {
+        let entity_for_create = entity_for_create.clone();
+        let entity_for_import = entity_for_import.clone();
+        let backup_path = backup_available.clone();
+        h_flex()
+            .gap_2()
+            .child(Button::new("create-identity").label("Create new identity").on_click(move |_, window, cx| {
+                // Both fields optional (see `identity::CertificateSubject`), so the created entities
+                // start blank rather than pre-filled — matching the original `CertWizard`'s own
+                // Name/Email page.
+                let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name (optional)"));
+                let email_input = cx.new(|cx| InputState::new(window, cx).placeholder("Email (optional)"));
+                let entity_for_create = entity_for_create.clone();
+
+                // Fix: a plain `Dialog`'s `.on_ok(...)` alone renders no visible button (only wires
+                // Enter) — `AlertDialog` builds a real footer from `.button_props(...)`/`.show_cancel`
+                // and accepts arbitrary child content just like `Dialog` does, so it's used here in place
+                // of `Dialog` even though this isn't a literal alert.
+                window.open_alert_dialog(cx, move |alert, _window, _cx| {
+                    let name_input = name_input.clone();
+                    let email_input = email_input.clone();
+                    let entity_for_create = entity_for_create.clone();
+                    alert
+                        .title("Create new identity")
+                        .overlay_closable(true)
+                        .close_button(true)
+                        .child(
+                            v_flex()
+                                .gap_3()
+                                .child(v_flex().gap_1().child(div().text_sm().child("Name")).child(Input::new(&name_input)))
+                                .child(v_flex().gap_1().child(div().text_sm().child("Email")).child(Input::new(&email_input))),
+                        )
+                        .button_props(DialogButtonProps::default().ok_text("Create").show_cancel(true))
+                        .on_ok(move |_, _window, cx| {
+                            let name = name_input.read(cx).value().to_string();
+                            let email = email_input.read(cx).value().to_string();
+                            entity_for_create.update(cx, |this, cx| {
+                                if let Some(store) = this.identity_store.as_ref() {
+                                    let label = format!("rumble-{}", chrono_like_label());
+                                    let subject = identity::CertificateSubject {
+                                        common_name: (!name.trim().is_empty()).then_some(name),
+                                        email: (!email.trim().is_empty()).then_some(email),
+                                    };
+                                    match store.generate(&label, subject) {
+                                        Ok(stored) => {
+                                            cx.global_mut::<SettingsStore>().set_active_identity_path(Some(stored.path));
+                                            this.last_error = None;
+                                        }
+                                        Err(e) => this.last_error = Some(format!("Unable to generate identity: {e}")),
+                                    }
+                                }
+                                this.refresh_identities();
+                                cx.notify();
+                            });
+                            true
+                        })
+                });
+            }))
+            .when_some(backup_path, |row, backup_path| {
+                let entity_for_import = entity_for_import.clone();
+                row.child(
+                    Button::new("import-identity").label("Import from Mumble backup").on_click(move |_, _, cx| {
+                        let backup_path = backup_path.clone();
+                        entity_for_import.update(cx, |this, cx| {
+                            if let Some(store) = this.identity_store.as_ref() {
+                                match identity::import_official_backup(store, &backup_path, "", "imported") {
+                                    Ok(_) => this.last_error = None,
+                                    Err(e) => this.last_error = Some(format!("Unable to import backup: {e}")),
+                                }
+                            }
+                            this.refresh_identities();
+                            cx.notify();
+                        });
+                    }),
+                )
+            })
+            .child(
+                // Mirrors `CertWizard::on_qpbImportFile_clicked` (`mumble/src/mumble/Cert.cpp`): a
+                // native file picker, PKCS#12-only like the original (and like `import_official_backup`
+                // itself — no bare-PEM path exists on either side). `PathPromptOptions` has no filter
+                // field in this `gpui` version, so any file is accepted; `pkcs12::read` degrades
+                // cleanly (a plain `IdentityError`, not a panic) on a non-PKCS12 file.
+                Button::new("import-identity-file").label("Import from file...").on_click(move |_, _window, cx| {
+                    let entity_for_import = entity_for_import.clone();
+                    let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+                    cx.spawn(async move |cx| {
+                        let Ok(Ok(Some(mut paths))) = rx.await else { return };
+                        let Some(path) = paths.pop() else { return };
+                        import_from_picked_file(entity_for_import, path, cx).await;
+                    })
+                    .detach();
+                }),
+            )
+            .into_any_element()
+    }));
+
+    SettingPage::new("Identity").icon(IconName::CircleUser).default_open(true).group(storage_group).group(group)
+}
+
+/// STEP 8 fix: the "Use system Keychain for saved passwords" toggle, moved here from
+/// `ui::server_list::ServerListWindow` — a per-favorite storage toggle belongs next to every other
+/// storage-location toggle (`identity_page`'s own), not inside the window used for actually picking a
+/// server to connect to. Same shape as `identity_page`'s `storage_group` exactly, one level removed
+/// (`FavoritesStore`/`Favorite` instead of `IdentityStore`/`StoredIdentity`).
+fn servers_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, _cx: &App) -> SettingPage {
+    let entity_for_keychain_toggle = entity.clone();
+    let storage_group = SettingGroup::new().title("Storage").item(
+        SettingItem::new(
+            "Use system Keychain",
+            SettingField::switch(
+                |cx: &App| cx.global::<SettingsStore>().settings().use_keychain_for_servers,
+                move |enabled: bool, cx: &mut App| {
+                    entity_for_keychain_toggle.update(cx, |this, cx| {
+                        let outcome = this.favorites_store.migrate_all(&this.favorites, enabled);
+                        if outcome.all_succeeded() {
+                            this.favorites = merge_migrated_favorites(&this.favorites, outcome.migrated);
+                            cx.global_mut::<SettingsStore>().set_favorites(this.favorites.clone());
+                            cx.global_mut::<SettingsStore>().set_use_keychain_for_servers(enabled);
+                            this.servers_error = None;
+                        } else {
+                            // Same atomicity reasoning as `identity_page`'s own toggle: on failure nothing
+                            // changed anywhere, so not persisting is enough to un-flip the switch.
+                            this.servers_error = Some(migration_failure_message(&outcome, "server", "servers"));
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+        )
+        .description(
+            "Store each saved server's password in the operating system's Keychain instead of settings.toml. Existing saved passwords are migrated immediately when you flip this switch, all at once — if even one fails (e.g. the Keychain isn't reachable), nothing is changed and the switch reverts, with an error shown on this page.",
+        ),
+    );
+
+    let mut group = SettingGroup::new().title("Saved servers");
+    if let Some(error) = this.servers_error.clone() {
+        group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(cx.theme().danger).child(error.clone())));
+    }
+    group = group.item(SettingItem::render(|_, _, cx| {
+        div()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("Manage the saved server list itself from the \"Server\" menu's \"Connect...\" window.")
+    }));
+
+    SettingPage::new("Servers").icon(IconName::Globe).group(storage_group).group(group)
+}
+
+/// Replaces every entry in `favorites` that also appears (matched by `id`) in `migrated`, leaving every
+/// other entry untouched — same reasoning as `identity_page`'s `reconcile_active_identity_path`, one
+/// level removed: `FavoritesStore::migrate_all` never owns the list itself (see that method's own doc),
+/// so it returns only the favorites that moved, not the whole list.
+fn merge_migrated_favorites(favorites: &[Favorite], migrated: Vec<Favorite>) -> Vec<Favorite> {
+    favorites.iter().map(|f| migrated.iter().find(|m| m.id == f.id).cloned().unwrap_or_else(|| f.clone())).collect()
+}
+
+/// Cheap, dependency-free "unique enough for a default label" stamp — this project has no `chrono`
+/// dependency and doesn't need one just for a default identity label a user can't even see again later
+/// (see `identity::store`'s own doc: the label isn't round-tripped from the `.p12` file after creation).
+fn chrono_like_label() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{nanos}")
+}
+
+/// Default label for an identity imported from an arbitrary user-picked file — derived from the
+/// filename since there's no "backup"/"imported" convention to fall back on like the auto-detected
+/// button has. Same round-trip caveat as `chrono_like_label`: see `identity::store`'s doc.
+fn default_label_for_path(path: &std::path::Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("identity");
+    format!("imported-{stem}")
+}
+
+/// Drives the "Import from file..." button's flow after the native file picker returns a path: try
+/// the empty password first (same convention as "Import from Mumble backup", the original client's
+/// own default — `CertWizard::exportCert`'s `PKCS12_create(SSL_STRING(""), ...)`), and only if that
+/// fails, prompt for a password with a `Dialog` (same pattern as `identity_page`'s "Create new
+/// identity" and `chat.rs::handle_link_click`) and retry once with it.
+async fn import_from_picked_file(entity: Entity<SettingsWindow>, path: std::path::PathBuf, cx: &mut AsyncApp) {
+    let label = default_label_for_path(&path);
+
+    let first_try = entity.update(cx, |this, cx| {
+        let result = this.identity_store.as_ref().map(|store| identity::import_official_backup(store, &path, "", &label));
+        if let Some(Ok(_)) = &result {
+            this.last_error = None;
+        }
+        this.refresh_identities();
+        cx.notify();
+        result
+    });
+
+    // `None` means there's no open identity store at all — nothing a password would fix, so the
+    // "unable to open the identity store" message already shown on the page stands as-is.
+    let Some(Err(_)) = first_try else { return };
+
+    let Some(handle) = cx.update(|cx| cx.default_global::<SettingsWindowState>().handle) else { return };
+    let _ = handle.update(cx, |_, window, cx| {
+        let password_input = cx.new(|cx| InputState::new(window, cx).placeholder("Password").masked(true));
+        let entity = entity.clone();
+        let path = path.clone();
+        let label = label.clone();
+        // Fix: see the "Create new identity" dialog's own comment above for why this is `AlertDialog`
+        // rather than a plain `Dialog` — the latter renders no visible button on its own.
+        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+            let password_input = password_input.clone();
+            let entity = entity.clone();
+            let path = path.clone();
+            let label = label.clone();
+            alert
+                .title("Import from file")
+                .overlay_closable(true)
+                .close_button(true)
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child("This file needs a password to decrypt:")
+                        .child(Input::new(&password_input)),
+                )
+                .button_props(DialogButtonProps::default().ok_text("Import").show_cancel(true))
+                .on_ok(move |_, _window, cx| {
+                    let password = password_input.read(cx).value().to_string();
+                    entity.update(cx, |this, cx| {
+                        if let Some(store) = this.identity_store.as_ref() {
+                            match identity::import_official_backup(store, &path, &password, &label) {
+                                Ok(_) => this.last_error = None,
+                                Err(e) => this.last_error = Some(format!("Unable to import file: {e}")),
+                            }
+                        }
+                        this.refresh_identities();
+                        cx.notify();
+                    });
+                    true
+                })
+        });
+    });
+}
+
+fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
+    let mut group = SettingGroup::new().title("Devices");
+
+    if this.audio_controller.is_none() {
+        group = group.item(SettingItem::render(|_, _, cx| {
+            div().text_sm().text_color(cx.theme().muted_foreground).child("No audio device available in this session.")
+        }));
+        return SettingPage::new("Audio Devices").icon(device_icon()).group(group);
+    }
+    if let Some(error) = this.last_error.clone() {
+        group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(cx.theme().danger).child(error.clone())));
+    }
+
+    // STEP 7.4: the input/output lists below must reflect whichever backend is *currently selected*
+    // (`Settings::audio_backend`), not always the default host — falls back to the default host only
+    // for this read-only listing if the persisted name has gone stale (e.g. copied from another
+    // machine); an actual device-open action still surfaces a stale name as a clear error (see
+    // `audio::device::resolve_host`'s doc), this fallback is just so the page doesn't render two empty
+    // dropdowns.
+    let selected_backend = cx.global::<SettingsStore>().settings().audio_backend.clone();
+    let listing_host = audio::device::resolve_host(selected_backend.as_deref()).unwrap_or_else(|_| cpal::default_host());
+
+    let backend_options = dropdown_options_with_default_label(audio::device::available_host_names(), "Default backend");
+    let controller_for_backend = this.audio_controller.clone().unwrap();
+    let entity_for_backend = entity.clone();
+    group = group.item(
+        SettingItem::new(
+            "Backend",
+            SettingField::dropdown(
+                backend_options,
+                |cx: &App| device_setting_value(cx.global::<SettingsStore>().settings().audio_backend.as_deref()),
+                move |value: SharedString, cx: &mut App| {
+                    let name = device_setting_from_value(&value);
+                    let controller = controller_for_backend.clone();
+                    let entity = entity_for_backend.clone();
+                    let result = controller.borrow_mut().set_backend(name.clone());
+                    entity.update(cx, |this, cx| {
+                        match result {
+                            Ok(()) => {
+                                cx.global_mut::<SettingsStore>().set_audio_backend(name);
+                                this.last_error = None;
+                            }
+                            Err(e) => this.last_error = Some(format!("Unable to switch audio backend: {e}")),
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+        )
+        .description("Audio backend ('host' in cpal terms) devices are opened through — applied immediately. Most platforms only ever offer one."),
+    );
+
+    let input_options = dropdown_options_with_default_label(audio::device::list_input_device_names(&listing_host), "System default");
+    let output_options = dropdown_options_with_default_label(audio::device::list_output_device_names(&listing_host), "System default");
+
+    let controller_for_input = this.audio_controller.clone().unwrap();
+    let entity_for_input = entity.clone();
+    group = group.item(
+        SettingItem::new(
+            "Input (microphone)",
+            SettingField::dropdown(
+                input_options,
+                |cx: &App| device_setting_value(cx.global::<SettingsStore>().settings().input_device.as_deref()),
+                move |value: SharedString, cx: &mut App| {
+                    let name = device_setting_from_value(&value);
+                    let controller = controller_for_input.clone();
+                    let entity = entity_for_input.clone();
+                    let result = controller.borrow_mut().set_input_device(name.clone());
+                    entity.update(cx, |this, cx| {
+                        match result {
+                            Ok(()) => {
+                                cx.global_mut::<SettingsStore>().set_input_device(name);
+                                this.last_error = None;
+                            }
+                            Err(e) => this.last_error = Some(format!("Unable to open input device: {e}")),
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+        )
+        .description("Microphone capture device — applied immediately."),
+    );
+
+    let controller_for_output = this.audio_controller.clone().unwrap();
+    let entity_for_output = entity.clone();
+    group = group.item(
+        SettingItem::new(
+            "Output (speakers)",
+            SettingField::dropdown(
+                output_options,
+                |cx: &App| device_setting_value(cx.global::<SettingsStore>().settings().output_device.as_deref()),
+                move |value: SharedString, cx: &mut App| {
+                    let name = device_setting_from_value(&value);
+                    let controller = controller_for_output.clone();
+                    let entity = entity_for_output.clone();
+                    let result = controller.borrow_mut().set_output_device(name.clone());
+                    entity.update(cx, |this, cx| {
+                        match result {
+                            Ok(()) => {
+                                cx.global_mut::<SettingsStore>().set_output_device(name);
+                                this.last_error = None;
+                            }
+                            Err(e) => this.last_error = Some(format!("Unable to open output device: {e}")),
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+        )
+        .description("If the channel count changes, a call already in progress stays on the previous mixer until reconnection."),
+    );
+
+    // STEP 7.5: Mono/Stereo capture — a fixed 2-option list, not device-derived, so this mirrors the
+    // plain-enum dropdown idiom used by `voice_page`'s `ns_level_field`/`quality_preset_field` rather
+    // than the `dropdown_options_with_default_label`/`device_setting_value` sentinel-empty-string
+    // convention the device/backend fields above use (there is no "system default" case here).
+    let capture_channels_options =
+        CAPTURE_CHANNELS_OPTIONS.iter().map(|(v, l)| (SharedString::from(*v), SharedString::from(*l))).collect();
+    let controller_for_capture_channels = this.audio_controller.clone().unwrap();
+    let entity_for_capture_channels = entity.clone();
+    group = group.item(
+        SettingItem::new(
+            "Capture channels",
+            SettingField::dropdown(
+                capture_channels_options,
+                |cx: &App| match cx.global::<SettingsStore>().settings().capture_channels {
+                    CaptureChannels::Mono => SharedString::from("mono"),
+                    CaptureChannels::Stereo => SharedString::from("stereo"),
+                },
+                move |value: SharedString, cx: &mut App| {
+                    let mode = if value.as_ref() == "stereo" { CaptureChannels::Stereo } else { CaptureChannels::Mono };
+                    let controller = controller_for_capture_channels.clone();
+                    let entity = entity_for_capture_channels.clone();
+                    let result = controller.borrow_mut().set_capture_channels(mode);
+                    entity.update(cx, |this, cx| {
+                        match result {
+                            Ok(()) => {
+                                cx.global_mut::<SettingsStore>().set_capture_channels(mode);
+                                this.last_error = None;
+                            }
+                            Err(e) => this.last_error = Some(format!("Unable to switch capture channels: {e}")),
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+        )
+        .description(
+            "Stereo captures two channels from the microphone. Noise suppression/AGC/echo cancellation run independently on each channel — applied immediately.",
+        ),
+    );
+
+    // STEP 7.5: only shown while it's actually true (`AudioController::capture_duplicated_from_mono`,
+    // recomputed on every device/mode change) — a one-channel device selected under `Stereo` still
+    // captures (both channels carry the duplicated mono signal), but this is not real stereo separation.
+    if this.audio_controller.as_ref().is_some_and(|c| c.borrow().capture_duplicated_from_mono()) {
+        group = group.item(SettingItem::render(|_, _, cx| {
+            div()
+                .text_sm()
+                .text_color(cx.theme().warning)
+                .child("Stereo is selected, but the current input device only has one channel — the same signal is duplicated into both channels. This is not real stereo separation.")
+        }));
+    }
+
+    SettingPage::new("Audio Devices").icon(device_icon()).group(group)
+}
+
+const CAPTURE_CHANNELS_OPTIONS: &[(&str, &str)] = &[("mono", "Mono"), ("stereo", "Stereo")];
+
+/// `None` (system default, or STEP 7.4's "default/only backend") round-trips through a dropdown as an
+/// empty-string sentinel value, paired with a "default" label — see `gpui_component::setting`'s
+/// `SettingField::dropdown` doc: options are matched by exact `SharedString` equality against the
+/// field's own value. Shared by the audio device fields and the STEP 7.4 backend field below — the
+/// `Option<String>` round-trip is identical, only the default-label text differs. `pub(crate)`: STEP
+/// 7.2's `ui::audio_wizard` reuses this trio for its own Devices screen instead of re-deriving the same
+/// `Option<String>`-as-dropdown-value convention independently.
+pub(crate) fn device_setting_value(name: Option<&str>) -> SharedString {
+    name.unwrap_or("").into()
+}
+
+pub(crate) fn device_setting_from_value(value: &SharedString) -> Option<String> {
+    if value.is_empty() { None } else { Some(value.to_string()) }
+}
+
+/// Builds `(value, label)` dropdown options from `names` (device names, or STEP 7.4's backend/host
+/// names) with a leading empty-string-sentinel entry labeled `default_label` for the `None` case (see
+/// [`device_setting_value`]).
+pub(crate) fn dropdown_options_with_default_label(names: Vec<String>, default_label: &str) -> Vec<(SharedString, SharedString)> {
+    let mut options = vec![(SharedString::from(""), SharedString::from(default_label.to_string()))];
+    options.extend(names.into_iter().map(|n| (SharedString::from(n.clone()), SharedString::from(n))));
+    options
+}
+
+/// No `IconName` variant covers a generic audio-device concept (verified against the full enum in
+/// STEP 5.5 — see PLAN.md's UI/UX guidelines) — reuses the already-vendored `mic.svg` (STEP 6b, for the
+/// roster's mute icon family) rather than adding a new SVG asset just for a page icon.
+fn device_icon() -> Icon {
+    Icon::empty().path("icons/rumble/mic.svg")
+}
+
+/// Unlike `identity_page`/`audio_devices_page`, most fields here don't need to mutate `SettingsWindow`
+/// itself (no list to refresh, no `last_error` to set) — they write straight through `SettingsStore`/
+/// `NetworkBridge`. The push-to-talk key binding itself lives on the dedicated "Shortcuts" page
+/// (`shortcuts_page`), mirroring the original Mumble client's own split between an "Audio" page (mode
+/// dropdown only) and a separate "Shortcuts" page for key bindings.
+fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
+    let net_bridge = this.net_bridge.clone();
+
+    let mut transmit_group = SettingGroup::new()
+        .title("Transmission")
+        .item(transmit_mode_field(net_bridge.clone()))
+        .item(vad_threshold_field(net_bridge.clone()));
+    if let Some(vu_meter) = this.vu_meter.clone() {
+        transmit_group = transmit_group.item(vu_meter_item(vu_meter));
+    }
+
+    let quality_group = SettingGroup::new()
+        .title("Quality & latency")
+        .item(quality_preset_field(net_bridge.clone()))
+        .item(custom_bitrate_field(net_bridge.clone()))
+        .item(custom_frame_duration_field(net_bridge.clone()))
+        .item(low_delay_mode_field(net_bridge.clone()));
+
+    let processing_group = SettingGroup::new()
+        .title("Audio processing")
+        .item(SettingItem::new(
+            "Echo cancellation",
+            SettingField::switch(
+                |cx: &App| cx.global::<SettingsStore>().settings().voice_options.aec_enabled,
+                {
+                    let net_bridge = net_bridge.clone();
+                    move |enabled: bool, cx: &mut App| {
+                        update_voice_options(&net_bridge, cx, |o| o.aec_enabled = enabled);
+                    }
+                },
+            ),
+        ))
+        .item(ns_level_field(net_bridge.clone()))
+        .item(SettingItem::new(
+            "Automatic gain control",
+            SettingField::switch(
+                |cx: &App| cx.global::<SettingsStore>().settings().voice_options.agc_enabled,
+                {
+                    let net_bridge = net_bridge.clone();
+                    move |enabled: bool, cx: &mut App| {
+                        update_voice_options(&net_bridge, cx, |o| o.agc_enabled = enabled);
+                    }
+                },
+            ),
+        ))
+        .item(
+            SettingItem::new(
+                "Maximum gain (dB)",
+                number_field(
+                    "agc-max-gain",
+                    0.0,
+                    90.0,
+                    1.0,
+                    |cx: &App| cx.global::<SettingsStore>().settings().voice_options.agc_max_gain_db as f64,
+                    {
+                        let net_bridge = net_bridge.clone();
+                        move |value: f64, cx: &mut App| {
+                            update_voice_options(&net_bridge, cx, |o| o.agc_max_gain_db = value as f32);
+                        }
+                    },
+                ),
+            )
+            .description("Maximum digital gain applied by the AGC before the limiter."),
+        );
+
+    let playback_group = SettingGroup::new().title("Receive buffering").item(jitter_buffer_margin_field(net_bridge.clone()));
+
+    let loopback_group = loopback_test_group(net_bridge.clone(), cx);
+
+    SettingPage::new("Voice")
+        .icon(voice_icon())
+        .group(transmit_group)
+        .group(quality_group)
+        .group(processing_group)
+        .group(playback_group)
+        .group(loopback_group)
+}
+
+/// STEP 7.2: self-loopback ("echo test") — mirrors the original client's "Loopback" group box on its
+/// Audio Output page (`AudioOutput.ui`'s `qgbLoopback`: a loop-mode combo + packet delay/loss sliders,
+/// `AudioConfigDialog.cpp`). `rumble` only ever implements the `Local` loop mode (hear yourself,
+/// replacing rather than supplementing whatever would otherwise be sent — see `audio::loopback`'s
+/// module doc); the original's `Server` mode (round-trip a real send through the server) isn't part of
+/// this STEP's ask. The two impairment sliders mirror `qsPacketDelay`/`qsPacketLoss`'s own ranges
+/// exactly (0-100ms, 0-50%) and are disabled (not hidden — same "always show" precedent as the VAD
+/// threshold/quality fields elsewhere on this page) while loopback itself is off.
+///
+/// STEP 7.6 (Bug 3 fix): no longer embeds its own copy of the VU-meter — the same live `Entity<VuMeter>`
+/// used to be rendered here *and* in the "Transmission" group above, for no reason (same meter, same
+/// poll loop, `Entity::clone` either way — see `SettingsWindow::vu_meter`'s doc). Kept only near the VAD
+/// threshold field instead (`voice_page`'s `transmit_group`), the more useful location — that's what the
+/// meter's VAD bar is actually for.
+fn loopback_test_group(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingGroup {
+    let enabled = cx.global::<SettingsStore>().settings().loopback_options.enabled;
+
+    SettingGroup::new()
+        .title("Loopback test")
+        .item(
+            SettingItem::new(
+                "Enable loopback",
+                SettingField::switch(
+                    |cx: &App| cx.global::<SettingsStore>().settings().loopback_options.enabled,
+                    {
+                        let net_bridge = net_bridge.clone();
+                        move |enabled: bool, cx: &mut App| {
+                            update_loopback_options(&net_bridge, cx, |o| o.enabled = enabled);
+                        }
+                    },
+                ),
+            )
+            .description("Hear your own microphone through this device's speakers instead of sending it anywhere — replaces sending to a server while on."),
+        )
+        .item(
+            SettingItem::new(
+                "Simulated packet loss (%)",
+                number_field(
+                    "loopback-packet-loss",
+                    0.0,
+                    50.0,
+                    1.0,
+                    |cx: &App| (cx.global::<SettingsStore>().settings().loopback_options.packet_loss * 100.0).round() as f64,
+                    {
+                        let net_bridge = net_bridge.clone();
+                        move |value: f64, cx: &mut App| {
+                            update_loopback_options(&net_bridge, cx, |o| o.packet_loss = (value as f32 / 100.0).clamp(0.0, 1.0));
+                        }
+                    },
+                ),
+            )
+            .disabled(!enabled)
+            .description("Chance each looped frame is dropped entirely, for testing resilience to bad network conditions."),
+        )
+        .item(
+            SettingItem::new(
+                "Simulated max delay (ms)",
+                number_field(
+                    "loopback-max-delay",
+                    0.0,
+                    100.0,
+                    1.0,
+                    |cx: &App| cx.global::<SettingsStore>().settings().loopback_options.max_delay_ms as f64,
+                    {
+                        let net_bridge = net_bridge.clone();
+                        move |value: f64, cx: &mut App| {
+                            update_loopback_options(&net_bridge, cx, |o| o.max_delay_ms = value.max(0.0) as u32);
+                        }
+                    },
+                ),
+            )
+            .disabled(!enabled)
+            .description("Each looped frame is delayed by a random amount up to this, simulating network jitter."),
+        )
+}
+
+/// A raw (untitled — `ui::vu_meter::VuMeter` draws its own per-bar labels) `SettingItem::render` row
+/// embedding one shared `VuMeter` entity — see `SettingsWindow::vu_meter`'s doc for why the same entity
+/// is cloned into two places on this page rather than built twice.
+fn vu_meter_item(vu_meter: Entity<VuMeter>) -> SettingItem {
+    SettingItem::render(move |_options, _window, _cx| vu_meter.clone())
+}
+
+/// Applies `f` to a copy of the current persisted `LoopbackOptions`, then both persists it
+/// (`SettingsStore`) and hot-applies it (`NetworkBridge::set_loopback_options`) — same shape as
+/// `update_voice_options`, one level down.
+fn update_loopback_options(net_bridge: &Rc<NetworkBridge>, cx: &mut App, f: impl FnOnce(&mut LoopbackOptions)) {
+    let mut options = cx.global::<SettingsStore>().settings().loopback_options;
+    f(&mut options);
+    cx.global_mut::<SettingsStore>().set_loopback_options(options);
+    net_bridge.set_loopback_options(options);
+}
+
+fn voice_icon() -> Icon {
+    Icon::empty().path("icons/rumble/volume-2.svg")
+}
+
+/// STEP 9: dedicated key-binding page, mirroring the original Mumble client's structure
+/// (`GlobalShortcutType`'s actions are all bound through the same general shortcut-recording mechanism,
+/// on their own "Shortcuts" config page — `MainWindow.cpp`/`GlobalShortcut.cpp` — the "Audio" page there
+/// has no key-binding field). One row per [`ShortcutAction`], in [`ShortcutAction::ALL`] order — a flat
+/// list, no sub-grouping, since every row shares the exact same "click Record, press a combo" shape and
+/// the action set is still small (see PLAN.md's STEP 9 entry for why it's scoped to these seven).
+/// Capturing a combo already bound to a different action doesn't happen inline here — see
+/// `make_shortcut_on_change`'s doc for the confirm-and-reassign flow.
+fn shortcuts_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, _cx: &App) -> SettingPage {
+    let mut group = SettingGroup::new().title("Key bindings");
+    for action in ShortcutAction::ALL {
+        let capture = this.shortcut_captures.get(&action).expect("every ShortcutAction has a capture entity, built in SettingsWindow::new").clone();
+        group = group.item(
+            SettingItem::new(action.label(), SettingField::render(move |_options, _window, _cx| capture.clone()))
+                .description("Click Record, then press the key combination — Esc cancels and keeps the previous binding."),
+        );
+    }
+
+    SettingPage::new("Shortcuts").icon(shortcuts_icon()).group(group)
+}
+
+/// No `IconName` variant covers a keyboard/shortcuts concept (checked against the full enum, same as
+/// `device_icon`'s note) — vendors a Lucide-style `keyboard.svg`, matching the stroke/viewBox
+/// conventions of the icons already vendored in STEP 7.1.
+fn shortcuts_icon() -> Icon {
+    Icon::empty().path("icons/rumble/keyboard.svg")
+}
+
+/// STEP 9: reserved dropdown key for "keep following the OS light/dark appearance" — an actual
+/// `ThemeRegistry` theme name is never empty (`ThemeConfig::name` always comes from a real theme file),
+/// so this can't collide with a real theme.
+const FOLLOW_SYSTEM_THEME_KEY: &str = "";
+
+/// STEP 9 follow-up: snapshot of every theme name considered "bundled" (`ThemeRegistry`'s own 2
+/// defaults plus `ui::assets::BUILTIN_THEME_JSONS`), for the theme picker's "Bundled themes"/"User
+/// themes" sections — a plain `Global` rather than something recomputed on demand, since re-parsing
+/// `BUILTIN_THEME_JSONS` on every Appearance page render would need a new `serde_json` dependency this
+/// crate doesn't otherwise have, for no real benefit over just snapshotting the registry's own name set
+/// once. Never touched again after `snapshot_bundled_theme_names` — a theme not in this set at
+/// render time is a user theme, full stop, whether it was loaded before or after the snapshot was taken.
+#[derive(Default)]
+struct BundledThemeNames(BTreeSet<SharedString>);
+impl Global for BundledThemeNames {}
+
+/// Must be called once, right after loading the bundled themes and **before** [`load_user_themes`] —
+/// loading order here is load-bearing, not just incidental: anything not in this snapshot when the
+/// Appearance page later renders is treated as a user theme.
+pub(crate) fn snapshot_bundled_theme_names(cx: &mut App) {
+    let names = ThemeRegistry::global(cx).themes().keys().cloned().collect();
+    cx.set_global(BundledThemeNames(names));
+}
+
+/// STEP 9 follow-up: the user's own custom-theme drop folder, a sibling of `settings.toml` (same
+/// `directories::ProjectDirs` config dir every other per-user rumble file already uses).
+pub(crate) fn user_themes_dir() -> Option<std::path::PathBuf> {
+    let (qualifier, organization, application) = crate::app_identity::PROJECT_DIRS_IDENTIFIER;
+    let project_dirs = directories::ProjectDirs::from(qualifier, organization, application)?;
+    Some(project_dirs.config_dir().join("themes"))
+}
+
+/// Scans [`user_themes_dir`] for `*.json` files and loads each into `ThemeRegistry`. Called once at
+/// startup and again every time the Settings window opens (`SettingsWindow::new`) — a theme dropped in
+/// while `rumble` isn't running, or while it's running with Settings closed, shows up the next time the
+/// Appearance page is visited, no restart needed (no filesystem watcher, unlike STEP 5.9's now-removed
+/// `watch_dir` — a fresh scan on every Settings-open is simple, cheap, and doesn't depend on a runtime
+/// path resolved the wrong way, the exact bug that `include_str!`-based bundled-theme loading just
+/// fixed). Creates the directory itself (best-effort) if it doesn't exist yet, so [`user_themes_dir`]
+/// always has somewhere real to point "Open themes folder" at. A file that fails to read or parse is
+/// logged and skipped, not fatal to the rest — same "one bad entry doesn't take down the others"
+/// precedent as `identity::IdentityStore::list`.
+pub(crate) fn load_user_themes(cx: &mut App) {
+    let Some(dir) = user_themes_dir() else { return };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!("failed to create the user themes directory: {e}");
+        return;
+    }
+    load_themes_from_dir(&dir, cx);
+}
+
+/// The actual directory scan, split out from [`load_user_themes`] so it's testable against a temp
+/// directory instead of the real per-user config path (same "swap in a fixture path" rationale as
+/// `state::SettingsStore::at`/`identity::IdentityStore::at`).
+fn load_themes_from_dir(dir: &std::path::Path, cx: &mut App) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                if let Err(e) = ThemeRegistry::global_mut(cx).load_themes_from_str(&content) {
+                    tracing::warn!("ignored invalid user theme file {}: {e}", path.display());
+                }
+            }
+            Err(e) => tracing::warn!("failed to read user theme file {}: {e}", path.display()),
+        }
+    }
+}
+
+/// STEP 9: applies `name` (a `ThemeRegistry` theme name) or, if `None`, restores the OS-appearance-
+/// following default (STEP 5.1's `Theme::sync_system_appearance`, unchanged). A pinned theme survives a
+/// later OS light/dark flip: setting *both* `Theme::light_theme`/`dark_theme` to the same config means
+/// `sync_system_appearance`'s own re-derivation on the next OS change (it always re-applies whichever
+/// of the two matches the new mode) keeps landing on that same pinned config either way, instead of
+/// silently reverting to the registry default the next time the OS appearance changes. Called both at
+/// startup (`main.rs`, once the bundled and user themes are loaded) and live from this page's picker.
+pub(crate) fn apply_theme_preference(name: Option<&str>, window: Option<&mut Window>, cx: &mut App) {
+    let registry = ThemeRegistry::global(cx);
+    let (light, dark) = match name.and_then(|name| registry.themes().get(name)) {
+        Some(config) => (config.clone(), config.clone()),
+        None => (registry.default_light_theme().clone(), registry.default_dark_theme().clone()),
+    };
+    let theme = Theme::global_mut(cx);
+    theme.light_theme = light;
+    theme.dark_theme = dark;
+    let mode = theme.mode;
+    Theme::change(mode, window, cx);
+}
+
+/// STEP 9 follow-up: a hand-built dropdown instead of `SettingField::dropdown` — that constructor only
+/// takes a flat `Vec<(value, label)>`, no way to insert the "Bundled themes"/"User themes" section
+/// labels the user asked for. Replicates `gpui_component::setting::fields::DropdownField`'s own
+/// rendering (a `Button` + `Button::dropdown_menu_with_anchor`, the exact same widget `SettingField::
+/// dropdown` uses internally) by hand, inserting `PopupMenu::label`/`separator` between the "Follow
+/// system" entry, the bundled group, and the user group (only shown at all if non-empty).
+fn theme_field(cx: &App, bundled: Vec<SharedString>, user: Vec<SharedString>) -> SettingItem {
+    let current = cx.global::<SettingsStore>().settings().theme_name.clone();
+    let current_value: SharedString = current.clone().unwrap_or_default().into();
+    let current_label: SharedString = current.unwrap_or_else(|| "Follow system".to_string()).into();
+
+    SettingItem::new(
+        "Theme",
+        SettingField::render(move |options, _window, _cx| {
+            let current_value = current_value.clone();
+            let bundled = bundled.clone();
+            let user = user.clone();
+            Button::new("theme-picker")
+                .when(options.layout.is_vertical(), |this| this.w_full())
+                .label(current_label.clone())
+                .dropdown_caret(true)
+                .outline()
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    let mut menu = menu.item(
+                        PopupMenuItem::new("Follow system").checked(current_value == FOLLOW_SYSTEM_THEME_KEY).on_click(
+                            |_, window, cx| {
+                                cx.global_mut::<SettingsStore>().set_theme_name(None);
+                                apply_theme_preference(None, Some(window), cx);
+                            },
+                        ),
+                    );
+                    menu = menu.separator().label("Bundled themes");
+                    for name in &bundled {
+                        menu = menu.item(theme_menu_item(name.clone(), &current_value));
+                    }
+                    if !user.is_empty() {
+                        menu = menu.separator().label("User themes");
+                        for name in &user {
+                            menu = menu.item(theme_menu_item(name.clone(), &current_value));
+                        }
+                    }
+                    // Real bug caught live: without this, `PopupMenu::render` (`popup_menu.rs:1358-1375`
+                    // in the pinned checkout) applies no `max_h`/`overflow_y_scroll`/scrollbar at all —
+                    // the menu just renders at its full natural height with nothing to reach whatever
+                    // doesn't fit on screen. With "Follow system" + 2 registry defaults + 22 bundled
+                    // themes + section labels (and however many user themes), this list is long enough
+                    // that it needs to actually scroll, unlike the 2-4 item dropdowns elsewhere on this
+                    // page that never needed it.
+                    menu.scrollable(true)
+                })
+        }),
+    )
+    .description("Pick a specific theme, or follow this OS's light/dark appearance automatically.")
+}
+
+/// One selectable theme entry, shared by the "Bundled themes" and "User themes" sections of
+/// [`theme_field`]'s dropdown.
+fn theme_menu_item(name: SharedString, current_value: &SharedString) -> PopupMenuItem {
+    let checked = &name == current_value;
+    let name_for_click = name.clone();
+    PopupMenuItem::new(name).checked(checked).on_click(move |_, window, cx| {
+        cx.global_mut::<SettingsStore>().set_theme_name(Some(name_for_click.to_string()));
+        apply_theme_preference(Some(&name_for_click), Some(window), cx);
+    })
+}
+
+/// STEP 9 follow-up: opens [`user_themes_dir`] in the OS's default file manager
+/// (`gpui::App::reveal_path` — the XDG desktop portal's `OpenDirectoryRequest` on Linux, Finder on
+/// macOS, Explorer on Windows) so dropping in a custom theme JSON doesn't require knowing/typing the
+/// path by hand.
+fn open_themes_folder_item() -> SettingItem {
+    SettingItem::render(|_options, _window, _cx| {
+        Button::new("open-themes-folder").small().label("Open themes folder").icon(IconName::FolderOpen).on_click(|_, _window, cx| {
+            if let Some(dir) = user_themes_dir() {
+                cx.reveal_path(&dir);
+            }
+        })
+    })
+    .description("Drop your own theme JSON files here — rescanned every time Settings opens.")
+}
+
+/// STEP 9: theme picker + window-behavior toggles — the "preferenze UI" third of this STEP's scope (the
+/// other two are the Shortcuts page above and `SettingsStore`'s own corrupt-config handling, which has
+/// no UI). "Always on top" was planned here too but turned out infeasible with the current `gpui`
+/// version (no live-togglable primitive, and Wayland's `xdg-shell` has no such concept for a normal
+/// top-level window at all) — logged in `MISSING_FEATURES.md` instead of shipping a toggle that would
+/// silently do nothing.
+fn appearance_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
+    let theme_group = SettingGroup::new()
+        .title("Theme")
+        .item(theme_field(cx, this.theme_bundled.clone(), this.theme_user.clone()))
+        .item(open_themes_folder_item());
+
+    let behavior_group = SettingGroup::new().title("Window behavior").item(
+        SettingItem::new(
+            "Confirm before quitting while connected",
+            SettingField::switch(
+                |cx: &App| cx.global::<SettingsStore>().settings().confirm_quit_while_connected,
+                |enabled: bool, cx: &mut App| cx.global_mut::<SettingsStore>().set_confirm_quit_while_connected(enabled),
+            ),
+        )
+        .description("Ask before closing the main window while connected to a server, instead of disconnecting silently."),
+    );
+
+    SettingPage::new("Appearance").icon(IconName::Palette).group(theme_group).group(behavior_group)
+}
+
+/// Applies `f` to a copy of the current persisted `VoiceOptions`, then both persists it
+/// (`SettingsStore`) and hot-applies it (`NetworkBridge::set_voice_options`) — shared by every DSP
+/// field on the "Voice" page (and, `pub(crate)`, by `ui::audio_wizard`'s own voice-option fields — same
+/// reuse precedent as the device-dropdown helpers below) so each one only needs to say which single
+/// field it changes.
+pub(crate) fn update_voice_options(net_bridge: &Rc<NetworkBridge>, cx: &mut App, f: impl FnOnce(&mut VoiceOptions)) {
+    let mut options = cx.global::<SettingsStore>().settings().voice_options;
+    f(&mut options);
+    cx.global_mut::<SettingsStore>().set_voice_options(options);
+    net_bridge.set_voice_options(options);
+}
+
+/// Backing entity for [`number_field`]'s hand-rolled `InputState` — mirrors `gpui_component::setting::
+/// fields::number::NumberField`'s own private `State` (vendored source read directly), minus the
+/// `NumberInputEvent::Step` subscription that field's bug lives in (see [`number_field`]'s own doc).
+struct NumberFieldState {
+    input: Entity<InputState>,
+    initial_value: f64,
+    _subscription: Subscription,
+}
+
+/// Replaces `SettingField::number_input`/`NumberFieldOptions` for every numeric field on this page — a
+/// real bug found investigating this STEP (PLAN.md's STEP 7.6 entry): `gpui_component::setting::fields::
+/// number::NumberField::render` builds its own `InputState` via `InputState::new(window, cx).
+/// default_value(...)` and never calls `.step()/.min()/.max()` on it (vendored source read directly, not
+/// assumed). `InputState`'s own default (`number_step: Some(NumberStep::Fixed(1.0))`, no `number_min`/
+/// `number_max`) then wins: the widget's +/- buttons (and Up/Down keys) step the *displayed* text by a
+/// raw, unclamped 1.0 entirely inside `InputState::on_number_input_step`, which only falls through to
+/// `NumberField`'s real clamp/persist subscription (`NumberInputEvent::Step`) when `number_step` is
+/// explicitly `None` — never the case here. Typed edits are unaffected (`InputEvent::Change` isn't gated
+/// by any of this), so every one of these fields visibly "works" until someone actually clicks +/-, which
+/// silently changes the displayed number without ever touching the persisted `VoiceOptions`/
+/// `LoopbackOptions`.
+///
+/// The fix: build the `InputState` ourselves with `.step(step).min(min).max(max)` set correctly, which
+/// makes `InputState`'s *own* internal stepping do the right clamped math directly — verified reading
+/// `on_number_input_step`/`step_value` in the vendored `number_input.rs`, not just assumed: `step_value`
+/// already clamps against `number_min`/`number_max` when they're set. It still emits `InputEvent::Change`
+/// for a stepped edit exactly like a typed one — `replace_text_in_range_silent`'s "silent" only suppresses
+/// the completion-trigger UI (`state.rs`'s own `if !self.silent_replace_text { self.handle_completion_
+/// trigger(..) }`), never the `cx.emit(InputEvent::Change)` call right below it, which isn't gated on the
+/// silent flag at all. So one `Change` subscription below catches both typed and stepped edits.
+/// Otherwise mirrors `NumberField::render`'s own technique exactly (`window.use_keyed_state`, keyed so the
+/// same field keeps its `InputState`/focus/cursor across re-renders instead of losing it every frame) —
+/// this is the fix `ui::audio_wizard`'s hand-built VAD threshold field already stumbled onto half of
+/// (missing only the `.step()/.min()/.max()` calls themselves, see that module's own STEP 7.6 fix).
+/// Builds an `InputState` configured for numeric `.step()/.min()/.max()` self-clamping (STEP 7.6 Bug 2's
+/// fix — see [`number_field`]'s own doc for the full investigation), with its initial text materialized
+/// *eagerly* via `set_value` rather than the builder's own `.default_value(...)` (STEP 7.6 hotfix — see
+/// [`number_field`]'s doc for why `.default_value(...)`'s materialization is deferred and unreliable for
+/// a freshly-constructed widget with no guaranteed follow-up repaint). `pub(crate)` so `ui::audio_wizard`'s
+/// hand-built VAD threshold field shares this exact construction instead of re-deriving it — that field
+/// used to build its `InputState` with the same `.step()/.min()/.max()` calls but still through
+/// `.default_value(...)`, latent to the same blank-on-first-paint bug this fixes, just not yet observed
+/// there because a `VuMeter`'s poll loop happens to always be running nearby and papers over it with an
+/// incidental follow-up repaint (see that module's own construction site).
+pub(crate) fn build_number_input_state(window: &mut Window, cx: &mut App, min: f64, max: f64, step: f64, initial_value: f64) -> Entity<InputState> {
+    let input = cx.new(|cx| InputState::new(window, cx).step(step).min(min).max(max));
+    input.update(cx, |input, cx| {
+        input.set_value(SharedString::from(initial_value.to_string()), window, cx);
+    });
+    input
+}
+
+fn number_field(
+    key: &'static str,
+    min: f64,
+    max: f64,
+    step: f64,
+    value: impl Fn(&App) -> f64 + Clone + 'static,
+    set_value: impl Fn(f64, &mut App) + Clone + 'static,
+) -> SettingField<SharedString> {
+    SettingField::render(move |options, window, cx| {
+        let current = value(cx);
+        let init_value = value.clone();
+        let subscription_set_value = set_value.clone();
+        let state = window.use_keyed_state(SharedString::from(key), cx, move |window, cx| {
+            // STEP 7.6 hotfix: see `build_number_input_state`'s own doc for why this goes through
+            // `set_value` (via that shared helper) rather than the more obvious `.default_value(...)` --
+            // deliberate, not an oversight, and load-bearing for every field on this page below the fold.
+            let initial = init_value(cx);
+            let input = build_number_input_state(window, cx, min, max, step, initial);
+            let subscription = cx.subscribe_in(&input, window, move |state: &mut NumberFieldState, input, event: &InputEvent, window, cx| {
+                let InputEvent::Change = event else { return };
+                let Ok(typed) = input.read(cx).value().parse::<f64>() else { return };
+                let clamped = typed.clamp(min, max);
+                if clamped == state.initial_value {
+                    return;
+                }
+                subscription_set_value(clamped, cx);
+                state.initial_value = clamped;
+                if clamped != typed {
+                    input.update(cx, |input, cx| {
+                        input.set_value(SharedString::from(clamped.to_string()), window, cx);
+                    });
+                }
+            });
+            NumberFieldState { input, initial_value: init_value(cx), _subscription: subscription }
+        });
+
+        // Sync the displayed value when the underlying setting changed externally — same reasoning as
+        // `NumberField::render`'s own equivalent step.
+        state.update(cx, |state, cx| {
+            if state.initial_value != current {
+                state.initial_value = current;
+                state.input.update(cx, |input, cx| {
+                    input.set_value(SharedString::from(current.to_string()), window, cx);
+                });
+            }
+        });
+
+        // Bugfix (user-reported, screenshots): correct at a narrow window width, but the field
+        // collapsed to near-invisible at a wide one. Root cause (`gpui_component::setting::
+        // SettingItem::render_item`, read directly): the row is `h_flex().justify_between()` with the
+        // title column capped at `.max_w_3_5()` (60%) and the field column (`div#field`, the direct
+        // parent of whatever this closure returns) given *no* explicit width at all — `NumberInput`'s
+        // own `.w_full()` alone just means "fill whatever `div#field` turns out to be", which a wider
+        // window's flex-shrink apparently squeezes down rather than growing. `min_w` on this wrapper
+        // is a hard floor a flex item can't shrink below regardless of that outer computation.
+        div().min_w(px(140.)).child(NumberInput::new(&state.read(cx).input).disabled(options.disabled).w_full())
+    })
+}
+
+/// The three transmit-mode dropdown options — shared by this page's own `transmit_mode_field` and
+/// `ui::audio_wizard`'s equivalent dropdown (`pub(crate)`, same reuse precedent as `device_setting_value`/
+/// `device_setting_from_value`/`dropdown_options_with_default_label` below, instead of forking a second
+/// copy the way this constant and the three functions after it used to be forked).
+pub(crate) const TRANSMIT_MODE_OPTIONS: &[(&str, &str)] = &[("ptt", "Push-to-talk"), ("voice", "Voice activation (VAD)"), ("continuous", "Continuous")];
+
+/// [`TRANSMIT_MODE_OPTIONS`] as the `(value, label)` pairs `SettingField::dropdown`/`ui::audio_wizard`'s
+/// hand-built dropdown both need.
+pub(crate) fn transmit_mode_options() -> Vec<(SharedString, SharedString)> {
+    TRANSMIT_MODE_OPTIONS.iter().map(|(value, label)| (SharedString::from(*value), SharedString::from(*label))).collect()
+}
+
+/// Maps a `TransmitMode` to its dropdown key.
+pub(crate) fn transmit_mode_key(mode: TransmitMode) -> &'static str {
+    match mode {
+        TransmitMode::Ptt => "ptt",
+        TransmitMode::Voice => "voice",
+        TransmitMode::Continuous => "continuous",
+    }
+}
+
+/// Maps a dropdown key back to a `TransmitMode`.
+pub(crate) fn transmit_mode_from_key(key: &str) -> TransmitMode {
+    match key {
+        "voice" => TransmitMode::Voice,
+        "continuous" => TransmitMode::Continuous,
+        _ => TransmitMode::Ptt,
+    }
+}
+
+/// Clamps a raw typed VAD threshold into its valid range — the same `[0.0, 1.0]` bounds
+/// [`vad_threshold_field`] passes to [`number_field`] below (which clamps internally via `InputState`'s
+/// own `min`/`max`), pulled out as a named constant-bounds helper for `ui::audio_wizard`'s hand-built
+/// equivalent field, which doesn't go through `number_field` and so has to clamp explicitly.
+pub(crate) fn clamp_vad_threshold(value: f64) -> f32 {
+    value.clamp(0.0, 1.0) as f32
+}
+
+fn transmit_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+    SettingItem::new(
+        "Mode",
+        SettingField::dropdown(
+            transmit_mode_options(),
+            |cx: &App| SharedString::from(transmit_mode_key(cx.global::<SettingsStore>().settings().voice_options.transmit_mode)),
+            // STEP 7.6 (Bug 1 fix): `vad_threshold` is now an independent `VoiceOptions` field (see
+            // `net::voice::TransmitMode`'s doc) — this setter no longer needs to preserve/thread a
+            // threshold through mode switches, it just sets the mode.
+            move |value: SharedString, cx: &mut App| {
+                update_voice_options(&net_bridge, cx, |o| o.transmit_mode = transmit_mode_from_key(value.as_ref()));
+            },
+        ),
+    )
+    .description("How rumble decides whether to send captured audio — applied immediately, even during an active call.")
+}
+
+/// STEP 7.2: mirrors the original client's `Settings::iJitterBufferSize` slider (1-5, 10ms units —
+/// `AudioOutput.ui:232-259`) as a 10-50ms number field over rumble's own margin concept — see
+/// `VoiceOptions::jitter_buffer_margin_ms`'s doc for why this is a *starting* delay, not a hard floor
+/// like the original's Speex margin. Goes through the same `update_voice_options` persist+hot-apply
+/// helper as every other field on this page, but see this module's own doc for why the "hot-apply" half
+/// is a no-op on an already-active connection for this one field specifically.
+fn jitter_buffer_margin_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+    SettingItem::new(
+        "Jitter buffer margin (ms)",
+        number_field(
+            "jitter-buffer-margin",
+            10.0,
+            50.0,
+            10.0,
+            |cx: &App| cx.global::<SettingsStore>().settings().voice_options.jitter_buffer_margin_ms as f64,
+            {
+                let net_bridge = net_bridge.clone();
+                move |value: f64, cx: &mut App| {
+                    update_voice_options(&net_bridge, cx, |o| o.jitter_buffer_margin_ms = value as u32);
+                }
+            },
+        ),
+    )
+    .description("Starting playback delay before adapting to real jitter — takes effect on the next connection, not the current call.")
+}
+
+/// STEP 7.6 (Bug 1 fix): unconditionally reads/writes `VoiceOptions::vad_threshold` — no mode guard
+/// needed anymore, so this field is now genuinely always editable, matching how it already always
+/// *renders* regardless of mode ("significant only under Voice mode" per its own description text below,
+/// which stays true). Before this fix, the setter's `if let TransmitMode::Voice(_) = ..` guard silently
+/// discarded every edit made while any other mode was active — since `Ptt` is this app's default
+/// transmit mode, a user who tried to set a threshold before ever switching into Voice activation mode
+/// had every edit thrown away with no error, no feedback: exactly "not editable". See `net::voice::
+/// TransmitMode`'s own doc for the full fix.
+fn vad_threshold_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+    SettingItem::new(
+        "Voice activation threshold",
+        number_field(
+            "vad-threshold",
+            0.0,
+            1.0,
+            0.05,
+            |cx: &App| cx.global::<SettingsStore>().settings().voice_options.vad_threshold as f64,
+            move |value: f64, cx: &mut App| {
+                update_voice_options(&net_bridge, cx, |o| o.vad_threshold = value as f32);
+            },
+        ),
+    )
+    .description("Only in \"Voice activation\" mode — minimum probability (0-1) for speech to be transmitted.")
+}
+
+const QUALITY_PRESET_OPTIONS: &[(&str, &str)] = &[("low", "Low"), ("balanced", "Balanced"), ("ultra", "Ultra"), ("custom", "Custom")];
+
+/// STEP 7.3: mirrors the original client's three `AudioWizard` quality/latency presets plus `Custom`
+/// (READ-ONLY reference, `AudioWizard.cpp:742-764`) — see `net::voice::QualityPreset`'s own doc. Goes
+/// through `update_voice_options` like every other field on this page, but see this module's doc for
+/// why the "hot-apply" half is a no-op on an already-active connection for this field and the three
+/// below it specifically (`net::voice::VoicePath::update_options`'s doc has the full reason).
+fn quality_preset_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+    let options = QUALITY_PRESET_OPTIONS.iter().map(|(v, l)| (SharedString::from(*v), SharedString::from(*l))).collect();
+    SettingItem::new(
+        "Preset",
+        SettingField::dropdown(
+            options,
+            |cx: &App| {
+                let key = match cx.global::<SettingsStore>().settings().voice_options.quality_preset {
+                    QualityPreset::Low => "low",
+                    QualityPreset::Balanced => "balanced",
+                    QualityPreset::Ultra => "ultra",
+                    QualityPreset::Custom => "custom",
+                };
+                SharedString::from(key)
+            },
+            move |value: SharedString, cx: &mut App| {
+                update_voice_options(&net_bridge, cx, |o| {
+                    o.quality_preset = match value.as_ref() {
+                        "low" => QualityPreset::Low,
+                        "ultra" => QualityPreset::Ultra,
+                        "custom" => QualityPreset::Custom,
+                        _ => QualityPreset::Balanced,
+                    };
+                });
+            },
+        ),
+    )
+    .description("Low: 16kbps, 60ms/packet. Balanced: 40kbps, 20ms/packet. Ultra: 72kbps, 10ms/packet. Custom: set below. Takes effect on the next connection, not the current call.")
+}
+
+/// Always shown, only actually consulted under `QualityPreset::Custom` — same "always show, doesn't
+/// hurt" precedent as `vad_threshold_field` (that one guards its *setter* against the wrong mode
+/// instead; this one doesn't need to, since an edit made while a fixed preset is active is simply
+/// inert until the user switches to `Custom`, not lost).
+fn custom_bitrate_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+    SettingItem::new(
+        "Custom bitrate (bps)",
+        number_field(
+            "custom-bitrate",
+            8_000.0,
+            192_000.0,
+            1_000.0,
+            |cx: &App| cx.global::<SettingsStore>().settings().voice_options.custom_bitrate_bps as f64,
+            {
+                let net_bridge = net_bridge.clone();
+                move |value: f64, cx: &mut App| {
+                    update_voice_options(&net_bridge, cx, |o| o.custom_bitrate_bps = value as i32);
+                }
+            },
+        ),
+    )
+    .description("Only used when Preset is \"Custom\".")
+}
+
+/// Only 10/20/40/60ms are real single-frame Opus sizes at this app's 10ms base unit — a value in
+/// between (e.g. 30 or 50, reachable with this field's own step) is silently normalized to the nearest
+/// one at connect time (`net::voice::VoiceOptions::effective_bitrate_and_frame_ms`), not rejected here.
+fn custom_frame_duration_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+    SettingItem::new(
+        "Custom frame duration (ms)",
+        number_field(
+            "custom-frame-duration",
+            10.0,
+            60.0,
+            10.0,
+            |cx: &App| cx.global::<SettingsStore>().settings().voice_options.custom_frame_duration_ms as f64,
+            {
+                let net_bridge = net_bridge.clone();
+                move |value: f64, cx: &mut App| {
+                    update_voice_options(&net_bridge, cx, |o| o.custom_frame_duration_ms = value as u64);
+                }
+            },
+        ),
+    )
+    .description("Only used when Preset is \"Custom\" — snapped to the nearest of 10/20/40/60ms.")
+}
+
+fn low_delay_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+    SettingItem::new(
+        "Allow low delay mode",
+        SettingField::switch(
+            |cx: &App| cx.global::<SettingsStore>().settings().voice_options.low_delay_mode,
+            {
+                let net_bridge = net_bridge.clone();
+                move |enabled: bool, cx: &mut App| {
+                    update_voice_options(&net_bridge, cx, |o| o.low_delay_mode = enabled);
+                }
+            },
+        ),
+    )
+    .description("Trades some quality for lower algorithmic delay — only changes anything at 64kbps or above. Takes effect on the next connection, not the current call.")
+}
+
+const NS_LEVEL_OPTIONS: &[(&str, &str)] =
+    &[("off", "Off"), ("low", "Low"), ("moderate", "Moderate"), ("high", "High"), ("very_high", "Very high")];
+
+fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+    let options = NS_LEVEL_OPTIONS.iter().map(|(v, l)| (SharedString::from(*v), SharedString::from(*l))).collect();
+    SettingItem::new(
+        "Noise suppression",
+        SettingField::dropdown(
+            options,
+            |cx: &App| {
+                let key = match cx.global::<SettingsStore>().settings().voice_options.ns_level {
+                    NsLevel::Off => "off",
+                    NsLevel::Low => "low",
+                    NsLevel::Moderate => "moderate",
+                    NsLevel::High => "high",
+                    NsLevel::VeryHigh => "very_high",
+                };
+                SharedString::from(key)
+            },
+            move |value: SharedString, cx: &mut App| {
+                update_voice_options(&net_bridge, cx, |o| {
+                    o.ns_level = match value.as_ref() {
+                        "off" => NsLevel::Off,
+                        "low" => NsLevel::Low,
+                        "moderate" => NsLevel::Moderate,
+                        "very_high" => NsLevel::VeryHigh,
+                        _ => NsLevel::High,
+                    };
+                });
+            },
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_vad_threshold, default_label_for_path, load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options};
+    use crate::net::TransmitMode;
+    use gpui::SharedString;
+    use gpui_component::ThemeRegistry;
+    use std::path::Path;
+
+    #[test]
+    fn default_label_for_path_uses_the_file_stem() {
+        assert_eq!(default_label_for_path(Path::new("/home/user/Documents/my-cert.p12")), "imported-my-cert");
+    }
+
+    /// A unique temp directory, removed on drop — same rationale as `state::settings`'s own `TestDir`.
+    struct TestThemesDir(std::path::PathBuf);
+
+    impl TestThemesDir {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("rumble-user-themes-test-{nanos}"));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestThemesDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// STEP 9 follow-up: a valid `.json` file loads into the registry; an invalid one and a non-`.json`
+    /// file are both skipped without stopping the scan — mirrors `gpui_component::ThemeRegistry`'s own
+    /// `reload()` behavior ("ignored invalid theme file", logged and skipped), just against a directory
+    /// this test controls instead of the real per-user config path (`load_user_themes` resolves that
+    /// separately, not exercised here). Reuses one of the actually-vendored theme files verbatim (not
+    /// hand-authored JSON) so this test doesn't need to know `ThemeConfig`'s full color schema.
+    #[gpui::test]
+    async fn load_themes_from_dir_loads_valid_json_and_skips_invalid_or_non_json(cx: &mut gpui::TestAppContext) {
+        let dir = TestThemesDir::new();
+        std::fs::write(dir.0.join("matrix.json"), include_str!("../../assets/themes/matrix.json")).unwrap();
+        std::fs::write(dir.0.join("broken.json"), "not valid json {{{").unwrap();
+        std::fs::write(dir.0.join("readme.txt"), "not a theme file at all").unwrap();
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            let themes_before = ThemeRegistry::global(cx).themes().len();
+            load_themes_from_dir(&dir.0, cx);
+            assert!(
+                ThemeRegistry::global(cx).themes().len() > themes_before,
+                "the valid theme file should have been loaded into the registry"
+            );
+        });
+    }
+
+    /// An empty (or nonexistent) directory is a no-op, not an error — `load_themes_from_dir` must not
+    /// panic when there's simply nothing to scan yet (a genuinely fresh user themes folder).
+    #[gpui::test]
+    async fn load_themes_from_dir_is_a_noop_for_an_empty_directory(cx: &mut gpui::TestAppContext) {
+        let dir = TestThemesDir::new();
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            let themes_before = ThemeRegistry::global(cx).themes().len();
+            load_themes_from_dir(&dir.0, cx);
+            assert_eq!(ThemeRegistry::global(cx).themes().len(), themes_before);
+        });
+    }
+
+    // Moved here from `ui::audio_wizard::tests` — these functions are `ui::settings`'s own (that module
+    // imports them, see its top `use`), not a parallel copy of its own.
+
+    #[test]
+    fn transmit_mode_key_maps_each_variant_to_its_dropdown_value() {
+        assert_eq!(transmit_mode_key(TransmitMode::Ptt), "ptt");
+        assert_eq!(transmit_mode_key(TransmitMode::Voice), "voice");
+        assert_eq!(transmit_mode_key(TransmitMode::Continuous), "continuous");
+    }
+
+    #[test]
+    fn transmit_mode_from_key_round_trips_every_option() {
+        assert_eq!(transmit_mode_from_key("ptt"), TransmitMode::Ptt);
+        assert_eq!(transmit_mode_from_key("voice"), TransmitMode::Voice);
+        assert_eq!(transmit_mode_from_key("continuous"), TransmitMode::Continuous);
+    }
+
+    #[test]
+    fn transmit_mode_from_key_falls_back_to_ptt_for_an_unknown_key() {
+        assert_eq!(transmit_mode_from_key("bogus"), TransmitMode::Ptt);
+    }
+
+    #[test]
+    fn transmit_mode_options_match_the_dropdown_keys_exactly() {
+        let options = transmit_mode_options();
+        assert_eq!(
+            options,
+            vec![
+                (SharedString::from("ptt"), SharedString::from("Push-to-talk")),
+                (SharedString::from("voice"), SharedString::from("Voice activation (VAD)")),
+                (SharedString::from("continuous"), SharedString::from("Continuous")),
+            ]
+        );
+    }
+
+    #[test]
+    fn clamp_vad_threshold_passes_through_in_range_values() {
+        assert_eq!(clamp_vad_threshold(0.0), 0.0);
+        assert_eq!(clamp_vad_threshold(0.5), 0.5);
+        assert_eq!(clamp_vad_threshold(1.0), 1.0);
+    }
+
+    #[test]
+    fn clamp_vad_threshold_clamps_out_of_range_values() {
+        assert_eq!(clamp_vad_threshold(-1.0), 0.0);
+        assert_eq!(clamp_vad_threshold(5.0), 1.0);
+    }
+
+    #[test]
+    fn default_label_for_path_falls_back_when_there_is_no_file_name_at_all() {
+        assert_eq!(default_label_for_path(Path::new("/")), "imported-identity");
+    }
+
+    #[test]
+    fn default_label_for_path_keeps_a_dotfile_name_as_is() {
+        // `Path::file_stem` treats a leading-dot name with no other `.` as having no extension —
+        // the whole name is the stem (e.g. ".p12" itself, not "" or "p12").
+        assert_eq!(default_label_for_path(Path::new(".p12")), "imported-.p12");
+    }
+}

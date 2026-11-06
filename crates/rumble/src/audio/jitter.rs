@@ -1,0 +1,612 @@
+//! Per-speaker jitter buffer (STEP 6b). `librumble`'s `VoiceEvent::Audio` carries raw arrival-order
+//! frames with no reordering or pacing (deliberately — see `librumble/porting/STEP_9.md`: a jitter
+//! buffer needs the playback device's own clock, which the library has no visibility into). This
+//! module is that missing piece: one [`SpeakerStream`] per `sender_session`, reordered by
+//! `frame_number` and paced against whatever cadence the caller renders at (`render_into` takes
+//! `now` and an output slice — no clock or device of its own, which is what makes this fully
+//! unit-testable with no audio hardware).
+//!
+//! `frame_number` is a *sample position* counter, not a packet counter: upstream increments it once
+//! per 10ms of audio (`AudioInput.cpp:862/1184`), so a packet spanning `k` 10ms frames occupies
+//! `[frame_number, frame_number + k)`. That's what lets speakers using different frame durations
+//! (10/20/40/60ms are all legal) mix into one fixed-size render block, and is also why a gap of `k`
+//! missing frame numbers is exactly `k * SAMPLES_PER_10MS` samples of silence, not `k` packets.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use crate::audio::SAMPLES_PER_10MS;
+
+/// A session with no entry in a `volumes` map (`render_into`'s parameter) plays at unchanged (`1.0`)
+/// gain — see `state::settings::LocalUserPrefs::local_volume`'s doc for why `1.0`, not `0.0`, is the
+/// meaningful default here.
+const UNITY_GAIN: f32 = 1.0;
+
+/// A gap this large between the next expected `frame_number` and one just received is treated as
+/// upstream's `iFrameCounter` reset after 500 silent 10ms frames (`AudioInput.cpp:1004`) — a restart,
+/// not thousands of "late" frames to discard one at a time. 1000 frames = 10s, comfortably larger
+/// than any real reorder/loss burst but smaller than the 5s-of-silence reset it's meant to catch
+/// (the reset can only ever jump *down* to a small number, never partway).
+const RESTART_GAP_FRAMES: u64 = 1000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct JitterConfig {
+    pub target_samples: usize,
+    pub max_target_samples: usize,
+    pub drop_samples: usize,
+    pub spurt_timeout: Duration,
+}
+
+impl JitterConfig {
+    /// Builds a config with a caller-chosen `target_samples` (STEP 7.2: `net::voice::VoiceOptions::
+    /// jitter_buffer_margin_ms`, the rumble equivalent of the original client's `Settings::
+    /// iJitterBufferSize` floor — see that field's doc) and every other knob at its usual constant.
+    /// `target_samples` still only seeds the *starting* delay: `SpeakerStream::fill_residual`'s
+    /// underrun handling keeps adapting it upward per-speaker exactly as before, capped at
+    /// `max_target_samples`.
+    pub fn new(target_samples: usize) -> Self {
+        Self {
+            target_samples,
+            max_target_samples: crate::audio::JITTER_MAX_TARGET_SAMPLES,
+            drop_samples: crate::audio::JITTER_DROP_SAMPLES,
+            spurt_timeout: crate::audio::SPURT_TIMEOUT,
+        }
+    }
+}
+
+impl Default for JitterConfig {
+    fn default() -> Self {
+        Self::new(crate::audio::JITTER_TARGET_SAMPLES)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpeakerState {
+    /// Withholding output until enough audio has queued up (`target_samples`).
+    Buffering,
+    Playing,
+}
+
+struct SpeakerStream {
+    /// Not-yet-contiguous arrivals, keyed by each packet's starting `frame_number`.
+    queue: BTreeMap<u64, Vec<i16>>,
+    queued_samples: usize,
+    /// Contiguous, ready-to-render samples already pulled out of `queue`.
+    residual: VecDeque<i16>,
+    state: SpeakerState,
+    /// The `frame_number` the next contiguous sample belongs to — the render cursor. `None` until the
+    /// first sample has actually been consumed: a brand-new speaker's very first packets can arrive in
+    /// any order (there's nothing yet to be "late" relative to), so the cursor is seeded from whichever
+    /// `frame_number` happens to be smallest once rendering actually starts pulling from `queue`, not
+    /// from whichever packet happened to arrive first.
+    next_frame_number: Option<u64>,
+    target_samples: usize,
+    last_arrival: Instant,
+    /// A terminator was seen (real `is_terminator`, or a timed-out spurt) — finish once queue and
+    /// residual both drain, instead of treating "nothing queued" as an underrun.
+    terminated: bool,
+    late: u32,
+    dropped: u32,
+    underruns: u32,
+}
+
+impl SpeakerStream {
+    fn new(now: Instant, config: &JitterConfig) -> Self {
+        Self {
+            queue: BTreeMap::new(),
+            queued_samples: 0,
+            residual: VecDeque::new(),
+            state: SpeakerState::Buffering,
+            next_frame_number: None,
+            target_samples: config.target_samples,
+            last_arrival: now,
+            terminated: false,
+            late: 0,
+            dropped: 0,
+            underruns: 0,
+        }
+    }
+
+    fn push(&mut self, frame_number: u64, pcm: Vec<i16>, is_terminator: bool, now: Instant, config: &JitterConfig) {
+        self.last_arrival = now;
+
+        if let Some(next) = self.next_frame_number {
+            if frame_number < next {
+                if next - frame_number > RESTART_GAP_FRAMES {
+                    // Upstream's frame-counter reset (see this module's doc): start over instead of
+                    // counting a huge burst of "late" frames.
+                    self.queue.clear();
+                    self.residual.clear();
+                    self.queued_samples = 0;
+                    self.next_frame_number = Some(frame_number);
+                } else {
+                    self.late += 1;
+                    return;
+                }
+            }
+        }
+
+        self.queued_samples += pcm.len();
+        self.queue.insert(frame_number, pcm);
+        if is_terminator {
+            self.terminated = true;
+        }
+
+        while self.queued_samples > config.drop_samples {
+            if let Some((_, oldest)) = self.queue.pop_first() {
+                self.queued_samples -= oldest.len();
+                self.dropped += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Fills exactly `out.len()` samples into `residual` (pulling from `queue`, inserting silence for
+    /// gaps and — only when nothing at all is available and this speaker isn't finishing — padding as
+    /// an underrun) so the caller can always drain a full block.
+    fn fill_residual(&mut self, n: usize, config: &mut JitterConfig) {
+        while self.residual.len() < n {
+            // Seed the cursor from whichever `frame_number` is smallest once there's actually
+            // something to consume — see this cursor's own doc for why this can't happen at push time.
+            if self.next_frame_number.is_none() {
+                self.next_frame_number = self.queue.keys().next().copied();
+            }
+
+            match (self.queue.first_key_value(), self.next_frame_number) {
+                (Some((&key, _)), Some(next)) if key == next => {
+                    let (_, pcm) = self.queue.pop_first().unwrap();
+                    self.queued_samples -= pcm.len();
+                    let frames_10ms = (pcm.len() / SAMPLES_PER_10MS).max(1) as u64;
+                    self.next_frame_number = Some(next + frames_10ms);
+                    self.residual.extend(pcm);
+                }
+                (Some((&key, _)), Some(next)) => {
+                    // A gap before the next queued packet: exactly `(key - next) * 10ms` of silence.
+                    let gap_frames = key - next;
+                    self.next_frame_number = Some(key);
+                    self.residual.extend(std::iter::repeat_n(0i16, gap_frames as usize * SAMPLES_PER_10MS));
+                }
+                _ => {
+                    if self.terminated {
+                        return; // let the caller see the short/empty residual and finish.
+                    }
+                    self.underruns += 1;
+                    self.target_samples = (self.target_samples + SAMPLES_PER_10MS).min(config.max_target_samples);
+                    self.residual.extend(std::iter::repeat_n(0i16, n - self.residual.len()));
+                }
+            }
+        }
+    }
+}
+
+pub enum RenderStatus {
+    /// Still buffering — contributed nothing this block.
+    Silent,
+    Contributed,
+    /// Contributed (possibly zero, if already fully drained) and is now done — remove this speaker.
+    Finished,
+}
+
+/// Per-`sender_session` jitter buffers, driven by whatever cadence the caller renders at.
+pub struct JitterBuffer {
+    speakers: HashMap<u32, SpeakerStream>,
+    config: JitterConfig,
+    talking_changes: Vec<(u32, bool)>,
+}
+
+impl JitterBuffer {
+    pub fn new(config: JitterConfig) -> Self {
+        Self { speakers: HashMap::new(), config, talking_changes: Vec::new() }
+    }
+
+    /// Feeds one decoded `VoiceEvent::Audio` (already split into its scalar fields, so this module
+    /// never needs to depend on `mumble-client`'s types — see the crate's `audio::` module doc).
+    pub fn push(&mut self, sender_session: u32, frame_number: u64, pcm: Vec<i16>, is_terminator: bool, now: Instant) {
+        let is_new = !self.speakers.contains_key(&sender_session);
+        let config = self.config;
+        let speaker = self.speakers.entry(sender_session).or_insert_with(|| SpeakerStream::new(now, &config));
+        if is_new {
+            self.talking_changes.push((sender_session, true));
+        }
+        speaker.push(frame_number, pcm, is_terminator, now, &config);
+    }
+
+    /// Accumulates every currently-playing speaker's next `out.len()` samples into `out` (added, not
+    /// overwritten — the caller zeroes it first; normalized via `convert::i16_to_f32`, so `1.0 ==
+    /// i16::MAX` as `audio::mixer`'s doc promises), applying the spurt timeout and removing any
+    /// speaker that finishes. Returns how many speakers actually contributed audio this call.
+    ///
+    /// STEP 8.1: `muted` (Local Mute, `net::bridge::ConnectionCommand::SetLocalMute`) still drains a
+    /// muted speaker's queue/residual exactly as normal — only the final add into `out` is skipped —
+    /// so a muted speaker's buffer never backs up and their talk-spurt boundaries (`take_talking_changes`)
+    /// keep firing correctly; the same "still render, just discard" shape `drive_connection`'s own
+    /// `self_deaf` handling already uses for the local user's own deafen. `volumes` (Local Volume,
+    /// `ConnectionCommand::SetLocalVolume`) scales a non-muted speaker's samples before summing; a
+    /// session absent from `volumes` plays at [`UNITY_GAIN`]. Muted takes priority over volume — a
+    /// muted speaker at any `volumes` entry still contributes nothing, rather than the two multiplying.
+    pub fn render_into(&mut self, out: &mut [f32], now: Instant, muted: &HashSet<u32>, volumes: &HashMap<u32, f32>) -> usize {
+        let mut contributors = 0;
+        let mut finished = Vec::new();
+
+        for (&session, speaker) in self.speakers.iter_mut() {
+            if !speaker.terminated && speaker.queue.is_empty() && now.duration_since(speaker.last_arrival) > self.config.spurt_timeout {
+                speaker.terminated = true;
+            }
+
+            let status = match speaker.state {
+                SpeakerState::Buffering if speaker.queued_samples + speaker.residual.len() < speaker.target_samples => {
+                    RenderStatus::Silent
+                }
+                _ => {
+                    speaker.state = SpeakerState::Playing;
+                    speaker.fill_residual(out.len(), &mut self.config);
+
+                    let took = speaker.residual.len().min(out.len());
+                    let is_muted = muted.contains(&session);
+                    let gain = volumes.get(&session).copied().unwrap_or(UNITY_GAIN);
+                    for slot in out.iter_mut().take(took) {
+                        let sample = crate::audio::convert::i16_to_f32(speaker.residual.pop_front().unwrap());
+                        if !is_muted {
+                            *slot += sample * gain;
+                        }
+                    }
+                    if took > 0 && !is_muted {
+                        contributors += 1;
+                    }
+                    if speaker.terminated && speaker.queue.is_empty() && speaker.residual.is_empty() {
+                        RenderStatus::Finished
+                    } else {
+                        RenderStatus::Contributed
+                    }
+                }
+            };
+
+            if matches!(status, RenderStatus::Finished) {
+                finished.push(session);
+            }
+        }
+
+        for session in finished {
+            self.speakers.remove(&session);
+            self.talking_changes.push((session, false));
+        }
+
+        contributors
+    }
+
+    /// Drains the `(session, now_talking)` transitions accumulated since the last call.
+    pub fn take_talking_changes(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.talking_changes)
+    }
+
+    pub fn remove_speaker(&mut self, session: u32) {
+        if self.speakers.remove(&session).is_some() {
+            self.talking_changes.push((session, false));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> JitterConfig {
+        JitterConfig {
+            target_samples: SAMPLES_PER_10MS * 2, // 20ms, small so tests don't need huge inputs
+            max_target_samples: SAMPLES_PER_10MS * 10,
+            drop_samples: SAMPLES_PER_10MS * 20,
+            spurt_timeout: Duration::from_millis(400),
+        }
+    }
+
+    fn frame(len_10ms_units: usize, fill: i16) -> Vec<i16> {
+        vec![fill; len_10ms_units * SAMPLES_PER_10MS]
+    }
+
+    /// `render_into` normalizes samples (`convert::i16_to_f32`, `1.0 == i16::MAX`) rather than passing
+    /// through raw `i16` magnitudes — this mirrors that conversion for test assertions.
+    fn norm(raw: i16) -> f32 {
+        crate::audio::convert::i16_to_f32(raw)
+    }
+
+    fn render(buffer: &mut JitterBuffer, n: usize, now: Instant) -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        buffer.render_into(&mut out, now, &HashSet::new(), &HashMap::new());
+        out
+    }
+
+    #[test]
+    fn buffering_withholds_output_until_target_reached() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        // Below target (2 frames = 20ms): only 1 frame queued.
+        buffer.push(1, 0, frame(1, 100), false, t0);
+        let out = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        assert!(out.iter().all(|&s| s == 0.0), "should still be buffering, contributed nothing");
+    }
+
+    #[test]
+    fn reaching_the_target_starts_playback_in_frame_number_order() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 111), false, t0);
+        buffer.push(1, 1, frame(1, 222), false, t0); // now at target (2 frames)
+
+        let out = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        assert!(out.iter().all(|&s| s == norm(111)), "first rendered block should be the first frame's samples");
+
+        let out2 = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        assert!(out2.iter().all(|&s| s == norm(222)), "second block should be the second frame's samples");
+    }
+
+    #[test]
+    fn out_of_order_frames_are_reordered_by_frame_number() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        // Frame 1 arrives before frame 0.
+        buffer.push(1, 1, frame(1, 222), false, t0);
+        buffer.push(1, 0, frame(1, 111), false, t0);
+
+        let out = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        assert!(out.iter().all(|&s| s == norm(111)), "frame 0 must render before frame 1 despite arrival order");
+    }
+
+    #[test]
+    fn a_late_frame_is_dropped_and_counted() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 111), false, t0);
+        buffer.push(1, 1, frame(1, 222), false, t0);
+        render(&mut buffer, SAMPLES_PER_10MS, t0); // consumes frame 0, next_frame_number now 1
+
+        // Frame 0 arrives again, now genuinely late (not a restart: gap is tiny).
+        buffer.push(1, 0, frame(1, 999), false, t0);
+        assert_eq!(buffer.speakers.get(&1).unwrap().late, 1);
+    }
+
+    #[test]
+    fn a_gap_of_n_frames_yields_exactly_n_times_10ms_of_silence() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 111), false, t0);
+        buffer.push(1, 1, frame(1, 111), false, t0); // reach target, frame 0 and 1 queued
+        // Skip frames 2..5 (a 3-frame gap), frame 5 arrives next.
+        buffer.push(1, 5, frame(1, 222), false, t0);
+
+        render(&mut buffer, SAMPLES_PER_10MS, t0); // frame 0
+        render(&mut buffer, SAMPLES_PER_10MS, t0); // frame 1
+        let gap1 = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        let gap2 = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        let gap3 = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        for block in [&gap1, &gap2, &gap3] {
+            assert!(block.iter().all(|&s| s == 0.0), "the 3-frame gap must be exactly silence, no more no less");
+        }
+        let after_gap = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        assert!(after_gap.iter().all(|&s| s == norm(222)), "frame 5 must render immediately after the gap");
+    }
+
+    #[test]
+    fn an_underrun_raises_the_target_and_is_capped() {
+        let mut config = test_config();
+        config.target_samples = SAMPLES_PER_10MS; // reach Playing after just one frame
+        let mut buffer = JitterBuffer::new(config);
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 111), false, t0);
+        render(&mut buffer, SAMPLES_PER_10MS, t0); // drains the only frame, now Playing with nothing queued
+
+        render(&mut buffer, SAMPLES_PER_10MS, t0); // underrun: nothing queued, not terminated
+        let target_after_one = buffer.speakers.get(&1).unwrap().target_samples;
+        assert_eq!(target_after_one, SAMPLES_PER_10MS * 2);
+
+        // Repeated underruns keep growing the target, capped at `max_target_samples`.
+        for _ in 0..20 {
+            render(&mut buffer, SAMPLES_PER_10MS, t0);
+        }
+        let target_after_many = buffer.speakers.get(&1).unwrap().target_samples;
+        assert_eq!(target_after_many, config.max_target_samples);
+    }
+
+    #[test]
+    fn a_terminator_drains_then_removes_the_speaker_and_reports_talking_false() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 111), false, t0);
+        buffer.push(1, 1, frame(1, 222), true, t0); // reaches target and terminates
+
+        assert_eq!(buffer.take_talking_changes(), vec![(1, true)]);
+
+        render(&mut buffer, SAMPLES_PER_10MS, t0); // frame 0
+        assert!(buffer.speakers.contains_key(&1), "must not remove before its audio has actually drained");
+        render(&mut buffer, SAMPLES_PER_10MS, t0); // frame 1 (the terminator's own payload) drains it
+
+        assert!(!buffer.speakers.contains_key(&1), "speaker should be removed once fully drained");
+        assert_eq!(buffer.take_talking_changes(), vec![(1, false)]);
+    }
+
+    #[test]
+    fn a_lost_terminator_times_out_to_the_same_result() {
+        let mut config = test_config();
+        config.target_samples = SAMPLES_PER_10MS;
+        config.spurt_timeout = Duration::from_millis(100);
+        let mut buffer = JitterBuffer::new(config);
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 111), false, t0); // no terminator -- it was lost
+        render(&mut buffer, SAMPLES_PER_10MS, t0); // drains the only frame
+
+        // Before the timeout: still present (would otherwise just be a normal underrun).
+        render(&mut buffer, SAMPLES_PER_10MS, t0 + Duration::from_millis(50));
+        assert!(buffer.speakers.contains_key(&1));
+
+        // Past the timeout with nothing queued: treated as if a terminator had arrived, and removed
+        // once its (empty) residual/queue confirm there's nothing left to drain.
+        render(&mut buffer, SAMPLES_PER_10MS, t0 + Duration::from_millis(150));
+        assert!(!buffer.speakers.contains_key(&1));
+    }
+
+    #[test]
+    fn overflow_past_the_drop_threshold_drops_the_oldest_queued_frames() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        // Push far more than `drop_samples` (20 frames) worth of frames while never rendering, all far
+        // enough apart from `next_frame_number` (0) to stay legitimately "queued", not "late".
+        for i in 0..40u64 {
+            buffer.push(1, i, frame(1, i as i16), false, t0);
+        }
+        let speaker = buffer.speakers.get(&1).unwrap();
+        assert!(speaker.dropped > 0, "pushing far past drop_samples must have dropped the oldest frames");
+        assert!(
+            !speaker.queue.contains_key(&0),
+            "frame 0 (the oldest) must be the one dropped, not a more recent frame"
+        );
+    }
+
+    #[test]
+    fn a_frame_number_reset_to_zero_mid_session_is_a_restart_not_a_flood_of_late_frames() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        // Advance the render cursor past `RESTART_GAP_FRAMES` via real, sequential consumption --
+        // pushing a lone high `frame_number` without ever rendering it wouldn't move the cursor at
+        // all, since it only advances by actually draining contiguous frames (see its own doc).
+        let advance_past_restart_threshold = RESTART_GAP_FRAMES + 5;
+        for frame_number in 0..advance_past_restart_threshold {
+            buffer.push(1, frame_number, frame(1, 1), false, t0);
+            render(&mut buffer, SAMPLES_PER_10MS, t0);
+        }
+        let cursor_before_reset = buffer.speakers.get(&1).unwrap().next_frame_number.unwrap();
+        assert!(
+            cursor_before_reset > RESTART_GAP_FRAMES,
+            "test setup must actually push the cursor past the restart threshold via real consumption"
+        );
+
+        // A reset to frame_number 0 (upstream's 5s-silence iFrameCounter reset) must restart the
+        // stream instead of being counted as ~1000 late frames.
+        buffer.push(1, 0, frame(1, 222), false, t0);
+        let speaker = buffer.speakers.get(&1).unwrap();
+        assert_eq!(speaker.late, 0, "a reset must not be counted as a late frame");
+        assert_eq!(speaker.next_frame_number, Some(0), "the render cursor must restart at the reset frame_number");
+    }
+
+    #[test]
+    fn a_60ms_frame_spans_six_10ms_render_blocks() {
+        let mut config = test_config();
+        config.target_samples = SAMPLES_PER_10MS * 6;
+        let mut buffer = JitterBuffer::new(config);
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(6, 77), false, t0); // one 60ms packet
+
+        for _ in 0..6 {
+            let out = render(&mut buffer, SAMPLES_PER_10MS, t0);
+            assert!(out.iter().all(|&s| s == norm(77)), "every one of the six 10ms blocks must carry this frame's audio");
+        }
+    }
+
+    #[test]
+    fn multiple_speakers_accumulate_into_the_same_output_instead_of_overwriting() {
+        let mut config = test_config();
+        config.target_samples = SAMPLES_PER_10MS;
+        let mut buffer = JitterBuffer::new(config);
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 100), false, t0);
+        buffer.push(2, 0, frame(1, 50), false, t0);
+
+        let out = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        assert!(out.iter().all(|&s| s == norm(100) + norm(50)), "two speakers' samples must sum, not overwrite each other");
+    }
+
+    /// STEP 7.2: `JitterConfig::new`'s `target_samples` argument (not just the hardcoded
+    /// `JITTER_TARGET_SAMPLES` default) must actually be what a freshly-created speaker buffers up to
+    /// before it starts playing — this is what makes the settings-page margin meaningful.
+    #[test]
+    fn a_custom_initial_target_from_jitter_config_new_is_honored() {
+        let config = JitterConfig::new(SAMPLES_PER_10MS * 5); // 50ms, distinct from the 4-frame default
+        let mut buffer = JitterBuffer::new(config);
+        let t0 = Instant::now();
+
+        // Below the custom target (5 frames): still buffering.
+        for i in 0..4u64 {
+            buffer.push(1, i, frame(1, 1), false, t0);
+        }
+        let out = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        assert!(out.iter().all(|&s| s == 0.0), "must still be buffering below the custom target");
+
+        // The 5th frame reaches the custom target and playback starts.
+        buffer.push(1, 4, frame(1, 1), false, t0);
+        let out = render(&mut buffer, SAMPLES_PER_10MS, t0);
+        assert!(out.iter().any(|&s| s != 0.0), "must start playing once the custom target is reached");
+    }
+
+    #[test]
+    fn render_into_returns_the_number_of_contributing_speakers() {
+        let mut config = test_config();
+        config.target_samples = SAMPLES_PER_10MS;
+        let mut buffer = JitterBuffer::new(config);
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 100), false, t0);
+        buffer.push(2, 0, frame(1, 1), false, t0);
+
+        let mut out = vec![0.0f32; SAMPLES_PER_10MS];
+        let contributors = buffer.render_into(&mut out, t0, &HashSet::new(), &HashMap::new());
+        assert_eq!(contributors, 2);
+    }
+
+    /// STEP 8.1: a muted speaker's samples are excluded from `out` and from the `contributors` count,
+    /// but their queue still drains normally (see `render_into`'s own doc for why: this must not back
+    /// up their buffer or block their talk-spurt boundaries).
+    #[test]
+    fn a_locally_muted_speaker_is_drained_but_excluded_from_the_mix() {
+        let mut config = test_config();
+        config.target_samples = SAMPLES_PER_10MS;
+        let mut buffer = JitterBuffer::new(config);
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 100), false, t0); // muted
+        buffer.push(2, 0, frame(1, 50), false, t0); // not muted
+
+        let muted = HashSet::from([1u32]);
+        let mut out = vec![0.0f32; SAMPLES_PER_10MS];
+        let contributors = buffer.render_into(&mut out, t0, &muted, &HashMap::new());
+
+        assert!(out.iter().all(|&s| s == norm(50)), "only the unmuted speaker's samples should be in the mix");
+        assert_eq!(contributors, 1, "a muted speaker must not count as a contributor");
+        assert!(buffer.speakers.get(&1).unwrap().residual.is_empty(), "the muted speaker's queue must still drain normally");
+    }
+
+    /// STEP 8.1: Local Volume — a session absent from `volumes` plays at unity gain (`UNITY_GAIN`), a
+    /// session present is scaled before summing.
+    #[test]
+    fn a_speakers_local_volume_scales_their_contribution_to_the_mix() {
+        let mut config = test_config();
+        config.target_samples = SAMPLES_PER_10MS;
+        let mut buffer = JitterBuffer::new(config);
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 100), false, t0); // half volume
+        buffer.push(2, 0, frame(1, 100), false, t0); // unchanged (absent from the map)
+
+        let volumes = HashMap::from([(1u32, 0.5)]);
+        let mut out = vec![0.0f32; SAMPLES_PER_10MS];
+        buffer.render_into(&mut out, t0, &HashSet::new(), &volumes);
+
+        assert!(out.iter().all(|&s| s == norm(100) * 0.5 + norm(100)), "session 1 must be halved, session 2 unchanged");
+    }
+
+    /// A muted speaker contributes nothing regardless of any `volumes` entry — mute takes priority over
+    /// volume rather than the two multiplying (see `render_into`'s own doc).
+    #[test]
+    fn mute_overrides_a_nonzero_local_volume_entry() {
+        let mut config = test_config();
+        config.target_samples = SAMPLES_PER_10MS;
+        let mut buffer = JitterBuffer::new(config);
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(1, 100), false, t0);
+
+        let muted = HashSet::from([1u32]);
+        let volumes = HashMap::from([(1u32, 2.0)]);
+        let mut out = vec![0.0f32; SAMPLES_PER_10MS];
+        buffer.render_into(&mut out, t0, &muted, &volumes);
+
+        assert!(out.iter().all(|&s| s == 0.0), "muted must silence the speaker even with a volume entry present");
+    }
+}

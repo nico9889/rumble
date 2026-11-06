@@ -1,0 +1,920 @@
+//! Persisted app settings (PLAN.md STEP 7 requirement: the Talking UI's on/off state must survive a
+//! restart). STEP 7.1 grows this considerably (identity/audio-device/voice-DSP settings, anticipating
+//! part of STEP 9's original "Impostazioni & persistenza config" scope — see PLAN.md).
+//!
+//! Stored as TOML under the OS-standard per-user config directory (`directories::ProjectDirs`, same
+//! `app_identity::PROJECT_DIRS_IDENTIFIER` `identity::IdentityStore` already uses for its own
+//! `data_dir()`), one level below the original client's own storage (`QSettings`, an INI file on
+//! Linux, the registry on Windows, a plist on macOS) — genuinely new territory here too, not a port.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use gpui::Global;
+use serde::{Deserialize, Serialize};
+
+use super::key_combo::KeyCombo;
+use super::shortcuts::ShortcutAction;
+use super::window_geometry::WindowGeometry;
+use crate::audio::capture::CaptureChannels;
+use crate::audio::loopback::LoopbackOptions;
+use crate::net::VoiceOptions;
+
+/// The default hold-to-talk key (STEP 6b's own former `RUMBLE_PTT_KEY` default) — produces no text, so
+/// it never interferes with the chat compose box.
+const DEFAULT_PTT_KEY: &str = "f8";
+
+/// `#[serde(default)]` at the container level (not per-field) fills in *any* field missing from an
+/// older/partial TOML file — e.g. a STEP 7-era file with only `show_talking_ui` — from [`Settings::
+/// default`], so every field added since then is optional to have on disk without needing its own
+/// `#[serde(default = "...")]` attribute.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Whether the Talking UI window is shown.
+    pub show_talking_ui: bool,
+    /// STEP 7.1: the identity (`identity::IdentityStore` entry, identified by its stable `.p12` file
+    /// path — see `identity::StoredIdentity`'s doc for why a path, not a label) used by default once a
+    /// real connect flow exists (STEP 8). `None` connects anonymously, same as today.
+    pub active_identity_path: Option<PathBuf>,
+    /// STEP 7.4: the audio backend ("host" in `cpal` terms, e.g. `"Alsa"`/`"Wasapi"`/`"CoreAudio"`) to
+    /// open devices against (`audio::AudioController`), `None` meaning "the default/only host" — same
+    /// pattern as `input_device`/`output_device` below, one level up. See `audio::device::resolve_host`.
+    pub audio_backend: Option<String>,
+    /// STEP 7.1: the input/output device name to (re)open (`audio::AudioController`), `None` meaning
+    /// "system default" — the *only* thing `cpal` gives us to identify a device by across runs, since
+    /// it exposes no stable ID.
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    /// STEP 7.5: Mono (default, this app's only behavior before this STEP) or Stereo capture — a
+    /// device/stream-level setting like `input_device`/`output_device` above it (changing it reopens
+    /// the capture stream, see `audio::AudioController::set_capture_channels`), deliberately *not*
+    /// folded into `voice_options` like the per-connection DSP knobs: it drives the shared capture ring
+    /// itself, which exists independently of any Mumble connection (`audio::AudioController` opens it
+    /// at app startup), not just what a `net::voice::VoicePath` does with it.
+    pub capture_channels: CaptureChannels,
+    /// STEP 9: the unified local-shortcut framework — every [`ShortcutAction`], PushToTalk included,
+    /// binds through this one map instead of a dedicated field per action. Only actions the user has
+    /// actually bound appear as keys; absent means unbound. Deliberately **not migrated** from STEP
+    /// 7.1/7.2's former dedicated `ptt_key: KeyCombo` field (explicit user decision — the project isn't
+    /// released yet) — an upgrading dev build simply starts with `PushToTalk` back at its default and
+    /// nothing else bound, same as any other pre-STEP-9 settings file. Read fresh from here on every
+    /// key event so a settings change takes effect immediately with no extra plumbing.
+    pub shortcuts: BTreeMap<ShortcutAction, KeyCombo>,
+    /// STEP 7.1: transmission mode/VAD threshold/AEC/noise-suppression/AGC — see `net::voice::
+    /// VoiceOptions`'s own doc for why this is hot-applied over the existing command channels rather
+    /// than shared behind an `Arc<Mutex<_>>`.
+    pub voice_options: VoiceOptions,
+    /// STEP 7.2: self-loopback ("echo test") toggle + simulated packet loss/delay — see
+    /// `audio::loopback`'s module doc for what this drives and why it lives connection-independently
+    /// rather than inside `voice_options`.
+    pub loopback_options: LoopbackOptions,
+    /// STEP 7.2: mirrors the original client's `Settings::audioWizardShown` (`Settings.cpp`/
+    /// `main.cpp:844-849`) — set once the forced first-run audio setup wizard (`ui::audio_wizard`) has
+    /// run to completion *or* been dismissed any other way, so it never nags again. Defaults to `false`
+    /// like every other field here, but the wizard's actual *trigger* condition in `main.rs` is not just
+    /// "this is `false`" — it's gated on [`SettingsStore::had_existing_config`] (a genuinely fresh
+    /// install), matching the original's own `configVersion == 0` check rather than firing again for
+    /// every pre-STEP-7.2 settings file that simply predates this field (see that method's own doc).
+    pub audio_wizard_shown: bool,
+    /// STEP 7.7: whether identity private keys are stored in the OS Keychain
+    /// (`identity::IdentityStore`'s `use_keychain`/`migrate_all`) instead of alongside their
+    /// certificate in a `.p12` file. Defaults to `false` (opt-in) — see PLAN.md's STEP 7.7 entry for
+    /// why: existing installs must see unchanged behavior until the user actively flips this switch in
+    /// the Identity settings page.
+    pub use_keychain_for_identities: bool,
+    /// STEP 8: saved servers (`ui::server_list`), ordered however the caller likes (the Server List
+    /// window sorts alphabetically by name for display — this field itself carries no ordering
+    /// guarantee). See `servers::Favorite`'s own doc for why this lives here rather than a dedicated
+    /// store the way `identity::IdentityStore` does.
+    pub favorites: Vec<crate::servers::Favorite>,
+    /// STEP 8: whether a *new* favorite's password is stored in the OS Keychain
+    /// (`servers::FavoritesStore`'s `use_keychain`/`migrate_all`) instead of in cleartext right here in
+    /// this file — independent of `use_keychain_for_identities` (a saved server's password is a
+    /// different secret with a different lifecycle, see `servers`'s own module doc). Defaults to
+    /// `false`, same opt-in reasoning as `use_keychain_for_identities`.
+    pub use_keychain_for_servers: bool,
+    /// STEP 8.1: per-remote-user client-side preferences (Local Mute/Ignore/Ignore TTS/Nickname), keyed
+    /// by certificate hash (`state::roster::User::cert_hash`) — this is a buddy-list-style identity, not
+    /// a per-session one, so it survives the user reconnecting or joining from a different session. A
+    /// certificate-less (anonymous) user has no key to persist under; `ui::user_actions` keeps that case
+    /// entirely in-memory for the current connection (mirrors the original client's own
+    /// `logChangeNotPermanent`). Entries whose value is `LocalUserPrefs::default()` are removed rather
+    /// than kept (see `SettingsStore::set_local_user_prefs`), so this map never accumulates no-op rows.
+    pub local_user_prefs: std::collections::BTreeMap<String, LocalUserPrefs>,
+    /// Bugfix (user-reported: "the original client remembers mic mute across restarts, rumble
+    /// doesn't"): the local user's own self-mute/self-deafen toggle, mirroring the original's
+    /// persisted `Settings::bMute`/`bDeaf`. `ui::RosterView::new` reads these to initialize the
+    /// toolbar's own state immediately (so it's correct even before any connection exists), and
+    /// `main.rs` re-sends them as part of the initial connect state once `NetEvent::ServerConnected`
+    /// arrives, the same way the original re-applies its saved mute/deafen state to every new
+    /// connection.
+    pub self_mute: bool,
+    pub self_deaf: bool,
+    /// STEP 9: the picked theme's registry name (`gpui_component::ThemeRegistry::themes()`'s key), or
+    /// `None` to keep following the OS light/dark appearance automatically (STEP 5.1's existing
+    /// `sync_system_appearance` behavior, unchanged) — see `main.rs::apply_theme_preference`'s doc for
+    /// how a pinned theme interacts with that observer.
+    pub theme_name: Option<String>,
+    /// STEP 9: the main window's last known size/position, restored on next launch — `None` before the
+    /// first close (falls back to `main.rs`'s existing centered-on-screen default). Only ever a
+    /// `WindowGeometry` captured at close time, never a live-tracked value; see that type's own doc for
+    /// why maximized/fullscreen state isn't remembered too.
+    pub window_geometry: Option<WindowGeometry>,
+    /// STEP 9: whether closing the main window while connected to a server asks for confirmation first
+    /// (disconnects and closes on confirm) instead of quitting immediately — simplified from the
+    /// original's 5-way "Quit behavior" setting (the other variants need a system tray icon, which
+    /// `rumble` doesn't have — see `MISSING_FEATURES.md`). Defaults to `true`, matching the original's
+    /// own default of asking when connected.
+    pub confirm_quit_while_connected: bool,
+}
+
+/// One remote user's client-side-only preferences (STEP 8.1) — none of this is sent to the server or
+/// visible to anyone else, matching the original client's local buddy-list behavior for the same
+/// actions (Local Mute/Ignore/Ignore TTS/Nickname/Volume in `MainWindow`'s user context menu).
+///
+/// Does *not* derive `Default`: `local_volume`'s meaningful default is `1.0` (unity gain), not `f32`'s
+/// own `0.0` (silence) — see the manual `impl Default` below.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalUserPrefs {
+    /// Silences this user's incoming voice locally (STEP 8.1's "real" Local Mute — see
+    /// `net::bridge::ConnectionCommand::SetLocalMute`), independent of any server-side mute and of
+    /// `local_volume` below (muted overrides whatever volume is set, rather than the two multiplying).
+    pub local_mute: bool,
+    /// Hides this user's chat messages locally. Client-side filtering only, wired where `ui::chat`
+    /// renders incoming messages.
+    pub local_ignore: bool,
+    /// Stub (STEP 11, not STEP 8.1 — kept as a disabled menu entry per explicit design decision even
+    /// though TTS itself doesn't exist yet, see PLAN.md's STEP 8.1 entry): would suppress
+    /// text-to-speech readout of this user's messages once TTS exists (STEP 14).
+    pub local_ignore_tts: bool,
+    /// A local display-name override for this user, shown instead of their real name in the roster/log.
+    pub nickname: Option<String>,
+    /// Local playback gain multiplier for this user's incoming voice (STEP 8.1's "Local Volume" menu
+    /// item), `1.0` = unchanged. Independent of `local_mute` — see that field's doc. Wired the same way
+    /// as Local Mute: `net::bridge::ConnectionCommand::SetLocalVolume` updates a plain `HashMap<u32,
+    /// f32>` inside `drive_connection`, consulted by `Mixer::render`/`JitterBuffer::render_into`.
+    pub local_volume: f32,
+}
+
+impl Default for LocalUserPrefs {
+    fn default() -> Self {
+        Self { local_mute: false, local_ignore: false, local_ignore_tts: false, nickname: None, local_volume: 1.0 }
+    }
+}
+
+/// Only `PushToTalk` ships pre-bound (to `f8`, matching STEP 7.1's original default) — every other
+/// action starts unbound, same "no default key" behavior as the original client's own `MuteSelf`/
+/// `DeafenSelf` (`MainWindow.cpp:240-247` constructs both with a trailing `0`, no default sequence).
+fn default_shortcuts() -> BTreeMap<ShortcutAction, KeyCombo> {
+    BTreeMap::from([(ShortcutAction::PushToTalk, KeyCombo::bare(DEFAULT_PTT_KEY))])
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            show_talking_ui: false,
+            active_identity_path: None,
+            audio_backend: None,
+            input_device: None,
+            output_device: None,
+            capture_channels: CaptureChannels::default(),
+            shortcuts: default_shortcuts(),
+            voice_options: VoiceOptions::default(),
+            loopback_options: LoopbackOptions::default(),
+            audio_wizard_shown: false,
+            use_keychain_for_identities: false,
+            favorites: Vec::new(),
+            use_keychain_for_servers: false,
+            local_user_prefs: std::collections::BTreeMap::new(),
+            self_mute: false,
+            self_deaf: false,
+            theme_name: None,
+            window_geometry: None,
+            confirm_quit_while_connected: true,
+        }
+    }
+}
+
+/// Owns the current in-memory [`Settings`] plus where they're persisted, as a `gpui::Global` so any
+/// view/action handler can read or flip a setting without threading a value through every
+/// constructor — same pattern `state::LinkWarningPreference` already uses, just with a disk-backed
+/// value instead of a session-only one.
+pub struct SettingsStore {
+    /// `None` if `directories::ProjectDirs` couldn't resolve a home directory — `load`/`save` then
+    /// silently no-op rather than failing app startup, same "never block app start" precedent as
+    /// `IdentityStore`/`SoundEngine`.
+    path: Option<PathBuf>,
+    settings: Settings,
+    /// STEP 7.2: whether a `settings.toml` file already existed on disk at open time, regardless of
+    /// whether it actually parsed — see [`Self::had_existing_config`]'s own doc for what this is for and
+    /// why it's file *existence*, not parse success (STEP 7.6 hotfix: this used to be `existing.is_some()`
+    /// — see that method's doc for the real bug that turned out to be).
+    file_existed: bool,
+}
+
+impl SettingsStore {
+    /// Opens the real per-user settings file, loading whatever is there (or defaults, on any error —
+    /// missing file, corrupt content, no home directory).
+    pub fn open() -> Self {
+        let path = default_path();
+        let file_existed = path.as_deref().is_some_and(|p| p.exists());
+        let settings = path.as_deref().and_then(read_or_backup_corrupt).unwrap_or_default();
+        Self { path, settings, file_existed }
+    }
+
+    /// For tests: a store rooted at an arbitrary path, so tests never touch the real per-user config
+    /// directory `open()` resolves to — same rationale as `IdentityStore::at`. `pub(crate)` (not
+    /// private): `main.rs`'s own window-level test needs this too, now that `RumbleWindow`'s PTT
+    /// handling reads `SettingsStore` on every keystroke (STEP 7.1).
+    #[cfg(test)]
+    pub(crate) fn at(path: PathBuf) -> Self {
+        let file_existed = path.exists();
+        let settings = read_or_backup_corrupt(&path).unwrap_or_default();
+        Self { path: Some(path), settings, file_existed }
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Whether a `settings.toml` already existed on disk when this store was opened, regardless of
+    /// whether every field in it actually parsed. This is the rumble port's equivalent of the original
+    /// client's `Settings::configVersion == 0` genuine-first-run check (`Settings.cpp:1129-1134`, read via
+    /// `LOAD(configVersion, "lastupdate")`) — the one caller that needs this (`main.rs`'s forced first-run
+    /// audio setup wizard trigger) only cares "is this a genuine fresh install," not "did every field in a
+    /// growing struct happen to still deserialize."
+    ///
+    /// STEP 7.6 hotfix: this used to be `existing.is_some()` — i.e. successful parse, not file existence.
+    /// That conflated two genuinely different situations `main.rs`'s caller cannot afford to conflate: "no
+    /// file at all" (a real first run) and "a file exists but a field's on-disk shape no longer matches
+    /// this build" (an upgrade, `toml::from_str`'s all-or-nothing struct deserialization then wipes the
+    /// *entire* `Settings` back to `Settings::default()` — see `net::voice::TransmitMode`'s own doc for a
+    /// concrete instance of exactly this). Under the old `existing.is_some()` definition, that second case
+    /// silently re-satisfied "genuine fresh install" on every subsequent launch until the user changed any
+    /// setting again, re-opening the forced first-run wizard — a live-tested trigger for a real startup
+    /// crash (a `RefCell` reentrancy panic in gpui's Wayland backend, hit by opening a second window during
+    /// startup). Checking file existence instead decouples "is this a first run" from "did this one struct
+    /// happen to still parse," which is the actual recurring hazard as the settings schema keeps growing —
+    /// a schema-shape change degrading gracefully to defaults (STEP 7.2's own precedent, `ptt_key: String
+    /// -> KeyCombo`) is fine; it must never also silently re-arm a forced-window-open at every launch.
+    pub fn had_existing_config(&self) -> bool {
+        self.file_existed
+    }
+
+    /// Sets the Talking UI's persisted visibility and saves immediately — the whole point of this
+    /// being a settings *store* rather than a bare in-memory flag is that a change takes effect on disk
+    /// the moment the user makes it, not just at some later "save settings" point that doesn't exist in
+    /// this UI.
+    pub fn set_show_talking_ui(&mut self, show: bool) {
+        self.settings.show_talking_ui = show;
+        self.save();
+    }
+
+    /// STEP 7.1: sets the default identity for a future connect flow (STEP 8) — see `Settings::
+    /// active_identity_path`'s doc.
+    pub fn set_active_identity_path(&mut self, path: Option<PathBuf>) {
+        self.settings.active_identity_path = path;
+        self.save();
+    }
+
+    pub fn set_audio_backend(&mut self, name: Option<String>) {
+        self.settings.audio_backend = name;
+        self.save();
+    }
+
+    pub fn set_input_device(&mut self, name: Option<String>) {
+        self.settings.input_device = name;
+        self.save();
+    }
+
+    pub fn set_output_device(&mut self, name: Option<String>) {
+        self.settings.output_device = name;
+        self.save();
+    }
+
+    pub fn set_capture_channels(&mut self, capture_channels: CaptureChannels) {
+        self.settings.capture_channels = capture_channels;
+        self.save();
+    }
+
+    /// Binds `action` to `combo`, replacing whatever it was previously bound to (or adding it, if it
+    /// was unbound). Does **not** enforce single-ownership-per-combo itself — the Shortcuts settings
+    /// page (`ui::settings::shortcuts_page`) is responsible for detecting a combo already bound to a
+    /// *different* action and confirming the reassignment with the user before calling this; by the
+    /// time this runs, any such reassignment has already been decided.
+    pub fn bind_shortcut(&mut self, action: ShortcutAction, combo: KeyCombo) {
+        self.settings.shortcuts.insert(action, combo);
+        self.save();
+    }
+
+    /// Removes any binding for `action` — used when the Shortcuts page reassigns a combo away from its
+    /// previous owner.
+    pub fn unbind_shortcut(&mut self, action: ShortcutAction) {
+        self.settings.shortcuts.remove(&action);
+        self.save();
+    }
+
+    pub fn set_voice_options(&mut self, options: VoiceOptions) {
+        self.settings.voice_options = options;
+        self.save();
+    }
+
+    pub fn set_loopback_options(&mut self, options: LoopbackOptions) {
+        self.settings.loopback_options = options;
+        self.save();
+    }
+
+    /// STEP 7.2: marks the forced first-run audio setup wizard as done — called exactly once, from
+    /// `ui::audio_wizard`'s window-closed hook, regardless of *how* the wizard's window closed (Finish,
+    /// the native close button, …) — mirrors the original's own `main.cpp` sequence, which sets
+    /// `audioWizardShown = true` unconditionally right after `wizard->exec()` returns, independent of the
+    /// dialog's own accept/reject result.
+    pub fn set_audio_wizard_shown(&mut self, shown: bool) {
+        self.settings.audio_wizard_shown = shown;
+        self.save();
+    }
+
+    /// STEP 7.7: persists the Identity page's "Use system Keychain" toggle. The actual bulk
+    /// migration of existing identities is a separate step the caller (`ui::settings`) drives through
+    /// `identity::IdentityStore::migrate_all` — this setter only records the resulting choice.
+    pub fn set_use_keychain_for_identities(&mut self, enabled: bool) {
+        self.settings.use_keychain_for_identities = enabled;
+        self.save();
+    }
+
+    /// STEP 8: replaces the whole saved-server list and persists it — `ui::server_list` reads the
+    /// current list, adds/edits/removes/migrates via `servers::FavoritesStore`, and writes the whole
+    /// result back through here, same "whole-`Vec`-at-once" shape as any other setting with no per-item
+    /// setter of its own.
+    pub fn set_favorites(&mut self, favorites: Vec<crate::servers::Favorite>) {
+        self.settings.favorites = favorites;
+        self.save();
+    }
+
+    /// STEP 8: persists the Server List window's "Use system Keychain" toggle for saved passwords — the
+    /// actual bulk migration is a separate step the caller (`ui::server_list`) drives through
+    /// `servers::FavoritesStore::migrate_all`, same split as `set_use_keychain_for_identities`.
+    pub fn set_use_keychain_for_servers(&mut self, enabled: bool) {
+        self.settings.use_keychain_for_servers = enabled;
+        self.save();
+    }
+
+    /// STEP 8.1: the current local prefs for a certificate hash, or an all-`false`/`None` default if
+    /// none have ever been set for it (indistinguishable from "explicitly reset to default," which is
+    /// intentional — see `set_local_user_prefs`'s doc on why a default-valued entry isn't kept on disk).
+    pub fn local_user_prefs(&self, cert_hash: &str) -> LocalUserPrefs {
+        self.settings.local_user_prefs.get(cert_hash).cloned().unwrap_or_default()
+    }
+
+    /// Sets one certificate hash's local prefs and saves immediately. A `prefs` equal to
+    /// `LocalUserPrefs::default()` (every toggle off, no nickname) removes the entry instead of storing
+    /// it — an all-default row carries no information over just being absent, and this keeps the map
+    /// from accumulating a permanent entry for every user ever right-clicked.
+    pub fn set_local_user_prefs(&mut self, cert_hash: &str, prefs: LocalUserPrefs) {
+        if prefs == LocalUserPrefs::default() {
+            self.settings.local_user_prefs.remove(cert_hash);
+        } else {
+            self.settings.local_user_prefs.insert(cert_hash.to_string(), prefs);
+        }
+        self.save();
+    }
+
+    /// Bugfix: persists the local user's own self-mute toggle — see `Settings::self_mute`'s doc.
+    pub fn set_self_mute(&mut self, mute: bool) {
+        self.settings.self_mute = mute;
+        self.save();
+    }
+
+    /// Bugfix: persists the local user's own self-deafen toggle — see `Settings::self_deaf`'s doc.
+    pub fn set_self_deaf(&mut self, deaf: bool) {
+        self.settings.self_deaf = deaf;
+        self.save();
+    }
+
+    /// STEP 9: persists the Appearance page's theme picker. `main.rs`/`ui::settings` are responsible
+    /// for actually applying the theme (`gpui_component::Theme`) — this setter only records the choice.
+    pub fn set_theme_name(&mut self, name: Option<String>) {
+        self.settings.theme_name = name;
+        self.save();
+    }
+
+    /// STEP 9: captures the main window's current size/position — called once, right before the window
+    /// actually closes (`main.rs`'s `on_window_should_close` hook), not on every resize/move.
+    pub fn set_window_geometry(&mut self, geometry: WindowGeometry) {
+        self.settings.window_geometry = Some(geometry);
+        self.save();
+    }
+
+    /// STEP 9: persists the Appearance page's "Confirm before quitting while connected" toggle.
+    pub fn set_confirm_quit_while_connected(&mut self, enabled: bool) {
+        self.settings.confirm_quit_while_connected = enabled;
+        self.save();
+    }
+
+    /// Best-effort save — a failure (e.g. a read-only filesystem) is logged, never surfaced to the
+    /// caller: the setting still works for the rest of this session even if persisting it fails.
+    fn save(&self) {
+        crate::config_file::save_pretty_toml(self.path.as_deref(), &self.settings, "settings");
+    }
+}
+
+impl Global for SettingsStore {}
+
+fn default_path() -> Option<PathBuf> {
+    crate::config_file::default_path("settings.toml")
+}
+
+/// Reads `path`, or `None` if there's no file there at all (a genuine first run, or an unreadable
+/// path — both fall through to `Settings::default()` in the caller, same as before). A file that *is*
+/// present but fails to parse (invalid TOML syntax, or a shape `Settings` no longer accepts) is backed
+/// up first — renamed to the same name plus a `.bck` suffix, overwriting a previous backup from an
+/// earlier corruption rather than accumulating a history — so the broken content is never just
+/// silently overwritten by the next `save()` with no trace left. Deliberately does **not** attempt to
+/// selectively recover "fundamental" fields (e.g. `active_identity_path`, `favorites`) out of the
+/// corrupt file — explicitly deferred by the user, see PLAN.md's STEP 9 entry.
+fn read_or_backup_corrupt(path: &Path) -> Option<Settings> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    match toml::from_str(&contents) {
+        Ok(settings) => Some(settings),
+        Err(e) => {
+            tracing::warn!("settings.toml failed to parse ({e}), backing it up to {:?} and starting fresh", backup_path(path));
+            if let Err(e) = std::fs::rename(path, backup_path(path)) {
+                tracing::warn!("failed to back up corrupt settings.toml: {e}");
+            }
+            None
+        }
+    }
+}
+
+/// `settings.toml` -> `settings.toml.bck` — appends to the whole file name (not a sibling with a
+/// different extension), so it stays obviously associated with the original in a directory listing.
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bck");
+    path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unique temp directory, removed on drop — same rationale as `identity::test_support::TestDir`
+    /// (not reused directly: that one is private to the `identity` module).
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("rumble-settings-test-{nanos}"));
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn default_is_talking_ui_hidden() {
+        assert!(!Settings::default().show_talking_ui);
+        // STEP 9: only PushToTalk ships pre-bound — see `default_shortcuts`'s own doc.
+        assert_eq!(Settings::default().shortcuts.get(&ShortcutAction::PushToTalk), Some(&KeyCombo::bare(DEFAULT_PTT_KEY)));
+        assert_eq!(Settings::default().shortcuts.len(), 1);
+        assert_eq!(Settings::default().active_identity_path, None);
+        // STEP 7.4: `None` means "the default/only host" — see `audio::device::resolve_host`.
+        assert_eq!(Settings::default().audio_backend, None);
+        // STEP 7.5: matches this app's only behavior before this STEP.
+        assert_eq!(Settings::default().capture_channels, CaptureChannels::Mono);
+        // STEP 7.2: matches the pre-existing hardcoded `JITTER_TARGET_SAMPLES` (40ms).
+        assert_eq!(Settings::default().voice_options.jitter_buffer_margin_ms, 40);
+        // STEP 7.3: matches this app's pre-STEP-7.3 hardcoded behavior (`QualityPreset::Balanced` ==
+        // 40000bps/20ms) and the original client's own "Allow low delay mode" default (on).
+        assert_eq!(Settings::default().voice_options.quality_preset, crate::net::QualityPreset::Balanced);
+        assert!(Settings::default().voice_options.low_delay_mode);
+        // STEP 7.2: loopback off, no simulated impairment, matching upstream's own `LoopMode::None`/
+        // `dPacketLoss = 0`/`dMaxPacketDelay = 0` defaults.
+        assert_eq!(Settings::default().loopback_options, LoopbackOptions::default());
+        assert!(!Settings::default().loopback_options.enabled);
+        assert_eq!(Settings::default().loopback_options.packet_loss, 0.0);
+        assert_eq!(Settings::default().loopback_options.max_delay_ms, 0);
+        // STEP 7.2: mirrors upstream's own `audioWizardShown` default (`false` until the wizard runs, or
+        // the on-disk config predates the field's introduction and never explicitly ran it either).
+        assert!(!Settings::default().audio_wizard_shown);
+        // STEP 7.7: opt-in, off until the user flips the Identity page's toggle — see that field's doc.
+        assert!(!Settings::default().use_keychain_for_identities);
+        // STEP 8: no saved servers, and opt-in off, until the user adds a favorite / flips the Server
+        // List window's toggle — see those fields' own docs.
+        assert!(Settings::default().favorites.is_empty());
+        assert!(!Settings::default().use_keychain_for_servers);
+        // STEP 8.1: no per-user client-side prefs until the user right-clicks someone.
+        assert!(Settings::default().local_user_prefs.is_empty());
+        // Bugfix: unmuted/undeafened until the user actually mutes, matching the original client's
+        // own bMute/bDeaf defaults.
+        assert!(!Settings::default().self_mute);
+        assert!(!Settings::default().self_deaf);
+        // STEP 9: follows the OS light/dark appearance until the user picks a specific theme; no
+        // remembered window geometry before the first close; asks before quitting while connected,
+        // matching the original's own default.
+        assert_eq!(Settings::default().theme_name, None);
+        assert_eq!(Settings::default().window_geometry, None);
+        assert!(Settings::default().confirm_quit_while_connected);
+    }
+
+    /// STEP 9: the Appearance page's three new settings follow the same setter/persist pattern as
+    /// everything else here.
+    #[test]
+    fn appearance_settings_persist_across_a_fresh_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        store.set_theme_name(Some("Dracula".to_string()));
+        store.set_window_geometry(WindowGeometry { x: 10.0, y: 20.0, width: 900.0, height: 700.0 });
+        store.set_confirm_quit_while_connected(false);
+
+        let reopened = SettingsStore::at(path);
+        assert_eq!(reopened.settings().theme_name.as_deref(), Some("Dracula"));
+        assert_eq!(reopened.settings().window_geometry, Some(WindowGeometry { x: 10.0, y: 20.0, width: 900.0, height: 700.0 }));
+        assert!(!reopened.settings().confirm_quit_while_connected);
+    }
+
+    /// Bugfix: `self_mute`/`self_deaf` follow the same setter/persist pattern as every other field here.
+    #[test]
+    fn self_mute_and_self_deaf_persist_across_a_fresh_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        store.set_self_mute(true);
+        store.set_self_deaf(true);
+
+        let reopened = SettingsStore::at(path);
+        assert!(reopened.settings().self_mute);
+        assert!(reopened.settings().self_deaf);
+    }
+
+    /// STEP 8: `favorites`/`use_keychain_for_servers` follow the exact same setter/persist pattern as
+    /// `use_keychain_for_identities` just above them.
+    #[test]
+    fn favorites_persist_across_a_fresh_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let favorite = crate::servers::Favorite {
+            id: "test-id".to_string(),
+            name: "Home".to_string(),
+            host: "h.example".to_string(),
+            port: 64738,
+            username: "me".to_string(),
+            password: crate::servers::FavoritePassword::None,
+            url: None,
+            identity_path: None,
+        };
+
+        let mut store = SettingsStore::at(path.clone());
+        store.set_favorites(vec![favorite.clone()]);
+        store.set_use_keychain_for_servers(true);
+
+        let reopened = SettingsStore::at(path);
+        assert_eq!(reopened.settings().favorites, vec![favorite]);
+        assert!(reopened.settings().use_keychain_for_servers);
+    }
+
+    /// STEP 7.7: `use_keychain_for_identities` follows the same setter/persist pattern as
+    /// `audio_wizard_shown` just above it.
+    #[test]
+    fn use_keychain_for_identities_persists_across_a_fresh_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        store.set_use_keychain_for_identities(true);
+
+        let reopened = SettingsStore::at(path);
+        assert!(reopened.settings().use_keychain_for_identities);
+        assert!(reopened.had_existing_config());
+    }
+
+    /// The whole point of [`SettingsStore::had_existing_config`]: opening a path with nothing there at
+    /// all (never written to) must report "no prior config" — the genuine-first-run case that gates
+    /// `main.rs`'s forced audio setup wizard.
+    #[test]
+    fn had_existing_config_is_false_for_a_path_never_written_to() {
+        let dir = TestDir::new();
+        let store = SettingsStore::at(dir.0.join("settings.toml"));
+        assert!(!store.had_existing_config());
+    }
+
+    /// Once *anything* has been persisted (even just the default values, via any setter), a freshly
+    /// reopened store at the same path must report "yes, there was a prior config" — this is the signal
+    /// that must flip once the wizard's own completion writes `audio_wizard_shown = true`, so it's never
+    /// shown again on a later run.
+    #[test]
+    fn had_existing_config_is_true_once_a_file_has_been_saved() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        assert!(!store.had_existing_config());
+        store.set_show_talking_ui(false); // writes the file even though the value itself is unchanged
+
+        let reopened = SettingsStore::at(path);
+        assert!(reopened.had_existing_config());
+    }
+
+    /// STEP 7.6 hotfix: a corrupt/unparseable-but-*present* file must NOT report "no prior config" —
+    /// see `had_existing_config`'s own doc for the real, live-tested crash this used to cause (a schema
+    /// change failing to parse silently re-armed the forced first-run wizard on every later launch,
+    /// opening a second window during startup). `settings()` still degrades to `Settings::default()`
+    /// either way (the corrupt content itself is still unusable) — only "was there a file at all" changed.
+    #[test]
+    fn had_existing_config_is_true_for_a_present_but_corrupt_file() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("settings.toml");
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+
+        let store = SettingsStore::at(path);
+        assert!(store.had_existing_config(), "a present file, even an unparseable one, is not a genuine first run");
+        assert_eq!(store.settings(), &Settings::default(), "corrupt content itself still degrades to defaults");
+    }
+
+    /// STEP 9: a corrupt file must be backed up, not just silently discarded — the original path is
+    /// gone (freeing it up for the next `save()` to write a fresh default file there) and the exact
+    /// corrupt bytes now live at `settings.toml.bck` instead of vanishing with no trace.
+    #[test]
+    fn a_corrupt_file_is_renamed_to_a_bck_backup() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("settings.toml");
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+
+        SettingsStore::at(path.clone());
+
+        assert!(!path.exists(), "the corrupt file should have been moved, not left in place");
+        let backup_path = dir.0.join("settings.toml.bck");
+        assert!(backup_path.exists());
+        assert_eq!(std::fs::read_to_string(backup_path).unwrap(), "not valid toml {{{");
+    }
+
+    /// STEP 9: only the most recent corruption is kept — a second corrupt file overwrites the first
+    /// backup rather than accumulating a history (explicit user decision, see `read_or_backup_corrupt`'s
+    /// doc).
+    #[test]
+    fn a_second_corruption_overwrites_the_previous_backup() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("settings.toml");
+        let backup_path = dir.0.join("settings.toml.bck");
+
+        std::fs::write(&path, "first corruption {{{").unwrap();
+        SettingsStore::at(path.clone());
+        assert_eq!(std::fs::read_to_string(&backup_path).unwrap(), "first corruption {{{");
+
+        std::fs::write(&path, "second corruption {{{").unwrap();
+        SettingsStore::at(path.clone());
+        assert_eq!(std::fs::read_to_string(&backup_path).unwrap(), "second corruption {{{");
+    }
+
+    /// A settings file that's simply missing (the genuine first-run case) must never trigger any
+    /// backup — there's nothing corrupt to back up, `read_or_backup_corrupt` should just report `None`
+    /// via its very first `?` and never reach the rename logic at all.
+    #[test]
+    fn no_backup_is_created_for_a_missing_file() {
+        let dir = TestDir::new();
+        SettingsStore::at(dir.0.join("settings.toml"));
+        assert!(!dir.0.join("settings.toml.bck").exists());
+    }
+
+    /// A pre-STEP-7.2 file that predates `audio_wizard_shown` entirely (same container-level
+    /// `#[serde(default)]` scenario as `a_step_7_era_file_with_only_show_talking_ui_still_loads`) must
+    /// still report `had_existing_config() == true` — this is the case the original client's own
+    /// `configVersion` field-presence check would have conflated with a genuine first run (see
+    /// `had_existing_config`'s doc), which this port deliberately avoids.
+    #[test]
+    fn had_existing_config_is_true_for_a_file_that_predates_audio_wizard_shown() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("settings.toml");
+        std::fs::write(&path, "show_talking_ui = true\n").unwrap();
+
+        let store = SettingsStore::at(path);
+        assert!(store.had_existing_config());
+        assert!(!store.settings().audio_wizard_shown);
+    }
+
+    /// `set_audio_wizard_shown` follows the exact same persist-immediately pattern as every other
+    /// setter.
+    #[test]
+    fn audio_wizard_shown_persists_across_a_fresh_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        store.set_audio_wizard_shown(true);
+
+        let reopened = SettingsStore::at(path);
+        assert!(reopened.settings().audio_wizard_shown);
+        assert!(reopened.had_existing_config());
+    }
+
+    #[test]
+    fn opening_a_missing_file_falls_back_to_defaults() {
+        let dir = TestDir::new();
+        let store = SettingsStore::at(dir.0.join("settings.toml"));
+        assert!(!store.settings().show_talking_ui);
+    }
+
+    #[test]
+    fn opening_a_corrupt_file_falls_back_to_defaults() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("settings.toml");
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+
+        let store = SettingsStore::at(path);
+        assert!(!store.settings().show_talking_ui);
+    }
+
+    #[test]
+    fn setting_a_value_persists_across_a_fresh_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        store.set_show_talking_ui(true);
+
+        let reopened = SettingsStore::at(path);
+        assert!(reopened.settings().show_talking_ui);
+    }
+
+    #[test]
+    fn saving_creates_missing_parent_directories() {
+        let dir = TestDir::new();
+        let path = dir.0.join("nested").join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        store.set_show_talking_ui(true);
+
+        assert!(path.exists());
+    }
+
+    /// STEP 7.1's new setters follow the exact same save-immediately pattern as
+    /// `set_show_talking_ui` — one representative check per field is enough, they all funnel through
+    /// the same private `save`.
+    #[test]
+    fn step_7_1_setters_persist_across_a_fresh_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        store.bind_shortcut(ShortcutAction::PushToTalk, KeyCombo::bare("f9"));
+        store.set_audio_backend(Some("Alsa".to_string()));
+        store.set_input_device(Some("USB Microphone".to_string()));
+        store.set_output_device(None);
+        store.set_capture_channels(CaptureChannels::Stereo);
+        store.set_active_identity_path(Some(PathBuf::from("/tmp/identity-123.p12")));
+        store.set_voice_options(VoiceOptions {
+            aec_enabled: false,
+            jitter_buffer_margin_ms: 20,
+            quality_preset: crate::net::QualityPreset::Custom,
+            custom_bitrate_bps: 24_000,
+            custom_frame_duration_ms: 60,
+            low_delay_mode: false,
+            ..Default::default()
+        });
+
+        let reopened = SettingsStore::at(path);
+        assert_eq!(reopened.settings().shortcuts.get(&ShortcutAction::PushToTalk), Some(&KeyCombo::bare("f9")));
+        // STEP 7.4: `audio_backend` persists through its own dedicated setter, same pattern as
+        // `input_device`/`output_device` just above it.
+        assert_eq!(reopened.settings().audio_backend.as_deref(), Some("Alsa"));
+        assert_eq!(reopened.settings().input_device.as_deref(), Some("USB Microphone"));
+        assert_eq!(reopened.settings().output_device, None);
+        // STEP 7.5: `capture_channels` persists through its own dedicated setter, same "device/stream-
+        // level" category as `audio_backend`/`input_device`/`output_device`.
+        assert_eq!(reopened.settings().capture_channels, CaptureChannels::Stereo);
+        assert_eq!(reopened.settings().active_identity_path, Some(PathBuf::from("/tmp/identity-123.p12")));
+        assert!(!reopened.settings().voice_options.aec_enabled);
+        // STEP 7.2: `jitter_buffer_margin_ms` persists through `voice_options` like every other DSP
+        // knob on this page — no dedicated setter, same as `aec_enabled`/`ns_level`/`agc_max_gain_db`.
+        assert_eq!(reopened.settings().voice_options.jitter_buffer_margin_ms, 20);
+        // STEP 7.3: same "no dedicated setter" pattern for the quality/latency fields.
+        assert_eq!(reopened.settings().voice_options.quality_preset, crate::net::QualityPreset::Custom);
+        assert_eq!(reopened.settings().voice_options.custom_bitrate_bps, 24_000);
+        assert_eq!(reopened.settings().voice_options.custom_frame_duration_ms, 60);
+        assert!(!reopened.settings().voice_options.low_delay_mode);
+    }
+
+    /// STEP 7.2: `loopback_options` follows the same setter/persist pattern as `voice_options` above,
+    /// just via its own dedicated setter (not folded into `voice_options` — see `Settings::
+    /// loopback_options`'s doc).
+    #[test]
+    fn loopback_options_persist_across_a_fresh_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        store.set_loopback_options(LoopbackOptions { enabled: true, packet_loss: 0.25, max_delay_ms: 150 });
+
+        let reopened = SettingsStore::at(path);
+        assert_eq!(reopened.settings().loopback_options, LoopbackOptions { enabled: true, packet_loss: 0.25, max_delay_ms: 150 });
+    }
+
+    /// The crux of the container-level `#[serde(default)]` choice (see `Settings`'s own doc): a
+    /// STEP-7-era file on disk with only the one field that existed back then must still load cleanly,
+    /// with every field added since then falling back to `Settings::default()` — not a parse error.
+    #[test]
+    fn a_step_7_era_file_with_only_show_talking_ui_still_loads() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("settings.toml");
+        std::fs::write(&path, "show_talking_ui = true\n").unwrap();
+
+        let store = SettingsStore::at(path);
+        assert!(store.settings().show_talking_ui);
+        assert_eq!(store.settings().shortcuts.get(&ShortcutAction::PushToTalk), Some(&KeyCombo::bare(DEFAULT_PTT_KEY)));
+        assert_eq!(store.settings().active_identity_path, None);
+    }
+
+    /// STEP 9: a modifier combo (not just a bare key) must persist and reload exactly through the
+    /// unified `shortcuts` map, not just the bare-key zero-modifier case already covered by
+    /// `step_7_1_setters_persist_across_a_fresh_store`.
+    #[test]
+    fn a_modifier_combo_persists_across_a_fresh_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let combo = KeyCombo { key: "f8".to_string(), modifiers: gpui::Modifiers { control: true, shift: true, ..Default::default() } };
+        let mut store = SettingsStore::at(path.clone());
+        store.bind_shortcut(ShortcutAction::PushToTalk, combo.clone());
+
+        let reopened = SettingsStore::at(path);
+        assert_eq!(reopened.settings().shortcuts.get(&ShortcutAction::PushToTalk), Some(&combo));
+    }
+
+    /// STEP 9: `unbind_shortcut` removes the entry entirely rather than leaving a stale/empty one
+    /// behind — matches `set_local_user_prefs`'s "absence, not a placeholder" convention.
+    #[test]
+    fn unbinding_a_shortcut_removes_it_and_persists() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        store.bind_shortcut(ShortcutAction::MuteSelf, KeyCombo::bare("m"));
+        store.unbind_shortcut(ShortcutAction::MuteSelf);
+
+        assert!(!store.settings().shortcuts.contains_key(&ShortcutAction::MuteSelf));
+        let reopened = SettingsStore::at(path);
+        assert!(!reopened.settings().shortcuts.contains_key(&ShortcutAction::MuteSelf));
+    }
+
+    /// STEP 8.1: `local_user_prefs` follows the same setter/persist pattern as `favorites`, keyed by
+    /// certificate hash rather than index.
+    #[test]
+    fn local_user_prefs_persist_across_a_fresh_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let prefs = LocalUserPrefs { local_mute: true, nickname: Some("buddy".to_string()), ..Default::default() };
+        let mut store = SettingsStore::at(path.clone());
+        store.set_local_user_prefs("abc123", prefs.clone());
+
+        let reopened = SettingsStore::at(path);
+        assert_eq!(reopened.local_user_prefs("abc123"), prefs);
+    }
+
+    /// A hash never explicitly set reads back as an all-default `LocalUserPrefs`, not an error/panic.
+    #[test]
+    fn local_user_prefs_defaults_for_an_unknown_hash() {
+        let store = SettingsStore::at(TestDir::new().0.join("settings.toml"));
+        assert_eq!(store.local_user_prefs("never-set"), LocalUserPrefs::default());
+    }
+
+    /// `local_volume`'s meaningful default is unity gain (`1.0`), not `f32`'s own zero — see
+    /// `LocalUserPrefs`'s manual `impl Default` doc for why this can't just be `#[derive(Default)]`.
+    #[test]
+    fn local_user_prefs_default_volume_is_unity_gain_not_silence() {
+        assert_eq!(LocalUserPrefs::default().local_volume, 1.0);
+    }
+
+    /// Setting a hash back to all-default prefs removes its entry rather than persisting a no-op row —
+    /// see `SettingsStore::set_local_user_prefs`'s doc for why.
+    #[test]
+    fn resetting_local_user_prefs_to_default_removes_the_entry() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+
+        let mut store = SettingsStore::at(path.clone());
+        store.set_local_user_prefs("abc123", LocalUserPrefs { local_mute: true, ..Default::default() });
+        store.set_local_user_prefs("abc123", LocalUserPrefs::default());
+
+        assert!(store.settings().local_user_prefs.is_empty());
+        let reopened = SettingsStore::at(path);
+        assert!(reopened.settings().local_user_prefs.is_empty());
+    }
+}

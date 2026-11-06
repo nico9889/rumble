@@ -1,0 +1,436 @@
+//! Chat scrollback (PLAN.md STEP 5): folds `NetEvent::TextMessage` into a list of sanitized, renderable
+//! messages, deciding which notification sound (if any) each one plays.
+//!
+//! Scope precedence (`tree_id` > `channel_id` > `session`) and the sound choice (`PrivateTextMessage`
+//! only when the message has no `tree_id`/`channel_id` and does have a `session`) are a direct port of
+//! the original client's `MainWindow::msgTextMessage` (`mumble/src/mumble/Messages.cpp`). Not ported:
+//! `pSrc->bLocalIgnore` (a per-user ignore list rumble doesn't have yet) and everything TTS-related
+//! (`overrideTTS`/`bTTSNoScope`/`bTTSNoAuthor` — PLAN.md's post-v1 STEP 14).
+
+use std::time::SystemTime;
+
+use mumble_client::mumble_proto::tcp::{permission_denied::DenyType, PermissionDenied, TextMessage};
+
+use crate::chat::{sanitize, Block, Document, Inline, TextRun};
+use crate::sound::SoundEvent;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageScope {
+    Tree,
+    Channel,
+    Private,
+    /// No `tree_id`/`channel_id`/`session` on the wire message — a message from the server itself.
+    Unscoped,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatMessage {
+    pub scope: MessageScope,
+    /// `true` only for [`push_system_message`](ChatLog::push_system_message) notices — the explicit
+    /// signal `ui::chat::render_message` branches on to render the subtle "HH:MM Server: text" line
+    /// instead of a bubble. Deliberately a separate field from `sender_name.is_none()`: a real incoming
+    /// message can also have `sender_name: None` (the actor isn't yet known to the roster, e.g. before
+    /// initial sync completes), and that must still render as a normal message, not an anonymized
+    /// system notice.
+    pub is_system: bool,
+    /// Sender display name. `None` for server-originated messages (`actor` unset on the wire) — `ui::chat`
+    /// falls back to a "Server" label for those, matching the original's `tr("Server", "message from")`.
+    /// `ChatLog` has no roster access itself, so resolving a session to a name is the caller's job (see
+    /// `main.rs`'s event loop, which looks it up in `Roster` before calling [`ChatLog::push_incoming`]).
+    pub sender_name: Option<String>,
+    /// STEP 5.5: session id of the sender, when known — lets `ui::chat` make the sender's name in the
+    /// message header clickable (selects them in the roster tree), mirroring the original's `clientid:`
+    /// log links (`Log::formatClientUser`, `mumble/src/mumble/Log.cpp`). `None` alongside `sender_name`
+    /// for system/server messages, and for an outgoing message sent before the local session id is
+    /// known (shouldn't happen in practice — sending requires a channel, which requires being synced).
+    pub sender_session: Option<u32>,
+    /// STEP 5.5: channel id the message was sent to, when the wire message (or, for an outgoing
+    /// message, the compose target) actually names one — lets `ui::chat` show a small clickable channel
+    /// badge in the header, mirroring the original's `channelid:` log links. `None` for
+    /// private/unscoped messages, which have no single channel to point at.
+    pub channel_id: Option<u32>,
+    /// STEP 8.1: recipient session for the local user's own outgoing private message (`ui::
+    /// roster_actions`'s "Send Message..." dialog) — `None` for everything else, *including* an
+    /// incoming private message (its `sender_session` already identifies who it's from; this field only
+    /// exists because an outgoing message's `sender_session` is the local user's own session, which
+    /// can't also carry "who I sent it to"). Lets `ui::chat` render "To \<name\>" for an own private
+    /// message the same clickable way `sender_session`/`channel_id` already do for "From"/channel.
+    pub target_session: Option<u32>,
+    pub document: Document,
+    /// Wall-clock time the message was folded into the log (STEP 5.1) — rendered next to the sender name
+    /// in `ui::chat` via [`format_timestamp`]. Captured locally at fold time, not read off the wire: the
+    /// protocol's `TextMessage` carries no timestamp of its own.
+    pub timestamp: SystemTime,
+    /// `true` for the local user's own outgoing messages (STEP 5.1) — `ui::chat` gives these a distinct
+    /// bubble color. Set explicitly at push time rather than compared against the local display name, to
+    /// avoid a false positive if another user happens to share that name.
+    pub own: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChatLog {
+    pub messages: Vec<ChatMessage>,
+}
+
+impl ChatLog {
+    /// STEP 8.1: the log context menu's "Clear" — wipes the scrollback immediately, no confirmation
+    /// dialog (mirrors the original client's own `MainWindow::on_qaLogClear_triggered`, `mumble/src/
+    /// mumble/MainWindow.cpp`, which likewise doesn't ask). Client-side only: nothing is sent to the
+    /// server, and other clients' scrollback is unaffected.
+    pub fn clear(&mut self) {
+        self.messages.clear();
+    }
+
+    /// Folds one incoming `TextMessage` into the log, returning the sound it should play.
+    pub fn push_incoming(&mut self, message: &TextMessage, sender_name: Option<String>) -> SoundEvent {
+        let scope = if !message.tree_id.is_empty() {
+            MessageScope::Tree
+        } else if !message.channel_id.is_empty() {
+            MessageScope::Channel
+        } else if !message.session.is_empty() {
+            MessageScope::Private
+        } else {
+            MessageScope::Unscoped
+        };
+        let document = sanitize::sanitize(&message.message);
+        let channel_id = message.channel_id.first().copied();
+        self.messages.push(ChatMessage {
+            scope,
+            is_system: false,
+            sender_name,
+            sender_session: message.actor,
+            channel_id,
+            target_session: None,
+            document,
+            timestamp: SystemTime::now(),
+            own: false,
+        });
+        if scope == MessageScope::Private { SoundEvent::PrivateTextMessage } else { SoundEvent::TextMessage }
+    }
+
+    /// Records a message the local user just composed and sent, for local echo — the server never
+    /// echoes a `TextMessage` back to its own sender, so without this the sender's own scrollback would
+    /// silently miss everything they typed. No sound: sending never plays a notification, in the
+    /// original either. `target_session` is `Some` only for an outgoing private message (STEP 8.1's
+    /// "Send Message..." dialog, see `ChatMessage::target_session`'s doc) — the compose box's own
+    /// channel-targeted sends always pass `None`.
+    pub fn push_outgoing(
+        &mut self,
+        scope: MessageScope,
+        sender_name: String,
+        sender_session: Option<u32>,
+        channel_id: Option<u32>,
+        target_session: Option<u32>,
+        html: &str,
+    ) {
+        self.messages.push(ChatMessage {
+            scope,
+            is_system: false,
+            sender_name: Some(sender_name),
+            sender_session,
+            channel_id,
+            target_session,
+            document: sanitize::sanitize(html),
+            timestamp: SystemTime::now(),
+            own: true,
+        });
+    }
+
+    /// Records a server-originated notice (currently just `PermissionDenied` — see
+    /// [`format_permission_denied`]) with no sender, styled distinctly (italic) from a real chat
+    /// message. **Without this, a denied `TextMessage` send is invisible**: `push_outgoing`'s local
+    /// echo happens unconditionally when the compose box sends, regardless of whether the server later
+    /// accepts it — mirrors a real bug this port had (STEP 5's own send path optimistically echoes
+    /// before any server confirmation, exactly like the original client does, but unlike the original,
+    /// rumble had nothing surfacing the denial when the server rejects it, so a permission-denied send
+    /// looked identical to a successful one). The original routes `PermissionDenied` through the same
+    /// `Log` widget as regular messages (`MainWindow::msgPermissionDenied`,
+    /// `mumble/src/mumble/Messages.cpp`); this does the same via `ChatLog` instead of a separate
+    /// notification-only path.
+    pub fn push_system_message(&mut self, text: impl Into<String>) {
+        let run = TextRun { text: text.into(), italic: true, ..TextRun::default() };
+        self.push_system(Document(vec![Block::Paragraph(vec![Inline::Text(run)])]));
+    }
+
+    /// Bugfix (user-reported: connecting to a server never showed its welcome message): like
+    /// [`Self::push_system_message`], but sanitizes `html` (`chat::sanitize`, the same pipeline an
+    /// incoming chat message goes through) instead of showing it as a single italic plain-text run —
+    /// server admins often put real HTML formatting (bold, links) in a welcome message, and the
+    /// original client renders it as rich text too (`Log::log`, not `Log::logHtml`... — same widget
+    /// either way). See `net::bridge::NetEvent::WelcomeText`'s doc for where this text comes from.
+    pub fn push_sanitized_system_message(&mut self, html: &str) {
+        self.push_system(sanitize::sanitize(html));
+    }
+
+    /// Shared by [`Self::push_system_message`]/[`Self::push_sanitized_system_message`], which differ
+    /// only in how `document` gets built — every other field of a system notice (unscoped, no
+    /// sender, timestamped now) is identical between the two.
+    fn push_system(&mut self, document: Document) {
+        self.messages.push(ChatMessage {
+            scope: MessageScope::Unscoped,
+            is_system: true,
+            sender_name: None,
+            sender_session: None,
+            channel_id: None,
+            target_session: None,
+            document,
+            timestamp: SystemTime::now(),
+            own: false,
+        });
+    }
+}
+
+/// Formats a message timestamp as local `HH:MM` (STEP 5.1), matching the original client's log
+/// (`[HH:MM:SS]` prefix in `MainWindow`'s log widget, trimmed to minutes here — seconds add noise
+/// without much value for a chat log). Takes the instant explicitly rather than reading the clock itself,
+/// so it stays a pure, deterministically testable function.
+pub fn format_timestamp(instant: SystemTime) -> String {
+    let datetime: chrono::DateTime<chrono::Local> = instant.into();
+    datetime.format("%H:%M").to_string()
+}
+
+/// Formats a `PermissionDenied` notice for [`ChatLog::push_system_message`] — a port of
+/// `MainWindow::msgPermissionDenied`'s `switch` (`mumble/src/mumble/Messages.cpp`), minus the two
+/// arms that need domain modeling this port doesn't have yet: `Permission` (needs a `Channel`/ACL
+/// permission-name lookup — STEP 11's "advanced server admin" territory) and `MissingCertificate`
+/// (needs a `ClientUser` lookup by session to tell "you" from a third party). Both fall through to the
+/// original's own `default:` arm (reason text, or a generic "Permission denied." with none) exactly as
+/// the original does for any *other* unhandled/future `DenyType`. `H9K` (an Easter egg in the original)
+/// is deliberately not ported.
+pub fn format_permission_denied(pd: &PermissionDenied) -> String {
+    let deny_type = pd.r#type.and_then(|t| DenyType::try_from(t).ok());
+    match deny_type {
+        Some(DenyType::SuperUser) => "Denied: Cannot modify SuperUser.".to_string(),
+        Some(DenyType::ChannelName) => {
+            "Denied: According to the server's configuration, the channel name is considered invalid.".to_string()
+        }
+        Some(DenyType::TextTooLong) => "Denied: Text message too long.".to_string(),
+        Some(DenyType::TemporaryChannel) => "Denied: Operation not permitted in temporary channel.".to_string(),
+        Some(DenyType::UserName) => match &pd.name {
+            Some(name) => format!("According to the server's configuration, the username {name} is considered invalid."),
+            None => "According to the server's configuration, the username is considered invalid.".to_string(),
+        },
+        Some(DenyType::ChannelFull) => "Channel is full.".to_string(),
+        Some(DenyType::NestingLimit) => "Channel nesting limit reached.".to_string(),
+        Some(DenyType::ChannelCountLimit) => {
+            "Channel count limit reached. Need to delete channels before creating new ones.".to_string()
+        }
+        Some(DenyType::ChannelListenerLimit) => "No more listeners allowed in this channel.".to_string(),
+        Some(DenyType::UserListenerLimit) => {
+            "You are not allowed to listen to more channels than you currently are.".to_string()
+        }
+        _ => match &pd.reason {
+            Some(reason) => format!("Denied: {reason}."),
+            None => "Permission denied.".to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{Block, Inline, TextRun};
+
+    fn message(tree_id: Vec<u32>, channel_id: Vec<u32>, session: Vec<u32>) -> TextMessage {
+        TextMessage { tree_id, channel_id, session, message: "hi".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn channel_message_plays_text_message_sound() {
+        let mut log = ChatLog::default();
+        let sound = log.push_incoming(&message(vec![], vec![3], vec![]), Some("alice".into()));
+        assert_eq!(sound, SoundEvent::TextMessage);
+        assert_eq!(log.messages[0].scope, MessageScope::Channel);
+    }
+
+    /// Regression test for STEP 5.5: `sender_session`/`channel_id` must be captured from the wire
+    /// message so `ui::chat` can make the header clickable — before this they weren't tracked at all.
+    #[test]
+    fn incoming_message_captures_sender_session_and_channel_id() {
+        let mut log = ChatLog::default();
+        let msg = TextMessage { actor: Some(9), ..message(vec![], vec![3], vec![]) };
+        log.push_incoming(&msg, Some("alice".into()));
+        assert_eq!(log.messages[0].sender_session, Some(9));
+        assert_eq!(log.messages[0].channel_id, Some(3));
+    }
+
+    #[test]
+    fn private_message_has_no_channel_id() {
+        let mut log = ChatLog::default();
+        log.push_incoming(&message(vec![], vec![], vec![7]), Some("alice".into()));
+        assert_eq!(log.messages[0].channel_id, None);
+    }
+
+    /// STEP 8.1: the log context menu's "Clear".
+    #[test]
+    fn clear_empties_the_log() {
+        let mut log = ChatLog::default();
+        log.push_incoming(&message(vec![], vec![3], vec![]), Some("alice".into()));
+        log.push_system_message("a notice");
+        assert_eq!(log.messages.len(), 2);
+
+        log.clear();
+        assert!(log.messages.is_empty());
+    }
+
+    #[test]
+    fn private_message_plays_private_text_message_sound() {
+        let mut log = ChatLog::default();
+        let sound = log.push_incoming(&message(vec![], vec![], vec![7]), Some("alice".into()));
+        assert_eq!(sound, SoundEvent::PrivateTextMessage);
+        assert_eq!(log.messages[0].scope, MessageScope::Private);
+    }
+
+    #[test]
+    fn tree_takes_precedence_over_channel_and_session() {
+        let mut log = ChatLog::default();
+        log.push_incoming(&message(vec![0], vec![3], vec![7]), None);
+        assert_eq!(log.messages[0].scope, MessageScope::Tree);
+    }
+
+    #[test]
+    fn channel_takes_precedence_over_session() {
+        let mut log = ChatLog::default();
+        log.push_incoming(&message(vec![], vec![3], vec![7]), None);
+        assert_eq!(log.messages[0].scope, MessageScope::Channel);
+    }
+
+    #[test]
+    fn unscoped_message_has_no_target_and_plays_the_non_private_sound() {
+        let mut log = ChatLog::default();
+        let sound = log.push_incoming(&message(vec![], vec![], vec![]), None);
+        assert_eq!(sound, SoundEvent::TextMessage);
+        assert_eq!(log.messages[0].scope, MessageScope::Unscoped);
+    }
+
+    #[test]
+    fn message_body_is_sanitized() {
+        let mut log = ChatLog::default();
+        let mut msg = message(vec![], vec![3], vec![]);
+        msg.message = "<b>bold</b>".into();
+        log.push_incoming(&msg, None);
+        assert_eq!(
+            log.messages[0].document,
+            Document(vec![Block::Paragraph(vec![Inline::Text(TextRun { bold: true, ..TextRun::plain("bold") })])])
+        );
+    }
+
+    #[test]
+    fn incoming_and_system_messages_are_not_own() {
+        let mut log = ChatLog::default();
+        log.push_incoming(&message(vec![], vec![3], vec![]), Some("alice".into()));
+        log.push_system_message("Permission denied.");
+        assert!(!log.messages[0].own);
+        assert!(!log.messages[1].own);
+    }
+
+    #[test]
+    fn format_timestamp_renders_local_hour_and_minute() {
+        // A fixed instant rather than `SystemTime::now()`, so the assertion doesn't depend on the local
+        // timezone of whatever machine/CI runs this test having a specific UTC offset baked in — instead
+        // this recomputes the expected string from `chrono::Local` the same way `format_timestamp` does,
+        // just via the public API instead of duplicating its internals.
+        let instant = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let expected: chrono::DateTime<chrono::Local> = instant.into();
+        assert_eq!(format_timestamp(instant), expected.format("%H:%M").to_string());
+    }
+
+    #[test]
+    fn outgoing_message_is_recorded_with_no_sound() {
+        let mut log = ChatLog::default();
+        log.push_outgoing(MessageScope::Channel, "me".into(), Some(1), Some(3), None, "hello");
+        assert_eq!(log.messages.len(), 1);
+        assert_eq!(log.messages[0].sender_name.as_deref(), Some("me"));
+        assert_eq!(log.messages[0].sender_session, Some(1));
+        assert_eq!(log.messages[0].channel_id, Some(3));
+        assert!(log.messages[0].own);
+        assert_eq!(log.messages[0].target_session, None);
+    }
+
+    /// STEP 8.1: an outgoing private message records `target_session` (the recipient) — `sender_session`
+    /// alone can't carry that, since it's always the local user's own session for an own message.
+    #[test]
+    fn outgoing_private_message_records_the_recipient_as_target_session() {
+        let mut log = ChatLog::default();
+        log.push_outgoing(MessageScope::Private, "me".into(), Some(1), None, Some(9), "hi there");
+        assert_eq!(log.messages[0].target_session, Some(9));
+        assert_eq!(log.messages[0].channel_id, None);
+    }
+
+    #[test]
+    fn system_message_has_no_sender_and_is_italicized() {
+        let mut log = ChatLog::default();
+        log.push_system_message("Permission denied.");
+        assert_eq!(log.messages.len(), 1);
+        assert_eq!(log.messages[0].sender_name, None);
+        assert_eq!(log.messages[0].scope, MessageScope::Unscoped);
+        assert_eq!(
+            log.messages[0].document,
+            Document(vec![Block::Paragraph(vec![Inline::Text(TextRun {
+                italic: true,
+                ..TextRun::plain("Permission denied.")
+            })])])
+        );
+    }
+
+    /// Bugfix: unlike `push_system_message`, this sanitizes its input as HTML instead of showing it
+    /// verbatim as italic plain text — a welcome message's `<b>`/`<a href>` formatting must survive.
+    #[test]
+    fn sanitized_system_message_renders_html_instead_of_showing_tags_verbatim() {
+        let mut log = ChatLog::default();
+        log.push_sanitized_system_message("Welcome to <b>our server</b>!");
+        assert_eq!(log.messages.len(), 1);
+        assert!(log.messages[0].is_system);
+        assert_eq!(log.messages[0].sender_name, None);
+        assert_eq!(
+            log.messages[0].document,
+            Document(vec![Block::Paragraph(vec![
+                Inline::Text(TextRun::plain("Welcome to ")),
+                Inline::Text(TextRun { bold: true, ..TextRun::plain("our server") }),
+                Inline::Text(TextRun::plain("!")),
+            ])])
+        );
+    }
+
+    fn permission_denied(deny_type: Option<DenyType>, reason: Option<&str>, name: Option<&str>) -> PermissionDenied {
+        PermissionDenied {
+            r#type: deny_type.map(|t| t as i32),
+            reason: reason.map(String::from),
+            name: name.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn permission_denied_with_a_reason_shows_it() {
+        let pd = permission_denied(Some(DenyType::Text), Some("no TextMessage permission"), None);
+        assert_eq!(format_permission_denied(&pd), "Denied: no TextMessage permission.");
+    }
+
+    #[test]
+    fn permission_denied_with_no_type_or_reason_is_generic() {
+        let pd = permission_denied(None, None, None);
+        assert_eq!(format_permission_denied(&pd), "Permission denied.");
+    }
+
+    #[test]
+    fn permission_denied_username_uses_the_name_when_present() {
+        let pd = permission_denied(Some(DenyType::UserName), None, Some("bad name"));
+        assert_eq!(
+            format_permission_denied(&pd),
+            "According to the server's configuration, the username bad name is considered invalid."
+        );
+    }
+
+    #[test]
+    fn permission_denied_well_known_types_match_the_original_wording() {
+        assert_eq!(
+            format_permission_denied(&permission_denied(Some(DenyType::TextTooLong), None, None)),
+            "Denied: Text message too long."
+        );
+        assert_eq!(
+            format_permission_denied(&permission_denied(Some(DenyType::ChannelFull), None, None)),
+            "Channel is full."
+        );
+    }
+}

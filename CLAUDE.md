@@ -1,0 +1,82 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+`rumble` is a cross-platform Mumble VoIP client (Windows/Linux/macOS) written in Rust, built on
+[`librumble`](https://github.com/Mello-Bot/librumble) (a from-scratch Rust port of `libmumble`) via a
+git dependency on `mumble-client`, pinned to an exact `rev` in `crates/rumble/Cargo.toml`. GUI: `gpui` + `gpui-component`. Audio I/O: `cpal`. It replaces the original Qt client's
+"logic hardwired into the UI" design with protocol logic in `librumble` and application/business logic
+and GUI in `rumble`.
+
+Full architecture, design decisions, and per-STEP implementation history live in `planning/PLAN.md` and
+`planning/STEP_*.md` — read `PLAN.md` at the start of any session before making design choices, it is the
+authoritative, living record. This file only holds durable **code-style / Rust-idiom** guidance distilled
+from real mistakes, so they aren't repeated in future STEPs — it does not duplicate architecture decisions
+already in `PLAN.md`.
+
+## Developing against a local librumble checkout
+
+To change `librumble` and `rumble` side by side, clone both repositories into the same parent folder
+(`librumble/` next to `rumble/`) and create an **uncommitted** `.cargo/config.toml` in `rumble/`:
+
+```toml
+[patch."https://github.com/Mello-Bot/librumble"]
+mumble-client = { path = "../librumble/crates/mumble-client" }
+```
+
+The file is listed in `.gitignore` and must never be committed. Once a `librumble` change is pushed, bump
+the `rev` of the `mumble-client` dependency in `crates/rumble/Cargo.toml` to the new commit and refresh
+`Cargo.lock` (`cargo update -p mumble-client`). The devcontainer mounts the parent folder, so the same
+patch path works inside it.
+
+## Code-style guidelines (from a full architectural review, 2026-07-29)
+
+A cross-cutting review of `rumble` + `librumble` found the codebase already disciplined and idiomatic in
+most respects (channel-over-`Arc<Mutex>` convention, `gpui::Global` used correctly instead of hand-rolled
+singletons, no Qt signal/slot residue, clean typed-error boundaries on untrusted network input). The
+handful of real findings are style/idiom lessons worth keeping in mind for new code — logic bugs and
+architectural/UX decisions from that same review live in `planning/PLAN.md`'s STEP 8.3, not here.
+
+- **Any type holding a secret (password, private key, token) must hand-write its `Debug` impl and redact
+  the secret field — never `#[derive(Debug)]` on a struct with a plaintext `String`/`Vec<u8>` secret
+  field.** Found: `identity::Identity`/`ClientCertificate` already redact their key material correctly,
+  but `net::bridge::ConnectParams`/`NetCommand` derived `Debug` and left `password: Option<String>`
+  unredacted right next to a properly-redacted `identity` field — an inconsistency within the same
+  struct, not a deliberate choice. Grep for every struct carrying a password/token/private-key field
+  before deriving `Debug` on it.
+- **Buffers holding symmetric keys, nonces, or other cryptographic secret material should use
+  `zeroize`/`Zeroizing`/`ZeroizeOnDrop`, as a direct dependency — not left to whatever transitive copy
+  another dependency happens to pull in.** Found: `zeroize` was only ever transitively available (via
+  `aws-lc-rs`), never a direct dependency of `mumble-crypto`/`mumble-client`, so OCB2 key schedules,
+  voice-crypto nonces/replay-history, and identity private key bytes all relied on plain `Drop` (freed
+  memory, not zeroed memory) despite the project's otherwise-careful crypto hygiene (constant-time tag
+  comparison via `subtle` was already correct).
+- **Any recursive or iterative walk over a tree/graph whose shape comes from an untrusted remote peer
+  (e.g. the channel tree from a Mumble server) needs an explicit depth cap or must be rewritten as an
+  iterative walk with its own stack — never assume the real protocol prevents pathological depth.**
+  Found: `state::roster::push_channel_rows` recurses one level per channel depth with no cap; a
+  malicious/buggy server sending a very deep channel chain (not even a cycle — plain depth) can stack-
+  overflow the client. The cycle case itself was already handled correctly (root-only traversal makes a
+  true cycle unreachable), which is *not* the same protection as a depth cap.
+- **Removing an entity from a map that other entities reference by id (parent/owner/foreign-key-style)
+  must also handle the entities that pointed to it — reparent, cascade-remove, or at minimum log the
+  anomaly.** Never just `map.remove(&id)` and leave other entries holding a now-dangling id. Found:
+  `state::roster::apply_channel_remove` removed the channel entry but left child channels' `parent` and
+  users' `channel_id` pointing at nothing — no panic (lookups are `filter`s, not indexing), but silent,
+  permanent dead state for the rest of the session.
+- **In a real-time hot path (network packets arriving at tens per second, not just the audio callback
+  itself), reuse a scratch buffer across calls instead of allocating a fresh `Vec`/`String` per packet —
+  this discipline must extend to whatever feeds the audio callback, not stop at the callback's own
+  boundary.** Found: the `cpal` audio callbacks themselves were already correctly allocation-free, but the
+  network-thread code driving them (`decode_opus_payload`, `encode_audio_frame`, `VoiceCryptState::
+  encrypt`/`decrypt`) allocated a fresh buffer on every single incoming/outgoing voice packet (50-100/s
+  per active speaker) even though the owning objects (`VoiceSession`, `VoiceCryptState`) are already
+  long-lived per-connection and could hold a reusable scratch buffer instead.
+- **Convert an external/generated crate's types to this crate's own domain types at the module boundary,
+  not several layers deeper.** Minor, but worth keeping in mind: `net::bridge::NetEvent` still carries raw
+  `mumble_proto::tcp::*` types into the event enum consumed elsewhere in `rumble`, instead of converting
+  right at the `librumble` boundary — narrow in practice (nothing in `ui/` ever touches it directly today)
+  but the kind of thing that's cheap to get right early and only gets more annoying to fix the more call
+  sites accumulate downstream.

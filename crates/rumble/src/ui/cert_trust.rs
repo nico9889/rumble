@@ -1,0 +1,240 @@
+//! TLS certificate trust prompt (PLAN.md STEP 8.3), shown when `net::NetEvent::CertificateUntrusted`
+//! fires — an unknown or changed server certificate. Mirrors the original client's own reaction,
+//! verified against source (`ServerHandler::setSslErrors`/`MainWindow::serverDisconnected`,
+//! `ServerHandler.cpp:550-593`/`MainWindow.cpp:3709-3761`): by the time this shows, the connection
+//! attempt has already failed (`net::bridge::run_connection`'s digest check runs post-handshake and
+//! returns without proceeding to the Mumble handshake on a mismatch) — this is a fail-fast +
+//! reconnect-after-accept design, not a paused-in-place handshake the original doesn't have either
+//! (it reconnects via its own `on_Reconnect_timeout` after `Database::setDigest`, it doesn't resume
+//! the stalled connection).
+//!
+//! **A dedicated window, not an in-window `AlertDialog` overlay** (STEP 8.3's `/grill-me` session): an
+//! `AlertDialog` is scoped to whichever `Window`/`Root` it's opened on and clipped to that window's own
+//! bounds (`gpui_component::dialog::Dialog::render`, vendored source read directly) — `RumbleWindow`
+//! has no enforced minimum size, so a narrow window could clip the Accept/Reject buttons off the edge
+//! entirely, a real risk for a security decision the user must be able to act on. A separate window
+//! has its own fixed size, independent of any other window's — no such risk, and closer to the
+//! original's own `QMessageBox`, itself a separate top-level window.
+//!
+//! **Accept/Reject default posture**: Escape and the window's own close button both behave like
+//! Reject (nothing persisted, nothing retried) — mirrors `QMessageBox::setDefaultButton`/
+//! `setEscapeButton` both set to "No" in the original. Accept is the only path that persists a digest
+//! or reconnects.
+//!
+//! **Certificate details**: a collapsed-by-default `Accordion` section (STEP 8.3's `/grill-me`
+//! session) showing the presented leaf certificate's Subject/Issuer/validity/serial/SAN — mirroring
+//! the original's separate `ViewCert` dialog, just inline instead of a second window, and limited to
+//! the leaf certificate only (no chain browser): the pinning decision — both here and in the
+//! original — only ever looks at the leaf certificate, so a selectable chain list would show
+//! information that doesn't affect what the user is actually being asked to decide.
+
+use std::rc::Rc;
+
+use gpui::{
+    div, prelude::*, px, size, App, Bounds, Context, FontWeight, IntoElement, Render, Window, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
+};
+use gpui_component::accordion::Accordion;
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Root, TitleBar};
+
+use crate::net::trust_store::{format_digest, DIGEST_LEN};
+use crate::net::{ConnectParams, NetworkBridge};
+
+const WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(480.0), px(440.0));
+
+/// Opens the trust prompt for one `NetEvent::CertificateUntrusted` occurrence. Always a fresh window,
+/// never a reused singleton (unlike `ui::server_list`/`ui::settings`): `NetworkBridge` only ever has
+/// one connection attempt in flight at a time, so there is never a second, concurrent prompt to
+/// coalesce with.
+pub fn open(
+    net_bridge: Rc<NetworkBridge>,
+    presented_cert_der: Vec<u8>,
+    presented_digest: [u8; DIGEST_LEN],
+    previous_digest: Option<[u8; DIGEST_LEN]>,
+    retry: ConnectParams,
+    cx: &mut App,
+) {
+    let bounds = Bounds::centered(None, WINDOW_SIZE, cx);
+    let _ = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitleBar::title_bar_options()),
+            window_decorations: Some(WindowDecorations::Client),
+            // A focused, modal-feeling security decision — same rationale as `ui::audio_wizard`'s own
+            // choice, see that module's "Window kind" note.
+            kind: WindowKind::Dialog,
+            is_resizable: false,
+            ..Default::default()
+        },
+        // A call-once builder (confirmed against `gpui`'s own `open_window`/`Context::new` signatures,
+        // both `FnOnce`) — every captured value is moved straight in, no `.clone()`s to spare a value
+        // that's never used again afterward (`presented_cert_der`/`retry` in particular: cloning
+        // `retry` would clone a `ConnectParams` that can embed `ClientCertificate::key_der`, an
+        // unnecessary extra copy of private-key bytes sitting in memory).
+        move |window, cx| {
+            let view = cx.new(|cx| CertTrustWindow::new(net_bridge, presented_cert_der, presented_digest, previous_digest, retry, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        },
+    );
+}
+
+struct CertTrustWindow {
+    net_bridge: Rc<NetworkBridge>,
+    presented_digest: [u8; DIGEST_LEN],
+    previous_digest: Option<[u8; DIGEST_LEN]>,
+    /// Also this prompt's `host`/`port` (`retry.host`/`retry.port`) — not repeated as separate fields.
+    retry: ConnectParams,
+    /// Parsed once at construction (the certificate itself never changes for the lifetime of this
+    /// one-shot window) — a list of (label, value) rows for the "Certificate details" accordion body.
+    details: Vec<(String, String)>,
+    details_open: bool,
+}
+
+impl CertTrustWindow {
+    fn new(
+        net_bridge: Rc<NetworkBridge>,
+        presented_cert_der: Vec<u8>,
+        presented_digest: [u8; DIGEST_LEN],
+        previous_digest: Option<[u8; DIGEST_LEN]>,
+        retry: ConnectParams,
+        _cx: &mut Context<Self>,
+    ) -> Self {
+        Self { net_bridge, presented_digest, previous_digest, retry, details: describe_certificate(&presented_cert_der), details_open: false }
+    }
+
+    fn accept(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        self.net_bridge.accept_certificate_and_connect(self.presented_digest, self.retry.clone());
+        window.remove_window();
+    }
+
+    fn reject(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        window.remove_window();
+    }
+}
+
+impl Render for CertTrustWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let changed = self.previous_digest.is_some();
+
+        // The two wordings the original distinguishes (`MainWindow.cpp:3720-3727`, verified against
+        // source): a stored digest that no longer matches gets the strongly-worded warning with both
+        // digests shown; no stored digest at all (first time ever) gets the milder "review before
+        // trusting" framing.
+        let (headline, body) = if changed {
+            (
+                "Certificate changed".to_string(),
+                format!(
+                    "The server at {}:{} presented a certificate different from the one you previously trusted.",
+                    self.retry.host, self.retry.port
+                ),
+            )
+        } else {
+            (
+                "Untrusted certificate".to_string(),
+                format!(
+                    "You're connecting to {}:{} for the first time. Review the certificate below before trusting it.",
+                    self.retry.host, self.retry.port
+                ),
+            )
+        };
+
+        v_flex()
+            .size_full()
+            .child(TitleBar::new().child(div().text_sm().child(headline.clone())))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .overflow_hidden()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger).mt_0p5())
+                            .child(div().flex_1().text_sm().child(body)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .when(changed, |this| {
+                                this.child(format!(
+                                    "Previously trusted digest (SHA-256):\n{}",
+                                    format_digest(&self.previous_digest.expect("checked by `changed`"))
+                                ))
+                            })
+                            .child(format!("Presented digest (SHA-256):\n{}", format_digest(&self.presented_digest))),
+                    )
+                    .child(
+                        div().flex_1().overflow_hidden().child(
+                            Accordion::new("cert-details").item(|item| {
+                                item.title("Certificate details").open(self.details_open).child(
+                                    v_flex()
+                                        .gap_1()
+                                        .text_xs()
+                                        .children(self.details.iter().map(|(label, value)| {
+                                            h_flex()
+                                                .gap_2()
+                                                .child(div().font_weight(FontWeight::MEDIUM).child(format!("{label}:")))
+                                                .child(div().text_color(cx.theme().muted_foreground).child(value.clone()))
+                                        })),
+                                )
+                            }).on_toggle_click(cx.listener(|this, open_ixs: &[usize], _window, cx| {
+                                this.details_open = !open_ixs.is_empty();
+                                cx.notify();
+                            })),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("cert-reject").label("Reject").on_click(cx.listener(|this, _, window, cx| this.reject(window, cx))))
+                            .child(
+                                Button::new("cert-accept")
+                                    .label("Accept")
+                                    .danger()
+                                    .on_click(cx.listener(|this, _, window, cx| this.accept(window, cx))),
+                            ),
+                    ),
+            )
+    }
+}
+
+/// (label, value) rows for the "Certificate details" accordion body — parsed once from the leaf
+/// certificate's raw DER bytes. Never a hard error on a parse failure: this is read-only display, not
+/// a re-verification of the TLS layer's own trust decision, so a single explanatory row stands in for
+/// whatever couldn't be parsed rather than failing the whole window.
+fn describe_certificate(der: &[u8]) -> Vec<(String, String)> {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
+        return vec![("Certificate".to_string(), "Could not be parsed".to_string())];
+    };
+
+    let mut rows = vec![
+        ("Subject".to_string(), cert.subject().to_string()),
+        ("Issuer".to_string(), cert.issuer().to_string()),
+        ("Valid from".to_string(), cert.validity().not_before.to_string()),
+        ("Valid to".to_string(), cert.validity().not_after.to_string()),
+        ("Serial".to_string(), cert.raw_serial_as_string()),
+    ];
+
+    if let Ok(Some(san)) = cert.subject_alternative_name() {
+        let names: Vec<String> = san
+            .value
+            .general_names
+            .iter()
+            .filter_map(|name| match name {
+                x509_parser::extensions::GeneralName::DNSName(n) => Some(format!("DNS: {n}")),
+                x509_parser::extensions::GeneralName::RFC822Name(n) => Some(format!("Email: {n}")),
+                _ => None,
+            })
+            .collect();
+        if !names.is_empty() {
+            rows.push(("Subject Alternative Names".to_string(), names.join(", ")));
+        }
+    }
+
+    rows
+}

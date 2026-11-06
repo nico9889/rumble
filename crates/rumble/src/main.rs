@@ -1,0 +1,1023 @@
+use std::cell::RefCell;
+#[cfg(test)]
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::{
+    App, AsyncApp, Bounds, Context, Entity, FontWeight, Subscription, Window, WindowBounds, WindowDecorations,
+    WindowOptions, div, prelude::*, px, size,
+};
+use gpui_component::menu::AppMenuBar;
+use gpui_component::resizable::{h_resizable, resizable_panel};
+use gpui_component::{Root, Theme, ThemeRegistry, TitleBar, WindowExt, h_flex, v_flex};
+
+mod app_identity;
+mod audio;
+mod chat;
+mod config_file;
+mod identity;
+mod migration;
+mod net;
+mod secret_store;
+mod servers;
+mod sound;
+mod state;
+mod ui;
+
+use net::{NetEvent, NetworkBridge, TransmitMode};
+#[cfg(test)]
+use net::VoiceOptions;
+use sound::{SoundEngine, SoundEvent};
+use state::{ConnectionState, RosterEvent, ShortcutAction, TriggerKind};
+use ui::{ChatView, RosterView, assets::Assets};
+
+/// STEP 9: `ShortcutAction::CycleTransmitMode` walks this fixed order, matching the top-to-bottom order
+/// `ui::settings::transmit_mode_options` already lists on the Voice page's dropdown.
+fn next_transmit_mode(mode: TransmitMode) -> TransmitMode {
+    match mode {
+        TransmitMode::Ptt => TransmitMode::Voice,
+        TransmitMode::Voice => TransmitMode::Continuous,
+        TransmitMode::Continuous => TransmitMode::Ptt,
+    }
+}
+
+/// STEP 7.1: mirrors the original client's own silent `CertWizard::generateNewCert()` fallback
+/// (`main.cpp`) — if `IdentityStore::list()` is completely empty (first launch, or every identity was
+/// deleted), generate one now, quietly, and mark it active, instead of leaving `rumble` connecting
+/// anonymously until a user happens to find the new Identity settings page (`ui::settings`). Never
+/// blocks startup: any failure (no home directory, a write error) is logged and otherwise ignored, same
+/// "never let setup fail the whole app" precedent as `SoundEngine::new`/`audio::AudioController::open`.
+fn ensure_default_identity(cx: &mut App) {
+    let Ok(store) = identity::IdentityStore::open() else { return };
+    let Ok(existing) = store.list() else { return };
+    if !existing.is_empty() {
+        return;
+    }
+    match store.generate("rumble", identity::CertificateSubject::default()) {
+        Ok(stored) => cx.global_mut::<state::SettingsStore>().set_active_identity_path(Some(stored.path)),
+        Err(e) => tracing::warn!("failed to auto-generate a default identity: {e}"),
+    }
+}
+
+struct RumbleWindow {
+    connection: ConnectionState,
+    roster: Entity<RosterView>,
+    chat: Entity<ChatView>,
+    net_bridge: Rc<NetworkBridge>,
+    /// STEP 7: the "Impostazioni" menu (currently just the "Talking UI" toggle) — see
+    /// `ui::app_menu`'s doc for why this is rendered here rather than relying on `gpui`'s native
+    /// OS menu bar (only macOS actually shows one).
+    app_menu_bar: Entity<AppMenuBar>,
+    /// Best-effort, same `Rc<Option<_>>` share as `RosterView`'s — plays `PttOn`/`PttOff`
+    /// optimistically from the key edge itself (see `sound::SoundEvent::PttOn`'s doc: no server echo
+    /// exists for either, same reasoning as `SelfMute`/`SelfDeaf`).
+    sound_engine: Rc<Option<SoundEngine>>,
+    /// Keeps the system-appearance observer (see `new`) alive for the window's lifetime — dropping a
+    /// `Subscription` cancels it.
+    _subscriptions: Vec<Subscription>,
+}
+
+impl RumbleWindow {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        roster: Entity<RosterView>,
+        net_bridge: Rc<NetworkBridge>,
+        sound_engine: Rc<Option<SoundEngine>>,
+        app_menu_bar: Entity<AppMenuBar>,
+    ) -> Self {
+        let chat = cx.new(|cx| ChatView::new(window, cx, net_bridge.clone(), roster.clone()));
+        // STEP 8.1: wires `RosterView` up to the just-constructed `ChatView` for local echo of a
+        // private/arbitrary-channel message sent via the roster context menu — see `RosterView::
+        // set_chat`'s doc for why this can't just be a constructor parameter.
+        roster.update(cx, |view, _cx| view.set_chat(chat.clone()));
+        // `gpui_component::init` only resolves light/dark once, at startup (`Theme::sync_system_appearance(None, cx)`
+        // inside `theme::init`) — this keeps it in sync for the rest of the window's life whenever the OS
+        // appearance changes underneath it (STEP 5.1: was previously frozen at whatever it was at launch).
+        let appearance_subscription = window.observe_window_appearance(|window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+        });
+        Self {
+            connection: ConnectionState::default(),
+            roster,
+            chat,
+            net_bridge,
+            sound_engine,
+            app_menu_bar,
+            _subscriptions: vec![appearance_subscription],
+        }
+    }
+
+    /// STEP 9: the key-down edge of `action` — `Hold` actions (`PushToTalk`) engage here, `release_shortcut`
+    /// handles their key-up; every `Press` action does its whole job here and has no release counterpart.
+    /// `ToggleTalkingUi`/`ServerDisconnect`/`OpenSettings` reuse `ui::app_menu`'s existing actions via
+    /// `Window::dispatch_action` rather than duplicating their handler bodies — `dispatch_action_on_node`
+    /// (`gpui`) checks the app-global listeners `ui::app_menu::init` registers via `cx.on_action` before
+    /// anything element-local, so this reaches the exact same code path a menu click does.
+    fn fire_shortcut(&mut self, action: ShortcutAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            ShortcutAction::PushToTalk => {
+                self.net_bridge.set_push_to_talk(true);
+                if let Some(engine) = self.sound_engine.as_ref() {
+                    engine.play(SoundEvent::PttOn);
+                }
+            }
+            ShortcutAction::MuteSelf => {
+                self.roster.update(cx, |view, cx| view.toggle_self_mute(cx));
+            }
+            ShortcutAction::DeafenSelf => {
+                self.roster.update(cx, |view, cx| view.toggle_self_deaf(cx));
+            }
+            ShortcutAction::ToggleTalkingUi => {
+                window.dispatch_action(Box::new(ui::app_menu::ToggleTalkingUi), cx);
+            }
+            ShortcutAction::ServerDisconnect => {
+                window.dispatch_action(Box::new(ui::app_menu::Disconnect), cx);
+            }
+            ShortcutAction::OpenSettings => {
+                window.dispatch_action(Box::new(ui::app_menu::OpenSettings), cx);
+            }
+            ShortcutAction::CycleTransmitMode => {
+                let net_bridge = self.net_bridge.clone();
+                ui::settings::update_voice_options(&net_bridge, cx, |o| o.transmit_mode = next_transmit_mode(o.transmit_mode));
+            }
+        }
+    }
+
+    /// STEP 9: the key-up edge — only ever called for `Hold` actions (see `on_key_up`'s own filter), and
+    /// `PushToTalk` is the only one that exists today.
+    fn release_shortcut(&mut self, action: ShortcutAction, _window: &mut Window, _cx: &mut Context<Self>) {
+        match action {
+            ShortcutAction::PushToTalk => {
+                self.net_bridge.set_push_to_talk(false);
+                if let Some(engine) = self.sound_engine.as_ref() {
+                    engine.play(SoundEvent::PttOff);
+                }
+            }
+            ShortcutAction::MuteSelf
+            | ShortcutAction::DeafenSelf
+            | ShortcutAction::ToggleTalkingUi
+            | ShortcutAction::ServerDisconnect
+            | ShortcutAction::OpenSettings
+            | ShortcutAction::CycleTransmitMode => {
+                debug_assert!(false, "{action:?} is not a Hold action, release_shortcut should never be called for it");
+            }
+        }
+    }
+}
+
+impl Render for RumbleWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            // STEP 9: general local-shortcut dispatch, only while this window has keyboard focus —
+            // `gpui` 0.2.2 has no global-hotkey API (verified: no `global_shortcut`/`hotkey` anywhere in
+            // its source), so true system-wide bindings are out of scope (PLAN.md's STEP 12).
+            // **Confirmed live on Wayland** (STEP 6b, still true): a key genuinely isn't delivered at
+            // all while the window is unfocused — not a `rumble`/`gpui` bug but Wayland's own security
+            // model. Every binding is read fresh from `SettingsStore` on every event (not cached) so a
+            // settings change takes effect on the very next keypress. STEP 9 replaced the single
+            // dedicated PTT field this used to read with the unified `Settings::shortcuts` map — see
+            // `fire_shortcut`/`release_shortcut` below and PLAN.md's STEP 9 entry for the full design.
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                // Suppress every shortcut (PTT included) while the compose box has focus — see
+                // `ChatView::compose_is_focused`'s doc for why this must be a focus check, not a
+                // per-keystroke "does this produce text" heuristic (can't be proven complete across
+                // every keyboard layout/IME).
+                if this.chat.read(cx).compose_is_focused(window, cx) {
+                    return;
+                }
+                // `is_held` marks OS auto-repeat; only the true press edge should (re-)fire an action —
+                // repeating it every autorepeat tick would be harmless but wasteful.
+                if event.is_held {
+                    return;
+                }
+                let shortcuts = cx.global::<state::SettingsStore>().settings().shortcuts.clone();
+                for (action, combo) in shortcuts {
+                    if combo.matches(&event.keystroke) {
+                        this.fire_shortcut(action, window, cx);
+                    }
+                }
+            }))
+            // Release is processed regardless of compose-box focus — unlike key-down, it never starts a
+            // new side effect (only `PushToTalk`, the one `Hold` action, does anything here at all, and
+            // it only stops audio already in flight), so there is nothing to suppress; suppressing it
+            // would instead risk PTT getting stuck engaged if focus moved to the compose box mid-hold.
+            //
+            // Known limitation of matching modifiers on release too: if a combo has modifiers (e.g.
+            // Ctrl+F8) and the user releases Ctrl before F8, this key-up's `modifiers` no longer equals
+            // the recorded combo and PTT can get stuck engaged until F8 is pressed and released again.
+            // Not addressed here (would need extra "is PTT currently engaged" state this window doesn't
+            // otherwise track) — the zero-modifier default this replaces never had the problem.
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
+                let shortcuts = cx.global::<state::SettingsStore>().settings().shortcuts.clone();
+                for (action, combo) in shortcuts {
+                    if action.trigger_kind() == TriggerKind::Hold && combo.matches(&event.keystroke) {
+                        this.release_shortcut(action, window, cx);
+                    }
+                }
+            }))
+            .child(
+                TitleBar::new().child(
+                    // A single child, not two: `TitleBar`'s own layout (`title_bar.rs`) wraps
+                    // `self.children` in a `justify_between` row — with exactly one child here it sits
+                    // at the start (label, then the menu, then whatever space is left before the native
+                    // minimize/maximize/close controls `TitleBar` always appends after); two separate
+                    // children would instead get pushed to opposite ends.
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Rumble"))
+                        .child(self.app_menu_bar.clone()),
+                ),
+            )
+            .child(
+                div().flex_1().overflow_hidden().child(
+                    h_resizable("main-split")
+                        .child(resizable_panel().size(px(260.0)).size_range(px(180.0)..px(420.0)).child(self.roster.clone()))
+                        .child(resizable_panel().child(self.chat.clone())),
+                ),
+            )
+            // Fix (found live-testing STEP 8's "Add Favorite" dialog): `Root::render` does *not* mount
+            // the Dialog layer itself — confirmed reading `gpui_component`'s own test harness
+            // (`crates/ui/src/text/window_selection.rs`'s `ModalScopeTestView`, whose doc comment says so
+            // explicitly: "which `Root::render` does not mount itself"). Every window wrapped in
+            // `Root::new(view, window, cx)` must have its own top-level `view` embed
+            // `Root::render_dialog_layer` somewhere in its own render tree, or every `window.open_dialog`/
+            // `open_alert_dialog` call on that window silently does nothing — no panic, no log, the
+            // dialog is simply never in the element tree gpui paints. This was true of every dialog in
+            // `rumble` from the very first one (STEP 7.1's "Create new identity"), not something STEP 8
+            // introduced — it just hadn't been click-tested live until now. See `ui::settings::
+            // SettingsWindow`/`ui::server_list::ServerListWindow`'s own `render` for the same fix.
+            .children(Root::render_dialog_layer(window, cx))
+    }
+}
+
+/// Plays each roster event's sound and folds its message into the chat log — shared tail of
+/// `NetEvent::UserState`/`NetEvent::UserRemove` handling below, which only differ in which `Roster`
+/// method produced `events`.
+fn apply_roster_events(events: Vec<RosterEvent>, sounds_to_play: &mut Vec<SoundEvent>, chat: &Entity<ChatView>, cx: &mut AsyncApp) {
+    sounds_to_play.extend(events.iter().map(|e| e.sound));
+    chat.update(cx, |view, cx| {
+        for message in events.into_iter().filter_map(|e| e.message) {
+            view.push_system_message(message);
+        }
+        cx.notify();
+    });
+}
+
+fn main() {
+    // STEP 5.4: was completely silent before this — no subscriber meant `tracing` calls anywhere in
+    // the app or its dependencies (gpui-component logs a few things internally, e.g. theme reload)
+    // went nowhere, and the network bridge had no diagnostics of its own to enable in the first place.
+    // `RUST_LOG` follows the usual `tracing_subscriber::EnvFilter` syntax, e.g. `RUST_LOG=rumble=debug`
+    // for just this crate's own logging, or `RUST_LOG=debug` for everything including dependencies.
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .init();
+
+    gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
+        gpui_component::init(cx);
+        ui::init(cx);
+        ui::image_viewer::init(cx);
+        cx.set_global(state::LinkWarningPreference::default());
+        // STEP 7: first persisted setting `rumble` has — loaded once here, before anything that reads
+        // it (the menu build below, and the Talking UI's initial visibility).
+        cx.set_global(state::SettingsStore::open());
+        // STEP 7.1: silently provisions a default identity on a genuinely first run — see the
+        // function's own doc for why this mirrors the original client's behavior instead of leaving
+        // `rumble` anonymous forever.
+        ensure_default_identity(cx);
+
+        // Makes gpui-component's 22 non-default built-in themes (vendored from its `themes/` folder,
+        // not shipped in the crates.io package — see STEP 5.1 notes) available in `ThemeRegistry` for
+        // STEP 9's theme picker (`ui::settings`'s new "Appearance" page). STEP 9 fix: loaded from
+        // compile-time-embedded strings (`ui::assets::BUILTIN_THEME_JSONS`), not `ThemeRegistry::
+        // watch_dir` (a runtime filesystem path resolved from `env!("CARGO_MANIFEST_DIR")`, wrong the
+        // moment the binary runs somewhere other than where it was built — see that const's own doc for
+        // the real, live-caught bug this replaces: only the 2 built-in defaults ever showed up).
+        for theme_json in ui::assets::BUILTIN_THEME_JSONS {
+            if let Err(e) = ThemeRegistry::global_mut(cx).load_themes_from_str(theme_json) {
+                tracing::warn!("failed to parse a built-in theme: {e}");
+            }
+        }
+        // STEP 9 follow-up: snapshots which names count as "bundled" (for the Appearance page's
+        // "Bundled themes"/"User themes" sections) before loading anything from the user's own themes
+        // folder — order matters here, see `snapshot_bundled_theme_names`'s own doc.
+        ui::settings::snapshot_bundled_theme_names(cx);
+        ui::settings::load_user_themes(cx);
+        // STEP 9: applies whatever the user last picked (or keeps following the OS light/dark
+        // appearance, unchanged from STEP 5.1, if nothing was ever picked) now that every built-in and
+        // user theme is loaded to pick from.
+        let theme_name = cx.global::<state::SettingsStore>().settings().theme_name.clone();
+        ui::settings::apply_theme_preference(theme_name.as_deref(), None, cx);
+
+        // STEP 7.1: `AudioController` (superseding STEP 6b's plain `open_voice_io`/`VoiceIo` tuple) opens
+        // whichever backend/devices `ui::settings`'s "Audio Devices" page last persisted (`None` = the
+        // default/only host and system-default devices, same as before STEP 7.1/7.4 ever existed) — same
+        // "best-effort, never blocks app start" precedent as `SoundEngine` below. `Rc<RefCell<_>>`-shared
+        // (not `Arc`: this stays on the gpui main thread only, see `audio::AudioController`'s own doc for
+        // the one `Arc` this path does need) between the event loop below (keeps the streams alive) and
+        // the settings window (device/backend hot-swap).
+        let settings_snapshot = cx.global::<state::SettingsStore>().settings().clone();
+        let audio_controller = match audio::AudioController::open(
+            settings_snapshot.audio_backend.clone(),
+            settings_snapshot.input_device.clone(),
+            settings_snapshot.output_device.clone(),
+            settings_snapshot.capture_channels,
+        ) {
+            Ok(controller) => Some(Rc::new(RefCell::new(controller))),
+            Err(e) => {
+                tracing::warn!("no voice I/O device available: {e}");
+                None
+            }
+        };
+        let voice_endpoints = audio_controller.as_ref().map(|c| c.borrow().endpoints());
+        // STEP 7.2 (VU-meter): the same `AudioController` clone pattern as `voice_endpoints` above --
+        // `None` only when no audio device was available at startup (see `audio::meter`'s doc for why
+        // that's a harmless degrade, not an `Option` that needs threading everywhere downstream).
+        let level_stats = audio_controller.as_ref().map(|c| c.borrow().level_stats());
+
+        let (net_bridge, net_events) = NetworkBridge::spawn(voice_endpoints, settings_snapshot.voice_options, level_stats);
+        let net_bridge = Rc::new(net_bridge);
+        // Best-effort: a missing/unavailable audio output device must not prevent the app from
+        // starting, only silence notification sounds. `Rc`-wrapped so both this event loop and
+        // `RosterView`'s mute/deafen toolbar (which plays its `SelfMute`/`SelfDeaf`-family sounds
+        // optimistically from the click itself, not from the server echo — see that module's doc) share
+        // the one output stream.
+        let sound_engine = Rc::new(SoundEngine::new().ok());
+
+        let roster = cx.new(|_| RosterView::new(net_bridge.clone(), sound_engine.clone(), settings_snapshot.self_mute, settings_snapshot.self_deaf));
+
+        // STEP 7: builds the "Impostazioni" menu (Impostazioni.../Talking UI toggle — see
+        // `ui::app_menu`'s doc) and, as a side effect of its own init, opens the Talking UI window
+        // right away if the persisted setting says it should already be visible.
+        let app_menu_bar = ui::app_menu::init(roster.clone(), net_bridge.clone(), audio_controller.clone(), cx);
+
+        // STEP 9: restores the size/position captured at the last close (`on_window_should_close`
+        // below), falling back to the original centered-on-screen default before the first close ever
+        // happens.
+        let bounds = cx
+            .global::<state::SettingsStore>()
+            .settings()
+            .window_geometry
+            .map(state::WindowGeometry::to_bounds)
+            .unwrap_or_else(|| Bounds::centered(None, size(px(1024.0), px(768.0)), cx));
+        // `gpui-component` widgets (STEP 5's `Input`, at least) reach for the window's root view as a
+        // `gpui_component::Root` internally (its own notification/dialog/sheet overlay machinery lives
+        // there) and panic if it isn't one — so `RumbleWindow` itself can't be the window's root entity,
+        // it has to be `Root`'s wrapped `view`. `rumble_window_holder` recovers the actual
+        // `Entity<RumbleWindow>` out of the `open_window` callback (which runs synchronously, so the
+        // `.expect` below never actually sees `None`) for the event loop below to update.
+        let rumble_window_holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+        // STEP 5.9: captured (was discarded via a bare `.unwrap()`) — `Entity::update` on a strong
+        // handle is now unconditionally infallible at `git` HEAD, so the event loop below can no
+        // longer detect "the window was closed" through `root.update(...)` failing. `WindowHandle::
+        // update` is the one API that stays fallible specifically for that case (`Result`, "fails if
+        // the window has been closed"), so it's threaded into the loop purely for that check.
+        let window_handle = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitleBar::title_bar_options()),
+                // Client-side decorations: without this, `Root`'s `window_border()` wrapper (which always
+                // renders — see `gpui_component::root::Root::render`) skips its resize-edge hitboxes and
+                // shadow/border, and the platform draws no window chrome at all on setups without
+                // server-side decoration support (observed on this project's dev environment) — no
+                // titlebar, no resize. `TitleBar` (added to `RumbleWindow::render` above) supplies the
+                // minimize/maximize/close buttons and drag-to-move that used to come from the OS.
+                window_decorations: Some(WindowDecorations::Client),
+                ..Default::default()
+            },
+            {
+                let roster = roster.clone();
+                let net_bridge = net_bridge.clone();
+                let sound_engine = sound_engine.clone();
+                let app_menu_bar = app_menu_bar.clone();
+                let holder = rumble_window_holder.clone();
+                move |window, cx| {
+                    let rumble_window = cx.new(|cx| {
+                        RumbleWindow::new(window, cx, roster.clone(), net_bridge.clone(), sound_engine.clone(), app_menu_bar.clone())
+                    });
+                    *holder.borrow_mut() = Some(rumble_window.clone());
+                    cx.new(|cx| Root::new(rumble_window, window, cx))
+                }
+            },
+        )
+        .unwrap();
+        let root = rumble_window_holder.borrow_mut().take().expect("open_window's callback runs synchronously");
+        let chat = root.read(cx).chat.clone();
+
+        // STEP 9: captures the window's current size/position on every close attempt (regardless of
+        // how it's answered below — a canceled close still means the user was looking at *this* size a
+        // moment ago) and, while connected, asks for confirmation before actually disconnecting and
+        // quitting — simplified from the original's 5-way "Quit behavior" (see `Settings::
+        // confirm_quit_while_connected`'s own doc for why). `gpui` 0.2.2's `on_should_close` is
+        // synchronous (`Fn(&mut Window, &mut App) -> bool`, no room for an async dialog round-trip
+        // inside it) — the actual pattern is cancel-then-reopen-via-dialog: return `false` here to stop
+        // this close attempt, open a confirmation `AlertDialog` as a side effect, and let its own
+        // `on_ok` call `Window::remove_window()` directly (a real, unconditional close, not another
+        // `on_should_close` round-trip) once the user confirms.
+        {
+            let root = root.clone();
+            let net_bridge = net_bridge.clone();
+            let _ = window_handle.update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, move |window, cx| {
+                    let bounds = window.window_bounds().get_bounds();
+                    cx.global_mut::<state::SettingsStore>().set_window_geometry(state::WindowGeometry::from_bounds(bounds));
+
+                    let connected = root.read(cx).connection == ConnectionState::Connected;
+                    let confirm_first = cx.global::<state::SettingsStore>().settings().confirm_quit_while_connected;
+                    if !connected || !confirm_first {
+                        return true;
+                    }
+
+                    let net_bridge = net_bridge.clone();
+                    window.open_alert_dialog(cx, move |alert, _window, _cx| {
+                        let net_bridge = net_bridge.clone();
+                        alert
+                            .confirm()
+                            .title("Disconnect and quit?")
+                            .description("You're still connected to a server. Quitting will disconnect you.")
+                            .on_ok(move |_, window, _cx| {
+                                net_bridge.disconnect();
+                                window.remove_window();
+                                true
+                            })
+                    });
+                    false
+                });
+            });
+        }
+
+        // STEP 7 fix: without this, closing the main window never actually quit the app as long as any
+        // *other* window (Talking UI, `ui::image_viewer`) was still open — `gpui`'s default `QuitMode`
+        // (`LastWindowClosed` on Linux/Windows) only quits once *every* window is gone, and
+        // `ui::image_viewer`'s window is never parented to this one either (`WindowKind::Normal`, no
+        // `WM_TRANSIENT_FOR`/`xdg_toplevel::set_parent`). Reported live by the user for the Talking UI
+        // specifically, but `ui::image_viewer` had the exact same latent gap — just less likely to be
+        // noticed, since an image viewer is usually closed long before the main window is. Fixed once,
+        // for every current and future secondary window, instead of teaching each one to close itself in
+        // lockstep with the main window.
+        let main_window_id: gpui::WindowId = gpui::AnyWindowHandle::from(window_handle).window_id();
+        cx.on_window_closed(move |cx, closed_window_id| {
+            if closed_window_id == main_window_id {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        // STEP 7: applies the persisted Talking UI visibility now, not from `ui::app_menu::init` above
+        // (which ran before this window existed) — see `ui::app_menu::restore_startup_visibility`'s own
+        // doc for why the ordering is load-bearing (`WindowKind::Floating` needs a focused window to
+        // parent to).
+        ui::app_menu::restore_startup_visibility(roster.clone(), app_menu_bar.clone(), cx);
+
+        // STEP 7.2: forced first-run audio setup wizard, mirroring the original client's own
+        // unconditional `if (!Global::get().s.audioWizardShown) { wizard->exec(); ... }` in `main.cpp`
+        // (see `ui::audio_wizard`'s own doc for the exact source quote). Gated on a genuine first run
+        // (`SettingsStore::had_existing_config`, not just `audio_wizard_shown` itself — see that
+        // method's doc for why a pre-STEP-7.2 settings file that merely predates the field must not
+        // retrigger this) — opened right after the main window, same ordering as the original's own
+        // `mw->showRaiseWindow()` before `wizard->exec()`.
+        let settings_store = cx.global::<state::SettingsStore>();
+        if !settings_store.had_existing_config() && !settings_store.settings().audio_wizard_shown {
+            ui::audio_wizard::open(net_bridge.clone(), audio_controller.clone(), cx);
+        }
+
+        // STEP 8 fix: opens the Server List automatically right after the main window (and after the
+        // first-run audio wizard, same ordering), mirroring the original client's own unconditional
+        // `mw->on_qaServerConnect_triggered(true)` call in `main.cpp` right after `mw->showRaiseWindow()`
+        // — connecting to a saved server never costs an extra "Server > Connect..." click. Unlike the
+        // original, this always opens (no "start hidden in tray"/"autoconnect on startup" concept exists
+        // in `rumble` yet to gate it on).
+        ui::server_list::open(net_bridge.clone(), cx);
+
+        // Reads the network bridge's event channel for the app's lifetime, folding each event into the
+        // window's connection state and the roster, and playing whatever notification sound(s) each
+        // event produces. `net_bridge` is moved in here mainly to keep its thread alive as long as this
+        // task runs — every UI-triggered outgoing command still goes through the `Rc` clone `roster`
+        // holds; the one exception is re-sending the persisted mute/deafen state on `ServerConnected`
+        // (bugfix — see that arm below), which has no UI click to hang off, so it's sent from here.
+        //
+        // `initial_sync_done` tracks the boundary `NetEvent::InitialSyncComplete` marks (see that
+        // variant's doc): before it, `ChannelState`/`UserState` fold silently (the initial handshake
+        // burst); after it, `UserState`/`UserRemove` fold through the sound-aware `Roster` methods.
+        // `ChannelState`/`ChannelRemove` never produce a sound either way (see `state::roster`'s module
+        // doc), so they always use the plain fold.
+        cx.spawn(async move |cx| {
+            // Bugfix: no longer just kept alive for the thread's lifetime — also used directly to
+            // re-send the persisted mute/deafen state on every `NetEvent::ServerConnected` (see that
+            // arm below). Every other outgoing command still goes through the `Rc` clone `roster`
+            // holds, per this function's own doc above.
+            let net_bridge = net_bridge;
+            // Keeps the output/input `cpal::Stream`s alive for as long as this task runs (the app's
+            // whole lifetime) — dropping them would stop playback/capture outright. Never read from
+            // directly here: the network thread is the one pushing/popping through the `Arc<Mutex<_>>`
+            // rings already moved into `NetworkBridge::spawn` above, and `ui::settings`'s own clone is
+            // what calls `set_input_device`/`set_output_device` on a settings change (STEP 7.1).
+            let _audio_controller = audio_controller;
+            let mut initial_sync_done = false;
+            let mut my_session: Option<u32> = None;
+
+            while let Ok(event) = net_events.recv().await {
+                let mut sounds_to_play: Vec<SoundEvent> = Vec::new();
+
+                match &event {
+                    NetEvent::ServerConnected { session } => {
+                        sounds_to_play.push(SoundEvent::ServerConnected);
+                        initial_sync_done = false;
+                        let session = *session;
+                        my_session = Some(session);
+                        let (self_mute, self_deaf) = roster.update(cx, |view, cx| {
+                            view.reset();
+                            view.roster_mut().my_session = Some(session);
+                            cx.notify();
+                            (view.self_mute(), view.self_deaf())
+                        });
+                        // Bugfix: the server has no memory of a previous session's mute/deafen state —
+                        // re-send whatever the toolbar (itself seeded from `state::Settings` at
+                        // startup) currently shows, mirroring the original client's own behavior of
+                        // re-applying its saved mute/deafen state to every new connection.
+                        if self_mute {
+                            net_bridge.set_self_mute(true);
+                        }
+                        if self_deaf {
+                            net_bridge.set_self_deaf(true);
+                        }
+                        // STEP 8: mirrors the original client's own `ConnectDialog::accept()`, which
+                        // closes the dialog the moment a connection succeeds.
+                        cx.update(ui::server_list::close_if_open);
+                    }
+                    NetEvent::ServerDisconnected { reason } => {
+                        sounds_to_play.push(SoundEvent::ServerDisconnected);
+                        initial_sync_done = false;
+                        my_session = None;
+                        // Without this, a failed connection attempt (wrong password, rejected username,
+                        // TLS/handshake failure, …) was completely invisible: `reason` used to be
+                        // discarded here (`{ .. }`), so the only feedback was a disconnect sound —
+                        // indistinguishable from any other reason to end the connection.
+                        if let Some(reason) = reason.clone() {
+                            chat.update(cx, |view, cx| {
+                                view.push_system_message(reason);
+                                cx.notify();
+                            });
+                        }
+                        roster.update(cx, |view, cx| {
+                            view.reset();
+                            cx.notify();
+                        });
+                    }
+                    NetEvent::ChannelState(channel_state) => {
+                        let channel_state = channel_state.clone();
+                        roster.update(cx, |view, cx| {
+                            view.roster_mut().apply_channel_state(&channel_state);
+                            cx.notify();
+                        });
+                    }
+                    NetEvent::ChannelRemove(channel_remove) => {
+                        let channel_id = channel_remove.channel_id;
+                        let removed = roster.update(cx, |view, cx| {
+                            let removed = view.roster_mut().apply_channel_remove(channel_id);
+                            cx.notify();
+                            removed
+                        });
+                        if !removed {
+                            // Mirrors the original's `MainWindow::msgChannelRemove`: a well-behaved server
+                            // never sends `ChannelRemove` for a channel with a user still somewhere in its
+                            // subtree — the original logs a critical error and disconnects rather than
+                            // guessing at a recovery, so this does the same instead of leaving the roster
+                            // silently inconsistent.
+                            tracing::error!(channel_id, "server sent ChannelRemove for an occupied channel (protocol violation)");
+                            chat.update(cx, |view, cx| {
+                                view.push_system_message("Protocol violation: server sent remove for an occupied channel. Disconnecting.");
+                                cx.notify();
+                            });
+                            net_bridge.disconnect();
+                        }
+                    }
+                    NetEvent::UserState(user_state) => {
+                        let user_state = user_state.clone();
+                        let synced = initial_sync_done;
+                        if user_state.session == my_session {
+                            if let Some(name) = user_state.name.clone() {
+                                chat.update(cx, |view, _cx| view.set_my_name(name));
+                            }
+                        }
+                        // STEP 5.9: `Entity::update` on a strong handle is unconditionally infallible at
+                        // `git` HEAD (was `C::Result<R>`, an associated type letting `AsyncApp` make it
+                        // fallible) — the `if let Ok(...)` wrapping below is gone throughout this loop.
+                        let events = roster.update(cx, |view, cx| {
+                            let events = if synced {
+                                view.roster_mut().apply_user_state_with_events(&user_state)
+                            } else {
+                                view.roster_mut().apply_user_state(&user_state);
+                                Vec::new()
+                            };
+                            cx.notify();
+                            events
+                        });
+                        // STEP 5.5: join/leave/move/mute/etc. events, previously only a sound, now
+                        // also a chat log line (`RosterEvent::message`) — mirrors the original
+                        // client's log widget, which always shows both together.
+                        apply_roster_events(events, &mut sounds_to_play, &chat, cx);
+                        // STEP 8.1: a `UserState` carrying a certificate `hash` is the earliest (and
+                        // only) point this session learns which persisted Local Mute/Volume prefs
+                        // apply to it — `drive_connection`'s own per-session state resets on every
+                        // reconnect (see `RosterView::reapply_local_prefs`'s doc), so this re-sends
+                        // whatever was saved for that certificate every time its `hash` arrives.
+                        if user_state.hash.is_some() {
+                            let session = user_state.session;
+                            roster.update(cx, |view, cx| {
+                                if let Some(session) = session {
+                                    view.reapply_local_prefs(cx, session);
+                                }
+                            });
+                        }
+                    }
+                    NetEvent::UserRemove(user_remove) => {
+                        let user_remove = user_remove.clone();
+                        let synced = initial_sync_done;
+                        let events = roster.update(cx, |view, cx| {
+                            let events = if synced {
+                                view.roster_mut().apply_user_remove_with_events(&user_remove)
+                            } else {
+                                view.roster_mut().apply_user_remove(user_remove.session);
+                                Vec::new()
+                            };
+                            cx.notify();
+                            events
+                        });
+                        apply_roster_events(events, &mut sounds_to_play, &chat, cx);
+                    }
+                    NetEvent::InitialSyncComplete => {
+                        initial_sync_done = true;
+                    }
+                    // STEP 5.7: no UI/state consumer yet — `net::bridge.rs` already logs `allow_html`
+                    // at the point of receipt (`tracing::debug!("server config received", ...)`),
+                    // which is what the current live diagnosis needs. Surfacing this into the compose
+                    // box (disable/warn when the server disallows HTML) is future work once there's an
+                    // actual UI decision to hang it off, not before.
+                    NetEvent::ServerConfig(_) => {}
+                    NetEvent::VoiceUnavailable { reason } => {
+                        let reason = reason.clone();
+                        chat.update(cx, |view, cx| {
+                            view.push_system_message(format!("Voice unavailable: {reason}"));
+                            cx.notify();
+                        });
+                    }
+                    // Only the transition to *unconfirmed* is worth a chat line. Bugfix: voice sending
+                    // now falls back to the TCP UDPTunnel automatically while unconfirmed (`net::bridge`'s
+                    // pump tick, `Connection::send_udp_tunnel`) — still worth a notice (tunnel latency is
+                    // worse than real UDP), just no longer "may be unavailable". The first-time
+                    // confirmation is the expected, silent common case.
+                    NetEvent::UdpStateChanged { confirmed: false } => {
+                        chat.update(cx, |view, cx| {
+                            view.push_system_message(
+                                "No confirmed UDP path to the server — voice is using a slower TCP fallback.".to_string(),
+                            );
+                            cx.notify();
+                        });
+                    }
+                    NetEvent::UdpStateChanged { confirmed: true } => {}
+                    NetEvent::WelcomeText(welcome_text) => {
+                        let welcome_text = welcome_text.clone();
+                        chat.update(cx, |view, cx| {
+                            view.push_sanitized_system_message(&welcome_text);
+                            cx.notify();
+                        });
+                    }
+                    NetEvent::TalkingChanged { session, talking } => {
+                        let (session, talking) = (*session, *talking);
+                        roster.update(cx, |view, cx| {
+                            view.roster_mut().apply_talking(session, talking);
+                            cx.notify();
+                        });
+                    }
+                    NetEvent::PermissionDenied(permission_denied) => {
+                        sounds_to_play.push(SoundEvent::PermissionDenied);
+                        let notice = state::format_permission_denied(permission_denied);
+                        chat.update(cx, |view, cx| {
+                            view.push_system_message(notice);
+                            cx.notify();
+                        });
+                    }
+                    NetEvent::CertificateUntrusted { presented_cert_der, presented_digest, previous_digest, retry } => {
+                        let (presented_cert_der, presented_digest, previous_digest, retry) =
+                            (presented_cert_der.clone(), *presented_digest, *previous_digest, retry.clone());
+                        let net_bridge = net_bridge.clone();
+                        cx.update(|cx| {
+                            ui::cert_trust::open(net_bridge, presented_cert_der, presented_digest, previous_digest, retry, cx);
+                        });
+                    }
+                    NetEvent::TextMessage(text_message) => {
+                        let text_message = text_message.clone();
+                        // STEP 5.6 round 2: diagnosing "images/emoji from the original client never
+                        // show up" — there was previously no visibility at all into whether a
+                        // TextMessage arrives in the first place, or what its raw HTML actually looks
+                        // like (only ever confirmed that a *given* string decodes correctly in
+                        // isolation, never what a real client's own outgoing image message contains).
+                        // Truncated, not the full body — an image can legitimately be large
+                        // (base64 inflates ~33%) and this is a debug trace, not the message itself.
+                        // The truncation happens inline as a field expression (not a `let` above this
+                        // macro call) so it only runs when the `rumble=debug` target is actually
+                        // enabled, instead of allocating on every incoming message unconditionally.
+                        tracing::debug!(
+                            actor = ?text_message.actor,
+                            channel_id = ?text_message.channel_id,
+                            tree_id = ?text_message.tree_id,
+                            session = ?text_message.session,
+                            len = text_message.message.len(),
+                            preview = %text_message.message.chars().take(500).collect::<String>(),
+                            "incoming text message"
+                        );
+                        let sender_name = match text_message.actor {
+                            Some(actor) => {
+                                roster.update(cx, |view, _cx| view.roster().user_display_name(actor).map(String::from))
+                            }
+                            None => None,
+                        };
+                        let sound = chat.update(cx, |view, cx| {
+                            let sound = view.push_incoming(&text_message, sender_name);
+                            cx.notify();
+                            sound
+                        });
+                        sounds_to_play.push(sound);
+                    }
+                }
+
+                if let Some(engine) = sound_engine.as_ref() {
+                    for sound in sounds_to_play {
+                        engine.play(sound);
+                    }
+                }
+
+                if window_handle.update(cx, |_, _, _| ()).is_err() {
+                    break; // the window was closed
+                }
+                root.update(cx, |window_state, cx| {
+                    window_state.connection.apply(&event);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        cx.activate(true);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui_component::Root;
+    use mumble_client::mumble_proto::tcp::UserState;
+
+    use super::*;
+
+    /// STEP 9: `CycleTransmitMode` must visit every mode and return to where it started — matches the
+    /// order `ui::settings::transmit_mode_options` lists on the Voice page's dropdown.
+    #[test]
+    fn cycling_transmit_mode_visits_every_mode_and_wraps_around() {
+        assert_eq!(next_transmit_mode(TransmitMode::Ptt), TransmitMode::Voice);
+        assert_eq!(next_transmit_mode(TransmitMode::Voice), TransmitMode::Continuous);
+        assert_eq!(next_transmit_mode(TransmitMode::Continuous), TransmitMode::Ptt);
+    }
+
+    /// Regression test for a reported bug ("messages received but not sent"): exercises the *real*
+    /// window layout (`RosterView` + `ChatView` side by side, exactly as `main` constructs it) with a
+    /// real simulated mouse click on the compose box — not a programmatic `InputState::focus()` call,
+    /// since click-driven focus and a direct `focus()` call aren't necessarily equivalent (different
+    /// key-context wiring could in principle engage differently). Diagnosis found no bug in this code
+    /// path: this passed on the first run once `debug_bounds`/`debug_selector` were wired up to find
+    /// the compose box's real on-screen position, and a live send against a real test server (outside
+    /// this test) confirmed the same. Kept as a permanent regression test — `ui::chat`'s own test only
+    /// exercised `ChatView` in isolation, never the full window, which is closer to what a user
+    /// actually interacts with.
+    #[gpui::test]
+    async fn full_window_pressing_enter_sends_the_composed_message(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        // STEP 7.1: `RumbleWindow`'s PTT key handling now reads `SettingsStore` on every keystroke
+        // (including the "hello"/enter this test types) — a real per-user path would work too, but a
+        // temp one keeps this test from ever touching it, same rationale as every other `*Store::at`
+        // test helper in this codebase.
+        let settings_dir = TestSettingsDir::new();
+        cx.update(|cx| cx.set_global(state::SettingsStore::at(settings_dir.path.join("settings.toml"))));
+
+        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+        let net_bridge = Rc::new(net_bridge);
+
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            let net_bridge = net_bridge.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                roster.update(cx, |view, _cx| {
+                    view.roster_mut().my_session = Some(1);
+                    view.roster_mut().apply_user_state(&UserState {
+                        session: Some(1),
+                        name: Some("me".into()),
+                        channel_id: Some(0),
+                        ..Default::default()
+                    });
+                });
+                let app_menu_bar = AppMenuBar::new(cx);
+                let rumble_window =
+                    cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                *holder.borrow_mut() = Some(rumble_window.clone());
+                Root::new(rumble_window, window, cx)
+            })
+        };
+
+        let rumble_window = holder.borrow_mut().take().unwrap();
+        let chat = cx.update(|_window, cx| rumble_window.read(cx).chat.clone());
+
+        let bounds = cx.debug_bounds("chat-input").expect("chat-input element should have rendered bounds");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.simulate_input("hello");
+        cx.simulate_keystrokes("enter");
+
+        chat.update(cx, |chat, _cx| {
+            assert_eq!(chat.log().messages.len(), 1, "expected the outgoing message to be recorded in the log");
+        });
+    }
+
+    /// Regression test for a real bug caught live, through the *full* window (`RumbleWindow`'s
+    /// roster/chat `h_resizable` split, exactly as `main` constructs it) — see `ui::chat::render_list`'s
+    /// doc for the full story. `ui::chat`'s own `bubble_width_grows_with_content_up_to_the_max_width_cap`
+    /// test exercises `ChatView` in isolation and passed throughout, even while this was still broken
+    /// live: the real `h_resizable` split ancestry (absent from that test) turned out to matter, so this
+    /// covers it too. A long list message (the exact shape of the bug report — a `"* item: description"`
+    /// line long enough to need wrapping) must produce a bubble that's both wider than a short one-word
+    /// message (rules out "collapsed to the same near-minimum width regardless of content") and taller
+    /// than it by more than a single line (rules out "wide enough in theory but the text silently
+    /// overflows on one line instead of wrapping" — a width-only assertion can't tell that apart from a
+    /// real wrap).
+    #[gpui::test]
+    async fn full_window_long_list_message_bubble_is_wider_than_a_short_message(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+        let net_bridge = Rc::new(net_bridge);
+        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            let net_bridge = net_bridge.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                roster.update(cx, |view, _cx| {
+                    view.roster_mut().my_session = Some(1);
+                    view.roster_mut().apply_user_state(&UserState {
+                        session: Some(1),
+                        name: Some("me".into()),
+                        channel_id: Some(0),
+                        ..Default::default()
+                    });
+                });
+                let app_menu_bar = AppMenuBar::new(cx);
+                let rumble_window =
+                    cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                rumble_window.update(cx, |rumble_window, cx| {
+                    let short = chat::markdown_to_html("hi");
+                    // Same shape as the bug report screenshot: a single `"* item: description"` line,
+                    // long enough that it can't possibly fit on one line at any sane bubble width.
+                    let long = chat::markdown_to_html(&format!(
+                        "* {}",
+                        "register: Register the current user to the platform and log ".repeat(6)
+                    ));
+                    rumble_window.chat.update(cx, |chat, _cx| {
+                        chat.log_outgoing(state::MessageScope::Channel, "me".into(), Some(1), Some(0), None, &short);
+                        chat.log_outgoing(state::MessageScope::Channel, "me".into(), Some(1), Some(0), None, &long);
+                    });
+                });
+                *holder.borrow_mut() = Some(rumble_window.clone());
+                Root::new(rumble_window, window, cx)
+            })
+        };
+        let _rumble_window = holder.borrow_mut().take().unwrap();
+
+        let short_bounds = cx.debug_bounds("chat-bubble-0").expect("chat-bubble-0 should have rendered bounds");
+        let long_bounds = cx.debug_bounds("chat-bubble-1").expect("chat-bubble-1 should have rendered bounds");
+        let w_panel = cx.debug_bounds("chat-log").expect("chat-log should have rendered bounds").size.width;
+        let (w_short, w_long) = (short_bounds.size.width, long_bounds.size.width);
+        let (h_short, h_long) = (short_bounds.size.height, long_bounds.size.height);
+
+        assert!(
+            w_short < w_long,
+            "short bubble ({w_short:?}) should be narrower than the long list bubble ({w_long:?}) — got collapsed to the same width regardless of content"
+        );
+        assert!(w_long <= w_panel / 2. + px(1.), "long bubble ({w_long:?}) should be capped at 50% of the chat panel ({w_panel:?}), not overflow it");
+        assert!(
+            h_long > h_short * 1.5,
+            "long bubble ({h_long:?} tall) should span multiple wrapped lines, not stay a single line ({h_short:?} tall) despite being far too long to fit one"
+        );
+    }
+
+    /// Regression test for a real bug caught live (not by any automated check): the 22 built-in themes
+    /// used to load from a runtime filesystem path (`env!("CARGO_MANIFEST_DIR")`, correct only inside
+    /// the devcontainer that built the binary) — a binary built there and run on the real host silently
+    /// fell back to the 2 built-in defaults, no error surfaced anywhere. Now embedded at compile time
+    /// (`ui::assets::BUILTIN_THEME_JSONS`) and loaded via `ThemeRegistry::load_themes_from_str`, which
+    /// this test exercises exactly like `main()` does — every string must actually parse.
+    #[gpui::test]
+    async fn every_builtin_theme_json_loads_successfully(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            for theme_json in ui::assets::BUILTIN_THEME_JSONS {
+                if let Err(e) = ThemeRegistry::global_mut(cx).load_themes_from_str(theme_json) {
+                    panic!("a built-in theme failed to parse: {e}");
+                }
+            }
+            // 2 built-in defaults plus at least one theme per embedded file (several ship a light+dark
+            // pair) — not an exact count (some files may share a name and dedupe), just proof the loop
+            // above actually added real themes, not just re-validated the 2 defaults already there.
+            assert!(
+                ThemeRegistry::global(cx).sorted_themes().len() > 22,
+                "expected more than the 2 built-in defaults after loading every BUILTIN_THEME_JSONS entry"
+            );
+        });
+    }
+
+    /// STEP 9 regression test for the most-debated design decision of this STEP: a shortcut bound to a
+    /// plain printable key must not fire while the user is typing that same letter into the compose box
+    /// — binds `MuteSelf` to `"h"` (present in "hello"), types "hello" into a real, click-focused compose
+    /// box, and asserts both that the message still went out untouched *and* that self-mute never
+    /// engaged. Same real-window construction as `full_window_pressing_enter_sends_the_composed_message`
+    /// (`RosterView` + `ChatView`, real simulated click + keystrokes, not a programmatic focus call).
+    #[gpui::test]
+    async fn typing_in_the_compose_box_does_not_trigger_a_bound_shortcut(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings_dir = TestSettingsDir::new();
+        cx.update(|cx| {
+            let mut store = state::SettingsStore::at(settings_dir.path.join("settings.toml"));
+            store.bind_shortcut(ShortcutAction::MuteSelf, state::KeyCombo::bare("h"));
+            cx.set_global(store);
+        });
+
+        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+        let net_bridge = Rc::new(net_bridge);
+
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            let net_bridge = net_bridge.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                roster.update(cx, |view, _cx| {
+                    view.roster_mut().my_session = Some(1);
+                    view.roster_mut().apply_user_state(&UserState {
+                        session: Some(1),
+                        name: Some("me".into()),
+                        channel_id: Some(0),
+                        ..Default::default()
+                    });
+                });
+                let app_menu_bar = AppMenuBar::new(cx);
+                let rumble_window =
+                    cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                *holder.borrow_mut() = Some(rumble_window.clone());
+                Root::new(rumble_window, window, cx)
+            })
+        };
+
+        let rumble_window = holder.borrow_mut().take().unwrap();
+        let (chat, roster) = cx.update(|_window, cx| {
+            let window = rumble_window.read(cx);
+            (window.chat.clone(), window.roster.clone())
+        });
+
+        let bounds = cx.debug_bounds("chat-input").expect("chat-input element should have rendered bounds");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.simulate_input("hello");
+        cx.simulate_keystrokes("enter");
+
+        chat.update(cx, |chat, _cx| {
+            assert_eq!(chat.log().messages.len(), 1, "the message should still go out normally while composing");
+        });
+        roster.update(cx, |roster, _cx| {
+            assert!(!roster.self_mute(), "the 'h' in \"hello\" must not have engaged self-mute while composing");
+        });
+    }
+
+    /// A unique temp directory, removed on drop — same rationale/shape as `state::settings`'s own
+    /// private `TestDir` and `identity::test_support::TestDir`, duplicated here since neither is
+    /// visible from `main.rs`'s test module.
+    struct TestSettingsDir {
+        path: PathBuf,
+    }
+
+    impl TestSettingsDir {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            Self { path: std::env::temp_dir().join(format!("rumble-main-test-{nanos}")) }
+        }
+    }
+
+    impl Drop for TestSettingsDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}

@@ -1,0 +1,168 @@
+//! Application menu bar (PLAN.md STEP 7's own trigger: the user asked for the Talking UI to be
+//! toggled from a menu, mirroring the original client's own "Settings" menu, screenshot-driven).
+//! `rumble` had no menu bar at all before STEP 7 — deliberately minimal scope at the time: that STEP
+//! built only the one menu item it actually needed (`ToggleTalkingUi`). STEP 7.1 added `OpenSettings`;
+//! STEP 7.2 added `OpenAudioWizard` (re-runs `ui::audio_wizard` on demand, matching the original's own
+//! re-launchable "Audio Wizard" menu item — see that action's own doc for why there's no "Certificate
+//! Wizard" counterpart). Still missing from the original's own "Settings" menu, deliberately: Minimal
+//! interface, Channel filter, Text-to-speech — those belong to STEPs that don't exist yet (post-v1) and
+//! adding disabled placeholder entries for them now would be exactly the kind of half-finished,
+//! speculative UI this project's conventions avoid. Extending `build_menus` with more `Menu`/`MenuItem`
+//! entries as those STEPs land is the intended growth path — no structural rework needed.
+//!
+//! STEP 8 adds a whole second top-level menu, "Server" (`OpenServerList`/`Disconnect`), mirroring the
+//! original client's own `menuServer` and its position (first, before "Settings") — `ui::server_list`'s
+//! window itself was the natural place for "Connect...", but the user asked for the Disconnect action to
+//! live here specifically, matching upstream's own placement, not just inside that window.
+//!
+//! **Rendering surface**: `gpui`'s own OS-native menu bar (`App::set_menus`) only actually renders on
+//! macOS — verified in `gpui_linux::linux::platform::LinuxPlatform::set_menus`, which just stores the
+//! menu data with no visible UI on Linux (no GNOME global-menu/AppMenu integration wired up), and there
+//! is no Windows native menu bar either. `gpui_component::menu::AppMenuBar` (`crates/ui/src/menu/
+//! app_menu_bar.rs`) is the library's own in-window fallback for exactly this gap ("for Windows and
+//! Linux", its own doc comment) — an `Entity` rendered as a normal child of the main window's
+//! `TitleBar`, reading the same menu data back out of `gpui_component::GlobalState`. Both are kept in
+//! sync from `update_menu` below (mirrors `gpui-component`'s own `story` crate's `app_menus.rs`
+//! example, the only real-world usage reference found for this API — not part of the published crate,
+//! re-derived here for `rumble`'s own single menu item).
+//!
+//! **Shortcut, matched to the original on purpose**: the original's own "Talking UI" menu item
+//! (`qaTalkingUIToggle` in `mumble/src/mumble/MainWindow.ui`) carries no local `QAction` shortcut at
+//! all — only a *global* shortcut slot (`gsToggleTalkingUI`, `GlobalShortcutType::ToggleTalkingUI`)
+//! that ships with no default key sequence (a user has to bind one themselves in Settings > Shortcuts).
+//! So "copy the same shortcuts as Mumble" (the user's explicit request) resolves here to: no keyboard
+//! shortcut on this item, matching upstream exactly. Global shortcuts are PLAN.md's STEP 12, deferred
+//! regardless (Wayland has no client-side global-hotkey mechanism either, see `crate::net::bridge`'s
+//! own PTT-key notes for the identical limitation already documented for STEP 6b).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{actions, App, Entity, Menu, MenuItem};
+use gpui_component::{menu::AppMenuBar, GlobalState};
+
+use crate::audio::AudioController;
+use crate::net::NetworkBridge;
+use crate::state::SettingsStore;
+use crate::ui::{audio_wizard, server_list, settings, talking_ui, RosterView};
+
+actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect]);
+
+/// Builds the menu bar and wires the actions it dispatches. Returns the `Entity` to place in
+/// `RumbleWindow`'s `TitleBar`. Deliberately does **not** apply the persisted Talking UI visibility —
+/// call [`restore_startup_visibility`] for that, separately, once the main window actually exists (see
+/// its own doc for why the ordering matters).
+///
+/// `audio_controller` is `None` when no audio device was available at startup (see `main.rs`) — STEP
+/// 7.1's settings window still opens in that case, it just shows the "Audio Devices" page as
+/// unavailable instead of hiding the whole menu item.
+pub fn init(
+    roster: Entity<RosterView>,
+    net_bridge: Rc<NetworkBridge>,
+    audio_controller: Option<Rc<RefCell<AudioController>>>,
+    cx: &mut App,
+) -> Entity<AppMenuBar> {
+    let app_menu_bar = AppMenuBar::new(cx);
+    update_menu(&app_menu_bar, cx);
+    let on_close = build_on_close(app_menu_bar.clone());
+
+    cx.on_action({
+        let app_menu_bar = app_menu_bar.clone();
+        move |_: &ToggleTalkingUi, cx: &mut App| {
+            let show = !cx.global::<SettingsStore>().settings().show_talking_ui;
+            cx.global_mut::<SettingsStore>().set_show_talking_ui(show);
+            talking_ui::set_visible(show, roster.clone(), on_close.clone(), cx);
+            update_menu(&app_menu_bar, cx);
+        }
+    });
+
+    cx.on_action({
+        let net_bridge = net_bridge.clone();
+        let audio_controller = audio_controller.clone();
+        move |_: &OpenAudioWizard, cx: &mut App| {
+            audio_wizard::open(net_bridge.clone(), audio_controller.clone(), cx);
+        }
+    });
+
+    cx.on_action({
+        let net_bridge = net_bridge.clone();
+        move |_: &OpenSettings, cx: &mut App| {
+            settings::open(net_bridge.clone(), audio_controller.clone(), cx);
+        }
+    });
+
+    cx.on_action({
+        let net_bridge = net_bridge.clone();
+        move |_: &OpenServerList, cx: &mut App| {
+            server_list::open(net_bridge.clone(), cx);
+        }
+    });
+
+    cx.on_action(move |_: &Disconnect, _cx: &mut App| {
+        net_bridge.disconnect();
+    });
+
+    app_menu_bar
+}
+
+/// Applies whatever visibility `SettingsStore` was already loaded with. **Must be called after the
+/// main window is open** (not from [`init`], which typically runs before it) — `ui::talking_ui` now
+/// opens with `WindowKind::Floating`, which `gpui`'s Wayland backend parents to whichever window
+/// currently holds keyboard focus (see `ui::talking_ui`'s module doc); calling this before the main
+/// window exists at all would leave the restored Talking UI window with no parent to attach to.
+pub fn restore_startup_visibility(roster: Entity<RosterView>, app_menu_bar: Entity<AppMenuBar>, cx: &mut App) {
+    let on_close = build_on_close(app_menu_bar);
+    let show = cx.global::<SettingsStore>().settings().show_talking_ui;
+    talking_ui::set_visible(show, roster, on_close, cx);
+}
+
+/// Shared by both ways the Talking UI window can be dismissed — the menu's own `ToggleTalkingUi`
+/// action (built separately in [`init`], never calls this) and the window's own close button
+/// (`ui::talking_ui::TalkingUiWindow`, which has no other way to reach `SettingsStore`/the menu's
+/// checkmark) — so clicking either one leaves the persisted setting and the menu in sync.
+fn build_on_close(app_menu_bar: Entity<AppMenuBar>) -> Rc<dyn Fn(&mut App)> {
+    Rc::new(move |cx: &mut App| {
+        cx.global_mut::<SettingsStore>().set_show_talking_ui(false);
+        update_menu(&app_menu_bar, cx);
+    })
+}
+
+/// Rebuilds the menu from current state and pushes it to both surfaces (native `set_menus` +
+/// `AppMenuBar`'s own `GlobalState` copy), then asks the bar to `reload()` — needed every time
+/// `ToggleTalkingUi`'s checked state should flip, not just once at startup.
+fn update_menu(app_menu_bar: &Entity<AppMenuBar>, cx: &mut App) {
+    cx.set_menus(build_menus(cx));
+    let owned = build_menus(cx).into_iter().map(Menu::owned).collect();
+    GlobalState::global_mut(cx).set_app_menus(owned);
+    app_menu_bar.update(cx, |bar, cx| bar.reload(cx));
+}
+
+fn build_menus(cx: &App) -> Vec<Menu> {
+    let show_talking_ui = cx.global::<SettingsStore>().settings().show_talking_ui;
+    vec![
+        // STEP 8: mirrors the original client's own "Server" menu (`MainWindow.ui`'s `menuServer`) —
+        // placed first, same position as upstream. Only "Connect..."/"Disconnect" exist here; the
+        // original's Information/Search/Access Tokens/Registered Users/Ban List entries belong to
+        // later admin-focused STEPs (PLAN.md's post-v1 "Amministrazione server avanzata").
+        Menu {
+            name: "Server".into(),
+            items: vec![MenuItem::action("Connect...", OpenServerList), MenuItem::action("Disconnect", Disconnect)],
+            disabled: false,
+        },
+        Menu {
+            name: "Settings".into(),
+            items: vec![
+                // STEP 7.1: opens `ui::settings`'s identity/audio-device/voice-DSP window — placed above
+                // the pre-existing Talking UI toggle since it's the more general entry point.
+                MenuItem::action("Settings...", OpenSettings),
+                // Re-runs `ui::audio_wizard` on demand, matching the original client's own re-launchable
+                // "Audio Wizard" menu item (`qaAudioWizard`, `MainWindow.ui`) — no "Certificate Wizard"
+                // counterpart here, see `ui::audio_wizard::open`'s doc for why that one stays silent/
+                // automatic on purpose (STEP 7.1's own decision, not an oversight).
+                MenuItem::action("Audio Setup Wizard...", OpenAudioWizard),
+                MenuItem::action("Talking UI", ToggleTalkingUi).checked(show_talking_ui),
+            ],
+            disabled: false,
+        },
+    ]
+}
