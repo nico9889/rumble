@@ -325,6 +325,46 @@ struct FavoriteForm {
     port_input: Entity<InputState>,
     username_input: Entity<InputState>,
     password_input: Entity<InputState>,
+    /// STEP 9.5 (review F15): why the last Add/Save was refused, shown under the field it is about.
+    error: Option<FormError>,
+}
+
+/// The form field a validation message belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormField {
+    Host,
+    Port,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormError {
+    field: FormField,
+    message: &'static str,
+}
+
+/// Validates the favorite form's name, host and port (STEP 9.5, review F15). An empty or invalid host used
+/// to be saved and a mistyped port silently became 64738, so the user found out only when connecting.
+/// Host is required; an empty port means the default; a name left empty falls back to the host.
+fn validate_favorite(name: &str, host: &str, port: &str) -> Result<(String, String, u16), FormError> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(FormError { field: FormField::Host, message: "Enter the server's address, for example mumble.example.org." });
+    }
+    if host.contains(char::is_whitespace) {
+        return Err(FormError { field: FormField::Host, message: "The address can't contain spaces." });
+    }
+    let port = match port.trim() {
+        "" => DEFAULT_MUMBLE_PORT,
+        text => match text.parse::<u16>() {
+            Ok(port) if port > 0 => port,
+            _ => return Err(FormError { field: FormField::Port, message: "Enter a port from 1 to 65535 (Mumble's default is 64738)." }),
+        },
+    };
+    let name = match name.trim() {
+        "" => host.to_string(),
+        name => name.to_string(),
+    };
+    Ok((name, host.to_string(), port))
 }
 
 impl FavoriteForm {
@@ -365,17 +405,36 @@ impl FavoriteForm {
             port_input,
             username_input,
             password_input,
+            error: None,
         }
     }
 
-    fn values(&self, cx: &App) -> (String, String, u16, String, Option<String>, Option<String>, Option<PathBuf>) {
-        let name = self.name_input.read(cx).value().to_string();
-        let host = self.host_input.read(cx).value().to_string();
-        let port = self.port_input.read(cx).value().parse::<u16>().unwrap_or(DEFAULT_MUMBLE_PORT);
+    #[allow(clippy::type_complexity)]
+    fn values(&self, cx: &App) -> Result<(String, String, u16, String, Option<String>, Option<String>, Option<PathBuf>), FormError> {
+        let (name, host, port) = validate_favorite(
+            &self.name_input.read(cx).value(),
+            &self.host_input.read(cx).value(),
+            &self.port_input.read(cx).value(),
+        )?;
         let username = self.username_input.read(cx).value().to_string();
         let password_text = self.password_input.read(cx).value().to_string();
         let password = (!password_text.is_empty()).then_some(password_text);
-        (name, host, port, username, password, self.url.clone(), self.selected_identity.clone())
+        Ok((name, host, port, username, password, self.url.clone(), self.selected_identity.clone()))
+    }
+
+    /// The validation message for `field`, if the last Add/Save was refused because of it.
+    fn field_error(&self, field: FormField, cx: &App) -> Option<impl IntoElement> {
+        let error = self.error.as_ref().filter(|e| e.field == field)?;
+        Some(
+            div()
+                .id(match field {
+                    FormField::Host => "favorite-host-error",
+                    FormField::Port => "favorite-port-error",
+                })
+                .text_sm()
+                .text_color(crate::ui::colors::status_text(cx.theme().danger, cx))
+                .child(error.message),
+        )
     }
 }
 
@@ -443,8 +502,20 @@ impl Render for FavoriteForm {
 
         form = form
             .child(v_flex().gap_1().child(div().text_sm().child("Name")).child(Input::new(&self.name_input)))
-            .child(v_flex().gap_1().child(div().text_sm().child("Host")).child(Input::new(&self.host_input)))
-            .child(v_flex().gap_1().child(div().text_sm().child("Port")).child(Input::new(&self.port_input)))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child("Host"))
+                    .child(Input::new(&self.host_input))
+                    .children(self.field_error(FormField::Host, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child("Port"))
+                    .child(Input::new(&self.port_input))
+                    .children(self.field_error(FormField::Port, cx)),
+            )
             .child(v_flex().gap_1().child(div().text_sm().child("Username")).child(Input::new(&self.username_input)))
             // UX-05 (STEP 9.5): GPUI Kit's own eye toggle, named "Show password"/"Hide password".
             .child(v_flex().gap_1().child(div().text_sm().child("Password")).child(Input::new(&self.password_input).mask_toggle()));
@@ -562,7 +633,18 @@ fn open_favorite_dialog(entity: Entity<ServerListWindow>, existing: Option<Favor
             .child(form.clone())
             .button_props(DialogButtonProps::default().ok_text(save_label).show_cancel(true))
             .on_ok(move |_, _window, cx| {
-                let (name, host, port, username, password, url, identity_path) = form.read(cx).values(cx);
+                // STEP 9.5 (F15): an invalid form keeps the dialog open and says what to fix.
+                let values = form.read(cx).values(cx);
+                let (name, host, port, username, password, url, identity_path) = match values {
+                    Ok(values) => values,
+                    Err(error) => {
+                        form.update(cx, |form, cx| {
+                            form.error = Some(error);
+                            cx.notify();
+                        });
+                        return false;
+                    }
+                };
                 entity_for_ok.update(cx, |this, cx| {
                     let saved = this.favorites_store.save(servers::NewFavorite {
                         id: existing_id.clone(),
@@ -585,4 +667,27 @@ fn open_favorite_dialog(entity: Entity<ServerListWindow>, existing: Option<Favor
                 true
             })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_favorite, FormField, DEFAULT_MUMBLE_PORT};
+
+    #[test]
+    fn a_favorite_needs_a_host_and_a_valid_port() {
+        assert_eq!(validate_favorite("Home", "  ", "64738").unwrap_err().field, FormField::Host);
+        assert_eq!(validate_favorite("Home", "my host", "64738").unwrap_err().field, FormField::Host);
+        for port in ["abc", "0", "70000", "-1"] {
+            assert_eq!(validate_favorite("Home", "example.org", port).unwrap_err().field, FormField::Port, "{port}");
+        }
+    }
+
+    #[test]
+    fn an_empty_port_means_the_default_and_an_empty_name_falls_back_to_the_host() {
+        assert_eq!(
+            validate_favorite("", " example.org ", "").unwrap(),
+            ("example.org".to_string(), "example.org".to_string(), DEFAULT_MUMBLE_PORT)
+        );
+        assert_eq!(validate_favorite("Home", "example.org", " 1234 ").unwrap(), ("Home".to_string(), "example.org".to_string(), 1234));
+    }
 }
