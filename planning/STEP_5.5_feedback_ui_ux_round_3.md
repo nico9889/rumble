@@ -1,157 +1,157 @@
-# STEP 5.5 — Terzo giro di feedback UI/UX: 8 segnalazioni
+# STEP 5.5 — Third round of UI/UX feedback: 8 reports
 
-Stato: **fatto**.
+Status: **done**.
 
-Aperto da una singola lista di 8 segnalazioni dell'utente su screenshot reali, di dimensione e natura
-molto eterogenea (dettagli di padding fino a una feature nuova — selezione testo — e un bug reale nel
-sanitizzatore HTML). Prima di implementare, tre indagini dedicate (agenti separati, letture dirette del
-sorgente vendorizzato di `gpui`/`gpui-component`) hanno confermato le cause profonde di 3 dei problemi
-riportati come "non funziona", invece di procedere per tentativi.
+Opened by a single list of 8 user reports on real screenshots, very heterogeneous in size and
+nature (from padding details up to a new feature — text selection — and a real bug in the HTML
+sanitizer). Before implementing, three dedicated investigations (separate agents, direct readings of the
+vendored `gpui`/`gpui-component` source) confirmed the root causes of 3 of the problems
+reported as "not working", instead of proceeding by trial and error.
 
-## 1. Padding a sinistra dei canali
+## 1. Left padding of channels
 
-Le righe del roster (`ui::roster::render_row`) avevano già `pl(indent)` per la gerarchia, ma lo sfondo
-evidenziato di ogni riga (`ListItem`'s `.bg(...)`) iniziava letteralmente a x=0 — `ListItem` applica
-padding solo al proprio *testo* interno (`px_3` fisso), non ai bordi della propria area cliccabile.
-Fix: `.px_2()` sul contenitore `uniform_list` in `RosterView::render`.
+The roster rows (`ui::roster::render_row`) already had `pl(indent)` for the hierarchy, but the
+highlighted background of each row (`ListItem`'s `.bg(...)`) started literally at x=0 — `ListItem` applies
+padding only to its own inner *text* (fixed `px_3`), not to the edges of its clickable area.
+Fix: `.px_2()` on the `uniform_list` container in `RosterView::render`.
 
-## 2. Icona canale: cartella → gruppo
+## 2. Channel icon: folder → group
 
-`gpui-component::IconName` non ha alcuna icona "persone/gruppo" (solo `Folder`/`FolderClosed`/
-`FolderOpen` — verificato scorrendo l'intero enum). Vendorizzata `icons/rumble/users.svg` (Lucide,
-stessa famiglia grafica delle icone mic/volume già vendorizzate in STEP 5.1), cablata in `ui::assets`
-e usata al posto di `IconName::Folder` nelle righe canale.
+`gpui-component::IconName` has no "people/group" icon at all (only `Folder`/`FolderClosed`/
+`FolderOpen` — verified by scrolling the whole enum). Vendored `icons/rumble/users.svg` (Lucide,
+same graphic family as the mic/volume icons already vendored in STEP 5.1), wired into `ui::assets`
+and used in place of `IconName::Folder` in channel rows.
 
-## 3. Immagine mancante in un messaggio (bug reale, confermato)
+## 3. Missing image in a message (real bug, confirmed)
 
-Diagnosi confermata sia leggendo direttamente `chat::sanitize.rs` sia con un'indagine dedicata:
-`collect_text_runs` (usata per il contenuto di un `<a>`) scarta silenziosamente qualunque `<img>`
-annidato — il commento nel codice assumeva esplicitamente che "nessun client Mumble annida
-link/immagini/a-capo dentro un link", un'assunzione reale ma sbagliata per bot che linkano la propria
-miniatura al video sorgente (`<a href="https://...video"><img src="data:..."/></a>`). Qt (il client
-originale) invece mantiene l'immagine cliccabile dentro l'anchor — verificato in `Log.cpp`:
-`QTextDocument::setHtml` non scompone il contenuto di un anchor, e il solo post-processing che tocca i
-link controlla lo schema, non la presenza di un'immagine.
+Diagnosis confirmed both by reading `chat::sanitize.rs` directly and with a dedicated investigation:
+`collect_text_runs` (used for the content of an `<a>`) silently discards any nested
+`<img>` — the comment in the code explicitly assumed that "no Mumble client nests
+links/images/line breaks inside a link", a real but wrong assumption for bots that link their own
+thumbnail to the source video (`<a href="https://...video"><img src="data:..."/></a>`). Qt (the
+original client) instead keeps the image clickable inside the anchor — verified in `Log.cpp`:
+`QTextDocument::setHtml` does not decompose an anchor's content, and the only post-processing that touches
+links checks the scheme, not the presence of an image.
 
-Fix: `Inline::Image` guadagna un campo `link: Option<String>`; l'handler `<a>` in `sanitize.rs` rileva
-ora il caso "link che avvolge una singola immagine" (`single_image_child`, tollerante a whitespace
-attorno al tag) e produce `Inline::Image { link: Some(href), .. }` invece di degradare a link di solo
-testo. `ui::chat::render_image`: se l'immagine porta un link, il click apre quel link (stesso dialog di
-conferma di un link testuale) invece del visualizzatore zoom — comportamento equivalente a Qt, che
-tratta l'immagine cliccabile esattamente come l'hyperlink che la avvolge. Caso misto
-immagine+testo-reale nello stesso `<a>` resta non gestito (fallback al comportamento precedente,
-immagine persa) — nessun messaggio reale osservato richiede quel caso. Bonus: il controllo `;base64`
-in `decode_data_image` è ora case-insensitive.
+Fix: `Inline::Image` gains a field `link: Option<String>`; the `<a>` handler in `sanitize.rs` now detects
+the case "link wrapping a single image" (`single_image_child`, tolerant of whitespace
+around the tag) and produces `Inline::Image { link: Some(href), .. }` instead of degrading to a text-only link.
+`ui::chat::render_image`: if the image carries a link, the click opens that link (same confirmation
+dialog as a text link) instead of the zoom viewer — behavior equivalent to Qt, which
+treats the clickable image exactly like the hyperlink that wraps it. The mixed
+image+real-text case in the same `<a>` remains unhandled (fallback to the previous behavior,
+image lost) — no real message observed requires that case. Bonus: the `;base64` check
+in `decode_data_image` is now case-insensitive.
 
-5 nuovi test in `chat::sanitize::tests`.
+5 new tests in `chat::sanitize::tests`.
 
-## 4. Pulsante "scroll to bottom": visibilità + bug dei due click
+## 4. "Scroll to bottom" button: visibility + two-click bug
 
-Indagine dedicata su `gpui::ScrollHandle`/`Interactivity::clamp_scroll_position` (`div.rs`, letto
-direttamente):
-- **Visibilità**: ora nascosto quando il log non è scrollabile o è già in fondo, calcolato da
-  `max_offset().height`/`offset().y` (`offset().y` diventa più negativo scorrendo verso il basso;
-  "in fondo" è `offset().y ≈ -max_offset().height`).
-- **Bug dei due click (reale, causa confermata)**: `scroll_to_bottom()` imposta solo un flag one-shot,
-  consumato al prepaint *successivo* contro l'altezza del contenuto di *quel* frame — se un'immagine
-  nel messaggio è ancora in decodifica (altezza quasi zero quel frame), il flag si consuma contro
-  un'altezza più corta di quella reale, atterrando sopra il vero fondo; il bottone ricompare finché un
-  frame con altezza assestata non riceve un secondo click. Fix: `scroll_to_bottom_now()` scrive
-  direttamente un offset di overscroll enorme (`set_offset`) — il clamping di `gpui` lo ripristina
-  sempre all'esatto fondo del frame *corrente*, qualunque altezza risulti quel frame, invece di fidarsi
-  di un valore calcolato una volta e scartato. `window.refresh()` sostituito da `cx.notify()` (più
-  economico, e comunque non era la causa del bug).
+Dedicated investigation on `gpui::ScrollHandle`/`Interactivity::clamp_scroll_position` (`div.rs`, read
+directly):
+- **Visibility**: now hidden when the log is not scrollable or is already at the bottom, computed from
+  `max_offset().height`/`offset().y` (`offset().y` becomes more negative when scrolling down;
+  "at the bottom" is `offset().y ≈ -max_offset().height`).
+- **Two-click bug (real, cause confirmed)**: `scroll_to_bottom()` only sets a one-shot flag,
+  consumed at the *next* prepaint against the content height of *that* frame — if an image
+  in the message is still being decoded (near-zero height that frame), the flag is consumed
+  against a height shorter than the real one, landing above the true bottom; the button reappears until a
+  frame with settled height receives a second click. Fix: `scroll_to_bottom_now()` writes
+  directly a huge overscroll offset (`set_offset`) — `gpui`'s clamping always restores it
+  to the exact bottom of the *current* frame, whatever height that frame turns out to have, instead of trusting
+  a value computed once and discarded. `window.refresh()` replaced by `cx.notify()` (cheaper, and
+  it was not the cause of the bug anyway).
 
-## 5. Doppio click sul canale non affidabile
+## 5. Unreliable double click on the channel
 
-Indagine dedicata sui backend Linux di `gpui` (`platform/linux/{wayland,x11}/client.rs`, letti
-direttamente): il doppio click *è* implementato su entrambi i backend, ma il timer dei ~400ms usa
-`Instant::now()` calcolato al momento in cui `gpui` processa l'evento (non il timestamp della
-piattaforma), mentre ogni mouse-down forza un `window.refresh()` completo (`div.rs`) — sotto rendering
-software (questo devcontainer) un frame lento tra i due click può far scadere la finestra e resettare
-il contatore della piattaforma a 1, indistinguibile da un singolo click genuino dal lato di questa app.
-Fix: `RosterView` non si fida più solo di `ClickEvent::click_count()` — tiene un proprio ultimo click
-per canale (id + `Instant`) e considera doppio click un secondo click sullo stesso canale entro 400ms,
-indipendentemente da cosa dice la piattaforma. Aggiunto `tracing::debug!` sul click e su
-`NetworkBridge::move_to_channel` per diagnosticare dal vivo quale caso si verifica.
+Dedicated investigation on `gpui`'s Linux backends (`platform/linux/{wayland,x11}/client.rs`, read
+directly): double click *is* implemented on both backends, but the ~400ms timer uses
+`Instant::now()` computed when `gpui` processes the event (not the platform's
+timestamp), while every mouse-down forces a full `window.refresh()` (`div.rs`) — under software
+rendering (this devcontainer) a slow frame between the two clicks can make the window expire and reset
+the platform's counter to 1, indistinguishable from a genuine single click from this app's side.
+Fix: `RosterView` no longer trusts only `ClickEvent::click_count()` — it keeps its own last click
+per channel (id + `Instant`) and considers a second click on the same channel within 400ms a double click,
+regardless of what the platform says. Added `tracing::debug!` on the click and on
+`NetworkBridge::move_to_channel` to diagnose live which case occurs.
 
-**Nota dall'utente durante l'indagine**: il problema potrebbe essere un falso positivo se l'utente di
-test non ha permessi di spostamento — un rifiuto del server ora produce comunque un messaggio di sistema
-in chat (fix STEP 5.4), quindi quello scenario è già coperto e distinguibile da un vero bug di click.
+**Note from the user during the investigation**: the problem might be a false positive if the test
+user has no move permissions — a server rejection now produces a system message
+in the chat anyway (fix STEP 5.4), so that scenario is already covered and distinguishable from a real click bug.
 
-## 6. Testo dei messaggi selezionabile e copiabile
+## 6. Message text selectable and copyable
 
-La scelta più impegnativa del gruppo: l'utente ha confermato di volere selezione reale via trascinamento
-(non un semplice pulsante "copia"), dopo che l'indagine dedicata ha stabilito che la sola libreria di
-`gpui-component` con selezione testo (`text::TextView`) non è riusabile — la sua macchina di selezione è
-`pub(crate)`/`pub(super)` e non supporta `<span style="color">`, già usato dai messaggi in arrivo
-(adottarla sarebbe una regressione).
+The most demanding choice of the group: the user confirmed they want real selection by dragging
+(not a simple "copy" button), after the dedicated investigation established that the only
+`gpui-component` library facility with text selection (`text::TextView`) is not reusable — its selection machinery is
+`pub(crate)`/`pub(super)` and does not support `<span style="color">`, already used by incoming messages
+(adopting it would be a regression).
 
-Implementazione: nuovo elemento `gpui` personalizzato `SelectableTextRow` (sostituisce
-`StyledText`/`InteractiveText` in ogni riga di testo, incluse le righe dei blocchi di codice), con:
-- Stato di selezione condiviso (`SelectionState`, `Rc<RefCell<...>>`) tra tutte le righe del log.
-- Algoritmo di geometria (`point_in_text_selection`, quali caratteri ricadono nel rettangolo di
-  selezione; `paint_selection_highlight`, i quad evidenziati) portato — non riusato direttamente, non
-  raggiungibile dall'esterno — da `gpui-component::text::inline` (letto dal sorgente vendorizzato),
-  adattato per operare su una singola riga di testo invece che sul documento/AST di `TextView`.
-- Click sui link: comportamento invariato (stesso dialog di conferma), ma ora verifica anche che non ci
-  sia stato un trascinamento significativo (soglia 3px) prima di trattare un mouse-up come click.
-- Copia: `Ctrl+C`/`Cmd+C` (contesto tastiera dedicato `"ChatLog"`, distinto da quello dell'`Input` di
-  composizione) concatena il testo selezionato di ogni riga in ordine di documento e lo scrive negli
-  appunti.
-- Ogni elemento cliccabile del messaggio (link, immagine, nome mittente, badge canale) chiama
-  `cx.stop_propagation()` per non far scattare anche l'avvio di una selezione sullo stesso click.
+Implementation: new custom `gpui` element `SelectableTextRow` (replaces
+`StyledText`/`InteractiveText` in every text row, including code block rows), with:
+- Shared selection state (`SelectionState`, `Rc<RefCell<...>>`) among all rows of the log.
+- Geometry algorithm (`point_in_text_selection`, which characters fall within the selection
+  rectangle; `paint_selection_highlight`, the highlighted quads) ported — not directly reused, not
+  reachable from outside — from `gpui-component::text::inline` (read from the vendored source),
+  adapted to operate on a single text row instead of `TextView`'s document/AST.
+- Click on links: behavior unchanged (same confirmation dialog), but it now also checks that there
+  was no significant drag (3px threshold) before treating a mouse-up as a click.
+- Copy: `Ctrl+C`/`Cmd+C` (dedicated keyboard context `"ChatLog"`, distinct from that of the compose `Input`)
+  concatenates the selected text of each row in document order and writes it to the
+  clipboard.
+- Every clickable element of the message (link, image, sender name, channel badge) calls
+  `cx.stop_propagation()` so as not to also start a selection on the same click.
 
-13 nuovi test (`point_in_text_selection`, soglia click-vs-trascinamento, bookkeeping della selezione per
-riga). Non testabile in automatico: il rendering/trascinamento reale (richiede `Window`/layout di testo
-veri) — dichiarato onestamente come nelle STEP precedenti.
+13 new tests (`point_in_text_selection`, click-vs-drag threshold, per-row selection
+bookkeeping). Not testable automatically: the real rendering/dragging (requires real `Window`/text
+layout) — honestly declared as in previous STEPs.
 
-## 7. Click su nome utente/canale nell'intestazione → selezione nel tree
+## 7. Click on user/channel name in the header → selection in the tree
 
-`ChatMessage` guadagna `sender_session: Option<u32>` (letto da `TextMessage.actor`, già disponibile) e
-`channel_id: Option<u32>` (da `TextMessage.channel_id`) — prima non tracciati affatto. Il nome del
-mittente nell'intestazione del messaggio diventa cliccabile quando la sessione è nota (seleziona
-l'utente nel tree); i messaggi con scope canale mostrano un piccolo badge "(nome canale)" cliccabile
-(seleziona il canale) — mirror del comportamento dei link `clientid:`/`channelid:` dell'originale, ma
-cablato direttamente (l'intestazione di `rumble` non passa dall'HTML sanitizzato). `RosterView` guadagna
-un metodo pubblico `select(RowKind)`.
+`ChatMessage` gains `sender_session: Option<u32>` (read from `TextMessage.actor`, already available) and
+`channel_id: Option<u32>` (from `TextMessage.channel_id`) — previously not tracked at all. The sender
+name in the message header becomes clickable when the session is known (selects the
+user in the tree); channel-scoped messages show a small clickable "(channel name)" badge
+(selects the channel) — a mirror of the behavior of the original's `clientid:`/`channelid:` links, but
+wired directly (`rumble`'s header does not go through the sanitized HTML). `RosterView` gains
+a public method `select(RowKind)`.
 
-## 8. Eventi del server (join/leave/move/kick/ban/rename/mute/deafen/…) nel log
+## 8. Server events (join/leave/move/kick/ban/rename/mute/deafen/…) in the log
 
-Il più esteso in termini di superficie: `state::roster::Roster` classificava già questi eventi in un
-`SoundEvent` (porting delle stesse condizioni di `MainWindow::msgUserState`/`msgUserRemove`,
-`Messages.cpp`) — mancava solo il testo. Nuovo tipo `RosterEvent { sound, message }`;
-`apply_user_state_with_sounds`/`apply_user_remove_with_sounds` diventano
-`apply_user_state_with_events`/`apply_user_remove_with_events`, estendendo gli stessi branch già
-esistenti per costruire anche il messaggio (stesse condizioni che nell'originale emettono sia il suono
-sia il log, quindi un secondo passaggio sull'albero di decisione sarebbe stato un duplicato). Copertura
-completa rispetto a `Messages.cpp`: connessione/ingresso canale, spostamento canale (self e di terzi),
-disconnessione, kick, ban, rename, self-mute/deafen, mute/deafen/suppress applicati da altri, priority
-speaker, ascolto canali collegati. Escluso `Recording` (nessuna feature di registrazione in `rumble`).
-`main.rs` inoltra sia il suono sia il messaggio (`push_system_message`) per ogni evento.
+The most extensive in terms of surface: `state::roster::Roster` already classified these events into a
+`SoundEvent` (port of the same conditions of `MainWindow::msgUserState`/`msgUserRemove`,
+`Messages.cpp`) — only the text was missing. New type `RosterEvent { sound, message }`;
+`apply_user_state_with_sounds`/`apply_user_remove_with_sounds` become
+`apply_user_state_with_events`/`apply_user_remove_with_events`, extending the same already
+existing branches to also build the message (the same conditions that in the original emit both the sound
+and the log, so a second pass over the decision tree would have been a duplicate). Complete coverage
+with respect to `Messages.cpp`: connection/channel entry, channel move (self and third-party),
+disconnection, kick, ban, rename, self-mute/deafen, mute/deafen/suppress applied by others, priority
+speaker, listening to linked channels. `Recording` excluded (no recording feature in `rumble`).
+`main.rs` forwards both the sound and the message (`push_system_message`) for every event.
 
-32 test di sound-triage esistenti rinominati/adattati (nessuna logica cambiata, solo il tipo restituito);
-15 nuovi test dedicati al testo dei messaggi, uno per relazione/categoria principale.
+32 existing sound-triage tests renamed/adapted (no logic changed, only the returned type);
+15 new tests dedicated to the message text, one per main relation/category.
 
-## Copertura test
+## Test coverage
 
-`cargo test --package rumble` (devcontainer): **164 test**, tutti passanti (da 140 a inizio STEP).
-`cargo clippy --package rumble --all-targets`: nessun nuovo warning (resta il solo
-`enum_variant_names` preesistente su `Block::CodeBlock`). `cargo build --package rumble`: pulito.
+`cargo test --package rumble` (devcontainer): **164 tests**, all passing (up from 140 at the start of the STEP).
+`cargo clippy --package rumble --all-targets`: no new warnings (only the pre-existing
+`enum_variant_names` on `Block::CodeBlock` remains). `cargo build --package rumble`: clean.
 
-**Non verificato dal vivo**: nessuna delle 8 modifiche è stata osservata visivamente in questo
-ambiente (nessun accesso a display/screenshot) — in particolare il rendering reale del trascinamento di
-selezione (punto 6), il comportamento dei due click (punto 4/5) e l'aspetto dei badge cliccabili
-nell'intestazione (punto 7) restano da confermare dall'utente con la build allegata. La logica di
-business dietro ciascuno (geometria di selezione, soglie, classificazione eventi→testo, sanitizzazione
-immagini) è invece coperta da test e verificata leggendo il sorgente delle librerie coinvolte, non per
-tentativi.
+**Not verified live**: none of the 8 changes was observed visually in this
+environment (no access to display/screenshots) — in particular the real rendering of selection
+dragging (point 6), the behavior of the two clicks (points 4/5) and the look of the clickable badges
+in the header (point 7) remain to be confirmed by the user with the attached build. The
+business logic behind each one (selection geometry, thresholds, event→text classification, image
+sanitization) is instead covered by tests and verified by reading the source of the libraries involved, not by
+trial and error.
 
-## Note aperte per gli step successivi
+## Open notes for the following steps
 
-- Caso "link con immagine + testo reale nello stesso `<a>`" (punto 3) non gestito — nessun messaggio
-  reale osservato lo richiede; se emergesse, andrebbe esteso `single_image_child`/l'handler `<a>`.
-- La selezione (punto 6) non supporta ancora lo scroll automatico trascinando oltre il bordo visibile
-  del log — limite noto, accettabile per l'uso tipico.
-- STEP 5.2's problema delle icone invisibili resta senza conferma visiva dall'utente — non toccato in
-  questo STEP.
+- Case "link with image + real text in the same `<a>`" (point 3) not handled — no real message
+  observed requires it; if it emerged, `single_image_child`/the `<a>` handler would need to be extended.
+- The selection (point 6) does not yet support auto-scroll when dragging beyond the visible edge
+  of the log — known limitation, acceptable for typical use.
+- STEP 5.2's invisible icons problem remains without visual confirmation from the user — not touched in
+  this STEP.

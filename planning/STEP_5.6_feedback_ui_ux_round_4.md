@@ -1,196 +1,196 @@
-# STEP 5.6 — Quarto giro di feedback UI/UX (3 segnalazioni, via `/grill-me`)
+# STEP 5.6 — Fourth round of UI/UX feedback (3 reports, via `/grill-me`)
 
-Stato: **fatto** (2 su 3 implementate; la terza resta un'indagine aperta con diagnostica pronta).
+Status: **done** (2 of 3 implemented; the third remains an open investigation with diagnostics ready).
 
-Aperto da 3 segnalazioni dopo STEP 5.5, discusse con una sessione `/grill-me` prima di implementare —
-ogni punto ambiguo confermato con l'utente prima di scrivere codice, non ipotizzato.
+Opened by 3 reports after STEP 5.5, discussed in a `/grill-me` session before implementing —
+every ambiguous point confirmed with the user before writing code, not assumed.
 
-## 1. Immagini ed emoji ancora invisibili
+## 1. Images and emoji still invisible
 
-L'utente ha fornito il messaggio HTML reale ricevuto (bot "Now playing", `<img
-src="data:image/webp;base64,...">` **non** dentro un link — diverso dal caso di STEP 5.5 — più l'emoji
-🎵 in un `<b>`). Prima di ipotizzare, verifica diretta: un test temporaneo in `chat::sanitize` ha fatto
-passare quell'esatta stringa attraverso `sanitize()` — **decodifica perfettamente**: `Inline::Image`
-con `mime: Webp`, 966 byte, 64×64, e l'emoji sopravvive intatta nel `TextRun`. Confermato anche fuori da
-`rumble` (Pillow decodifica lo stesso WebP senza problemi). Il sanitizzatore non è la causa.
+The user provided the real HTML message received (bot "Now playing", `<img
+src="data:image/webp;base64,...">` **not** inside a link — different from the STEP 5.5 case — plus the
+🎵 emoji in a `<b>`). Before speculating, direct verification: a temporary test in `chat::sanitize` ran
+that exact string through `sanitize()` — it **decodes perfectly**: `Inline::Image`
+with `mime: Webp`, 966 bytes, 64×64, and the emoji survives intact in the `TextRun`. Also confirmed outside
+`rumble` (Pillow decodes the same WebP without problems). The sanitizer is not the cause.
 
-Chiesto all'utente (via `/grill-me`) se le icone SVG del roster (mic/volume/gruppo canali) sono
-visibili: **sì**, solo le immagini raster e le emoji a colori non lo sono. Questo isola il problema alla
-pipeline di composizione bitmap di `gpui` (percorso diverso da quello SVG — verificato leggendo
-`platform.rs`: `ImageFormat::Svg` passa da `svg_renderer.render_pixmap`, gli altri formati da
-`image::load_from_memory_with_format` + conversione RGBA→BGRA), non a un bug di logica in `rumble`.
-Senza accesso a un display in questo ambiente, non è possibile andare oltre leggendo solo il codice.
+Asked the user (via `/grill-me`) whether the roster's SVG icons (mic/volume/channel group) are
+visible: **yes**, only raster images and color emoji are not. This isolates the problem to
+`gpui`'s bitmap composition pipeline (different path from the SVG one — verified by reading
+`platform.rs`: `ImageFormat::Svg` goes through `svg_renderer.render_pixmap`, the other formats through
+`image::load_from_memory_with_format` + RGBA→BGRA conversion), not to a logic bug in `rumble`.
+Without access to a display in this environment, it is not possible to go further by reading only the code.
 
-**Deciso con l'utente**: aggiungere diagnostica e testare dal vivo, invece di continuare a ipotizzare.
-`ui::chat::render_image` ora logga (`tracing::debug!`) mime/byte/dimensioni/altezza calcolata per ogni
-immagine renderizzata — se compare quella riga con dati corretti ma l'immagine resta invisibile, il
-problema è confermato lato `gpui`/GPU e non lato dati. `scripts/run-with-certificate.sh` documenta
-anche il log di errore automatico di `gpui` stesso (`log::error!("Failed to load asset")`, già
-instradato in `tracing`) da cercare nello stesso run.
+**Decided with the user**: add diagnostics and test live, instead of continuing to speculate.
+`ui::chat::render_image` now logs (`tracing::debug!`) mime/bytes/dimensions/computed height for each
+rendered image — if that line appears with correct data but the image remains invisible, the
+problem is confirmed on the `gpui`/GPU side and not the data side. `scripts/run-with-certificate.sh` also documents
+`gpui`'s own automatic error log (`log::error!("Failed to load asset")`, already
+routed into `tracing`) to look for in the same run.
 
-**Non risolto in questo STEP** — resta una nota aperta in attesa di un run dal vivo con
-`RUST_LOG=rumble=debug` e il relativo output.
+**Not resolved in this STEP** — remains an open note pending a live run with
+`RUST_LOG=rumble=debug` and its output.
 
-## 2. Auto-scroll all'arrivo di un messaggio
+## 2. Auto-scroll on message arrival
 
-Prima di implementare, chiarito con l'utente cosa intendeva esattamente per "scrolla il log dell'altezza
-del messaggio": non uno scroll incondizionato (che avrebbe strappato la vista a chi legge cronologia più
-in alto, contraddicendo la scelta esplicita di STEP 5.2), ma il comportamento standard delle chat —
-resta agganciato al fondo se ci sei già, altrimenti nessun cambiamento.
+Before implementing, clarified with the user what exactly they meant by "scroll the log by the height
+of the message": not an unconditional scroll (which would have yanked the view away from someone reading history higher
+up, contradicting the explicit choice of STEP 5.2), but the standard chat behavior —
+stay anchored to the bottom if you are already there, otherwise no change.
 
-`ChatView` guadagna `is_scrolled_to_bottom()` (fattorizzata dal calcolo già usato per la visibilità del
-pulsante "scroll to bottom") e due nuovi metodi pubblici, `push_incoming`/`push_system_message`, che
-avvolgono gli omonimi di `ChatLog` con il check "ero già in fondo?" prima e uno `scroll_to_bottom_now()`
-dopo, se sì. `main.rs` ora chiama questi invece di `log_mut().push_*` direttamente — applicato in modo
-uniforme a messaggi utente in arrivo **e** a messaggi di sistema (join/leave/kick/errori/...), non solo
-ai primi, per coerenza (altrimenti un evento di sistema arrivato mentre si è in fondo avrebbe lasciato
-l'utente "indietro di una riga" in modo incoerente rispetto a un messaggio normale).
+`ChatView` gains `is_scrolled_to_bottom()` (factored out of the calculation already used for the visibility of the
+"scroll to bottom" button) and two new public methods, `push_incoming`/`push_system_message`, which
+wrap the namesakes of `ChatLog` with the "was I already at the bottom?" check before and a `scroll_to_bottom_now()`
+after, if so. `main.rs` now calls these instead of `log_mut().push_*` directly — applied
+uniformly to incoming user messages **and** to system messages (join/leave/kick/errors/...), not only
+to the former, for consistency (otherwise a system event arriving while at the bottom would have left the
+user "one row behind" in a way inconsistent with a normal message).
 
-## 3. Messaggi server "subtle"
+## 3. "Subtle" server messages
 
-Confermato con l'utente lo scope: si applica a **tutti** i messaggi di sistema (eventi roster, permessi
-negati, errori di connessione — tutto ciò che passa per `push_system_message`), non solo agli eventi
-roster introdotti in STEP 5.5.
+Confirmed the scope with the user: it applies to **all** system messages (roster events, permission
+denied, connection errors — everything that goes through `push_system_message`), not only the roster
+events introduced in STEP 5.5.
 
-`render_message` ora individua un messaggio di sistema (`sender_name.is_none()`) e delega a una nuova
-funzione `render_system_message`: una singola riga inline — "HH:MM Server: testo" — colore attenuato
-(`colors.muted_fg`) su timestamp, etichetta e testo, nessuna bolla. Il colore attenuato è applicato
-esplicitamente sullo stile passato a `render_document` (non lasciato all'ereditarietà del
-`.text_color()` del contenitore, che non tocca i `TextRun` già costruiti con un colore proprio).
+`render_message` now detects a system message (`sender_name.is_none()`) and delegates to a new
+function `render_system_message`: a single inline row — "HH:MM Server: text" — dimmed color
+(`colors.muted_fg`) on timestamp, label and text, no bubble. The dimmed color is applied
+explicitly on the style passed to `render_document` (not left to the inheritance of the container's
+`.text_color()`, which does not touch `TextRun`s already built with their own color).
 
-## Copertura test
+## Test coverage
 
-`cargo test --package rumble`: **164 test**, tutti passanti (nessuna nuova logica non-UI testabile in
-questo giro — i tre cambiamenti sono tutti nel percorso di rendering `Render`/gpui, non testabile in
-isolamento, coerente con la convenzione del progetto). `cargo clippy --package rumble --all-targets`:
-nessun nuovo warning. `cargo build --package rumble`: pulito.
+`cargo test --package rumble`: **164 tests**, all passing (no new testable non-UI logic in
+this round — the three changes are all in the `Render`/gpui rendering path, not testable in
+isolation, consistent with the project convention). `cargo clippy --package rumble --all-targets`:
+no new warnings. `cargo build --package rumble`: clean.
 
-## Note aperte per gli step successivi
+## Open notes for the following steps
 
-- Punto 1 (immagini/emoji invisibili) resta aperto — serve un run dal vivo con `RUST_LOG=rumble=debug`
-  e il relativo output per proseguire l'indagine. Se il log "rendering chat image" compare con dati
-  corretti ma l'immagine resta invisibile, il prossimo passo è probabilmente cercare problemi noti nel
-  repository di `gpui` (bitmap/texture su questa combinazione di GPU/driver) piuttosto che continuare a
-  cercare nel codice di `rumble`.
-- Questo è ora il terzo problema di rendering bitmap/testo non confermato visivamente in questo progetto
-  (icone invisibili di STEP 5.2, ora immagini+emoji) — se il pattern si ripete, vale la pena
-  un'indagine strutturale dedicata invece di trattarli caso per caso.
+- Point 1 (invisible images/emoji) remains open — a live run with `RUST_LOG=rumble=debug`
+  and its output is needed to continue the investigation. If the "rendering chat image" log appears with
+  correct data but the image remains invisible, the next step is probably to look for known issues in
+  the `gpui` repository (bitmap/texture on this GPU/driver combination) rather than continuing to
+  search in `rumble`'s code.
+- This is now the third bitmap/text rendering problem not visually confirmed in this project
+  (invisible icons from STEP 5.2, now images+emoji) — if the pattern repeats, a dedicated
+  structural investigation is worthwhile instead of treating them case by case.
 
-## Pulizia post-hoc (`/simplify`, dopo STEP 5.6b) — round 1, solo il diff di STEP 5.6/5.6b
+## Post-hoc cleanup (`/simplify`, after STEP 5.6b) — round 1, only the STEP 5.6/5.6b diff
 
-Prima passata di pulizia (non di correttezza), scope iniziale limitato al diff di STEP 5.6/5.6b — 4
-agenti di review indipendenti (riuso, semplificazione, efficienza, altitudine) su `chat/sanitize.rs`,
-`main.rs`, `ui/chat.rs`. Il plumbing `ServerConfig` di STEP 5.7 (`net/bridge.rs`, `state/mod.rs`) è
-esplicitamente escluso — non ancora iniziato. **Scope corretto nel round 2 più sotto**: l'utente ha
-chiarito che "verificare tutti gli step" significa tutto il codice generato finora, non solo l'ultimo
-diff — vedi quella sezione per la passata su tutto `crates/rumble/src`.
+First cleanup pass (not a correctness one), initial scope limited to the STEP 5.6/5.6b diff — 4
+independent review agents (reuse, simplification, efficiency, altitude) on `chat/sanitize.rs`,
+`main.rs`, `ui/chat.rs`. The `ServerConfig` plumbing of STEP 5.7 (`net/bridge.rs`, `state/mod.rs`) is
+explicitly excluded — not yet started. **Scope corrected in round 2 below**: the user
+clarified that "verify all steps" means all the code generated so far, not only the latest
+diff — see that section for the pass over all of `crates/rumble/src`.
 
-**Applicato**:
-- `ChatView::push_incoming`/`push_system_message` (introdotti in questo STEP) duplicavano lo stesso
-  pattern "controlla `is_scrolled_to_bottom()`, delega, poi `scroll_to_bottom_now()` se sì" — estratto in
-  un unico `follow_bottom(&mut self, f: impl FnOnce(&mut ChatLog) -> T) -> T` privato, i due metodi
-  pubblici ora sono one-liner.
-- `main.rs`: il campo `preview` del `tracing::debug!("incoming text message", ...)` (troncamento a 500
-  caratteri del testo in arrivo) veniva costruito con un `let` prima della macro, quindi allocava ad ogni
-  messaggio in arrivo anche con `rumble=debug` disattivato — spostato come espressione inline
-  dell'argomento (`preview = %...`), dove il gate lazy di `tracing` lo salta quando il livello è spento.
-- `ChatView::log_mut()` (mutable, bypassava il check "resta in fondo" appena introdotto) sostituito da
-  `log()` a sola lettura — l'unico chiamante reale (`main.rs`'s test) legge solo `.messages.len()`,
-  nessuna perdita di copertura.
+**Applied**:
+- `ChatView::push_incoming`/`push_system_message` (introduced in this STEP) duplicated the same
+  pattern "check `is_scrolled_to_bottom()`, delegate, then `scroll_to_bottom_now()` if so" — extracted into
+  a single private `follow_bottom(&mut self, f: impl FnOnce(&mut ChatLog) -> T) -> T`, the two
+  public methods are now one-liners.
+- `main.rs`: the `preview` field of `tracing::debug!("incoming text message", ...)` (truncation to 500
+  characters of the incoming text) was built with a `let` before the macro, so it allocated on every
+  incoming message even with `rumble=debug` disabled — moved as an inline expression of the
+  argument (`preview = %...`), where `tracing`'s lazy gate skips it when the level is off.
+- `ChatView::log_mut()` (mutable, bypassed the "stay at the bottom" check just introduced) replaced by
+  read-only `log()` — the only real caller (`main.rs`'s test) only reads `.messages.len()`,
+  no loss of coverage.
 
-**Segnalato ma non applicato** (fuori scope per una pulizia — cambierebbe comportamento o richiede
-lavoro ben oltre questo STEP, non compiti da `/simplify`):
-- Il fallback "riprova con `/` finale tolto" in `decode_data_image` (STEP 5.6b) risolve il sintomo per
-  `src` di `<img>`, non la causa (html5ever che assorbe lo slash di self-closing in un attributo non
-  quotato) — la stessa causa potrebbe ripresentarsi su `href` di `<a>`, senza un fix strutturale al layer
-  di parsing HTML. Nota per un'eventuale futura occorrenza dello stesso sintomo altrove.
-- `render_message` usa `message.sender_name.is_none()` come proxy per "è un messaggio di sistema": un
-  messaggio utente reale il cui autore non è ancora risolto nel roster (es. prima che la sync iniziale
-  sia completa) avrebbe `sender_name: None` allo stesso modo e verrebbe renderizzato come riga di sistema
-  "Server:". Un fix più profondo (un campo/variante esplicito su `ChatMessage`) tocca il costruttore in
-  `state/chat.rs` e i relativi test — non contenuto in una pulizia limitata al diff di questo STEP.
-  **Aggiornamento round 2**: la stessa segnalazione è riemersa indipendentemente da 3 review su tutto il
-  codice (non solo il diff), un segnale abbastanza forte da giustificare il fix — vedi il round 2 più
-  sotto, ora risolto con un campo esplicito `ChatMessage::is_system`.
-- La diagnostica `tracing::debug!("rendering chat image", ...)` in `render_image` (STEP 5.6, punto 1
-  sopra) riemette gli stessi dati identici ad ogni ridisegno di `ChatView::render`, non solo quando
-  un'immagine arriva/decodifica per la prima volta — lasciata invariata perché è esattamente la
-  diagnostica temporanea in attesa del run dal vivo `RUST_LOG=rumble=debug` citato più sopra come nota
-  aperta: toccarla ora rischierebbe di interferire con quella verifica ancora da fare.
+**Flagged but not applied** (out of scope for a cleanup — it would change behavior or require
+work well beyond this STEP, not `/simplify` tasks):
+- The "retry with trailing `/` removed" fallback in `decode_data_image` (STEP 5.6b) fixes the symptom for
+  `<img>` `src`, not the cause (html5ever absorbing the self-closing slash into an unquoted
+  attribute) — the same cause could reappear on `<a>`'s `href`, without a structural fix in the HTML
+  parsing layer. Note for any future occurrence of the same symptom elsewhere.
+- `render_message` uses `message.sender_name.is_none()` as a proxy for "is a system message": a
+  real user message whose author is not yet resolved in the roster (e.g. before the initial sync
+  completes) would have `sender_name: None` in the same way and would be rendered as a "Server:" system
+  row. A deeper fix (an explicit field/variant on `ChatMessage`) touches the constructor in
+  `state/chat.rs` and its tests — not contained in a cleanup limited to this STEP's diff.
+  **Round 2 update**: the same flag re-emerged independently from 3 reviews over all the
+  code (not just the diff), a signal strong enough to justify the fix — see round 2
+  below, now resolved with an explicit `ChatMessage::is_system` field.
+- The diagnostic `tracing::debug!("rendering chat image", ...)` in `render_image` (STEP 5.6, point 1
+  above) re-emits the same identical data on every redraw of `ChatView::render`, not only when
+  an image arrives/decodes for the first time — left unchanged because it is exactly the
+  temporary diagnostic awaiting the live `RUST_LOG=rumble=debug` run mentioned above as an
+  open note: touching it now would risk interfering with that verification still to be done.
 
-**Verifica**: `cargo build`/`cargo test`/`cargo clippy --all-targets` eseguiti nel devcontainer
-(`alsa-sys` richiede librerie di sistema assenti sull'host) — 166 test, tutti passanti, nessun nuovo
-warning clippy (l'unico presente, `enum_variant_names` su `chat::model::Block::CodeBlock`, preesiste ed
-è fuori da questo diff).
+**Verification**: `cargo build`/`cargo test`/`cargo clippy --all-targets` run in the devcontainer
+(`alsa-sys` requires system libraries absent on the host) — 166 tests, all passing, no new
+clippy warnings (the only one present, `enum_variant_names` on `chat::model::Block::CodeBlock`, pre-exists and
+is outside this diff).
 
-## Pulizia post-hoc (`/simplify`, dopo STEP 5.6b) — round 2, tutto il codice fino a STEP 5.6b
+## Post-hoc cleanup (`/simplify`, after STEP 5.6b) — round 2, all the code up to STEP 5.6b
 
-Su richiesta esplicita dell'utente ("verificare tutti gli step significa verificare tutto il codice
-generato fin'ora"), stessa passata a 4 lenti ma su tutto `crates/rumble/src` (26 file, ~6900 righe,
-STEP 1→5.6b), non solo l'ultimo diff. STEP 5.7 (`ServerConfig`) resta escluso come nel round 1, anche
-se un arm-stub esiste già in `net/bridge.rs`/`state/mod.rs`/`main.rs`.
+At the user's explicit request ("verify all steps means verify all the code
+generated so far"), same 4-lens pass but over all of `crates/rumble/src` (26 files, ~6900 lines,
+STEP 1→5.6b), not just the latest diff. STEP 5.7 (`ServerConfig`) remains excluded as in round 1, even
+though a stub arm already exists in `net/bridge.rs`/`state/mod.rs`/`main.rs`.
 
-**Applicato**:
-- Tabella `ImageMime ↔ image::ImageFormat/gpui::ImageFormat` duplicata **4 volte** (`chat/sanitize.rs`,
-  `ui/chat.rs`, `ui/image_viewer.rs`, `ui/roster.rs::decode_avatar` — quest'ultimo bypassava del tutto
-  `ImageMime`, andando diretto a `gpui::ImageFormat`) — segnalata indipendentemente da 3 delle 4 review.
-  Consolidata in due punti: `ImageMime::from_image_format` (in `chat::model`, resta gpui-agnostic per
-  design — vedi il modulo doc) e `ui::gpui_image_format` (nuovo, in `ui/mod.rs`, l'unico punto con una
-  dipendenza `gpui` per questa conversione).
-- Risoluzione "nome da roster" duplicata in `main.rs`/`ui/chat.rs`/`ui/roster.rs`, ognuna con un proprio
-  `.get(&id).map(|x| x.name.clone())` e fallback diverso — `Roster` aveva già `user_name`/`channel_name`
-  privati (con placeholder tipo "someone", pensati per i messaggi di sistema del sound-triage) ma nessun
-  primitivo senza fallback da riusare altrove. Aggiunti `Roster::user_display_name`/`channel_display_name`
-  pubblici (`Option<&str>`, nessun fallback), con `user_name`/`channel_name` ora costruiti sopra questi;
-  i tre call site esterni li usano ora invece di re-implementare la lookup.
-- `chat/sanitize.rs`: la mappa tag→stile (`b`/`i`/`s`/`code`/`span`) era scritta due volte, in
-  `visit_inline` e `collect_text_runs` — estratta in `style_for_tag`, condivisa da entrambe.
-- `main.rs`: coda quasi identica (~10 righe: estendi `sounds_to_play`, poi `push_system_message` per
-  ogni evento) duplicata fra `NetEvent::UserState`/`NetEvent::UserRemove` — estratta in
+**Applied**:
+- `ImageMime ↔ image::ImageFormat/gpui::ImageFormat` table duplicated **4 times** (`chat/sanitize.rs`,
+  `ui/chat.rs`, `ui/image_viewer.rs`, `ui/roster.rs::decode_avatar` — the latter bypassed
+  `ImageMime` entirely, going straight to `gpui::ImageFormat`) — flagged independently by 3 of the 4 reviews.
+  Consolidated in two places: `ImageMime::from_image_format` (in `chat::model`, stays gpui-agnostic by
+  design — see the module doc) and `ui::gpui_image_format` (new, in `ui/mod.rs`, the only place with
+  a `gpui` dependency for this conversion).
+- "Name from roster" resolution duplicated in `main.rs`/`ui/chat.rs`/`ui/roster.rs`, each with its own
+  `.get(&id).map(|x| x.name.clone())` and a different fallback — `Roster` already had private `user_name`/`channel_name`
+  (with placeholders like "someone", meant for the sound-triage system messages) but no
+  fallback-free primitive to reuse elsewhere. Added public `Roster::user_display_name`/`channel_display_name`
+  (`Option<&str>`, no fallback), with `user_name`/`channel_name` now built on top of these;
+  the three external call sites now use them instead of re-implementing the lookup.
+- `chat/sanitize.rs`: the tag→style map (`b`/`i`/`s`/`code`/`span`) was written twice, in
+  `visit_inline` and `collect_text_runs` — extracted into `style_for_tag`, shared by both.
+- `main.rs`: almost identical tail (~10 lines: extend `sounds_to_play`, then `push_system_message` for
+  each event) duplicated between `NetEvent::UserState`/`NetEvent::UserRemove` — extracted into
   `apply_roster_events`.
-- `chat/markdown.rs`: bold/italic/strikethrough/inline-code erano 4 blocchi copia-incolla "prova la
-  regex, avvolgi in un tag, avanza il cursore" — estratti in `try_wrap`.
-- `state/roster.rs`: `channel_order`/`user_order`, comparatori passati a `sort_by`, ricalcolavano
-  `.to_lowercase()` a ogni confronto invece che una volta per elemento — convertiti in funzioni-chiave
-  (`channel_order_key`/`user_order_key`) usate con `sort_by_cached_key`, che chiama la chiave una sola
-  volta per elemento.
-- `identity/store.rs`/`identity/mumble_compat.rs`: `TestDir` (temp dir di test, rimossa on-drop) era
-  definita identica in entrambi i file — estratta in `identity::test_support` (nuovo modulo
-  `#[cfg(test)]`), parametrizzata sul prefisso del nome directory.
-- `ui/chat.rs`: `ChatView::render` clonava l'intero `Roster` (tutti i canali **e tutti gli utenti**,
-  avatar compresi) a ogni render solo per il badge "(nome canale)" nell'intestazione di un messaggio —
-  sostituito con uno snapshot leggero di sole `channel_id → nome` (`BTreeMap<u32, String>`), l'unica cosa
-  che `render_message` legge davvero da quel parametro.
-- `state/roster.rs`: `User::texture` era `Vec<u8>` — ogni `Roster::clone()` (compreso quello che
-  `RosterView::render` fa a ogni frame per popolare `uniform_list`, che ha davvero bisogno dei dati
-  utente completi, avatar incluso) copiava in profondità i byte dell'avatar di ogni utente online. Cambiato
-  in `Arc<[u8]>` (stessa scelta già fatta per `chat::model::Image::bytes`) — un `Roster::clone()` ora
-  incrementa un refcount invece di ricopiare i byte.
-- `render_message` usava `sender_name.is_none()` come proxy di "è un messaggio di sistema" (vedi la nota
-  del round 1 più sopra) — segnalato indipendentemente da tutte e 3 le review che lo controllavano
-  (riuso implicito escluso), segnale abbastanza forte da giustificare il fix nonostante tocchi
-  `state/chat.rs`. Aggiunto `ChatMessage::is_system: bool`, esplicito, settato `true` solo da
-  `push_system_message`; `render_message` ora controlla quello invece di `sender_name.is_none()` — un
-  messaggio reale il cui autore non è ancora noto al roster ora renderizza correttamente come messaggio
-  normale, non più come riga "Server:".
+- `chat/markdown.rs`: bold/italic/strikethrough/inline-code were 4 copy-pasted blocks "try the
+  regex, wrap in a tag, advance the cursor" — extracted into `try_wrap`.
+- `state/roster.rs`: `channel_order`/`user_order`, comparators passed to `sort_by`, recomputed
+  `.to_lowercase()` on every comparison instead of once per element — converted into key functions
+  (`channel_order_key`/`user_order_key`) used with `sort_by_cached_key`, which calls the key only once
+  per element.
+- `identity/store.rs`/`identity/mumble_compat.rs`: `TestDir` (test temp dir, removed on drop) was
+  defined identically in both files — extracted into `identity::test_support` (new
+  `#[cfg(test)]` module), parameterized on the directory name prefix.
+- `ui/chat.rs`: `ChatView::render` cloned the entire `Roster` (all channels **and all users**,
+  avatars included) on every render just for the "(channel name)" badge in a message header —
+  replaced with a lightweight snapshot of only `channel_id → name` (`BTreeMap<u32, String>`), the only thing
+  that `render_message` actually reads from that parameter.
+- `state/roster.rs`: `User::texture` was `Vec<u8>` — every `Roster::clone()` (including the one that
+  `RosterView::render` does on every frame to populate `uniform_list`, which really needs the full
+  user data, avatar included) deep-copied the avatar bytes of every online user. Changed
+  to `Arc<[u8]>` (same choice already made for `chat::model::Image::bytes`) — a `Roster::clone()` now
+  increments a refcount instead of re-copying the bytes.
+- `render_message` used `sender_name.is_none()` as a proxy for "is a system message" (see the note
+  in round 1 above) — flagged independently by all 3 reviews that checked it (implicit
+  reuse excluded), a signal strong enough to justify the fix even though it touches
+  `state/chat.rs`. Added `ChatMessage::is_system: bool`, explicit, set to `true` only by
+  `push_system_message`; `render_message` now checks that instead of `sender_name.is_none()` — a
+  real message whose author is not yet known to the roster now renders correctly as a normal
+  message, no longer as a "Server:" row.
 
-**Segnalato ma non applicato** (richiederebbe un'architettura di caching/generalizzazione oltre lo scope
-di una pulizia, o è troppo speculativo per agire senza un caso reale osservato):
-- `ui/chat.rs::gpui_image_source`/`ui/roster.rs::decode_avatar` ridecodificano/ri-wrappano ogni immagine
-  in un nuovo `Arc<gpui::Image>` a ogni render, non solo quando l'immagine arriva — richiederebbe una
-  cache (es. il `gpui::Image` decodificato accanto ai byte grezzi) per evitare il lavoro ripetuto; non
-  contenuto in una pulizia.
-- L'ipotesi che lo stesso bug html5ever di STEP 5.6b (slash di self-closing assorbito in un attributo non
-  quotato) possa ripresentarsi su `style="color:...''` di uno `<span>` non quotato è plausibile ma non
-  osservata in un messaggio reale — nessuna azione finché non si presenta un caso concreto.
-- Duplicazione minore, solo nei test: boilerplate di handshake ripetuto nei `#[tokio::test]` di
-  `net/bridge.rs`, setup di finestra/roster ripetuto nei `#[gpui::test]` di `ui/chat.rs`, builder
-  mute/deafen quasi identici in `ui/roster.rs`, blocchi di formattazione suono/messaggio quasi identici
-  in `state/roster.rs`'s sound-triage (verbo diverso, stessa forma "You were X by {actor}" / "You X
-  {name}" / "{name} X by {actor}") — segnalati dagli agenti ma lasciati: il guadagno è marginale e in
-  almeno un caso (sound-triage) il rischio di alterare per errore un testo di messaggio già coperto da
-  test esatti non vale il beneficio di leggibilità.
+**Flagged but not applied** (would require a caching/generalization architecture beyond the scope
+of a cleanup, or is too speculative to act on without an observed real case):
+- `ui/chat.rs::gpui_image_source`/`ui/roster.rs::decode_avatar` re-decode/re-wrap every image
+  into a new `Arc<gpui::Image>` on every render, not only when the image arrives — would require a
+  cache (e.g. the decoded `gpui::Image` stored next to the raw bytes) to avoid the repeated work; not
+  contained in a cleanup.
+- The hypothesis that the same html5ever bug as STEP 5.6b (self-closing slash absorbed into an unquoted
+  attribute) might reappear on `style="color:...''` of an unquoted `<span>` is plausible but not
+  observed in a real message — no action until a concrete case shows up.
+- Minor duplication, only in tests: handshake boilerplate repeated in the `#[tokio::test]`s of
+  `net/bridge.rs`, window/roster setup repeated in the `#[gpui::test]`s of `ui/chat.rs`, almost identical
+  mute/deafen builders in `ui/roster.rs`, almost identical sound/message formatting blocks
+  in `state/roster.rs`'s sound-triage (different verb, same shape "You were X by {actor}" / "You X
+  {name}" / "{name} X by {actor}") — flagged by the agents but left: the gain is marginal and in
+  at least one case (sound-triage) the risk of accidentally altering a message text already covered by
+  exact tests is not worth the readability benefit.
 
-**Verifica**: stesso ciclo del round 1 (devcontainer, `alsa-sys` assente sull'host) dopo ogni gruppo di
-modifiche — 166 test, tutti passanti, nessun nuovo warning clippy (stesso unico preesistente,
+**Verification**: same cycle as round 1 (devcontainer, `alsa-sys` absent on the host) after each group of
+changes — 166 tests, all passing, no new clippy warnings (same single pre-existing one,
 `enum_variant_names`).

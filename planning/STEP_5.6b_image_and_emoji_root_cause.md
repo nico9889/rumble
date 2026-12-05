@@ -1,0 +1,86 @@
+# STEP 5.6b — Invisible images/emoji: real cause found (in two separate parts)
+
+Status: **image resolved with a fix + regression test; emoji caused by a known limitation of upstream `gpui`,
+not resolvable in `rumble`**.
+
+Direct follow-up of STEP 5.6 (open note): the user provided `debug.log`, captured with
+`RUST_LOG=debug` by sending a real message with an image and an emoji from the original client against
+the real test server. The `incoming text message` line (added in STEP 5.6) made it possible to see
+the *exact* HTML as it arrives on the wire, instead of continuing to test hypotheses on
+hand-reconstructed strings.
+
+## Image — real cause, empirically confirmed
+
+The captured HTML: `<img src=data:image/webp;base64,UklGRr4D...` — **`src` is not quoted**.
+The original client (`Log::imageToImg`, `mumble/src/mumble/Log.cpp:609`) always generates
+`src=\"data:...\"` (quoted) — the bot sending this message ("Mello") is not the original
+client and does not use them.
+
+Verified with a direct test (later converted into a regression test): with an unquoted `src`,
+`scraper`/`html5ever` (a standards-compliant HTML5 parser, unlike Qt's much more permissive
+`QTextDocument::setHtml`) absorbs the self-closing slash (`/>`) into the value of the attribute
+itself — in the tokenizer state "attribute value (unquoted)" only whitespace or `>`
+terminate the value, `/` has no special meaning. Result: the base64 payload captured by
+`el.attr("src")` is **one `/` character longer** than the true payload, the length is no longer a multiple of
+4 and the base64 decoding fails silently — the image disappeared entirely, with no errors.
+
+Fix in `chat::sanitize::decode_data_image`: if the normal decoding fails, retry with any
+trailing `/` removed from the payload — **only as a fallback**, never unconditionally (an already
+valid payload can legitimately end in `/`, an ordinary base64 character; a dedicated test
+verifies that this case is not corrupted by the fallback). 2 new regression tests (one reproduces
+exactly the bot's bug, the other verifies that a legitimate payload ending in `/` is not
+touched).
+
+## Emoji — real cause, but not resolvable in `rumble`
+
+`debug.log` shows, for the CJK text ("【犀羅】..."), a successful font resolution explicitly logged
+by `cosmic_text::font::fallback`: `"Failed to find preset fallback for [Han]
+locale 'it-IT', used 'Droid Sans Fallback'"`. For the 👋 emoji, **no equivalent success line
+ever appears** — only a handful of failed attempts (`FreeSans`, `DejaVu Sans Mono`, `FreeMono`,
+`Noto Sans Symbols2`) and then silence.
+
+Cause isolated by reading the vendored source of `gpui` (not hypothesized): `gpui`'s
+`platform/linux/text_system.rs:424-427` contains an explicit workaround, commented by `gpui`'s own
+authors:
+```rust
+// HACK: Prevent crash caused by variation selectors.
+if glyph.glyph_id == 3 && is_emoji {
+    continue;
+}
+```
+When a glyph resolves to id 3 in a font recognized as "NotoColorEmoji"
+(`check_is_known_emoji_font`, same line), `gpui` silently discards it to avoid a crash
+related to variation selectors (`U+FE0F` and the like). On this system, evidently, this
+workaround also discards real emoji glyphs (not just the variation selector), making them invisible
+without any error or failure log — 100% consistent with what was observed.
+
+**This is a limitation/bug of `gpui` itself (upstream), not something that can be fixed in
+`rumble`'s code.** `gpui` is pinned to `=0.2.2` in `Cargo.toml` — it was not verified whether newer
+versions resolve this specific case (updating the dependency is a separate decision, not taken
+in this STEP).
+
+## Test coverage
+
+`cargo test --package rumble`: **166 tests**, all passing (+2 compared with STEP 5.6: the two new
+regression tests on the unquoted attribute bug). `cargo clippy`: no new warnings. `cargo build`:
+clean.
+
+## Side note: `ServerConfig` now decoded by `librumble`
+
+In the meantime the user updated `librumble` (in parallel) to decode the whole message
+catalog, including `ServerConfig` — what was planned in STEP 5.7. On the `rumble` side: `net::bridge.rs`
+forwards `Message::ServerConfig` as a new `NetEvent::ServerConfig`, with a `tracing::debug!` on
+`allow_html` at the point of receipt (sufficient for the current diagnosis — the hypothesis "the server does not
+allow HTML" is excluded anyway: the message with the image arrived in full, the problem was
+only in the parsing). All the other new message types (`UdpTunnel`, `BanList`, `Acl`, etc.) remain
+ignored for now (no consumer yet) — **STEP 5.7 in the plan is therefore considered completed**
+for the minimal scope that this diagnosis needed; the remaining `ServerConfig` fields
+(`message_length`, `max_users`, etc.) remain an open note for when they will actually be needed.
+
+## Open notes for the following steps
+
+- Verify whether a newer version of `gpui` resolves the discarded emoji glyph problem —
+  requires a separate decision about updating the dependency (pinned to `=0.2.2`).
+- If the problem persists, consider whether to report it upstream to the `gpui` project.
+- `ServerConfig` fields beyond `allow_html` (message_length, image_message_length, max_users,
+  recording_allowed, max_bandwidth) not yet modeled/used.
