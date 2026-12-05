@@ -938,6 +938,12 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             continue;
                         }
                     };
+                    // Murmur silently drops tunnel payloads above 1024 bytes (ADR-0015 D-L9); the Opus cap
+                    // keeps every frame below it, so this only guards against a future regression.
+                    if payload.len() > voice::MAX_UDP_PACKET_SIZE {
+                        tracing::warn!(len = payload.len(), "tunnelled voice frame exceeds MAX_UDP_PACKET_SIZE, dropped");
+                        continue;
+                    }
                     if let Err(e) = connection.send_udp_tunnel(payload).await {
                         // A locally refused frame never reached the wire: drop it, as UDP would.
                         if !e.is_fatal() {

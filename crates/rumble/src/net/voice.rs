@@ -37,7 +37,7 @@ use crate::audio::{SAMPLE_RATE, SAMPLES_PER_10MS};
 /// Re-exported so `bridge.rs` can write `voice::build_resync_request()` against this module (which it
 /// already imports for `VoicePath`/`VoiceSetup`/`Transport`) instead of also importing
 /// `mumble_client::voice` under a distinct name.
-pub use mumble_client::voice::build_resync_request;
+pub use mumble_client::voice::{build_resync_request, MAX_UDP_PACKET_SIZE};
 
 /// Where to point the voice UDP socket — the same host:port the TCP connection already used.
 #[derive(Debug, Clone)]
@@ -1178,6 +1178,7 @@ mod tests {
         assert!(peer.decode_tunnel_packet(&datagram).is_err());
 
         let payload = path.encode_tunnel_frame(&pcm, true).unwrap().to_vec();
+        assert!(payload.len() <= MAX_UDP_PACKET_SIZE);
         match peer.decode_tunnel_packet(&payload).unwrap() {
             VoiceEvent::Audio { frame_number, is_terminator, .. } => {
                 assert_eq!(frame_number, 2 * FRAME_NUMBER_STEP);
