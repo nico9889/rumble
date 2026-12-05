@@ -835,6 +835,10 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
         None => (None, None),
     };
     let mut udp_recv_buf = [0u8; 2048];
+    // Servers older than Mumble 1.5 only accept the legacy voice format, which librumble does not send by
+    // design (`LegacySendingNotSupported`; owner decision recorded in PLAN.md). The first refusal shows one
+    // notice and stops outgoing voice for this connection; receiving voice, chat and the roster keep working.
+    let mut outgoing_voice_refused = false;
 
     // STEP 6b: `Mixer` is sized from the output device's own channel count (`audio::AudioController`'s
     // doc) — `None` whenever no voice I/O was available at startup, in which case the pump tick below
@@ -970,6 +974,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 };
 
                 let socket = udp_socket.as_ref().unwrap();
+                let capture_frames = if outgoing_voice_refused { Vec::new() } else { capture_frames };
                 for (pcm, is_terminator) in capture_frames {
                     // Bugfix: this used to always go straight to the UDP socket regardless of
                     // confirmed state, so voice silently stopped working entirely whenever real UDP
@@ -990,13 +995,21 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             Ok(packet) => {
                                 let _ = socket.send(&packet).await;
                             }
-                            Err(e) => tracing::warn!("voice encode failed: {e}"),
+                            Err(e) => {
+                                if refuse_outgoing_voice(&e, &mut outgoing_voice_refused, events).await {
+                                    break;
+                                }
+                                tracing::warn!("voice encode failed: {e}");
+                            }
                         }
                         continue;
                     }
                     let payload = match path.encode_tunnel_frame(&pcm, is_terminator) {
                         Ok(payload) => payload,
                         Err(e) => {
+                            if refuse_outgoing_voice(&e, &mut outgoing_voice_refused, events).await {
+                                break;
+                            }
                             tracing::warn!("voice encode failed: {e}");
                             continue;
                         }
@@ -1374,9 +1387,58 @@ async fn handle_voice_incoming(
     }
 }
 
+
+/// User-visible text of the one-time notice shown when the server only accepts legacy-format voice.
+const LEGACY_SERVER_VOICE_NOTICE: &str =
+    "This server runs a Mumble version older than 1.5. Rumble cannot send voice to it; you can still hear others and use chat.";
+
+/// Whether `error` means the server needs the legacy voice format, which librumble does not send.
+fn is_legacy_voice_refusal(error: &mumble_client::voice::VoiceSessionError) -> bool {
+    matches!(error, mumble_client::voice::VoiceSessionError::LegacySendingNotSupported)
+}
+
+/// On the first legacy-format refusal: marks outgoing voice as refused for this connection and tells the UI
+/// once. Returns whether `error` was such a refusal, so the caller stops encoding frames.
+async fn refuse_outgoing_voice(
+    error: &mumble_client::voice::VoiceSessionError,
+    refused: &mut bool,
+    events: &async_channel::Sender<NetEvent>,
+) -> bool {
+    if !is_legacy_voice_refusal(error) {
+        return false;
+    }
+    if !*refused {
+        *refused = true;
+        tracing::info!("server needs legacy-format voice; outgoing voice disabled for this connection");
+        let _ = events.send(NetEvent::VoiceUnavailable { reason: LEGACY_SERVER_VOICE_NOTICE.to_owned() }).await;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_legacy_sending_error_refuses_outgoing_voice() {
+        use mumble_client::voice::VoiceSessionError;
+        assert!(is_legacy_voice_refusal(&VoiceSessionError::LegacySendingNotSupported));
+        assert!(!is_legacy_voice_refusal(&VoiceSessionError::UnrecognizedPacket));
+    }
+
+    #[tokio::test]
+    async fn a_legacy_refusal_notifies_the_ui_once() {
+        use mumble_client::voice::VoiceSessionError;
+        let (tx, rx) = async_channel::unbounded();
+        let mut refused = false;
+        for _ in 0..3 {
+            assert!(refuse_outgoing_voice(&VoiceSessionError::LegacySendingNotSupported, &mut refused, &tx).await);
+        }
+        assert!(refused);
+        assert_eq!(rx.len(), 1);
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::VoiceUnavailable { .. })));
+        assert!(!refuse_outgoing_voice(&VoiceSessionError::UnrecognizedPacket, &mut refused, &tx).await);
+    }
 
     #[test]
     fn local_audio_prefs_forget_a_departed_session_so_a_recycled_id_starts_clean() {
