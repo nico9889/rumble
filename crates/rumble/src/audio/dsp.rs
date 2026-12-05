@@ -230,13 +230,13 @@ impl MultiChannelDsp {
             [left_stage, right_stage] => {
                 self.left.clear();
                 self.right.clear();
-                for pair in interleaved.chunks_exact(2) {
-                    self.left.push(pair[0]);
-                    self.right.push(pair[1]);
+                for &[l, r] in interleaved.as_chunks::<2>().0 {
+                    self.left.push(l);
+                    self.right.push(r);
                 }
                 op(left_stage, &mut self.left);
                 op(right_stage, &mut self.right);
-                for (dst, (&l, &r)) in interleaved.chunks_exact_mut(2).zip(self.left.iter().zip(&self.right)) {
+                for (dst, (&l, &r)) in interleaved.as_chunks_mut::<2>().0.iter_mut().zip(self.left.iter().zip(&self.right)) {
                     dst[0] = l;
                     dst[1] = r;
                 }

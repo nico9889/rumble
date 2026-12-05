@@ -580,9 +580,28 @@ fn spawn_connection(
     tokio::task::spawn(run_connection(params, events, connection_commands.clone(), voice_options, audio))
 }
 
+/// Upper bound on TCP connect + TLS handshake + Mumble handshake together. Without it, a server that
+/// accepts the TCP connection (or the SYN never gets an answer) but never completes the handshake left
+/// the UI "connecting" forever: `librumble` deliberately leaves this timeout to the caller
+/// (`handshake.rs`'s module doc). 30 s matches the original client's default
+/// `Settings::iConnectionTimeoutDurationMsec` (`ServerHandler::serverConnectionTimeoutOnConnect`).
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many TCP pings may go unanswered before the connection is declared dead — the original
+/// client's `Settings::iMaxInFlightTCPPings` default (4, at one ping per `ping::PING_INTERVAL` = 5 s),
+/// checked the same way in `ServerHandler::sendPingInternal` ("Server is not responding to TCP pings").
+/// Catches a peer that vanished without closing the socket, which the OS would otherwise only notice
+/// after its own (minutes-long) TCP retransmission timeout.
+const MAX_IN_FLIGHT_TCP_PINGS: u32 = 4;
+
+/// The disconnect reason shown when [`CONNECT_TIMEOUT`] runs out, naming the stage that hung.
+fn connect_timeout_reason(host: &str, port: u16, stage: &str, timeout: std::time::Duration) -> String {
+    format!("Connection to {host}:{port} timed out ({stage}, no answer within {} s).", timeout.as_secs())
+}
+
 /// Connects over TCP+TLS and runs the handshake — the one part of this module that talks to a real
-/// socket and therefore isn't covered by `cargo test` (see `drive_connection`'s tests for the part
-/// that is). Mirrors `mumble-client`'s own `live_compat` example.
+/// socket and therefore is only partly covered by `cargo test` (the timeout path is; see
+/// `drive_connection`'s tests for the rest). Mirrors `mumble-client`'s own `live_compat` example.
 async fn run_connection(
     params: ConnectParams,
     events: async_channel::Sender<NetEvent>,
@@ -590,6 +609,28 @@ async fn run_connection(
     voice_options: VoiceOptions,
     audio: AudioHandles,
 ) {
+    run_connection_with_timeout(params, events, connection_commands, voice_options, audio, CONNECT_TIMEOUT).await;
+}
+
+/// [`run_connection`] with the connect timeout as a parameter, so a test can use a short one.
+async fn run_connection_with_timeout(
+    params: ConnectParams,
+    events: async_channel::Sender<NetEvent>,
+    connection_commands: async_channel::Receiver<ConnectionCommand>,
+    voice_options: VoiceOptions,
+    audio: AudioHandles,
+    timeout: std::time::Duration,
+) {
+    // One deadline shared by every network stage below: the user-visible promise is "connected or
+    // failed within `timeout`", not `timeout` per stage.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (target_host, target_port) = (params.host.clone(), params.port);
+    let timed_out = |stage: &str| {
+        let reason = connect_timeout_reason(&target_host, target_port, stage, timeout);
+        tracing::warn!("{reason}");
+        NetEvent::ServerDisconnected { reason: Some(reason) }
+    };
+
     tracing::debug!(
         "connecting to {}:{} as {:?}{}",
         params.host,
@@ -598,9 +639,13 @@ async fn run_connection(
         if params.identity.is_some() { " with a client certificate" } else { " anonymously" }
     );
 
-    let tcp = match TcpStream::connect((params.host.as_str(), params.port)).await {
-        Ok(tcp) => tcp,
-        Err(e) => {
+    let tcp = match tokio::time::timeout_at(deadline, TcpStream::connect((params.host.as_str(), params.port))).await {
+        Err(_elapsed) => {
+            let _ = events.send(timed_out("TCP connect")).await;
+            return;
+        }
+        Ok(Ok(tcp)) => tcp,
+        Ok(Err(e)) => {
             let reason = format!("TCP connect to {}:{} failed: {e}", params.host, params.port);
             tracing::warn!("{reason}");
             let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
@@ -611,6 +656,15 @@ async fn run_connection(
         let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
         return;
     }
+    // The exact address the TCP connection reached — the voice UDP socket must use this one, not a
+    // fresh resolution of `params.host` (see `VoiceSetup`'s doc).
+    let peer = match tcp.peer_addr() {
+        Ok(peer) => peer,
+        Err(e) => {
+            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
+            return;
+        }
+    };
     tracing::debug!("TCP connected, starting TLS");
 
     let server_name = match ServerName::try_from(params.host.clone()) {
@@ -624,13 +678,20 @@ async fn run_connection(
 
     // Both branches return the same `tokio_rustls::client::TlsStream<TcpStream>` type, so the rest of
     // the function doesn't need to know which path was taken.
-    let tls_result = match &params.identity {
-        Some(identity) => client_cert_tls::connect(tcp, server_name, identity).await,
-        None => tls::connect(tcp, server_name).await,
-    };
+    let tls_result = tokio::time::timeout_at(deadline, async {
+        match &params.identity {
+            Some(identity) => client_cert_tls::connect(tcp, server_name, identity).await,
+            None => tls::connect(tcp, server_name).await,
+        }
+    })
+    .await;
     let stream = match tls_result {
-        Ok(stream) => stream,
-        Err(e) => {
+        Err(_elapsed) => {
+            let _ = events.send(timed_out("TLS handshake")).await;
+            return;
+        }
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
             let reason = format!("TLS handshake failed: {e}");
             tracing::warn!("{reason}");
             let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
@@ -670,9 +731,13 @@ async fn run_connection(
     let credentials =
         handshake::Credentials { username: params.username, password: params.password, tokens: vec![] };
 
-    let (connection, outcome) = match Connection::from_stream(stream, &client_info, &credentials).await {
-        Ok(result) => result,
-        Err(e) => {
+    let (connection, outcome) = match tokio::time::timeout_at(deadline, Connection::from_stream(stream, &client_info, &credentials)).await {
+        Err(_elapsed) => {
+            let _ = events.send(timed_out("Mumble handshake")).await;
+            return;
+        }
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => {
             tracing::warn!("handshake failed connecting to {}:{}: {e}", params.host, params.port);
             let _ = events.send(NetEvent::ServerDisconnected { reason: Some(describe_handshake_error(&e)) }).await;
             return;
@@ -680,7 +745,7 @@ async fn run_connection(
     };
     tracing::debug!("handshake complete, session {}", outcome.session);
 
-    let voice_setup = VoiceSetup { host: params.host.clone(), port: params.port };
+    let voice_setup = VoiceSetup { peer };
     drive_connection(connection, outcome, &events, connection_commands, Some(voice_setup), voice_options, audio).await;
 }
 
@@ -770,6 +835,10 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
         None => (None, None),
     };
     let mut udp_recv_buf = [0u8; 2048];
+    // Servers older than Mumble 1.5 only accept the legacy voice format, which librumble does not send by
+    // design (`LegacySendingNotSupported`; owner decision recorded in PLAN.md). The first refusal shows one
+    // notice and stops outgoing voice for this connection; receiving voice, chat and the roster keep working.
+    let mut outgoing_voice_refused = false;
 
     // STEP 6b: `Mixer` is sized from the output device's own channel count (`audio::AudioController`'s
     // doc) — `None` whenever no voice I/O was available at startup, in which case the pump tick below
@@ -793,17 +862,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // below only sends on an actual edge — mirrors how the jitter buffer only reports remote
     // speakers' talk-spurt *boundaries*, not their steady-state per tick.
     let mut reported_local_talking = false;
-    // STEP 8.1: Local Mute — sessions whose incoming voice `Mixer::render` skips, owned entirely by
-    // this connection task (no `Arc<Mutex<_>>`, see `ConnectionCommand::SetLocalMute`'s doc). Reset
-    // implicitly on reconnect (a fresh `drive_connection` call starts a fresh empty set) — Local Mute
-    // is keyed by session, which is only valid for the connection it was assigned in; the *persisted*
-    // per-certificate preference (`state::Settings::local_user_prefs`) is what the UI re-applies as
-    // this set is rebuilt from `NetEvent::UserState`'s `hash` on each reconnect.
-    let mut locally_muted: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    // STEP 8.1: Local Volume — same session-scoped, reconnect-reset, UI-reapplied shape as
-    // `locally_muted` just above (see `ConnectionCommand::SetLocalVolume`'s doc). A session absent here
-    // plays at unity gain; only non-default entries are ever inserted (see the match arm below).
-    let mut local_volumes: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
+    // STEP 8.1: Local Mute/Volume for this connection's sessions — see `LocalAudioPrefs`'s doc (it also
+    // forgets a session on `UserRemove`, since the server recycles session ids: upstream PR #7402).
+    let mut local_audio = LocalAudioPrefs::default();
 
     for channel_state in outcome.channel_states {
         let _ = events.send(NetEvent::ChannelState(channel_state)).await;
@@ -816,6 +877,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut ping_timer = tokio::time::interval(ping::PING_INTERVAL);
     ping_timer.tick().await; // the first tick fires immediately; the handshake just completed
     let mut timestamp: u64 = 0;
+    // TCP pings sent since the server last answered one — see `MAX_IN_FLIGHT_TCP_PINGS`.
+    let mut in_flight_tcp_pings: u32 = 0;
 
     // STEP 6b: drains capture, encodes+sends whatever's ready, and refills the playback ring, every
     // `audio::FRAME_MS`. Ticks even with no voice path (`if voice_path.is_some()` below gates whether
@@ -834,11 +897,15 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let reason = 'connection: loop {
         tokio::select! {
             _ = ping_timer.tick() => {
+                if in_flight_tcp_pings >= MAX_IN_FLIGHT_TCP_PINGS {
+                    break Some("Server is not responding to TCP pings.".to_string());
+                }
                 let stats = voice_path.as_ref().map(VoicePath::ping_stats).unwrap_or_default();
                 timestamp += 1;
                 if let Err(e) = connection.send_ping(timestamp, &stats).await {
                     break Some(e.to_string());
                 }
+                in_flight_tcp_pings += 1;
             }
             _ = voice_pump_timer.tick(), if voice_path.is_some() => {
                 let path = voice_path.as_mut().unwrap();
@@ -860,12 +927,12 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     Vec::new()
                 } else if let Some(endpoints) = audio.endpoints.as_ref() {
                     let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let frames = path.drain_capture(&mut guard.capture, ptt_down);
+                    let frames = path.drain_capture(&mut guard.capture, ptt_down, Instant::now());
 
                     if let Some(mixer) = mixer.as_mut() {
                         let block_len = guard.playback_channels * crate::audio::FRAME_SAMPLES;
                         if guard.playback.slots() >= block_len {
-                            mixer.render(path.jitter_mut(), Instant::now(), &mut playback_block, &locally_muted, &local_volumes);
+                            mixer.render(path.jitter_mut(), Instant::now(), &mut playback_block, &local_audio.muted, &local_audio.volumes);
                             // Deafened: still render (so the jitter buffer keeps draining normally
                             // and remote speakers still correctly report talking/not-talking) but
                             // discard the mixed audio instead of pushing it to the device -- silence,
@@ -907,19 +974,13 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 };
 
                 let socket = udp_socket.as_ref().unwrap();
+                let capture_frames = if outgoing_voice_refused { Vec::new() } else { capture_frames };
                 for (pcm, is_terminator) in capture_frames {
-                    let packet = match path.encode_frame(&pcm, is_terminator) {
-                        Ok(packet) => packet,
-                        Err(e) => {
-                            tracing::warn!("voice encode failed: {e}");
-                            continue;
-                        }
-                    };
                     // Bugfix: this used to always go straight to the UDP socket regardless of
                     // confirmed state, so voice silently stopped working entirely whenever real UDP
                     // was lost (e.g. a restrictive NAT/firewall) — even though the TCP `UDPTunnel`
                     // fallback (`Connection::send_udp_tunnel`) has existed since STEP 6b for exactly
-                    // this case (same bytes either way, §5.1), nothing ever routed through it.
+                    // this case, nothing ever routed through it.
                     // `path.udp`'s own ping loop (the `udp_ping_timer` arm below) keeps probing UDP
                     // regardless of which transport is currently carrying audio, so this reverts to
                     // UDP automatically the moment it's confirmed again. A dropped UDP datagram stays
@@ -927,9 +988,44 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // write is a broken TCP stream — same fatal treatment as every other `connection.*`
                     // call in this loop, since a partial write corrupts the frame boundary for
                     // everything sent after it.
+                    // WP-R02: the tunnel carries the plaintext packet, so the frame is encoded for the
+                    // transport chosen here rather than once for both.
                     if path.udp.confirmed() {
-                        let _ = socket.send(&packet).await;
-                    } else if let Err(e) = connection.send_udp_tunnel(&packet).await {
+                        match path.encode_frame(&pcm, is_terminator) {
+                            Ok(packet) => {
+                                let _ = socket.send(&packet).await;
+                            }
+                            Err(e) => {
+                                if refuse_outgoing_voice(&e, &mut outgoing_voice_refused, events).await {
+                                    break;
+                                }
+                                tracing::warn!("voice encode failed: {e}");
+                            }
+                        }
+                        continue;
+                    }
+                    let payload = match path.encode_tunnel_frame(&pcm, is_terminator) {
+                        Ok(payload) => payload,
+                        Err(e) => {
+                            if refuse_outgoing_voice(&e, &mut outgoing_voice_refused, events).await {
+                                break;
+                            }
+                            tracing::warn!("voice encode failed: {e}");
+                            continue;
+                        }
+                    };
+                    // Murmur silently drops tunnel payloads above 1024 bytes (ADR-0015 D-L9); the Opus cap
+                    // keeps every frame below it, so this only guards against a future regression.
+                    if payload.len() > voice::MAX_UDP_PACKET_SIZE {
+                        tracing::warn!(len = payload.len(), "tunnelled voice frame exceeds MAX_UDP_PACKET_SIZE, dropped");
+                        continue;
+                    }
+                    if let Err(e) = connection.send_udp_tunnel(payload).await {
+                        // A locally refused frame never reached the wire: drop it, as UDP would.
+                        if !e.is_fatal() {
+                            tracing::warn!("tunnelled voice frame refused locally: {e}");
+                            continue;
+                        }
                         // Labeled: this `break` is inside the `for` loop above, not directly inside
                         // the outer `'connection: loop` — an unlabeled `break` here would only exit
                         // the `for`, silently continuing the connection with a broken TCP stream.
@@ -1005,6 +1101,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         if let Some(path) = voice_path.as_mut() {
                             path.jitter_mut().remove_speaker(user_remove.session);
                         }
+                        // The server hands this session id to the next user who connects — Local
+                        // Mute/Volume must not carry over to them.
+                        local_audio.forget_session(user_remove.session);
                         let _ = events.send(NetEvent::UserRemove(user_remove)).await;
                     }
                     Message::PermissionDenied(permission_denied) => {
@@ -1041,10 +1140,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         }
                     }
-                    // Receive-only tunnel fallback — free per §5.1 (identical bytes to a UDP
-                    // datagram). Sending through the tunnel is NOT possible this STEP: the payload is
-                    // raw bytes, `Connection::send_raw` requires `M: prost::Message`, and `Connection`
-                    // exposes no `&mut S` — see `NetEvent::UdpStateChanged`'s doc.
+                    // Incoming tunnelled voice: a plaintext voice packet (WP-R02), decoded without
+                    // decryption by `VoicePath::handle_incoming`, so it never triggers a resync request.
                     Message::UdpTunnel(payload) => {
                         if let Some(path) = voice_path.as_mut() {
                             let resend_resync = handle_voice_incoming(path, &payload, Transport::Tunnel, events).await;
@@ -1056,7 +1153,10 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         }
                     }
-                    // Version/Authenticate/Ping/Reject/ServerSync only matter during the handshake
+                    // A Ping reply proves the server is still there (`ServerHandler::message`
+                    // resets `iInFlightTCPPings` the same way).
+                    Message::Ping(_) => in_flight_tcp_pings = 0,
+                    // Version/Authenticate/Reject/ServerSync only matter during the handshake
                     // (already consumed by `Connection::from_stream`). Everything else here is now
                     // decoded by `librumble` (STEP 5.7's dependency — see `mumble_client::message`'s
                     // doc) but not yet something `rumble` itself has a use for: `BanList`/`Acl`/
@@ -1066,7 +1166,6 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // either. `Other` is any wire type outside the known catalog.
                     Message::Version(_)
                     | Message::Authenticate(_)
-                    | Message::Ping(_)
                     | Message::Reject(_)
                     | Message::ServerSync(_)
                     | Message::BanList(_)
@@ -1180,19 +1279,11 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         connection.send_text_message(&text_message).await
                     }
                     ConnectionCommand::SetLocalMute { session, muted } => {
-                        if muted {
-                            locally_muted.insert(session);
-                        } else {
-                            locally_muted.remove(&session);
-                        }
+                        local_audio.set_mute(session, muted);
                         Ok(())
                     }
                     ConnectionCommand::SetLocalVolume { session, volume } => {
-                        if (volume - 1.0).abs() < f32::EPSILON {
-                            local_volumes.remove(&session);
-                        } else {
-                            local_volumes.insert(session, volume);
-                        }
+                        local_audio.set_volume(session, volume);
                         Ok(())
                     }
                 };
@@ -1215,6 +1306,44 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     tracing::debug!("disconnected: {}", reason.as_deref().unwrap_or("clean disconnect"));
     let _ = events.send(NetEvent::ServerDisconnected { reason }).await;
+}
+
+/// STEP 8.1's Local Mute (sessions whose incoming voice `Mixer::render` skips) and Local Volume
+/// (per-session gain; a session absent here plays at unity, only non-default entries are stored), owned
+/// entirely by one connection task (no `Arc<Mutex<_>>`, see `ConnectionCommand::SetLocalMute`'s doc).
+/// Reset implicitly on reconnect (a fresh `drive_connection` starts a fresh value): it's keyed by
+/// session, valid only for the connection it was assigned in, and the UI re-applies the persisted
+/// per-certificate prefs as `UserState` hashes arrive.
+#[derive(Debug, Default)]
+struct LocalAudioPrefs {
+    muted: std::collections::HashSet<u32>,
+    volumes: std::collections::HashMap<u32, f32>,
+}
+
+impl LocalAudioPrefs {
+    fn set_mute(&mut self, session: u32, muted: bool) {
+        if muted {
+            self.muted.insert(session);
+        } else {
+            self.muted.remove(&session);
+        }
+    }
+
+    fn set_volume(&mut self, session: u32, volume: f32) {
+        if (volume - 1.0).abs() < f32::EPSILON {
+            self.volumes.remove(&session);
+        } else {
+            self.volumes.insert(session, volume);
+        }
+    }
+
+    /// Drops everything stored for a departed session. Mirrors upstream Mumble PR #7402 (commit
+    /// `4e90a996`, "Drop listener vol adj of disconnected users"): the server recycles session ids, so
+    /// without this the next user given the same id starts locally muted or volume-adjusted.
+    fn forget_session(&mut self, session: u32) {
+        self.muted.remove(&session);
+        self.volumes.remove(&session);
+    }
 }
 
 /// Decrypts and dispatches one incoming voice packet (a real UDP datagram, or an unwrapped
@@ -1247,6 +1376,10 @@ async fn handle_voice_incoming(
             tracing::debug!(sender_session, ?codec, "unsupported legacy voice codec");
             false
         }
+        voice::IncomingOutcome::MalformedTunnelPacket => {
+            tracing::debug!("malformed tunnelled voice packet ignored");
+            false
+        }
         voice::IncomingOutcome::DecryptFailed { resend_resync_request } => {
             tracing::warn!(?transport, "voice packet decrypt failed");
             resend_resync_request
@@ -1254,9 +1387,85 @@ async fn handle_voice_incoming(
     }
 }
 
+
+/// User-visible text of the one-time notice shown when the server only accepts legacy-format voice.
+const LEGACY_SERVER_VOICE_NOTICE: &str =
+    "This server runs a Mumble version older than 1.5. Rumble cannot send voice to it; you can still hear others and use chat.";
+
+/// Whether `error` means the server needs the legacy voice format, which librumble does not send.
+fn is_legacy_voice_refusal(error: &mumble_client::voice::VoiceSessionError) -> bool {
+    matches!(error, mumble_client::voice::VoiceSessionError::LegacySendingNotSupported)
+}
+
+/// On the first legacy-format refusal: marks outgoing voice as refused for this connection and tells the UI
+/// once. Returns whether `error` was such a refusal, so the caller stops encoding frames.
+async fn refuse_outgoing_voice(
+    error: &mumble_client::voice::VoiceSessionError,
+    refused: &mut bool,
+    events: &async_channel::Sender<NetEvent>,
+) -> bool {
+    if !is_legacy_voice_refusal(error) {
+        return false;
+    }
+    if !*refused {
+        *refused = true;
+        tracing::info!("server needs legacy-format voice; outgoing voice disabled for this connection");
+        let _ = events.send(NetEvent::VoiceUnavailable { reason: LEGACY_SERVER_VOICE_NOTICE.to_owned() }).await;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_legacy_sending_error_refuses_outgoing_voice() {
+        use mumble_client::voice::VoiceSessionError;
+        assert!(is_legacy_voice_refusal(&VoiceSessionError::LegacySendingNotSupported));
+        assert!(!is_legacy_voice_refusal(&VoiceSessionError::UnrecognizedPacket));
+    }
+
+    #[tokio::test]
+    async fn a_legacy_refusal_notifies_the_ui_once() {
+        use mumble_client::voice::VoiceSessionError;
+        let (tx, rx) = async_channel::unbounded();
+        let mut refused = false;
+        for _ in 0..3 {
+            assert!(refuse_outgoing_voice(&VoiceSessionError::LegacySendingNotSupported, &mut refused, &tx).await);
+        }
+        assert!(refused);
+        assert_eq!(rx.len(), 1);
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::VoiceUnavailable { .. })));
+        assert!(!refuse_outgoing_voice(&VoiceSessionError::UnrecognizedPacket, &mut refused, &tx).await);
+    }
+
+    #[test]
+    fn local_audio_prefs_forget_a_departed_session_so_a_recycled_id_starts_clean() {
+        let mut prefs = LocalAudioPrefs::default();
+        prefs.set_mute(7, true);
+        prefs.set_volume(7, 0.25);
+        prefs.set_mute(8, true);
+        prefs.set_volume(8, 2.0);
+
+        prefs.forget_session(7);
+
+        assert!(!prefs.muted.contains(&7));
+        assert!(!prefs.volumes.contains_key(&7));
+        assert!(prefs.muted.contains(&8), "other sessions are untouched");
+        assert_eq!(prefs.volumes.get(&8), Some(&2.0));
+    }
+
+    #[test]
+    fn local_audio_prefs_store_only_non_default_volumes() {
+        let mut prefs = LocalAudioPrefs::default();
+        prefs.set_volume(7, 0.5);
+        prefs.set_volume(7, 1.0);
+        assert!(prefs.volumes.is_empty());
+        prefs.set_mute(7, true);
+        prefs.set_mute(7, false);
+        assert!(prefs.muted.is_empty());
+    }
 
     fn test_client_info() -> handshake::ClientInfo {
         handshake::ClientInfo { release: "rumble-test".into(), os: "Linux".into(), os_version: "6.0".into(), ..Default::default() }
@@ -1318,6 +1527,80 @@ mod tests {
     fn test_connection_commands() -> (async_channel::Sender<ConnectionCommand>, async_channel::Receiver<ConnectionCommand>)
     {
         async_channel::unbounded()
+    }
+
+    fn no_audio() -> AudioHandles {
+        AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }
+    }
+
+    /// X3: a server that accepts TCP but never speaks TLS used to leave the client "connecting"
+    /// forever. The connect deadline must turn that into an ordinary disconnect with a reason.
+    #[tokio::test]
+    async fn run_connection_times_out_when_the_server_never_answers_the_tls_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let silent_server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await; // hold it open, say nothing
+            drop(socket);
+        });
+
+        let params = ConnectParams { host: "127.0.0.1".into(), port, username: "u".into(), password: None, identity: None };
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        let started = Instant::now();
+        run_connection_with_timeout(params, events_tx, commands_rx, VoiceOptions::default(), no_audio(), std::time::Duration::from_millis(300))
+            .await;
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "must give up at the deadline, not hang");
+        match events_rx.recv().await.unwrap() {
+            NetEvent::ServerDisconnected { reason: Some(reason) } => {
+                assert!(reason.contains("timed out"), "{reason}");
+                assert!(reason.contains("TLS handshake"), "{reason}");
+            }
+            other => panic!("expected a ServerDisconnected with a reason, got {other:?}"),
+        }
+        silent_server.abort();
+    }
+
+    /// Dead-connection detection: a server that keeps the socket open but stops answering TCP pings is
+    /// dropped after `MAX_IN_FLIGHT_TCP_PINGS` unanswered pings, like the original client. Runs on
+    /// tokio's paused clock, so the ~25 s of ping intervals take no real time.
+    #[tokio::test(start_paused = true)]
+    async fn drive_connection_disconnects_when_tcp_pings_go_unanswered() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            // Swallow every ping without answering, until the client hangs up.
+            let mut pings = 0u32;
+            while mumble_client::tcp::read_frame(&mut server_io).await.is_ok() {
+                pings += 1;
+            }
+            pings
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, VoiceOptions { aec_enabled: false, ..Default::default() }, no_audio()).await;
+
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(
+            events_rx.recv().await.unwrap(),
+            NetEvent::ServerDisconnected { reason: Some("Server is not responding to TCP pings.".to_string()) }
+        );
+        assert_eq!(server.await.unwrap(), MAX_IN_FLIGHT_TCP_PINGS);
     }
 
     #[tokio::test]
@@ -1382,7 +1665,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        let voice_setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
@@ -2142,7 +2425,7 @@ mod tests {
             .await
             .unwrap();
 
-        let voice_setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 

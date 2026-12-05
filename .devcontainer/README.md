@@ -1,77 +1,77 @@
-# Devcontainer per `rumble`
+# Devcontainer for `rumble`
 
-Ambiente di build riproducibile per `rumble`, pensato per **Podman**
-(rootless) così da non richiedere l'installazione di librerie di sviluppo
-(`libxkbcommon-devel`, `libwayland-dev`, ecc. — vedi
-`STEP_1_scaffolding_e_prima_finestra.md`) sul sistema host.
+A reproducible build environment for `rumble`, designed for **Podman**
+(rootless) so that the development libraries
+(`libxkbcommon-devel`, `libwayland-dev`, etc. — see
+`STEP_1_scaffolding_and_first_window.md`) do not need to be installed on the host system.
 
-## Perché monta la cartella padre
+## Why it mounts the parent folder
 
-`crates/rumble/Cargo.toml` dipende da `librumble` tramite una dipendenza git fissata a un `rev`
-(`https://github.com/Mello-Bot/librumble`). Per lo sviluppo affiancato con un checkout locale di `librumble`
-(un repository Git **fratello** di `rumble/`, non un suo sottomodulo), `workspaceMount` monta l'intera
-cartella padre di `rumble/` su `/workspace`, con `workspaceFolder` puntato su `/workspace/rumble`, così
-il path `../librumble` risolve esattamente come sull'host.
+`crates/rumble/Cargo.toml` depends on `librumble` through a git dependency pinned to a `rev`
+(`https://github.com/Mello-Bot/librumble`). For side-by-side development with a local checkout of `librumble`
+(a **sibling** Git repository of `rumble/`, not a submodule of it), `workspaceMount` mounts the entire
+parent folder of `rumble/` on `/workspace`, with `workspaceFolder` pointing at `/workspace/rumble`, so
+the `../librumble` path resolves exactly as on the host.
 
-Per usare il checkout locale crea, in `rumble/`, un file **non versionato** `.cargo/config.toml`
-(già in `.gitignore`):
+To use the local checkout, create in `rumble/` an **unversioned** `.cargo/config.toml` file
+(already in `.gitignore`):
 
 ```toml
 [patch."https://github.com/Mello-Bot/librumble"]
 mumble-client = { path = "../librumble/crates/mumble-client" }
 ```
 
-Senza questo file Cargo scarica `librumble` dal `rev` indicato in `crates/rumble/Cargo.toml`.
+Without this file Cargo downloads `librumble` from the `rev` given in `crates/rumble/Cargo.toml`.
 
-## Uso da riga di comando (senza VS Code)
+## Command-line usage (without VS Code)
 
 ```sh
-# dalla cartella rumble/
+# from the rumble/ folder
 devcontainer up --docker-path podman --workspace-folder .
 devcontainer exec --docker-path podman --workspace-folder . -- cargo build
 devcontainer exec --docker-path podman --workspace-folder . -- cargo test
 devcontainer exec --docker-path podman --workspace-folder . -- cargo run
 ```
 
-Se manca il CLI: `npx --yes @devcontainers/cli up --docker-path podman
---workspace-folder .` (nessuna installazione globale richiesta).
+If the CLI is missing: `npx --yes @devcontainers/cli up --docker-path podman
+--workspace-folder .` (no global installation required).
 
-In VS Code / editor con supporto Dev Containers, impostare
-`dev.containers.dockerPath` a `podman` (o l'equivalente dell'editor in uso)
-perché il file `devcontainer.json` non specifica un engine — è agnostico
-per spec, la scelta Podman è esterna al file.
+In VS Code / an editor with Dev Containers support, set
+`dev.containers.dockerPath` to `podman` (or the equivalent for the editor in use)
+because the `devcontainer.json` file does not specify an engine — it is agnostic
+by spec, the choice of Podman is external to the file.
 
-## GPU/audio: passthrough opzionale
+## GPU/audio: optional passthrough
 
-Il container monta `$XDG_RUNTIME_DIR` (socket Wayland, PipeWire/Pulse) e
-passa `/dev/dri` con `--device=/dev/dri`, così `cargo run` può aprire una
-finestra reale e produrre audio usando la sessione grafica dell'host — non
-serve un server X/Wayland virtuale.
+The container mounts `$XDG_RUNTIME_DIR` (Wayland socket, PipeWire/Pulse) and
+passes `/dev/dri` with `--device=/dev/dri`, so `cargo run` can open a
+real window and produce audio using the host's graphical session — no
+virtual X/Wayland server is needed.
 
-**Nota GPU note-worthy**: su hardware AMD molto recente, il Mesa di Debian
-bookworm può non riconoscere ancora il chip (`ERROR_INITIALIZATION_FAILED`,
-log `amdgpu: unknown (family_id, chip_external_rev)`). Se capita, fallback
-software (più lento, ma funzionante — utile solo per verificare che l'app
-si avvii, non per test di performance):
+**Noteworthy GPU note**: on very recent AMD hardware, Debian bookworm's Mesa
+may not yet recognize the chip (`ERROR_INITIALIZATION_FAILED`,
+log `amdgpu: unknown (family_id, chip_external_rev)`). If that happens, use the
+software fallback (slower, but working — useful only to verify that the app
+starts, not for performance tests):
 
 ```sh
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo run
 ```
 
-Se il problema persiste, aggiornare l'immagine base del `Dockerfile` a una
-distro con Mesa più recente.
+If the problem persists, update the `Dockerfile` base image to a
+distro with a more recent Mesa.
 
-## UID/GID e `--userns=keep-id`
+## UID/GID and `--userns=keep-id`
 
-L'immagine crea un utente `rumble` con UID/GID passati come build arg
-(default 1000). `--userns=keep-id` (flag Podman, non supportato da Docker)
-mappa l'UID del container su quello dell'host, così i file creati dentro
-il container (es. `Cargo.lock`, `target/`) restano posseduti dall'utente
-host invece che da root — se il tuo utente host non ha UID/GID 1000,
-sovrascrivi i build args in `devcontainer.json`.
+The image creates a `rumble` user with UID/GID passed as build args
+(default 1000). `--userns=keep-id` (a Podman flag, not supported by Docker)
+maps the container's UID onto the host's, so files created inside
+the container (e.g. `Cargo.lock`, `target/`) remain owned by the host
+user rather than by root — if your host user does not have UID/GID 1000,
+override the build args in `devcontainer.json`.
 
-## Target dir separata per confronti manuali
+## Separate target dir for manual comparisons
 
-Se costruisci sia su host sia in container nello stesso checkout, usa
-`CARGO_TARGET_DIR` diversi (es. `/tmp/container-target` in container) per
-non mischiare artefatti compilati con toolchain/glibc diversi.
+If you build both on the host and in the container in the same checkout, use
+different `CARGO_TARGET_DIR`s (e.g. `/tmp/container-target` in the container) so as not to
+mix artifacts compiled with different toolchains/glibc.

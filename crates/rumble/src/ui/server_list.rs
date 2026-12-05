@@ -150,7 +150,7 @@ impl ServerListWindow {
 }
 
 impl Render for ServerListWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
 
         let mut sorted = self.favorites.clone();
@@ -182,13 +182,6 @@ impl Render for ServerListWindow {
                         }),
                     ),
             )
-            // Fix (this is what turned out to be the real "Add Favorite doesn't work" bug, not the
-            // clipboard read): `Root::render` doesn't mount the Dialog layer itself — see `main.rs`'s
-            // `RumbleWindow::render` for the full explanation. Without this, both the add/edit dialog and
-            // the "Remove favorite?" alert dialog (`AlertDialog` reuses the same layer, see
-            // `WindowExt::open_alert_dialog`'s own impl) opened with no visible effect: no panic, no log,
-            // the dialog element just never made it into what gpui actually painted.
-            .children(Root::render_dialog_layer(window, cx))
     }
 }
 
@@ -507,7 +500,6 @@ fn open_favorite_dialog(entity: Entity<ServerListWindow>, existing: Option<Favor
         // upgrade here, not just for actual alerts.
         alert
             .title(title)
-            .overlay_closable(true)
             .close_button(true)
             .child(form.clone())
             .button_props(DialogButtonProps::default().ok_text(save_label).show_cancel(true))

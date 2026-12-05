@@ -33,7 +33,7 @@ use gpui::{
 use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogButtonProps;
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, WindowExt};
 
@@ -56,9 +56,9 @@ actions!(rumble_chat, [InsertNewline, CopySelection]);
 const CHAT_LOG_CONTEXT: &str = "ChatLog";
 
 /// Registers the "Shift+Enter inserts a literal newline" keybinding (STEP 5.3) — `gpui-component`'s
-/// `InputState` only ever binds `"enter"`/`"secondary-enter"` (Ctrl/Cmd+Enter) in its `"Input"` key
-/// context, both of which insert a newline *and* emit `PressEnter` (see `ChatView::on_input_event`'s
-/// doc) — there's no built-in way to add a line without sending. Bound in the same `"Input"` context
+/// input binds `"enter"`/`"shift-enter"`/`"secondary-enter"` (Ctrl/Cmd+Enter) in its `"Input"` key
+/// context, and every one of them emits `PressEnter` (see `ChatView::on_input_event`'s doc), so there
+/// was no built-in way to add a line without a send event. Bound in the same `"Input"` context
 /// `InputState` itself establishes (a private constant there, hence the literal string) so it only takes
 /// effect while an `Input` has focus; harmless for other `Input`s elsewhere in the app (e.g. a future
 /// single-line search box) since nothing but `ChatView` mounts an `on_action` handler for it.
@@ -361,13 +361,6 @@ impl SelectableTextRow {
     }
 }
 
-impl IntoElement for SelectableTextRow {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for SelectableTextRow {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;
@@ -600,7 +593,7 @@ fn handle_link_click(href: &str, window: &mut Window, cx: &mut App) {
 
 pub struct ChatView {
     log: ChatLog,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     net: Rc<NetworkBridge>,
     roster: Entity<RosterView>,
     my_name: String,
@@ -635,7 +628,7 @@ impl ChatView {
         // STEP 5.3: grows with the message up to 5 rows (matching the original client's own compose
         // box behavior of expanding for multi-line messages) before scrolling internally — replaces the
         // fixed 2-row `.multi_line(true)` default.
-        let input = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 5).placeholder("Message…"));
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5).placeholder("Message…"));
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
         Self {
             log: ChatLog::default(),
@@ -754,18 +747,23 @@ impl ChatView {
         self.my_name = name;
     }
 
-    /// `InputState` in multi-line mode always inserts a literal `\n` at the cursor *before* emitting
-    /// `PressEnter` (see `gpui-component`'s `InputState::enter`) — there's no pre-insert hook to stop
-    /// it, so this undoes that one insertion before treating the rest as the message. `secondary` is
+    /// A multi-line `TextareaState` (GPUI Kit 0.12 split multi-line text out of `InputState`) inserts a
+    /// literal `\n` at the cursor *before* emitting `PressEnter` for a plain Enter (see `gpui-base`'s
+    /// `InputBaseState::enter`) — there's no pre-insert hook to stop it, so this undoes that one
+    /// insertion before treating the rest as the message; Ctrl/Cmd+Enter inserts nothing. `secondary` is
     /// `true` for Ctrl+Enter (gpui's `"secondary-enter"` binding), matching the original's Ctrl+Enter
     /// plain-text path; plain Enter runs the Markdown path. Shift+Enter never reaches this handler at
     /// all — it's bound to `InsertNewline` (see `on_insert_newline`/module `init`) instead of `Enter`,
     /// so it just inserts a line without emitting `PressEnter` (STEP 5.3 — previously a known gap).
-    fn on_input_event(&mut self, input: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // `shift` (STEP 5.9: `gpui-component` git added a native `submit_on_enter`/`shift` distinction
-        // to `PressEnter` — not adopted here, out of scope for a pure dependency bump) is irrelevant:
-        // Shift+Enter never reaches this handler at all, per the doc above.
-        let InputEvent::PressEnter { secondary, .. } = event else { return };
+    fn on_input_event(&mut self, input: &Entity<TextareaState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Shift+Enter normally never reaches this handler (see the doc above). GPUI Kit 0.12 also binds
+        // `"shift-enter"` itself, to `Enter { shift: true }`, which inserts the newline and then emits
+        // `PressEnter { shift: true }`: if that binding ever wins over ours, it must still only add a
+        // line, never send.
+        let InputEvent::PressEnter { secondary, shift } = event else { return };
+        if *shift {
+            return;
+        }
         let secondary = *secondary;
         let raw = input.read(cx).text().to_string();
         let raw = raw.strip_suffix('\n').unwrap_or(&raw).to_string();
@@ -1033,7 +1031,7 @@ impl Render for ChatView {
                     .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().colors.border)
-                    .child(Input::new(&self.input).flex_1()),
+                    .child(Textarea::new(&self.input).flex_1()),
             )
     }
 }

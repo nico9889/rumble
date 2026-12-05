@@ -365,10 +365,7 @@ pub fn parse_mumble_url(input: &str) -> Option<ParsedFavoriteUrl> {
     if hostport.is_empty() {
         return None;
     }
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok()?),
-        None => (hostport, 64738),
-    };
+    let (host, port) = split_host_port(hostport)?;
     if host.is_empty() {
         return None;
     }
@@ -393,6 +390,29 @@ pub fn parse_mumble_url(input: &str) -> Option<ParsedFavoriteUrl> {
     }
 
     Some(ParsedFavoriteUrl { name, host: host.to_string(), port, username, password, url })
+}
+
+/// Splits `host[:port]` (default port 64738), where `host` may be a bracketed IPv6 literal (RFC 3986
+/// `IP-literal`): `[::1]` and `[::1]:1234` yield host `::1` without the brackets, which is what
+/// `TcpStream::connect`/`ServerName` need. A plain `rsplit_once(':')` used to keep the brackets in the
+/// host (unresolvable) and rejected `[::1]` with no port outright. An unbracketed host with more than
+/// one `:` is ambiguous (where does the address end?) and rejected, as RFC 3986 requires brackets.
+fn split_host_port(hostport: &str) -> Option<(&str, u16)> {
+    const DEFAULT_PORT: u16 = 64738;
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = match after {
+            "" => DEFAULT_PORT,
+            _ => after.strip_prefix(':')?.parse().ok()?,
+        };
+        return Some((host, port));
+    }
+    match hostport.split_once(':') {
+        Some((_, p)) if p.contains(':') => None,
+        Some((h, p)) => Some((h, p.parse().ok()?)),
+        None => Some((hostport, DEFAULT_PORT)),
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -578,6 +598,49 @@ mod tests {
         let parsed = parse_mumble_url("mumble://alice@example.org").unwrap();
         assert_eq!(parsed.username.as_deref(), Some("alice"));
         assert_eq!(parsed.password, None);
+    }
+
+    #[test]
+    fn parses_a_bracketed_ipv6_host_with_a_port_and_strips_the_brackets() {
+        let parsed = parse_mumble_url("mumble://[::1]:1234").unwrap();
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.port, 1234);
+    }
+
+    #[test]
+    fn parses_a_bracketed_ipv6_host_without_a_port() {
+        let parsed = parse_mumble_url("mumble://[::1]").unwrap();
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.port, 64738);
+    }
+
+    #[test]
+    fn parses_a_bracketed_ipv6_host_with_credentials_path_and_query() {
+        let parsed = parse_mumble_url("mumble://alice:pw@[2001:db8::1]:64739/Root/Sub?title=Six").unwrap();
+        assert_eq!(parsed.host, "2001:db8::1");
+        assert_eq!(parsed.port, 64739);
+        assert_eq!(parsed.username.as_deref(), Some("alice"));
+        assert_eq!(parsed.password.as_deref(), Some("pw"));
+        assert_eq!(parsed.name.as_deref(), Some("Six"));
+
+        let parsed = parse_mumble_url("mumble://bob@[2001:db8::1]/chan").unwrap();
+        assert_eq!((parsed.host.as_str(), parsed.port), ("2001:db8::1", 64738));
+        assert_eq!(parsed.username.as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn rejects_malformed_ipv6_hosts() {
+        assert_eq!(parse_mumble_url("mumble://[::1"), None, "unclosed bracket");
+        assert_eq!(parse_mumble_url("mumble://[::1]1234"), None, "port without a colon");
+        assert_eq!(parse_mumble_url("mumble://[::1]:"), None, "empty port");
+        assert_eq!(parse_mumble_url("mumble://[not-an-ip]:1"), None, "brackets only hold an IPv6 literal");
+        assert_eq!(parse_mumble_url("mumble://::1"), None, "unbracketed IPv6 is ambiguous");
+    }
+
+    #[test]
+    fn plain_host_with_port_still_parses() {
+        let parsed = parse_mumble_url("mumble://192.0.2.7:4000").unwrap();
+        assert_eq!((parsed.host.as_str(), parsed.port), ("192.0.2.7", 4000));
     }
 
     #[test]

@@ -1,192 +1,192 @@
-# STEP 5.9 — Migrazione a `gpui`/`gpui-component` versione `git`
+# STEP 5.9 — Migration to the `git` version of `gpui`/`gpui-component`
 
-## Contesto e trigger
+## Context and trigger
 
-`PLAN.md` aveva già registrato questo STEP durante STEP 5.8/5.9 come "pianificato, non ancora
-iniziato", esplicitamente non bloccante per STEP 6b/6c. L'utente ha chiesto di verificare perché
-sembrasse "saltato" prima di passare a STEP 6c — non lo era: era una decisione deliberata e
-documentata. Una sessione di grilling dedicata (`/grilling`) ha stabilito l'intento reale (promuovere
-lo STEP ora, prima di 6c, non contestare il rinvio originale) e alcune decisioni di scope:
+`PLAN.md` had already recorded this STEP during STEP 5.8/5.9 as "planned, not yet
+started", explicitly non-blocking for STEP 6b/6c. The user asked to check why it
+seemed "skipped" before moving on to STEP 6c — it was not: it was a deliberate and
+documented decision. A dedicated grilling session (`/grilling`) established the real intent (promote
+the STEP now, before 6c, not contest the original deferral) and some scope decisions:
 
-- Pin esplicito (`rev = "<sha>"`) preferito a un semplice bump — poi rivelatosi impossibile in pratica
-  (vedi sotto).
-- Fase di ricerca API (sola lettura) **prima** di toccare `Cargo.toml`, per stimare la rottura reale.
-- Verifica cross-piattaforma Windows/macOS: solo lettura sorgente, nessuna build/compile-check
-  automatica (Windows sarebbe stato cross-compilabile via mingw, macOS no senza un Mac vero o un SDK
-  Apple — l'utente ha scelto di non investire nemmeno nel primo).
-- Costo del fetch git (repo `zed-industries/zed`, ~488 MB di storia) accettato come costo di sviluppo
-  una tantum, in cache in `~/.cargo/git` dopo il primo fetch.
+- Explicit pin (`rev = "<sha>"`) preferred to a simple bump — later turned out to be impossible in practice
+  (see below).
+- API research phase (read-only) **before** touching `Cargo.toml`, to estimate the real breakage.
+- Windows/macOS cross-platform verification: source reading only, no automatic build/compile-check
+  (Windows would have been cross-compilable via mingw, macOS not without a real Mac or an Apple
+  SDK — the user chose not to invest even in the former).
+- Cost of the git fetch (`zed-industries/zed` repo, ~488 MB of history) accepted as a one-time
+  development cost, cached in `~/.cargo/git` after the first fetch.
 
-## Cosa NON ha causato questa migrazione (verificato di nuovo, non solo ripetuto da note precedenti)
+## What did NOT cause this migration (verified again, not just repeated from earlier notes)
 
-- Il gap di clipboard immagini che ha motivato STEP 5.8: confermato ancora presente a `git` HEAD.
-  `write_to_clipboard` non offre un mime immagine reale né su Wayland né su X11 in `gpui_linux`.
-  `arboard` resta necessario, non un ripiego temporaneo.
-- Il problema delle emoji (`text_system.rs`): riportato com'era, non riverificato di nuovo in questa
-  sessione (già indagato a fondo in STEP 5.6b, e l'utente stesso lo aveva già confermato ancora presente
-  su Zed Editor `git` HEAD).
+- The image clipboard gap that motivated STEP 5.8: confirmed still present at `git` HEAD.
+  `write_to_clipboard` offers no real image mime on either Wayland or X11 in `gpui_linux`.
+  `arboard` remains necessary, not a temporary stopgap.
+- The emoji problem (`text_system.rs`): reported as it was, not re-verified again in this
+  session (already investigated in depth in STEP 5.6b, and the user themselves had already confirmed it still present
+  on Zed Editor `git` HEAD).
 
-## Cosa la migrazione ha effettivamente risolto (verificato nel sorgente, non assunto)
+## What the migration actually resolved (verified in the source, not assumed)
 
-Lo zoom con gesture pinch del trackpad (nota aperta di STEP 5.8: assente in `0.2.2` su ogni backend) è
-**ora supportato**: `gpui_linux` ha un binding reale a `zwp_pointer_gesture_pinch_v1` su Wayland
-(gestione dell'evento pinch, `pinch_scale`) e un tracking dello scale su X11; `gpui_macos` ha il
-selettore Cocoa `magnifyWithEvent:`. `rumble` non lo ricollega in questo STEP (fuori scope per un bump
-di dipendenza puro — nessuna nuova funzionalità applicativa) ma la capacità upstream esiste, per uno
-STEP futuro se il caso d'uso lo richiede.
+Zoom with the trackpad pinch gesture (open note of STEP 5.8: absent in `0.2.2` on every backend) is
+**now supported**: `gpui_linux` has a real binding to `zwp_pointer_gesture_pinch_v1` on Wayland
+(pinch event handling, `pinch_scale`) and scale tracking on X11; `gpui_macos` has the
+Cocoa selector `magnifyWithEvent:`. `rumble` does not rewire it in this STEP (out of scope for a pure
+dependency bump — no new application functionality) but the upstream capability exists, for a future
+STEP if the use case requires it.
 
-## Fase 1 — Ricerca API (sola lettura, prima di ogni modifica a `Cargo.toml`)
+## Phase 1 — API research (read-only, before any change to `Cargo.toml`)
 
-Confrontato il sorgente vendorizzato di `gpui` `0.2.2`/`gpui-component` `0.5.1` (estratti in `/tmp`)
-contro `git` HEAD di entrambi i repository, per ogni API che `rumble` usa davvero (non un'esplorazione
-alla cieca): `Avatar`, `ListItem`, `ThemeColor`/`Theme`/`ActiveTheme`, `TitleBar`, `Root::new`,
-`IconName` (ora generata da una macro `icon_named!` che legge la cartella icone al momento della
-compilazione — variante `CircleUser` confermata ancora presente), `gpui_component_assets::Assets`,
-`uniform_list` (stesso comportamento `layout_as_root` dello STEP 6b), `resizable::{h_resizable,
-resizable_panel}`, `ThemeRegistry::watch_dir`, `Checkbox`, `Button` (icona ora tramite un tipo
-`ButtonIcon` intermedio, ma con un blanket `From<Icon>` che rende trasparente ogni chiamata esistente),
-`menu::ContextMenuExt` (bound irrobustito a richiedere anche `InteractiveElement`, già soddisfatto da
+Compared the vendored source of `gpui` `0.2.2`/`gpui-component` `0.5.1` (extracted in `/tmp`)
+against `git` HEAD of both repositories, for every API that `rumble` actually uses (not a blind
+exploration): `Avatar`, `ListItem`, `ThemeColor`/`Theme`/`ActiveTheme`, `TitleBar`, `Root::new`,
+`IconName` (now generated by an `icon_named!` macro that reads the icon folder at compile time —
+variant `CircleUser` confirmed still present), `gpui_component_assets::Assets`,
+`uniform_list` (same `layout_as_root` behavior as STEP 6b), `resizable::{h_resizable,
+resizable_panel}`, `ThemeRegistry::watch_dir`, `Checkbox`, `Button` (icon now via an intermediate
+`ButtonIcon` type, but with a blanket `From<Icon>` that makes every existing call transparent),
+`menu::ContextMenuExt` (bound hardened to also require `InteractiveElement`, already satisfied by
 `Div`), `window_border()`, `WindowExt::open_dialog`, `InputState`/`InputEvent`/`Input`.
 
-**Rotture reali trovate** (elenco completo — l'API si è rivelata sorprendentemente stabile nel
-complesso, nonostante numerose aggiunte interne come i token per bottoni/grafici):
+**Real breakages found** (complete list — the API turned out to be surprisingly stable
+overall, despite numerous internal additions such as the tokens for buttons/charts):
 
-1. `InputEvent::PressEnter` guadagna un campo `shift: bool` (prima solo `{ secondary: bool }`) — il
-   pattern in `ui/chat.rs` andava esteso con `..`. Nota collaterale: `gpui-component` `git` ha aggiunto
-   un `submit_on_enter`/distinzione Shift nativa a `InputState::enter` — non adottata qui (fuori scope
-   per un bump puro), ma potrebbe semplificare il workaround Shift+Enter di `rumble` in futuro.
-2. `Dialog::confirm()` rimosso. Sostituito da `.button_props(DialogButtonProps::default()
-   .show_cancel(true)).overlay_closable(false).close_button(false)` — esattamente l'implementazione
-   che `confirm()` aveva in `0.5.1`, ora esposta a mano invece che come singolo metodo di comodo.
-3. `Entity::update` su un handle forte non è più fallibile — in `0.2.2` restituiva `C::Result<R>` (un
-   tipo associato su `AppContext`, `Result<R>` per `AsyncApp`, `R` diretto per contesti sincroni); a
-   `git` HEAD restituisce sempre `R`. Tolto il wrapping `if let Ok(...)`/`.unwrap_or(...)`/`.is_err()`
-   in diversi punti di `main.rs`. Un caso — il rilevamento "la finestra è stata chiusa" che faceva
-   affidamento su questa fallibilità per interrompere il loop degli eventi — ha richiesto di catturare
-   il `WindowHandle<Root>` restituito da `cx.open_window(...)` (prima scartato con `.unwrap()`) e usare
-   `WindowHandle::update`, l'unica API rimasta fallibile apposta per questo caso ("fails if the window
+1. `InputEvent::PressEnter` gains a `shift: bool` field (previously only `{ secondary: bool }`) — the
+   pattern in `ui/chat.rs` had to be extended with `..`. Side note: `gpui-component` `git` added
+   a native `submit_on_enter`/Shift distinction to `InputState::enter` — not adopted here (out of scope
+   for a pure bump), but could simplify `rumble`'s Shift+Enter workaround in the future.
+2. `Dialog::confirm()` removed. Replaced by `.button_props(DialogButtonProps::default()
+   .show_cancel(true)).overlay_closable(false).close_button(false)` — exactly the implementation
+   that `confirm()` had in `0.5.1`, now exposed by hand instead of as a single convenience method.
+3. `Entity::update` on a strong handle is no longer fallible — in `0.2.2` it returned `C::Result<R>` (an
+   associated type on `AppContext`, `Result<R>` for `AsyncApp`, `R` directly for synchronous contexts); at
+   `git` HEAD it always returns `R`. Removed the `if let Ok(...)`/`.unwrap_or(...)`/`.is_err()` wrapping
+   in several places in `main.rs`. One case — the "the window was closed" detection that
+   relied on this fallibility to interrupt the event loop — required capturing
+   the `WindowHandle<Root>` returned by `cx.open_window(...)` (previously discarded with `.unwrap()`) and using
+   `WindowHandle::update`, the only API left fallible on purpose for this case ("fails if the window
    has been closed").
-4. `ScrollHandle::max_offset()` da `Size<Pixels>` (campi `width`/`height`) a `Point<Pixels>` (campi
-   `x`/`y`) — cambio di tipo più corretto semanticamente (un offset di scroll è una posizione, non una
-   dimensione). `.height` → `.y` in due punti di `ui/chat.rs`.
-5. `FocusHandle::focus()` guadagna un secondo argomento `cx: &mut App` (prima solo `window: &mut
-   Window`). Due punti (`ui/chat.rs`, `ui/image_viewer.rs`), entrambi con `cx` già in scope.
-6. `gpui::Application::new()` rimosso — costruire un `Application` ora richiede sempre un
-   `Rc<dyn Platform>` esplicito. Sostituito con `gpui_platform::application()`, la funzione di comodo
-   che monta upstream stesso usa nel proprio esempio di `gpui-component-assets`.
+4. `ScrollHandle::max_offset()` from `Size<Pixels>` (fields `width`/`height`) to `Point<Pixels>` (fields
+   `x`/`y`) — a type change that is semantically more correct (a scroll offset is a position, not a
+   size). `.height` → `.y` in two places in `ui/chat.rs`.
+5. `FocusHandle::focus()` gains a second argument `cx: &mut App` (previously only `window: &mut
+   Window`). Two places (`ui/chat.rs`, `ui/image_viewer.rs`), both with `cx` already in scope.
+6. `gpui::Application::new()` removed — constructing an `Application` now always requires an explicit
+   `Rc<dyn Platform>`. Replaced with `gpui_platform::application()`, the convenience function
+   that upstream itself uses in its own `gpui-component-assets` example.
 
-Nessuna rottura trovata (nonostante il refactor sostanziale attorno) in: `Avatar`, `ListItem`
-(solo additivo), `ThemeColor`/`Theme` (via `Deref`, i campi piatti come `.secondary`/`.success` restano
-identici; `.bg()` di `gpui` accetta ancora `Hsla` direttamente, i nuovi `ThemeToken` sono opzionali),
-`TitleBar`, `Root::new`, `IconName::CircleUser`, `gpui_component_assets::Assets` (stesso percorso
-pubblico, stessa impl di `AssetSource`), `uniform_list`, `resizable::*`, `ThemeRegistry::watch_dir`,
-`Checkbox`, `Button` (icona), `ContextMenuExt`, `window_border()`, `WindowExt::open_dialog`.
+No breakage found (despite the substantial refactor around them) in: `Avatar`, `ListItem`
+(additive only), `ThemeColor`/`Theme` (via `Deref`, the flat fields like `.secondary`/`.success` remain
+identical; `gpui`'s `.bg()` still accepts `Hsla` directly, the new `ThemeToken`s are optional),
+`TitleBar`, `Root::new`, `IconName::CircleUser`, `gpui_component_assets::Assets` (same public
+path, same `AssetSource` impl), `uniform_list`, `resizable::*`, `ThemeRegistry::watch_dir`,
+`Checkbox`, `Button` (icon), `ContextMenuExt`, `window_border()`, `WindowExt::open_dialog`.
 
-## Fase 2 — Scelta dei pin
+## Phase 2 — Choice of pins
 
-Coppia scelta: `gpui-component` al proprio `main` HEAD al momento (`bc174a7e...`) e `gpui` al commit
-esatto che il **`Cargo.lock` di `gpui-component` stesso** pinnava per la propria dipendenza `gpui` a
-quella revisione (`1a246efd...`) — cioè la combinazione che la CI di `gpui-component` costruisce
-davvero, non una coppia indovinata in autonomia. Entrambi i commit verificati raggiungibili via API
-GitHub prima di procedere.
+Chosen pair: `gpui-component` at its own `main` HEAD at the time (`bc174a7e...`) and `gpui` at the
+exact commit that **`gpui-component`'s own `Cargo.lock`** pinned for its `gpui` dependency
+at that revision (`1a246efd...`) — i.e. the combination that `gpui-component`'s CI actually
+builds, not a pair guessed on our own. Both commits verified reachable via the GitHub API
+before proceeding.
 
-**Il pin esplicito si è rivelato impossibile in pratica**, per due ragioni scoperte solo tentando (non
-prevedibili dalla sola lettura dei manifest):
+**The explicit pin turned out to be impossible in practice**, for two reasons discovered only by trying (not
+predictable from reading the manifests alone):
 
-- Il manifest di `gpui-component` referenzia `gpui` (e transitivamente `gpui-component-assets`, tramite
-  un riferimento `path` interno al proprio stesso checkout) senza alcun `rev` — un riferimento "bare"
-  che fluttua sull'ultimo commit del branch di default al momento della risoluzione. Cargo non consulta
-  mai il `Cargo.lock` committato *di una dipendenza*, solo il proprio manifest — quindi un nostro pin
-  esplicito (`rev = "..."`) su `gpui` produceva due sorgenti distinte agli occhi di Cargo (la nostra,
-  pinnata; quella di `gpui-component`, fluttuante) e quindi due copie incompatibili di `gpui` compilate
-  insieme — un mismatch di tipo a runtime di compilazione, non un semplice warning. Lo stesso è successo
-  per `gpui-component-assets` (conflitto sul valore `links`, che Cargo richiede unico nell'intero grafo).
-- Il fix naturale, `[patch."https://github.com/zed-industries/zed"]` per forzare un `rev` specifico
-  ovunque, è esso stesso bloccato da una limitazione documentata di Cargo: `[patch]` rifiuta di
-  sostituire una sorgente git con un'altra sorgente che punta allo stesso URL di repository ("points to
-  the same source, but patches must point to different sources") — indipendentemente dal `rev`
-  specificato.
+- `gpui-component`'s manifest references `gpui` (and transitively `gpui-component-assets`, through
+  an internal `path` reference to its own checkout) without any `rev` — a "bare" reference that
+  floats on the latest commit of the default branch at resolution time. Cargo never consults
+  the committed `Cargo.lock` *of a dependency*, only its manifest — so an explicit pin of ours
+  (`rev = "..."`) on `gpui` produced two distinct sources in Cargo's eyes (ours,
+  pinned; `gpui-component`'s, floating) and therefore two incompatible copies of `gpui` compiled
+  together — a type mismatch at compile time, not a simple warning. The same happened
+  for `gpui-component-assets` (conflict on the `links` value, which Cargo requires to be unique in the whole graph).
+- The natural fix, `[patch."https://github.com/zed-industries/zed"]` to force a specific `rev`
+  everywhere, is itself blocked by a documented Cargo limitation: `[patch]` refuses to
+  replace a git source with another source pointing to the same repository URL ("points to
+  the same source, but patches must point to different sources") — regardless of the `rev`
+  specified.
 
-**Risoluzione pragmatica**: nessuno dei tre (`gpui`, `gpui-component`, `gpui-component-assets`) porta un
-`rev =` esplicito in `Cargo.toml` — sono dichiarati "bare" (`git = "..."` senza altro), lasciando Cargo
-unificarli naturalmente (stessa sorgente, stesso riferimento "bare", una sola risoluzione). Il pin
-reale, riproducibile, vive nel `Cargo.lock` committato — un `cargo build` normale non lo tocca mai;
-serve un `cargo update -p <crate>` esplicito per farlo avanzare. L'unica perdita reale rispetto
-all'intento originale: il commit pinnato non è più leggibile a colpo d'occhio da `Cargo.toml` da solo,
-serve aprire `Cargo.lock`. Documentato con un commento esteso su ciascuna delle tre dipendenze.
+**Pragmatic resolution**: none of the three (`gpui`, `gpui-component`, `gpui-component-assets`) carries an
+explicit `rev =` in `Cargo.toml` — they are declared "bare" (`git = "..."` with nothing else), letting Cargo
+unify them naturally (same source, same "bare" reference, a single resolution). The real, reproducible
+pin lives in the committed `Cargo.lock` — a normal `cargo build` never touches it;
+an explicit `cargo update -p <crate>` is needed to make it advance. The only real loss compared with the
+original intent: the pinned commit is no longer readable at a glance from `Cargo.toml` alone,
+you have to open `Cargo.lock`. Documented with an extended comment on each of the three dependencies.
 
-## Fase 3 — Correzione degli errori di compilazione
+## Phase 3 — Fixing the compilation errors
 
-Applicate le sei rotture trovate in Fase 1, più una scoperta solo a build (la ricerca API era stata
-fatta contro il commit `gpui` scelto in Fase 2, ma un `git` "bare" senza `rev` risolve al *tip corrente*
-del branch di default al momento della risoluzione — di alcuni giorni più avanti — quindi alcune API si
-sono spostate ulteriormente nel frattempo; nessuna sorpresa concettualmente diversa dalle sei già
-trovate, solo commit diverso). `cargo build --workspace` pulito dopo le correzioni.
+Applied the six breakages found in Phase 1, plus one discovered only at build time (the API research had been
+done against the `gpui` commit chosen in Phase 2, but a "bare" `git` without `rev` resolves to the *current tip*
+of the default branch at resolution time — a few days ahead — so some APIs
+moved further in the meantime; no conceptually different surprise from the six already
+found, just a different commit). `cargo build --workspace` clean after the fixes.
 
-## Fase 4 — Toolchain e ambiente
+## Phase 4 — Toolchain and environment
 
-- Il `git` HEAD di `gpui` usa `std::hint::cold_path` (`profiler.rs`), stabilizzato solo in Rust
-  `1.95.0` — il `Dockerfile` del devcontainer era pinnato a `1.93.1` (`error[E0658]: use of unstable
-  library feature`). La versione richiesta coincide esattamente con `gpui`'s own `rust-toolchain.toml`
-  (`channel = "1.95.0"`, canale stabile, non nightly). `Dockerfile` aggiornato a
-  `rust:1.95.0-slim-bookworm`; il vecchio container/immagine cache andava rimosso esplicitamente
-  (`devcontainer up` da solo riusa un'immagine cache anche dopo un cambio del `Dockerfile`).
-- `clippy` non è incluso nell'immagine `rust:1.95.0-slim-bookworm` (lo era nella `1.93.1` precedente) —
-  aggiunto `rustup component add clippy` esplicito nel `Dockerfile`.
-- Un panic a runtime al primo avvio (`internal error: entered unreachable code: At least one of the
-  "wayland" or "x11" features must be enabled on gpui_linux or gpui_platform`): `gpui_platform` (nuova
-  dipendenza diretta, necessaria per `gpui_platform::application()`, il rimpiazzo di
-  `Application::new()`) ha `default = []` — nessuno **nel grafo di dipendenze normale** (non-dev) le
-  abilita per noi. `gpui` stesso le richiede solo come propria *dev-dependency* (per i propri test
-  interni), che non si propaga a valle. Risolto richiedendo esplicitamente
-  `features = ["wayland", "x11"]` sulla nostra dipendenza diretta.
+- `gpui`'s `git` HEAD uses `std::hint::cold_path` (`profiler.rs`), stabilized only in Rust
+  `1.95.0` — the devcontainer's `Dockerfile` was pinned to `1.93.1` (`error[E0658]: use of unstable
+  library feature`). The required version coincides exactly with `gpui`'s own `rust-toolchain.toml`
+  (`channel = "1.95.0"`, stable channel, not nightly). `Dockerfile` updated to
+  `rust:1.95.0-slim-bookworm`; the old cached container/image had to be removed explicitly
+  (`devcontainer up` alone reuses a cached image even after a change to the `Dockerfile`).
+- `clippy` is not included in the `rust:1.95.0-slim-bookworm` image (it was in the previous `1.93.1`) —
+  added an explicit `rustup component add clippy` in the `Dockerfile`.
+- A runtime panic at first launch (`internal error: entered unreachable code: At least one of the
+  "wayland" or "x11" features must be enabled on gpui_linux or gpui_platform`): `gpui_platform` (a new
+  direct dependency, needed for `gpui_platform::application()`, the replacement of
+  `Application::new()`) has `default = []` — nobody **in the normal (non-dev) dependency graph** enables them
+  for us. `gpui` itself requires them only as its own *dev-dependency* (for its own internal
+  tests), which does not propagate downstream. Resolved by explicitly requesting
+  `features = ["wayland", "x11"]` on our direct dependency.
 
-## Fase 5 — Verifica
+## Phase 5 — Verification
 
-**Automatica**: `cargo build --workspace` pulito; `cargo test --workspace` — 214 test, tutti verdi,
-invariati rispetto a prima della migrazione (nessuna nuova logica applicativa, solo un bump di
-dipendenza + correzioni meccaniche di API); `cargo clippy --workspace --all-targets` — pulito a parte
-l'unico warning preesistente e non toccato da questo diff (`chat::model::Block::CodeBlock`,
-`enum_variant_names`, già accettato in una sessione precedente).
+**Automatic**: `cargo build --workspace` clean; `cargo test --workspace` — 214 tests, all green,
+unchanged compared with before the migration (no new application logic, only a dependency bump
++ mechanical API fixes); `cargo clippy --workspace --all-targets` — clean apart from the
+single pre-existing warning not touched by this diff (`chat::model::Block::CodeBlock`,
+`enum_variant_names`, already accepted in an earlier session).
 
-**Manuale, dal vivo**: `target/debug/rumble` via `run-with-certificate.sh` (variabili equivalenti)
-contro il server di test reale, canale 1 — log pulito: TCP/TLS/handshake, join canale, ping voce UDP confermato,
-nessun panic. L'utente ha confermato visivamente che l'interfaccia (roster, chat, indicatore "sta
-parlando", incluso il `Dialog` di conferma link esterno riscritto in Fase 3) funziona correttamente.
+**Manual, live**: `target/debug/rumble` via `run-with-certificate.sh` (equivalent variables)
+against the real test server, channel 1 — clean log: TCP/TLS/handshake, channel join, UDP voice ping confirmed,
+no panic. The user visually confirmed that the interface (roster, chat, "is
+speaking" indicator, including the external link confirmation `Dialog` rewritten in Phase 3) works correctly.
 
-**Verifica cross-piattaforma** (Windows/macOS, come da grilling): solo lettura sorgente, nessuna
-build/compile-check automatica — dichiarato onestamente come non testabile in questo ambiente.
-`gpui_windows` e `gpui_macos` esistono entrambi come backend completi e sostanziali al commit `gpui`
-risolto (non stub) — `platform.rs`, `window.rs`, `keyboard.rs`, `display.rs`, `dispatcher.rs` per
-entrambi. Confermato inoltre che né `gpui-component` né `rumble` referenziano i crate per-OS
-direttamente: `gpui_platform` è il punto di dispatch interno (`target.'cfg(target_os = "...")'
-.dependencies` nel proprio manifest), quindi lo split in tre crate non aggiunge voci al nostro
-manifest — è complessità solo a monte. `rumble` stesso non ha alcun `#[cfg(target_os = ...)]` nel
-proprio sorgente (verificato con una ricerca sull'intero crate) — nessuna assunzione Linux-only propria
-da correggere.
+**Cross-platform verification** (Windows/macOS, as per the grilling): source reading only, no automatic
+build/compile-check — honestly declared as not testable in this environment.
+`gpui_windows` and `gpui_macos` both exist as complete, substantial backends at the resolved `gpui`
+commit (not stubs) — `platform.rs`, `window.rs`, `keyboard.rs`, `display.rs`, `dispatcher.rs` for
+both. It was also confirmed that neither `gpui-component` nor `rumble` reference the per-OS crates
+directly: `gpui_platform` is the internal dispatch point (`target.'cfg(target_os = "...")'
+.dependencies` in its own manifest), so the split into three crates adds no entries to our
+manifest — it is complexity only upstream. `rumble` itself has no `#[cfg(target_os = ...)]` in its
+own source (verified with a search across the whole crate) — no Linux-only assumptions of its own
+to fix.
 
-## File modificati
+## Modified files
 
-- `Cargo.toml` (workspace root) — rimosso un blocco `[patch]` rivelatosi non funzionante (vedi Fase 2).
-- `crates/rumble/Cargo.toml` — `gpui`/`gpui-component`/`gpui-component-assets` da crates.io pinnato a
-  `git` non pinnato (commenti estesi sul perché); nuova dipendenza diretta `gpui_platform` con
+- `Cargo.toml` (workspace root) — removed a `[patch]` block that turned out not to work (see Phase 2).
+- `crates/rumble/Cargo.toml` — `gpui`/`gpui-component`/`gpui-component-assets` from pinned crates.io to
+  unpinned `git` (extended comments on why); new direct dependency `gpui_platform` with
   `features = ["wayland", "x11"]`.
-- `.devcontainer/Dockerfile` — immagine base `1.93.1` → `1.95.0`; aggiunto `rustup component add
+- `.devcontainer/Dockerfile` — base image `1.93.1` → `1.95.0`; added `rustup component add
   clippy`.
-- `crates/rumble/src/main.rs` — `Application::new()` → `gpui_platform::application()`; rimosso
-  l'`import` di `Application` (non più referenziato); tolto il wrapping `Result` da diverse chiamate a
-  `Entity::update`; catturato `WindowHandle<Root>` per il rilevamento "finestra chiusa"; `cargo clippy
-  --fix` ha rimosso gli ormai ridondanti `let _ =` su chiamate che restituiscono `()`.
-- `crates/rumble/src/ui/chat.rs` — pattern `InputEvent::PressEnter` esteso con `..`;
-  `Dialog::confirm()` sostituito dall'equivalente esplicito; `.focus(window)` → `.focus(window, cx)`;
-  `.max_offset().height` → `.max_offset().y` (due punti); nuovo import `DialogButtonProps`.
+- `crates/rumble/src/main.rs` — `Application::new()` → `gpui_platform::application()`; removed
+  the `import` of `Application` (no longer referenced); removed the `Result` wrapping from several calls to
+  `Entity::update`; captured `WindowHandle<Root>` for the "window closed" detection; `cargo clippy
+  --fix` removed the now-redundant `let _ =` on calls that return `()`.
+- `crates/rumble/src/ui/chat.rs` — `InputEvent::PressEnter` pattern extended with `..`;
+  `Dialog::confirm()` replaced by the explicit equivalent; `.focus(window)` → `.focus(window, cx)`;
+  `.max_offset().height` → `.max_offset().y` (two places); new `DialogButtonProps` import.
 - `crates/rumble/src/ui/image_viewer.rs` — `.focus(window)` → `.focus(window, cx)`.
-- `crates/rumble/src/chat/sanitize.rs` — un `if` collassato nel `match` esterno (fix automatico di
-  `cargo clippy --fix`, non collegato alle rotture API di questa migrazione).
+- `crates/rumble/src/chat/sanitize.rs` — an `if` collapsed into the outer `match` (automatic fix by
+  `cargo clippy --fix`, not related to the API breakages of this migration).
 
-## Cosa non è stato fatto (fuori scope, dichiarato esplicitamente)
+## What was not done (out of scope, explicitly declared)
 
-- Nessuna nuova funzionalità applicativa (zoom pinch, `submit_on_enter` nativo dell'input) — pura
-  migrazione di dipendenza, non un STEP di feature.
-- Nessuna build/compile-check automatica per Windows/macOS (deciso esplicitamente in grilling).
-- Nessun aggiornamento di `librumble`/`mumble`/`libmumble` — non toccati, non serviva.
+- No new application functionality (pinch zoom, native `submit_on_enter` of the input) — pure
+  dependency migration, not a feature STEP.
+- No automatic build/compile-check for Windows/macOS (explicitly decided in the grilling).
+- No update to `librumble`/`mumble`/`libmumble` — not touched, not needed.

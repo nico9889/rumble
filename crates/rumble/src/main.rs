@@ -64,7 +64,7 @@ struct RumbleWindow {
     roster: Entity<RosterView>,
     chat: Entity<ChatView>,
     net_bridge: Rc<NetworkBridge>,
-    /// STEP 7: the "Impostazioni" menu (currently just the "Talking UI" toggle) — see
+    /// STEP 7: the "Settings" menu (currently just the "Talking UI" toggle) — see
     /// `ui::app_menu`'s doc for why this is rendered here rather than relying on `gpui`'s native
     /// OS menu bar (only macOS actually shows one).
     app_menu_bar: Entity<AppMenuBar>,
@@ -167,7 +167,7 @@ impl RumbleWindow {
 }
 
 impl Render for RumbleWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
             // STEP 9: general local-shortcut dispatch, only while this window has keyboard focus —
@@ -238,18 +238,6 @@ impl Render for RumbleWindow {
                         .child(resizable_panel().child(self.chat.clone())),
                 ),
             )
-            // Fix (found live-testing STEP 8's "Add Favorite" dialog): `Root::render` does *not* mount
-            // the Dialog layer itself — confirmed reading `gpui_component`'s own test harness
-            // (`crates/ui/src/text/window_selection.rs`'s `ModalScopeTestView`, whose doc comment says so
-            // explicitly: "which `Root::render` does not mount itself"). Every window wrapped in
-            // `Root::new(view, window, cx)` must have its own top-level `view` embed
-            // `Root::render_dialog_layer` somewhere in its own render tree, or every `window.open_dialog`/
-            // `open_alert_dialog` call on that window silently does nothing — no panic, no log, the
-            // dialog is simply never in the element tree gpui paints. This was true of every dialog in
-            // `rumble` from the very first one (STEP 7.1's "Create new identity"), not something STEP 8
-            // introduced — it just hadn't been click-tested live until now. See `ui::settings::
-            // SettingsWindow`/`ui::server_list::ServerListWindow`'s own `render` for the same fix.
-            .children(Root::render_dialog_layer(window, cx))
     }
 }
 
@@ -349,7 +337,7 @@ fn main() {
 
         let roster = cx.new(|_| RosterView::new(net_bridge.clone(), sound_engine.clone(), settings_snapshot.self_mute, settings_snapshot.self_deaf));
 
-        // STEP 7: builds the "Impostazioni" menu (Impostazioni.../Talking UI toggle — see
+        // STEP 7: builds the "Settings" menu (Settings.../Talking UI toggle — see
         // `ui::app_menu`'s doc) and, as a side effect of its own init, opens the Talking UI window
         // right away if the persisted setting says it should already be visible.
         let app_menu_bar = ui::app_menu::init(roster.clone(), net_bridge.clone(), audio_controller.clone(), cx);
@@ -406,6 +394,25 @@ fn main() {
         .unwrap();
         let root = rumble_window_holder.borrow_mut().take().expect("open_window's callback runs synchronously");
         let chat = root.read(cx).chat.clone();
+
+        // Upstream Mumble PR #7134 port: a lost audio device (USB unplug, default device change, a
+        // stream the backend invalidated) used to leave voice dead until a restart. Polls the audio
+        // controller for lost streams, which reopens them itself, and shows what happened in the chat
+        // log. See `audio::recovery`'s module doc for why this polls instead of listening for events.
+        if let Some(controller) = audio_controller.clone() {
+            let chat = chat.clone();
+            cx.spawn(async move |cx| loop {
+                cx.background_executor().timer(audio::recovery::RECOVERY_POLL_INTERVAL).await;
+                let events = controller.borrow_mut().poll_recovery(std::time::Instant::now());
+                for event in events {
+                    chat.update(cx, |view, cx| {
+                        view.push_system_message(event.to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
 
         // STEP 9: captures the window's current size/position on every close attempt (regardless of
         // how it's answered below — a canceled close still means the user was looking at *this* size a
@@ -578,8 +585,11 @@ fn main() {
                         let channel_id = channel_remove.channel_id;
                         let removed = roster.update(cx, |view, cx| {
                             let removed = view.roster_mut().apply_channel_remove(channel_id);
+                            if let Some(subtree) = &removed {
+                                view.forget_channels(subtree);
+                            }
                             cx.notify();
-                            removed
+                            removed.is_some()
                         });
                         if !removed {
                             // Mirrors the original's `MainWindow::msgChannelRemove`: a well-behaved server
@@ -644,6 +654,7 @@ fn main() {
                                 view.roster_mut().apply_user_remove(user_remove.session);
                                 Vec::new()
                             };
+                            view.forget_session(user_remove.session);
                             cx.notify();
                             events
                         });

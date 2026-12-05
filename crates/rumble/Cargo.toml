@@ -12,48 +12,42 @@ name = "rumble"
 path = "src/main.rs"
 
 [dependencies]
-mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "67c1594d12a8160292cd10891d0ce659c6dc0586" }
-# STEP 5.9: moved off crates.io (frozen at 0.2.2, the last version ever published there) onto `git`.
-# None of the three below carry an explicit `rev =`, even though that was the original intent —
-# verified it doesn't work, the same way for both repos: `gpui-component`'s own manifest depends on
-# `gpui` via a bare, un-pinned `git` workspace dependency, and *also* depends on `gpui-component-assets`
-# via a `path`-relative workspace dependency *within its own checkout* of the same repo. Cargo does not
-# consult a git dependency's own committed `Cargo.lock`, only its manifest, so pinning just our own
-# entry with `rev =` makes Cargo see two non-identical sources for the same crate (ours pinned, the
-# other floating/path-relative) and build two incompatible copies — confirmed for both `gpui` (a type
-# mismatch once both compiled) and `gpui-component-assets` (a hard "links" conflict, Cargo refusing to
-# link two copies of the same native library). The natural fix, `[patch]` overriding one to a specific
-# `rev`, is a documented Cargo limitation: `[patch]` refuses to replace a git source with another
-# reference to the *same* repository URL ("points to the same source"). So the real pin here is the
-# committed `Cargo.lock` — reproducible in practice (a plain `cargo build` never touches it), just not
-# independently auditable from this file the way `rev =` would have been; an explicit
-# `cargo update -p <crate>` is what moves it. `gpui-component` itself has no such internal
-# self-reference, so nothing stops pinning it directly — kept unpinned anyway for consistency with its
-# two siblings above, since all three are only ever bumped together. See `planning/STEP_5_9_gpui_git.md`.
-gpui = { git = "https://github.com/zed-industries/zed" }
-# STEP 5.9: `gpui::Application::new()` (the old entry point) is gone at `git` HEAD — constructing an
-# `Application` now always requires an explicit `Rc<dyn Platform>`. `gpui_platform::application()` is
-# upstream's own replacement (used the same way in `gpui-component-assets`' doc example) — picks the
-# right platform backend (`gpui_linux`/`gpui_windows`/`gpui_macos`) for the current OS internally.
-# `gpui_platform`'s own `default = []` enables neither Linux windowing backend — nobody else in the
-# dependency graph turns these on for it (`gpui` only requests them as one of *its own* dev-deps, for
-# its internal test suite, which doesn't propagate to us), so the binary panicked at startup
-# ("At least one of the wayland or x11 features must be enabled") until this crate requested them
-# directly. Both, not just one, to support either compositor (matches what `gpui`'s own tests request).
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["wayland", "x11"] }
-gpui-component = { git = "https://github.com/longbridge/gpui-component" }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-component" }
+mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "188f1dac7ff4d94b6f07539e93ec3375d0d5b29a" }
+# GPUI stack. STEP 5.9 had moved it off crates.io onto bare, un-pinned `git` dependencies (zed's `gpui`/
+# `gpui_platform`, longbridge's `gpui-component`/`gpui-component-assets`), pinned only through the
+# committed `Cargo.lock`: `gpui-component` named `gpui` as a bare git dependency and `gpui-component-
+# assets` by a path inside its own checkout, so a `rev =` on our side built two incompatible copies, and
+# `[patch]` cannot re-point a git source at the same URL. See `planning/STEP_5.9_gpui_git.md`.
+# Dependency refresh: upstream has since split `gpui-component` into GPUI Kit (`gpui-base`,
+# `gpui-component`, `gpui-kit-assets`, ...) published on crates.io, built on `gpui-pre`, a crates.io
+# snapshot of Zed's `gpui` crates (0.3.15 = zed@a36d485). Every crate below is now an exact `=` pin on
+# crates.io, the same snapshot `gpui-component` 0.12.0 itself pins (its workspace requires
+# `gpui-pre = "=0.3.15"`), so the pin is auditable here again and only one copy of each crate is built.
+# Bump them together: a `gpui-pre` snapshot may change GPUI's API, and `gpui-component` names the exact
+# snapshot it was built against. `package =` keeps the Rust crate names `gpui`/`gpui_platform`.
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+# STEP 5.9: `gpui::Application::new()` (the old entry point) is gone — constructing an `Application`
+# requires an explicit `Rc<dyn Platform>`. `gpui_platform::application()` is upstream's own replacement
+# — picks the right platform backend (`gpui_linux`/`gpui_windows`/`gpui_macos`) for the current OS
+# internally. Both Linux windowing backends are requested explicitly, to support either compositor:
+# the binary panics at startup ("At least one of the wayland or x11 features must be enabled") if
+# neither is on, and nothing else in the graph is guaranteed to enable `x11` for us (`gpui-component`
+# only asks for `wayland`).
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["wayland", "x11"] }
+gpui-component = "=0.12.0"
+# Was `gpui-component-assets` (the bundled default icon set); renamed upstream with the GPUI Kit split.
+gpui-kit-assets = "=0.12.0"
 tokio = { version = "1.53", features = ["rt", "net", "time", "macros"] }
 async-channel = "2"
 # Bugfix (TCP-tunnel voice fallback): `net::voice::VoicePath::encode_frame`'s return type — already a
 # transitive dependency via `mumble-client`, pinned here to the exact same version for one resolved copy.
 bytes = "1.12.1"
-rodio = "0.22"
+rodio = "0.23"
 rustls-pki-types = "1.15"
 rustls = "0.23.42"
 tokio-rustls = "0.26.4"
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }
-p12-keystore = "0.3.1"
+p12-keystore = "0.4.2"
 # Bugfix (identity import showed a meaningless file-stem label instead of the certificate's own name):
 # reads an imported certificate's Subject Common Name (`identity::mumble_compat::common_name_of`).
 # Promoted from `[dev-dependencies]` (STEP 7's test-only use inspecting generated certs) to a real
@@ -61,9 +55,9 @@ p12-keystore = "0.3.1"
 # dependency) either way, so this adds no new crate to the build graph.
 x509-parser = "0.18.1"
 directories = "6.0.0"
-scraper = "0.20"
-ego-tree = "0.6"
-base64 = "0.22"
+scraper = "0.29"
+ego-tree = "0.11"
+base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # Real cross-app clipboard image support on Linux — `gpui`'s own `ClipboardItem`/`write_to_clipboard`
 # never offers an image mime type to the system clipboard on X11 or Wayland, verified unfixed even at
@@ -76,34 +70,39 @@ regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 percent-encoding = "2"
 # Not used directly — forces Cargo's feature unification to enable `debug-embed` on the
-# `rust-embed` dependency that `gpui-component-assets` uses internally, so its bundled icon SVGs
+# `rust-embed` dependency that `gpui-kit-assets` uses internally, so its bundled icon SVGs
 # embed at compile time instead of falling back (in debug builds) to reading from disk relative to
 # that crate's own path at *its* compile time. Confirmed the asset-loading and SVG-render paths
 # both work correctly either way in this checkout (see STEP 5.2 notes) — kept anyway as legitimate
 # hardening against a real latent difference-in-environment failure mode. Version pinned to match
-# what Cargo.lock actually resolves for gpui-component-assets' own dependency.
+# what Cargo.lock actually resolves for gpui-kit-assets' own dependency.
 rust-embed = { version = "8.12", features = ["debug-embed"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # STEP 7: persisted settings (first one: the Talking UI's visibility, PLAN.md's own requirement that
-# the toggle survive a restart) — both already resolve transitively at the exact same version
-# (`serde` via nearly everything; `toml 0.8.23` via `rust-i18n-support`, pulled in by
-# `gpui-component`'s own `rust_i18n::i18n!` usage), so this adds no new crate to the build graph, same
-# "manifest-only promotion" precedent as `rtrb` in STEP 6b.
+# the toggle survive a restart) — both already resolve transitively (`serde` via nearly everything;
+# `toml` 1.x via several build-time dependencies of `gpui`/`gpui-component`), so this adds no new crate
+# to the build graph, same "manifest-only promotion" precedent as `rtrb` in STEP 6b. Moved from 0.8 to
+# 1 in the dependency refresh (`from_str`/`to_string`/`to_string_pretty` unchanged; 1.x implements
+# TOML 1.1, a superset, so settings files written by 0.8 still parse).
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1"
 # STEP 7.2: `audio::loopback`'s simulated packet loss/delay draws from `rand`'s thread-local generator
 # in production (tests use this project's established seeded-LCG pattern instead, see that module's
 # tests) -- already resolves transitively at `0.10.2` (`p12-keystore`'s and `rodio`'s own dependency,
 # both already direct deps here), so this is a manifest-only promotion, same precedent as `rtrb`/`toml`
 # above, not a new crate in the build graph.
 rand = "0.10"
-# STEP 6b: mic capture / speaker playback. Pinned to the 0.17.x `rodio` already pulls transitively
-# (Cargo.lock resolves 0.17.3), so this adds no new crate to the build graph.
-cpal = "=0.17.3"
+# STEP 6b: mic capture / speaker playback. Pinned to the exact `cpal` that `rodio` already pulls
+# transitively (0.18.2 for `rodio` 0.23), so this adds no new crate to the build graph; `rodio` and
+# `cpal` move together. 0.18 unified the error types into `cpal::Error`, takes `StreamConfig` by value
+# and renamed hosts by case (`"Alsa"` -> `"ALSA"`, handled in `audio::device::resolve_host`).
+cpal = "=0.18.2"
 # STEP 6b: lock-free SPSC ring buffer for the cpal realtime callback <-> network-thread boundary
 # (approved explicitly by the user against the "only new dependency: cpal" note in PLAN.md — it's
 # already compiled transitively via `rodio`, same version, so this is a manifest-only promotion).
+# Kept at 0.3.4 although 0.4 exists: `rodio` 0.23 still depends on 0.3, and a separate 0.4 would add a
+# second copy for no gain.
 # Avoids hand-rolled `unsafe` memory-ordering code on the one path where a bug would be hardest to
 # debug.
 rtrb = "=0.3.4"
@@ -115,26 +114,33 @@ rtrb = "=0.3.4"
 # macOS, *and* Windows. Pinned to an explicit `rev` (unlike `gpui`'s STEP 5.9 bare dependency) since
 # here it actually works: `sonora-agc2` depends on its sibling crates via workspace `path =`, not a
 # second reference to this same git source, so there's no risk of two non-unified checkouts as long
-# as every one of our own `sonora*` lines below shares the same `rev`. See `planning/STEP_6c_*.md`.
-sonora-agc2 = { git = "https://github.com/dignifiedquire/sonora", rev = "70c673606e1db8442a8ba20659b2bc7355555274" }
+# as every one of our own `sonora*` lines below shares the same `rev`. See `planning/STEP_6c_voice_dsp_aec_ns_agc.md`.
+# Dependency refresh: moved from `70c6736` (0.1.0) to `6f6aaa8` (0.3.0 plus two upstream-matching fixes,
+# not yet released on crates.io): the RNN-VAD's log-spectrum smoothing now matches WebRTC (its speech
+# probabilities differed by up to 0.67 before, so `vad_threshold` may want re-checking on real input),
+# the high-pass filter that AEC/NS require runs on the full band, AGC2 and AEC3 no longer allocate in
+# steady state, and each `process_*` call sets flush-to-zero for its duration. No API change for us.
+sonora-agc2 = { git = "https://github.com/dignifiedquire/sonora", rev = "6f6aaa807d4f35a68ccee6e646254d2b85c11698" }
 # `sonora-agc2`'s own `VoiceActivityDetectorWrapper::new` takes a `sonora_simd::SimdBackend` and the
 # runtime-detect function (`sonora_simd::detect_backend()`) lives in that crate, not re-exported by
 # `sonora-agc2` — a transitive dependency isn't nameable from our own code, so it needs to be a direct
 # one too. Same `rev` as `sonora-agc2` above (see that dependency's own comment on why the rev must
 # match exactly across every `sonora*` line here).
-sonora-simd = { git = "https://github.com/dignifiedquire/sonora", rev = "70c673606e1db8442a8ba20659b2bc7355555274" }
+sonora-simd = { git = "https://github.com/dignifiedquire/sonora", rev = "6f6aaa807d4f35a68ccee6e646254d2b85c11698" }
 # STEP 6c phase 2: noise suppression + AGC on the capture path (`sonora`'s own AudioProcessing
 # pipeline, the sibling crate `sonora-agc2`'s VAD wrapper is bundled inside). Same `rev` as the two
 # lines above -- see the `sonora-agc2` comment for why every `sonora*` dependency here must share it.
-sonora = { git = "https://github.com/dignifiedquire/sonora", rev = "70c673606e1db8442a8ba20659b2bc7355555274" }
+sonora = { git = "https://github.com/dignifiedquire/sonora", rev = "6f6aaa807d4f35a68ccee6e646254d2b85c11698" }
 # STEP 7.7: identity private keys move into the OS Keychain (`secret_store`) — pinned to an
 # exact version (like `cpal`/`rtrb`/`sonora*` above), deliberately not a caret range: this is a young
 # rewrite of the whole crate (weekly releases, at least one already yanked recently), decided against
 # the more mature monolithic v3.x on explicit user request in the STEP 7.7 `/grill-me` session. Default
 # features (`v1`) pull in exactly the three backend stores PLAN.md's design calls for: macOS Keychain
 # Services, Windows Credential Manager, and Linux Secret Service over D-Bus (`zbus`) — no extra feature
-# flags needed.
-keyring = "=4.1.5"
+# flags needed. Moved from 4.1.5 to 4.2.0 in the dependency refresh: the only code change is that the
+# one-time default-store initialization keeps its result (`Entry::store_status`) and a failed init is
+# reported as `NoDefaultStore` by every later `Entry::new`; same stores and default features.
+keyring = "=4.2.0"
 # STEP 8: stable per-favorite id for `servers::Favorite` (the Keychain entry name for a saved server's
 # password, and the handle `Settings::favorites` entries are matched by across a rename) — already
 # resolves transitively at `1.24.0` (several `gpui`/`gpui-component` dependencies), so this is a
@@ -153,5 +159,5 @@ sha2 = "0.11.0"
 subtle = "2.6.1"
 
 [dev-dependencies]
-tokio = { version = "1.53", features = ["io-util"] }
-gpui = { git = "https://github.com/zed-industries/zed", features = ["test-support"] }
+tokio = { version = "1.53", features = ["io-util", "test-util"] }
+gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }

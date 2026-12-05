@@ -16,6 +16,17 @@ authoritative, living record. This file only holds durable **code-style / Rust-i
 from real mistakes, so they aren't repeated in future STEPs — it does not duplicate architecture decisions
 already in `PLAN.md`.
 
+## Where the work is planned and decided
+
+`rumble` depends only on `librumble` (protocol library); it does not depend on any project that uses
+`librumble`, and none of them depends on `rumble`. `rumble`'s own plans, decisions and work logs live in
+`planning/` (`PLAN.md`, `STEP_*.md`, `reviews/`, `MISSING_FEATURES.md`); `librumble`'s live in its
+`porting/` directory (`STEP_*.md`, `WP-L*.md`) — read the latest `WP-L*.md` there before moving the
+`mumble-client` pin.
+
+A change that belongs at a lower layer (e.g. a connection timeout that other users of `librumble` need too)
+goes into `librumble` first, as a work package recorded there; `rumble` aligns afterwards.
+
 ## Developing against a local librumble checkout
 
 To change `librumble` and `rumble` side by side, clone both repositories into the same parent folder
@@ -30,6 +41,25 @@ The file is listed in `.gitignore` and must never be committed. Once a `librumbl
 the `rev` of the `mumble-client` dependency in `crates/rumble/Cargo.toml` to the new commit and refresh
 `Cargo.lock` (`cargo update -p mumble-client`). The devcontainer mounts the parent folder, so the same
 patch path works inside it.
+
+## Build disk space in cloud sessions
+
+Cloud sessions have a small, fixed disk allowance, and Rust build output is large: one debug `target/` of
+`rumble` (gpui, gpui-component, sonora, aws-lc) grows to 10-20 GB, `librumble`'s to 2-3 GB, `~/.cargo` to
+about 2.5 GB. Several agents building in parallel worktrees can fill the disk. Learned on 2026-12-05:
+
+- **Do not clean build caches routinely.** Deleting `target/debug/incremental` or running `cargo clean`
+  after every build throws away the cache, and Rust rebuilds are slow. Clean only when free space on the
+  disk drops below about 15 GB (check `df -h` before a long build), and then remove the largest, least
+  useful target first (a finished worktree's, an old lock's).
+- **Clean up what you created when the work ends:** `cargo clean` (or delete `target/`) in temporary
+  worktrees, then `git worktree remove` them once their branch is merged.
+- **One heavy `rumble` build at a time if possible.** Parallel agents that each need a full `rumble` build
+  should limit jobs (`CARGO_BUILD_JOBS=2` on a 4-CPU machine) and, when they build the same `Cargo.lock`,
+  consider one shared `CARGO_TARGET_DIR` instead of one `target/` per worktree.
+- No release builds and no `cargo doc` unless the task needs them.
+- The system libraries `gpui`/`cpal` need to link (see `.devcontainer/Dockerfile`) are not installed in a
+  fresh cloud container; install them with `apt-get` before the first build.
 
 ## Code-style guidelines (from a full architectural review, 2026-07-29)
 

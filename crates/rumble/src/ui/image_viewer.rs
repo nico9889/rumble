@@ -1,5 +1,5 @@
 //! Full-screen image viewer with zoom/pan (PLAN.md STEP 5 "Immagini nel log", chrome/singleton/
-//! context-menu reworked in STEP 5.8 after real-usage feedback — see `STEP_5.8_...md`).
+//! context-menu reworked in STEP 5.8 after real-usage feedback — see `STEP_5.8_image_viewer_chrome_singleton_and_clipboard.md`).
 //!
 //! **Window shape**: `WindowBounds::Maximized`, not `Fullscreen` — two prior attempts got this wrong
 //! (both corrected the same STEP after live testing, not shipped as separate STEPs):
@@ -287,7 +287,7 @@ impl Render for ImageViewer {
                             }
                         }),
                 )
-                .on_scroll_wheel({
+                .on_scroll({
                     let view = view.clone();
                     move |event, _window, cx| {
                         let lines = match event.delta {

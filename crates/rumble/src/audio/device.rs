@@ -32,14 +32,16 @@ pub enum AudioError {
     /// STEP 7.4: the host *was* in `cpal::available_hosts()` but `cpal::host_from_id` still failed to
     /// initialize it (e.g. torn down between enumeration and use) — a narrow race, not expected in
     /// normal operation, but still a clear error rather than a silent fallback to the default host.
-    HostUnavailable(cpal::HostUnavailable),
-    Config(cpal::SupportedStreamConfigsError),
+    /// cpal 0.18 replaced its per-operation error types with one `cpal::Error` (`kind()` + message),
+    /// so this and the variants below all carry that.
+    HostUnavailable(cpal::Error),
+    Config(cpal::Error),
     /// No resampler in this STEP (PLAN.md's accepted limitation): the device must offer
     /// [`SAMPLE_RATE`] natively in `f32`, or this fails with the rates it does support so the user
     /// can fix it in their OS sound settings instead of getting silent garbled audio.
     UnsupportedConfig { device: String, direction: &'static str, available_sample_rates: String },
-    Build(cpal::BuildStreamError),
-    Play(cpal::PlayStreamError),
+    Build(cpal::Error),
+    Play(cpal::Error),
 }
 
 impl std::fmt::Display for AudioError {
@@ -91,11 +93,13 @@ pub fn f32_config_at_sample_rate(device: &Device, direction: &'static str, is_ou
 
 /// Every host name `cpal` compiled in and reports available on this machine (`cpal::available_hosts()`
 /// — a `Vec<HostId>`, mapped through `HostId::name()`), for the STEP 7.4 backend picker. On every
-/// platform this app currently targets that's exactly one entry (`"Alsa"` on Linux, `"Wasapi"` on
-/// Windows, `"CoreAudio"` on macOS) — JACK is feature-gated in `cpal` and deliberately not enabled in
-/// `Cargo.toml` (superseded by PipeWire on modern Linux, itself already reached transparently through
-/// this same ALSA host via the distro's `pipewire-alsa`/`pulseaudio-alsa` compatibility plugins — no
-/// separate PipeWire/PulseAudio host exists in `cpal` on Linux). Kept generic (mirroring `cpal`'s own
+/// platform this app currently targets that's exactly one entry (`"ALSA"` on Linux, `"WASAPI"` on
+/// Windows, `"CoreAudio"` on macOS; cpal before 0.18 spelled the first two `"Alsa"`/`"Wasapi"`) — JACK
+/// is feature-gated in `cpal` and deliberately not enabled in `Cargo.toml` (superseded by PipeWire on
+/// modern Linux, itself already reached transparently through this same ALSA host via the distro's
+/// `pipewire-alsa`/`pulseaudio-alsa` compatibility plugins). cpal 0.18 added native PipeWire and
+/// PulseAudio hosts, also feature-gated and not enabled here (they would add build-time system
+/// libraries). Kept generic (mirroring `cpal`'s own
 /// `available_hosts()`/`HostId` API) so a future host slots in with no restructuring here.
 pub fn available_host_names() -> Vec<String> {
     cpal::available_hosts().into_iter().map(|id| id.name().to_string()).collect()
@@ -106,13 +110,28 @@ pub fn available_host_names() -> Vec<String> {
 /// matches any [`available_host_names`] entry surfaces as [`AudioError::HostNotFound`] rather than
 /// silently falling back to the default host — same "never silently substitute" principle
 /// [`input_device_by_name`]/[`output_device_by_name`] already apply one level down.
+///
+/// The name is matched ignoring ASCII case: cpal 0.18 renamed its hosts from the enum variant
+/// (`"Alsa"`, `"Wasapi"`) to the usual spelling (`"ALSA"`, `"WASAPI"`), and settings saved by an
+/// earlier build still hold the old spelling. Every rename was case-only.
 pub fn resolve_host(name: Option<&str>) -> Result<cpal::Host, AudioError> {
     let Some(name) = name else { return Ok(cpal::default_host()) };
     let id = cpal::available_hosts()
         .into_iter()
-        .find(|id: &HostId| id.name() == name)
+        .find(|id: &HostId| id.name().eq_ignore_ascii_case(name))
         .ok_or_else(|| AudioError::HostNotFound { name: name.to_string() })?;
     cpal::host_from_id(id).map_err(AudioError::HostUnavailable)
+}
+
+/// The current spelling of a persisted backend name (see [`resolve_host`] on the cpal 0.18 rename), or
+/// the name unchanged when no available host matches it — so a settings dropdown still selects the
+/// right entry for a name saved before the rename.
+pub fn canonical_host_name(name: &str) -> String {
+    cpal::available_hosts()
+        .into_iter()
+        .map(|id| id.name())
+        .find(|current| current.eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_string(), str::to_string)
 }
 
 pub fn default_output_device(host: &cpal::Host) -> Result<Device, AudioError> {
@@ -196,9 +215,21 @@ mod tests {
     #[test]
     fn every_available_host_name_round_trips_through_resolve_host() {
         let names = available_host_names();
-        assert!(!names.is_empty(), "this build should have at least one compiled-in cpal host (e.g. Alsa on Linux)");
+        assert!(!names.is_empty(), "this build should have at least one compiled-in cpal host (e.g. ALSA on Linux)");
         for name in names {
             assert!(resolve_host(Some(&name)).is_ok(), "available host {name:?} should resolve");
         }
+    }
+
+    /// cpal 0.18 renamed its hosts by case only (`"Alsa"` became `"ALSA"`): a backend name saved by an
+    /// earlier build must still resolve, and map to the current spelling for the settings dropdown.
+    #[test]
+    fn a_host_name_saved_before_the_cpal_rename_still_resolves() {
+        for name in available_host_names() {
+            let legacy: String = name.chars().enumerate().map(|(i, c)| if i == 0 { c } else { c.to_ascii_lowercase() }).collect();
+            assert!(resolve_host(Some(&legacy)).is_ok(), "legacy spelling {legacy:?} of {name:?} should resolve");
+            assert_eq!(canonical_host_name(&legacy), name);
+        }
+        assert_eq!(canonical_host_name("definitely-not-a-real-cpal-host"), "definitely-not-a-real-cpal-host");
     }
 }

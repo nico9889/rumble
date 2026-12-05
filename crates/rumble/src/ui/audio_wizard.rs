@@ -448,7 +448,7 @@ fn render_devices(this: &AudioWizard, entity: Entity<AudioWizard>, cx: &App) -> 
             dropdown_field(
                 "wizard-backend",
                 backend_options,
-                device_setting_value(cx.global::<SettingsStore>().settings().audio_backend.as_deref()),
+                device_setting_value(selected_backend.as_deref().map(audio::device::canonical_host_name).as_deref()),
                 move |value, _window, cx| {
                     let name = device_setting_from_value(&value);
                     let result = controller_for_backend.borrow_mut().set_backend(name.clone());

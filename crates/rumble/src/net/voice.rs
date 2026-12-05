@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use mumble_client::codec::{Bitrate, Encoder, OpusError, Preset};
 use mumble_client::handshake::HandshakeOutcome;
 use mumble_client::mumble_proto::tcp::CryptSetup;
@@ -37,13 +37,32 @@ use crate::audio::{SAMPLE_RATE, SAMPLES_PER_10MS};
 /// Re-exported so `bridge.rs` can write `voice::build_resync_request()` against this module (which it
 /// already imports for `VoicePath`/`VoiceSetup`/`Transport`) instead of also importing
 /// `mumble_client::voice` under a distinct name.
-pub use mumble_client::voice::build_resync_request;
+pub use mumble_client::voice::{build_resync_request, MAX_UDP_PACKET_SIZE};
 
-/// Where to point the voice UDP socket — the same host:port the TCP connection already used.
-#[derive(Debug, Clone)]
+/// How long [`VoicePath::drain_capture`] waits without a single capture frame before it treats the
+/// input device as gone and ends the current spurt. Upstream Mumble PR #7134 ends the spurt on the
+/// device-loss notification itself; cpal has no such notification, so a gap ten capture frames long
+/// stands in for it (normal capture delivers a frame every 20 ms).
+const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Where to point the voice UDP socket: the exact address the TCP control connection reached
+/// (`TcpStream::peer_addr`), not a fresh resolution of the hostname. A second lookup could pick a
+/// different address than the one the TCP connection used (round-robin DNS, an AAAA vs. A answer), and
+/// the socket must be bound in that address's family — upstream's `ServerHandler` binds `AnyIPv6` for
+/// an IPv6 TCP peer for the same reason (PR #7345's UDP path).
+#[derive(Debug, Clone, Copy)]
 pub struct VoiceSetup {
-    pub host: String,
-    pub port: u16,
+    pub peer: std::net::SocketAddr,
+}
+
+/// The wildcard local address to bind the voice socket on for `peer`'s address family. Binding
+/// `0.0.0.0` (the old behavior) made `connect` fail for any IPv6 server, which left the whole
+/// connection without voice, not even the receive-only TCP tunnel.
+fn udp_bind_addr_for(peer: std::net::SocketAddr) -> std::net::SocketAddr {
+    match peer {
+        std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+        std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+    }
 }
 
 /// How a connection decides whether a captured frame is actually sent. `Ptt`/`Continuous` are
@@ -315,7 +334,8 @@ impl std::error::Error for VoiceStartError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Udp,
-    /// The TCP `UDPTunnel` fallback (`Message::UdpTunnel`) — identical bytes to a UDP datagram, but a
+    /// The TCP `UDPTunnel` fallback (`Message::UdpTunnel`). Its payload is the *plaintext* voice packet
+    /// (the TLS stream already protects it; the server neither expects nor sends OCB2 inside it), and a
     /// `Ping` arriving this way proves nothing about UDP reachability.
     Tunnel,
 }
@@ -436,6 +456,9 @@ pub enum IncomingOutcome {
     /// Decryption failed; `resend_resync_request` is `true` exactly when `ResyncPolicy` says to send
     /// `voice::build_resync_request()` on the TCP control channel now.
     DecryptFailed { resend_resync_request: bool },
+    /// A plaintext `UDPTunnel` payload that does not parse as a voice packet. Never counts towards
+    /// `ResyncPolicy`: no crypto is involved, so a resync cannot help.
+    MalformedTunnelPacket,
 }
 
 /// The per-connection voice pipeline: one `VoiceSession`, the two policies above, and outgoing
@@ -480,6 +503,9 @@ pub struct VoicePath {
     /// the terminator frame on release (`AudioInput.cpp:1160`'s own last-frame-of-a-spurt flag).
     /// Under [`TransmitMode::Voice`] this is the VAD gate's decision, not the raw PTT key state.
     was_talking: bool,
+    /// When [`Self::drain_capture`] last got a capture frame (or, before the first one, when it was
+    /// first called) — see [`CAPTURE_STALL_TIMEOUT`].
+    last_capture_at: Option<Instant>,
     transmit_mode: TransmitMode,
     /// STEP 7.6: `VoiceOptions::vad_threshold` at the last `start`/`update_options` call — kept as a
     /// plain field (not read back out of `vad_gate`, which has no accessor) so `should_transmit`'s
@@ -508,13 +534,16 @@ pub struct VoicePath {
     /// interleaved frame is downmixed to mono here before analysis. Only ever populated when
     /// `channels == 2`; stays empty (and unread) for mono capture.
     vad_mono_scratch: Vec<i16>,
+    /// Reused output buffer of [`Self::encode_tunnel_frame`], so tunnelled voice (50 packets/s while
+    /// talking) does not allocate a fresh buffer per packet.
+    tunnel_scratch: BytesMut,
 }
 
 impl VoicePath {
     /// Builds the session from the handshake's initial `CryptSetup` and the server's negotiated
     /// version (decides `WireFormat` — see `voice::wire_format_for`'s doc). Binds an ephemeral local
-    /// UDP port and `connect()`s it to `setup`'s host:port, so the rest of the code can use
-    /// `send`/`recv` instead of `send_to`/`recv_from`.
+    /// UDP port in `setup.peer`'s address family and `connect()`s it to `setup.peer`, so the rest of
+    /// the code can use `send`/`recv` instead of `send_to`/`recv_from`.
     pub async fn start(
         setup: &VoiceSetup,
         outcome: &HandshakeOutcome,
@@ -537,8 +566,8 @@ impl VoicePath {
         let session =
             VoiceSession::new(crypt_setup, outcome.server_version.as_ref(), encoder).map_err(VoiceStartError::Session)?;
 
-        let socket = UdpSocket::bind(("0.0.0.0", 0)).await.map_err(VoiceStartError::Io)?;
-        socket.connect((setup.host.as_str(), setup.port)).await.map_err(VoiceStartError::Io)?;
+        let socket = UdpSocket::bind(udp_bind_addr_for(setup.peer)).await.map_err(VoiceStartError::Io)?;
+        socket.connect(setup.peer).await.map_err(VoiceStartError::Io)?;
 
         let transmit_mode = options.transmit_mode;
         let (vad, vad_gate) = match transmit_mode {
@@ -572,12 +601,14 @@ impl VoicePath {
                 channels,
                 dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db),
                 was_talking: false,
+                last_capture_at: None,
                 transmit_mode,
                 vad_threshold: options.vad_threshold,
                 vad,
                 vad_gate,
                 level_stats,
                 vad_mono_scratch: Vec::new(),
+                tunnel_scratch: BytesMut::new(),
                 self_mute: false,
             },
         ))
@@ -722,7 +753,15 @@ impl VoicePath {
     /// and appended to `packet_acc` too; if anything at all remains in `packet_acc` at that point it's
     /// zero-padded up to `packet_samples` and sent as the one terminator packet — so the terminator is
     /// always exactly one packet at this connection's own duration, never a stray partial one.
-    pub fn drain_capture(&mut self, ring: &mut rtrb::Consumer<i16>, ptt_down: bool) -> Vec<(Vec<i16>, bool)> {
+    ///
+    /// **Capture stall** (port of upstream Mumble PR #7134's talking-indicator part): if no capture
+    /// frame has arrived for [`CAPTURE_STALL_TIMEOUT`] (`now` is the caller's clock), the device is
+    /// treated as gone and the spurt ends right here — a terminator packet goes out (silent, if nothing
+    /// was left to pad) and [`Self::is_transmitting`] turns `false`, whatever the transmit mode or PTT
+    /// key says. Without this, a microphone unplugged mid-spurt left the local talking indicator on and
+    /// never sent a terminator. Transmission resumes on its own once frames flow again (e.g. after
+    /// `audio::AudioController`'s device recovery splices in a fresh capture ring).
+    pub fn drain_capture(&mut self, ring: &mut rtrb::Consumer<i16>, ptt_down: bool, now: Instant) -> Vec<(Vec<i16>, bool)> {
         let mut frames = Vec::new();
         let mut scratch = Vec::new();
         let mut transmitting = match self.transmit_mode {
@@ -730,7 +769,9 @@ impl VoicePath {
             TransmitMode::Continuous => true,
             TransmitMode::Voice => self.was_talking,
         };
+        let mut got_frame = false;
         while self.capture_drain.next_frame(ring, &mut scratch) {
+            got_frame = true;
             // STEP 6c phase 2: noise suppression runs on every frame, unconditionally, before the
             // transmit decision — `should_transmit`'s `Voice` case then gates on the already-denoised
             // signal. Gain control runs *only* on frames that pass that decision, deliberately: an
@@ -765,13 +806,23 @@ impl VoicePath {
                 }
             }
         }
+        let stalled = if got_frame {
+            self.last_capture_at = Some(now);
+            false
+        } else {
+            let since = *self.last_capture_at.get_or_insert(now);
+            now.saturating_duration_since(since) >= CAPTURE_STALL_TIMEOUT
+        };
+        if stalled {
+            transmitting = false;
+        }
         if self.was_talking && !transmitting {
             if self.capture_drain.flush_padded(&mut scratch) {
                 self.dsp.suppress_noise(&mut scratch);
                 self.dsp.apply_gain(&mut scratch);
                 self.packet_acc.append(&mut scratch);
             }
-            if !self.packet_acc.is_empty() {
+            if !self.packet_acc.is_empty() || stalled {
                 self.packet_acc.resize(self.packet_samples * self.channels, 0);
                 frames.push((std::mem::take(&mut self.packet_acc), true));
             }
@@ -834,9 +885,9 @@ impl VoicePath {
         }
     }
 
-    /// Encodes one outgoing frame (`target` fixed at 0 — normal talking, §4.3), ready to send over
-    /// either transport — a real UDP datagram or a TCP `UDPTunnel` message are byte-for-byte identical
-    /// (§5.1) — without sending it itself. Bugfix: this used to always send straight over the `UdpSocket`
+    /// Encodes one outgoing frame (`target` fixed at 0 — normal talking, §4.3) as an OCB2-encrypted UDP
+    /// datagram, without sending it itself. For the TCP `UDPTunnel` fallback use
+    /// [`Self::encode_tunnel_frame`] instead: the tunnel carries the plaintext packet, not these bytes. Bugfix: this used to always send straight over the `UdpSocket`
     /// unconditionally, so voice stopped working entirely whenever UDP was lost, even though a TCP
     /// fallback (`Connection::send_udp_tunnel`) has existed since §5.1 for exactly this case — nothing
     /// ever routed through it. Pure encoding + no I/O now, so `drive_connection` (the only place that
@@ -848,6 +899,17 @@ impl VoicePath {
         Ok(packet)
     }
 
+    /// Encodes one outgoing frame as a plaintext `UDPTunnel` payload (WP-R02): the TCP fallback used
+    /// while UDP is unconfirmed. Shares [`Self::encode_frame`]'s `frame_number` sequence, so a switch
+    /// between transports mid-burst keeps the numbering continuous. The returned slice borrows a
+    /// scratch buffer that the next call overwrites. The OCB2 state is not touched.
+    pub fn encode_tunnel_frame(&mut self, pcm: &[i16], is_terminator: bool) -> Result<&[u8], VoiceSessionError> {
+        self.tunnel_scratch.clear();
+        self.session.encode_tunnel_audio_frame_into(pcm, 0, self.frame_number, is_terminator, &mut self.tunnel_scratch)?;
+        self.frame_number += self.frame_number_step;
+        Ok(&self.tunnel_scratch)
+    }
+
     /// Sends a UDP keepalive ping (§6.1 point 6 — alongside, not instead of, the TCP `Ping`
     /// `drive_connection` already sends).
     pub async fn send_udp_ping(&mut self, udp: &UdpSocket, timestamp: u64) -> Result<(), VoiceSessionError> {
@@ -856,11 +918,15 @@ impl VoicePath {
         Ok(())
     }
 
-    /// Decrypts and dispatches one incoming packet — a real UDP datagram, or an unwrapped
-    /// `Message::UdpTunnel` payload (identical bytes either way, §5.1). `Audio` events feed the jitter
-    /// buffer directly here (see [`Self::jitter_mut`]); `Ping` events feed `UdpPolicy`.
+    /// Decodes and dispatches one incoming packet — a real UDP datagram (decrypted first), or an
+    /// unwrapped `Message::UdpTunnel` payload (plaintext, never decrypted). `Audio` events feed the
+    /// jitter buffer directly here (see [`Self::jitter_mut`]); `Ping` events feed `UdpPolicy`.
     pub fn handle_incoming(&mut self, packet: &[u8], transport: Transport, now: Instant) -> IncomingOutcome {
-        match self.session.decode_packet(packet) {
+        let decoded = match transport {
+            Transport::Udp => self.session.decode_packet(packet),
+            Transport::Tunnel => self.session.decode_tunnel_packet(packet),
+        };
+        match decoded {
             Ok(VoiceEvent::Audio { sender_session, frame_number, pcm, is_terminator, .. }) => {
                 let samples = pcm.len();
                 self.jitter.push(sender_session, frame_number, pcm, is_terminator, now);
@@ -872,6 +938,7 @@ impl VoicePath {
             Ok(VoiceEvent::UnsupportedLegacyCodec { sender_session, codec, .. }) => {
                 IncomingOutcome::UnsupportedLegacyCodec { sender_session, codec }
             }
+            Err(_) if transport == Transport::Tunnel => IncomingOutcome::MalformedTunnelPacket,
             Err(_) => IncomingOutcome::DecryptFailed { resend_resync_request: self.resync.on_decrypt_failure(now) },
         }
     }
@@ -990,6 +1057,57 @@ mod tests {
         assert!(!policy.on_decrypt_failure(now));
     }
 
+    #[test]
+    fn the_voice_socket_binds_in_the_tcp_peers_address_family() {
+        assert_eq!(udp_bind_addr_for("192.0.2.1:64738".parse().unwrap()), "0.0.0.0:0".parse().unwrap());
+        assert_eq!(udp_bind_addr_for("[2001:db8::1]:64738".parse().unwrap()), "[::]:0".parse().unwrap());
+    }
+
+    /// X1: `VoicePath::start` must send to exactly `VoiceSetup::peer`, with no re-resolution and no
+    /// manual re-`connect` by the caller. Returns whether a packet arrived at a server socket bound on
+    /// `server_bind`, or `None` when this machine can't create a socket of that family at all.
+    async fn voice_reaches_the_tcp_peer(server_bind: &str) -> Option<bool> {
+        let server_socket = UdpSocket::bind(server_bind).await.ok()?;
+        let crypt_setup = CryptSetup { key: Some(vec![7u8; 16]), client_nonce: Some(vec![1u8; 16]), server_nonce: Some(vec![2u8; 16]) };
+        let outcome = HandshakeOutcome {
+            session: 1,
+            max_bandwidth: None,
+            welcome_text: None,
+            permissions: None,
+            crypt_setup: Some(crypt_setup),
+            server_version: Some(mumble_client::mumble_proto::tcp::Version {
+                version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)),
+                ..Default::default()
+            }),
+            channel_states: vec![],
+            user_states: vec![],
+        };
+        let setup = VoiceSetup { peer: server_socket.local_addr().unwrap() };
+        let options = VoiceOptions { aec_enabled: false, ..Default::default() };
+        let (client_socket, mut client_path) =
+            VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1).await.unwrap();
+        client_socket.send(&client_path.encode_frame(&[1i16; crate::audio::FRAME_SAMPLES], false).unwrap()).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), server_socket.recv_from(&mut buf)).await;
+        Some(matches!(received, Ok(Ok((n, from))) if n > 0 && from == client_socket.local_addr().unwrap()))
+    }
+
+    #[tokio::test]
+    async fn voice_path_sends_to_an_ipv4_tcp_peer_address() {
+        assert_eq!(voice_reaches_the_tcp_peer("127.0.0.1:0").await, Some(true));
+    }
+
+    /// The IPv6 case the old `0.0.0.0` bind broke outright. Skipped (passes vacuously, with a note on
+    /// stderr) where the machine has no IPv6 loopback, e.g. this project's CI sandbox.
+    #[tokio::test]
+    async fn voice_path_sends_to_an_ipv6_tcp_peer_address() {
+        match voice_reaches_the_tcp_peer("[::1]:0").await {
+            Some(reached) => assert!(reached),
+            None => eprintln!("skipped: no IPv6 loopback on this machine"),
+        }
+    }
+
     #[tokio::test]
     async fn encode_frame_then_manual_send_round_trips_over_a_real_udp_socket() {
         use mumble_client::mumble_proto::tcp::Version;
@@ -1023,7 +1141,7 @@ mod tests {
             user_states: vec![],
         };
 
-        let setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         // `start` binds its own socket to an ephemeral port; bind a second, independent socket to
         // stand in for "the server" and connect the two to each other, mirroring `VoiceSession`'s own
         // `real_udp_socket_round_trip` test.
@@ -1090,7 +1208,7 @@ mod tests {
             user_states: vec![],
         };
 
-        let setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         // Starts `Balanced` (this app's default), same as every other connection — the point of this
         // test is the mid-session *switch*, not the starting preset.
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
@@ -1120,6 +1238,82 @@ mod tests {
         }
     }
 
+    /// A peer `VoiceSession` for the tunnel tests: crypto keys are irrelevant there, since the tunnel
+    /// payload is plaintext.
+    fn tunnel_peer_session() -> VoiceSession {
+        VoiceSession::new(
+            &CryptSetup { key: Some(vec![5u8; 16]), client_nonce: Some(vec![6u8; 16]), server_nonce: Some(vec![7u8; 16]) },
+            None,
+            Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// WP-R02: outgoing tunnel frames are plaintext voice packets a peer decodes without any shared
+    /// crypto state, and they share `encode_frame`'s `frame_number` sequence across transport switches.
+    #[test]
+    fn tunnel_frames_are_plaintext_and_share_the_frame_sequence() {
+        let mut path = test_voice_path();
+        let mut peer = tunnel_peer_session();
+        let pcm = vec![123i16; crate::audio::FRAME_SAMPLES];
+
+        let payload = path.encode_tunnel_frame(&pcm, false).unwrap().to_vec();
+        match peer.decode_tunnel_packet(&payload).unwrap() {
+            VoiceEvent::Audio { frame_number, pcm, is_terminator, .. } => {
+                assert_eq!(frame_number, 0);
+                assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES);
+                assert!(!is_terminator);
+            }
+            other => panic!("expected VoiceEvent::Audio, got {other:?}"),
+        }
+
+        // The encrypted UDP datagram is not a valid tunnel payload, which is what the old code sent.
+        let datagram = path.encode_frame(&pcm, false).unwrap();
+        assert!(peer.decode_tunnel_packet(&datagram).is_err());
+
+        let payload = path.encode_tunnel_frame(&pcm, true).unwrap().to_vec();
+        assert!(payload.len() <= MAX_UDP_PACKET_SIZE);
+        match peer.decode_tunnel_packet(&payload).unwrap() {
+            VoiceEvent::Audio { frame_number, is_terminator, .. } => {
+                assert_eq!(frame_number, 2 * FRAME_NUMBER_STEP);
+                assert!(is_terminator);
+            }
+            other => panic!("expected VoiceEvent::Audio, got {other:?}"),
+        }
+    }
+
+    /// WP-R02: an incoming tunnel payload is decoded as plaintext and fed to the jitter buffer; a payload
+    /// that does not parse is dropped without ever counting towards a crypt resync request.
+    #[test]
+    fn tunnelled_voice_is_decoded_without_decryption_and_never_requests_resync() {
+        let mut path = test_voice_path();
+        let mut peer = tunnel_peer_session();
+        let pcm = vec![321i16; crate::audio::FRAME_SAMPLES];
+        let mut payload = BytesMut::new();
+        peer.encode_tunnel_audio_frame_into(&pcm, 0, 0, false, &mut payload).unwrap();
+
+        let now = Instant::now();
+        match path.handle_incoming(&payload, Transport::Tunnel, now) {
+            IncomingOutcome::Audio { frame_number, samples, is_terminator, .. } => {
+                assert_eq!(frame_number, 0);
+                assert_eq!(samples, crate::audio::FRAME_SAMPLES);
+                assert!(!is_terminator);
+            }
+            _ => panic!("expected IncomingOutcome::Audio"),
+        }
+        let crypt = path.ping_stats();
+        assert_eq!((crypt.good, crypt.late, crypt.lost, crypt.resync), (0, 0, 0, 0), "the tunnel must not touch the OCB2 state");
+
+        // An encrypted datagram (what a peer would send over UDP) arriving through the tunnel, many times
+        // over, well past `ResyncPolicy`'s threshold.
+        let datagram = peer.encode_audio_frame(&pcm, 0, 1, false).unwrap();
+        for i in 0..64u64 {
+            let outcome = path.handle_incoming(&datagram, Transport::Tunnel, now + Duration::from_secs(i));
+            assert!(matches!(outcome, IncomingOutcome::MalformedTunnelPacket));
+        }
+        assert!(matches!(path.handle_incoming(&[0x20], Transport::Tunnel, now), IncomingOutcome::MalformedTunnelPacket));
+    }
+
     #[test]
     fn drain_capture_discards_frames_while_ptt_is_off() {
         let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
@@ -1128,7 +1322,7 @@ mod tests {
         }
 
         let mut path = test_voice_path();
-        let frames = path.drain_capture(&mut consumer, false);
+        let frames = path.drain_capture(&mut consumer, false, Instant::now());
         assert!(frames.is_empty(), "a full frame must be drained (so the ring can't overflow) but not transmitted");
     }
 
@@ -1140,7 +1334,7 @@ mod tests {
         }
 
         let mut path = test_voice_path();
-        let frames = path.drain_capture(&mut consumer, true);
+        let frames = path.drain_capture(&mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 1);
         // STEP 6c phase 2: `DspStage::process_capture` runs unconditionally before the transmit
         // decision, so the samples are no longer a byte-for-byte echo of what went in (NS/AGC legitimately
@@ -1160,9 +1354,9 @@ mod tests {
         let mut path = test_voice_path();
         // PTT down with less than a full frame buffered: nothing to send yet, but this is the edge
         // that primes `was_talking` for the release below.
-        assert!(path.drain_capture(&mut consumer, true).is_empty());
+        assert!(path.drain_capture(&mut consumer, true, Instant::now()).is_empty());
 
-        let frames = path.drain_capture(&mut consumer, false);
+        let frames = path.drain_capture(&mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert!(is_terminator);
@@ -1172,11 +1366,75 @@ mod tests {
         assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES);
     }
 
+    /// A1 (upstream PR #7134): capture that stops mid-spurt (device unplugged) must end the spurt
+    /// after `CAPTURE_STALL_TIMEOUT` — one terminator, talking indicator off — not leave it on forever.
+    #[test]
+    fn a_capture_stall_mid_spurt_ends_the_spurt_with_one_terminator() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(3).unwrap();
+        }
+        let mut path = test_voice_path();
+        path.transmit_mode = TransmitMode::Continuous;
+        let t0 = Instant::now();
+        assert_eq!(path.drain_capture(&mut consumer, false, t0).len(), 1);
+        assert!(path.is_transmitting());
+
+        // Still within the stall window: nothing sent, still talking.
+        assert!(path.drain_capture(&mut consumer, false, t0 + Duration::from_millis(100)).is_empty());
+        assert!(path.is_transmitting());
+
+        // Past it: exactly one (silent, full-length) terminator, indicator off.
+        let frames = path.drain_capture(&mut consumer, false, t0 + Duration::from_millis(250));
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].1, "the stall must send a terminator");
+        assert_eq!(frames[0].0.len(), crate::audio::FRAME_SAMPLES);
+        assert!(!path.is_transmitting());
+
+        // And only once.
+        assert!(path.drain_capture(&mut consumer, false, t0 + Duration::from_millis(400)).is_empty());
+
+        // Capture coming back resumes transmission.
+        for _ in 0..crate::audio::FRAME_SAMPLES {
+            producer.push(3).unwrap();
+        }
+        assert_eq!(path.drain_capture(&mut consumer, false, t0 + Duration::from_millis(420)).len(), 1);
+        assert!(path.is_transmitting());
+    }
+
+    /// Same as above under push-to-talk with the key still held: the stall wins over the key.
+    #[test]
+    fn a_capture_stall_ends_a_ptt_spurt_even_while_the_key_is_held() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        for _ in 0..crate::audio::FRAME_SAMPLES + 10 {
+            producer.push(3).unwrap();
+        }
+        let mut path = test_voice_path();
+        let t0 = Instant::now();
+        assert_eq!(path.drain_capture(&mut consumer, true, t0).len(), 1);
+        let frames = path.drain_capture(&mut consumer, true, t0 + Duration::from_millis(250));
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].1);
+        assert!(!path.is_transmitting());
+    }
+
+    /// PTT pressed while capture never delivered anything at all (device already dead at connect):
+    /// the indicator may flash for the stall window but must not stay on.
+    #[test]
+    fn ptt_with_no_capture_at_all_does_not_stay_transmitting() {
+        let (_producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES);
+        let mut path = test_voice_path();
+        let t0 = Instant::now();
+        path.drain_capture(&mut consumer, true, t0);
+        path.drain_capture(&mut consumer, true, t0 + Duration::from_millis(250));
+        assert!(!path.is_transmitting());
+    }
+
     #[test]
     fn drain_capture_is_a_noop_release_edge_when_never_talking() {
         let (_producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES);
         let mut path = test_voice_path();
-        assert!(path.drain_capture(&mut consumer, false).is_empty());
+        assert!(path.drain_capture(&mut consumer, false, Instant::now()).is_empty());
     }
 
     #[test]
@@ -1189,7 +1447,7 @@ mod tests {
         let mut path = test_voice_path();
         path.transmit_mode = TransmitMode::Continuous;
         // `ptt_down: false` — a plain `Ptt`-mode path would discard this; `Continuous` must not.
-        let frames = path.drain_capture(&mut consumer, false);
+        let frames = path.drain_capture(&mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES); // NS/AGC changes the samples, see phase 2's other tests
@@ -1210,7 +1468,7 @@ mod tests {
         let mut path = test_voice_path();
         path.transmit_mode = TransmitMode::Continuous;
         path.set_self_mute(true);
-        let frames = path.drain_capture(&mut consumer, false);
+        let frames = path.drain_capture(&mut consumer, false, Instant::now());
         assert!(frames.is_empty(), "a self-muted user must not transmit, even in Continuous mode");
         assert!(!path.is_transmitting(), "the talking indicator must not light up while self-muted");
     }
@@ -1227,13 +1485,13 @@ mod tests {
         let mut path = test_voice_path();
         path.transmit_mode = TransmitMode::Continuous;
         path.set_self_mute(true);
-        assert!(path.drain_capture(&mut consumer, false).is_empty());
+        assert!(path.drain_capture(&mut consumer, false, Instant::now()).is_empty());
 
         path.set_self_mute(false);
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(3).unwrap();
         }
-        let frames = path.drain_capture(&mut consumer, false);
+        let frames = path.drain_capture(&mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
         assert!(path.is_transmitting());
     }
@@ -1255,7 +1513,7 @@ mod tests {
 
         assert_eq!(path.transmit_mode, TransmitMode::Continuous);
         // `ptt_down: false` — only `Continuous` (not the `Ptt` this path started as) transmits here.
-        let frames = path.drain_capture(&mut consumer, false);
+        let frames = path.drain_capture(&mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
     }
 
@@ -1440,17 +1698,17 @@ mod tests {
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(5).unwrap();
         }
-        assert!(path.drain_capture(&mut consumer, true).is_empty());
+        assert!(path.drain_capture(&mut consumer, true, Instant::now()).is_empty());
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(5).unwrap();
         }
-        assert!(path.drain_capture(&mut consumer, true).is_empty());
+        assert!(path.drain_capture(&mut consumer, true, Instant::now()).is_empty());
 
         // Third 20ms capture completes the 60ms packet.
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(5).unwrap();
         }
-        let frames = path.drain_capture(&mut consumer, true);
+        let frames = path.drain_capture(&mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert_eq!(pcm.len(), packet_samples);
@@ -1466,7 +1724,7 @@ mod tests {
         }
 
         let mut path = test_voice_path_with_packetization(packet_samples, 1, 1);
-        let frames = path.drain_capture(&mut consumer, true);
+        let frames = path.drain_capture(&mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 2, "one 20ms capture cycle must yield two 10ms packets");
         for (pcm, is_terminator) in &frames {
             assert_eq!(pcm.len(), packet_samples);
@@ -1484,9 +1742,9 @@ mod tests {
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(4).unwrap();
         }
-        assert!(path.drain_capture(&mut consumer, true).is_empty());
+        assert!(path.drain_capture(&mut consumer, true, Instant::now()).is_empty());
 
-        let frames = path.drain_capture(&mut consumer, false);
+        let frames = path.drain_capture(&mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert!(is_terminator);
@@ -1536,7 +1794,7 @@ mod tests {
         }
 
         let mut path = test_voice_path_with_packetization(packet_samples, 2, 2);
-        let frames = path.drain_capture(&mut consumer, true);
+        let frames = path.drain_capture(&mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert_eq!(pcm.len(), packet_samples * 2, "a stereo packet must be twice the per-channel sample count, interleaved");
@@ -1554,9 +1812,9 @@ mod tests {
         }
 
         let mut path = test_voice_path_with_packetization(packet_samples, 2, 2);
-        assert!(path.drain_capture(&mut consumer, true).is_empty());
+        assert!(path.drain_capture(&mut consumer, true, Instant::now()).is_empty());
 
-        let frames = path.drain_capture(&mut consumer, false);
+        let frames = path.drain_capture(&mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert!(is_terminator);
@@ -1579,7 +1837,7 @@ mod tests {
 
         path.update_options(VoiceOptions { ns_level: NsLevel::Off, ..Default::default() });
 
-        let frames = path.drain_capture(&mut consumer, true);
+        let frames = path.drain_capture(&mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].0.len(), packet_samples * 2, "channel count must survive a hot-apply update_options call");
     }
@@ -1638,7 +1896,7 @@ mod tests {
             user_states: vec![],
         };
 
-        let setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
         let (client_socket, mut client_path) =
             VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 2).await.unwrap();
@@ -1688,12 +1946,14 @@ mod tests {
             channels,
             dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, false, NsLevel::High, true, 50.0),
             was_talking: false,
+            last_capture_at: None,
             transmit_mode: TransmitMode::Ptt,
             vad_threshold: 0.5,
             vad: None,
             vad_gate: None,
             level_stats: Arc::new(LevelStats::default()),
             vad_mono_scratch: Vec::new(),
+            tunnel_scratch: BytesMut::new(),
             self_mute: false,
         }
     }

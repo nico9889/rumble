@@ -1,89 +1,85 @@
-# STEP 7.2 — Chiudere il gap AudioWizard/CertWizard/Shortcuts
+# STEP 7.2 — Closing the AudioWizard/CertWizard/Shortcuts gap
 
-Aperto da una sessione `/grill-me` esplicita a valle di STEP 7.1: l'utente ha confrontato STEP 7.1 punto
-per punto con il client Mumble originale e ha segnalato 11 deviazioni/omissioni reali, chiedendo una
-verifica sistematica sul sorgente originale prima di procedere. Le 11 voci, dopo verifica (due agenti di
-ricerca in background su `mumble/src/mumble/AudioWizard.*`, `Cert.cpp`, `GlobalShortcut*.cpp`, tutti
-confermati reali con citazioni file:riga) sono state tutte confermate e, dopo due round di triage con
-l'utente, tenute **tutte** in scope per questo step (nessuna rimandata) — vedi la cronologia della
-sessione per le due decisioni trasversali chieste esplicitamente all'utente: niente dipendenza JACK
-(superata da PipeWire, già raggiunto in modo trasparente dall'host ALSA di `cpal`) e wizard dedicato a
-schermate separate (non una riapertura della finestra Impostazioni).
+Opened by an explicit `/grill-me` session following STEP 7.1: the user compared STEP 7.1 point
+by point with the original Mumble client and reported 11 real deviations/omissions, asking for
+a systematic check against the original source before proceeding. The 11 items, after verification (two
+background research agents on `mumble/src/mumble/AudioWizard.*`, `Cert.cpp`, `GlobalShortcut*.cpp`, all
+confirmed real with file:line citations) were all confirmed and, after two rounds of triage with
+the user, **all** kept in scope for this step (none deferred) — see the session history for the two cross-cutting decisions explicitly asked of the user: no JACK dependency
+(superseded by PipeWire, already reached transparently through `cpal`'s ALSA host) and a wizard dedicated to
+separate screens (not a reopening of the Settings window).
 
-## Come è stato eseguito
+## How it was carried out
 
-Su richiesta esplicita dell'utente ("delega un agente per ogni feature... falli lavorare in modo
-sequenziale, non devono pestarsi i piedi"), l'intero lavoro è stato orchestrato come un `Workflow`
-sequenziale di 11 stage — un agente per feature, ciascuno che legge PLAN.md e il codice reale prodotto
-dagli stage precedenti (non solo il proprio brief), verifica build/test/clippy dentro il devcontainer
-prima di finire, e committa la propria fetta. Prima volta in questo progetto che si usa `Workflow` per
-del lavoro di implementazione multi-agente (non solo ricerca).
+At the user's explicit request ("delegate one agent per feature... have them work sequentially,
+they must not step on each other's toes"), the whole job was orchestrated as a sequential `Workflow`
+of 11 stages — one agent per feature, each reading PLAN.md and the real code produced
+by the earlier stages (not just its own brief), verifying build/test/clippy inside the devcontainer
+before finishing, and committing its own slice. The first time in this project that `Workflow` is used for
+multi-agent implementation work (not just research).
 
-**Un fallimento reale gestito dal vivo**: lo stage 8 (VU-meter/VAD, il più tecnicamente nuovo — nessuna
-plumbing cross-thread di stato live esisteva prima) è morto a metà risposta per un errore di connessione
-API transitorio. Lo script del workflow non controllava il valore di ritorno di ogni `agent()` — un
-agente morto restituisce `null`, non solleva un'eccezione — quindi la pipeline ha silenziosamente
-proseguito con gli stage successivi (9, 10, 11) invece di fermarsi. Diagnosticato leggendo
-`journal.jsonl` (non assunto dal solo messaggio d'errore dell'utente): 10 degli 11 stage completati e
-committati, l'8° saltato senza lasciare traccia. Corretto rilanciando lo stage 8 come un `Agent`
-standalone contro il codice già completo degli altri 10 (non un `resumeFromRunId`, dato che la pipeline
-originale non era né in pausa né uccisa, ma ancora "in esecuzione" nel senso che aveva già proseguito
-oltre il fallimento) — l'agente di recupero ha potuto riusare/estendere quanto già costruito da
-`audio::loopback` (che aveva lasciato una nota esplicita "VU-meter non ancora presente") e da
-`ui::audio_wizard` (stessa nota).
+**A real failure handled live**: stage 8 (VU-meter/VAD, the most technically new — no cross-thread
+plumbing of live state existed before) died mid-response from a transient API connection error. The
+workflow script did not check the return value of each `agent()` — a dead agent returns `null`, it does not
+raise an exception — so the pipeline silently continued with the following stages (9, 10, 11) instead of
+stopping. Diagnosed by reading `journal.jsonl` (not assumed from the user's error message alone): 10 of the 11 stages completed and
+committed, the 8th skipped without leaving a trace. Fixed by relaunching stage 8 as a standalone `Agent`
+against the already-complete code of the other 10 (not a `resumeFromRunId`, since the original pipeline
+was neither paused nor killed, but still "running" in the sense that it had already moved on
+past the failure) — the recovery agent was able to reuse/extend what had already been built by
+`audio::loopback` (which had left an explicit note "VU-meter not yet present") and by
+`ui::audio_wizard` (same note).
 
-## Cosa è stato fatto (dettaglio completo in PLAN.md, sezione STEP 7.2)
+## What was done (full detail in PLAN.md, STEP 7.2 section)
 
-Undici pezzi, in ordine di dipendenza:
-1. Conversione di ogni stringa UI italiana rimasta (STEP 7, 7.1, 5.2) in inglese — passata di igiene
-   prima che ogni agente successivo scrivesse nuova UI in inglese da subito.
-2. Nome/email opzionali sulla generazione identità (mirror `CertWizard`, CN + SAN email via `rcgen`).
-3. Import certificato da file arbitrario (file-picker nativo, non solo il backup auto-rilevato).
-4. Widget di cattura tasto reale per il push-to-talk (`ui::keystroke_capture`, sostituisce il campo
-   testo libero di STEP 7.1 — tasto+modificatori, Escape annulla).
-5. Pagina "Shortcuts" dedicata (sposta lì la cattura PTT, mirror della struttura dell'originale).
-6. Margine del jitter buffer di ricezione, configurabile.
-7. Preset qualità/latenza voce (Low/Balanced/Ultra/Custom + "Allow low delay mode") — pacchettizzazione
-   Opus variabile (10-60ms) lato invio, **non applicabile a caldo** (limite reale di `librumble`,
-   `VoiceSession` non espone il proprio `Encoder` — deviazione dichiarata, non un bug).
-8. VU-meter/VAD live (recuperato dopo il fallimento di connessione, vedi sopra).
-9. Selezione backend audio cross-platform (`cpal` host), niente JACK.
-10. Test di loopback locale ("echo test") con perdita/ritardo pacchetto simulati, indipendente dalla
-    connessione, riusa `audio::jitter::JitterBuffer` per il riordino invece di reimplementarlo.
-11. Wizard di setup audio forzato al primo avvio (`ui::audio_wizard`, quattro schermate: Welcome,
-    Devices, Test, Done — riusa i componenti di device-selection/loopback/VU-meter già costruiti sopra).
+Eleven pieces, in dependency order:
+1. Conversion of every remaining Italian UI string (STEP 7, 7.1, 5.2) to English — a hygiene pass
+   before each subsequent agent wrote new UI in English from the start.
+2. Optional name/email on identity generation (mirror of `CertWizard`, CN + SAN email via `rcgen`).
+3. Certificate import from an arbitrary file (native file picker, not just the auto-detected backup).
+4. Real key-capture widget for push-to-talk (`ui::keystroke_capture`, replaces the free
+   text field of STEP 7.1 — key+modifiers, Escape cancels).
+5. Dedicated "Shortcuts" page (moves the PTT capture there, mirroring the original's structure).
+6. Configurable receive jitter buffer margin.
+7. Voice quality/latency presets (Low/Balanced/Ultra/Custom + "Allow low delay mode") — variable
+   Opus packetization (10-60ms) on the send side, **not applicable hot** (a real limit of `librumble`,
+   `VoiceSession` does not expose its own `Encoder` — declared deviation, not a bug).
+8. Live VU-meter/VAD (recovered after the connection failure, see above).
+9. Cross-platform audio backend selection (`cpal` host), no JACK.
+10. Local loopback test ("echo test") with simulated packet loss/delay, independent of the
+    connection, reuses `audio::jitter::JitterBuffer` for reordering instead of reimplementing it.
+11. Audio setup wizard forced at first launch (`ui::audio_wizard`, four screens: Welcome,
+    Devices, Test, Done — reuses the device-selection/loopback/VU-meter components already built above).
 
-## Copertura test
+## Test coverage
 
-315 test totali (da 244 all'inizio di questo step) — verificato in modo indipendente da questa sessione
-(non solo dal self-report degli agenti): `cargo test -p rumble --all-targets` → 315 passed, `cargo clippy
--p rumble --all-targets` → solo il warning preesistente su `chat::model::CodeBlock` (non toccato, come da
-istruzioni esplicite a ogni agente). Ogni singolo bullet in PLAN.md dichiara onestamente cosa resta non
-testato e perché (quasi sempre: superficie `gpui`/`cpal` reale, stesso esonero già stabilito dal progetto).
+315 tests in total (up from 244 at the start of this step) — independently verified by this session
+(not just from the agents' self-report): `cargo test -p rumble --all-targets` → 315 passed, `cargo clippy
+-p rumble --all-targets` → only the pre-existing warning on `chat::model::CodeBlock` (not touched, per
+explicit instructions to every agent). Every single bullet in PLAN.md honestly declares what remains untested and why (almost always: real `gpui`/`cpal` surface, the same exemption already established by the project).
 
-## Correzione post-hoc di coerenza (questa sessione, dopo il completamento della pipeline)
+## Post-hoc consistency correction (this session, after the pipeline completed)
 
-La descrizione di STEP 9 in PLAN.md menzionava ancora "selezione dispositivi audio" e "scorciatoie
-locali" come proprio scope originale — entrambe ora coperte da STEP 7.1/7.2. Aggiornata la voce di
-STEP 9 per non farle ripetere, lasciando aperto solo un eventuale framework generale di scorciatoie per
-azioni diverse da PTT (mute/deafen), preferenze UI, formato/percorso config per-OS.
+The STEP 9 description in PLAN.md still mentioned "audio device selection" and "local shortcuts"
+as its original scope — both now covered by STEP 7.1/7.2. Updated the STEP 9 entry so as not to
+repeat them, leaving open only a possible general shortcut framework for actions other than PTT (mute/deafen), UI preferences, per-OS config format/path.
 
-## Nota sulla numerazione dei commit
+## Note on commit numbering
 
-I singoli agenti hanno etichettato i propri commit "STEP 7.2" per la maggior parte, ma due (preset
-qualità/latenza, selezione backend) si sono auto-assegnati "STEP 7.3"/"STEP 7.4" nel messaggio di commit,
-valutando probabilmente il proprio lavoro abbastanza sostanzioso da meritare un proprio numero — mentre
-PLAN.md li documenta comunque tutti come bullet dentro un'unica sezione "STEP 7.2". Incoerenza cosmetica
-solo nei messaggi di commit (mai riscritta la cronologia git per non violare la convenzione "mai amend/
-rebase su commit di altri agenti nella stessa sessione"), non nel contenuto o nella documentazione.
+The individual agents labeled their commits "STEP 7.2" for the most part, but two (quality/latency
+preset, backend selection) self-assigned "STEP 7.3"/"STEP 7.4" in the commit message,
+probably judging their own work substantial enough to deserve a number of its own — while
+PLAN.md documents them all anyway as bullets inside a single "STEP 7.2" section. A cosmetic inconsistency
+only in the commit messages (the git history was never rewritten so as not to violate the convention "never amend/
+rebase other agents' commits in the same session"), not in the content or the documentation.
 
-## Note aperte per STEP successivi
+## Open notes for subsequent STEPs
 
-- STEP 8 (server list & preferiti) resta il prossimo passo naturale — non toccato da questo step,
-  identità/dispositivi audio/DSP ora hanno tutti una UI reale su cui STEP 8 può appoggiarsi (dropdown
-  identità nel form "aggiungi preferito").
-- Limite noto e documentato inline (non risolto): `KeyCombo` con modificatori può restare "agganciato"
-  se l'utente rilascia il modificatore prima del tasto principale durante il PTT — il caso senza
-  modificatori (il default) non ne soffre.
-- Bitrate/preset qualità voce si applicano solo alla connessione successiva, mai a caldo — limite reale
-  di `librumble` (nessun accessor sull'`Encoder` interno di `VoiceSession`), non rumble.
+- STEP 8 (server list & favorites) remains the natural next step — not touched by this step,
+  identity/audio devices/DSP now all have a real UI that STEP 8 can build on (identity
+  dropdown in the "add favorite" form).
+- Known limit documented inline (not resolved): a `KeyCombo` with modifiers can remain "stuck"
+  if the user releases the modifier before the main key during PTT — the case without
+  modifiers (the default) does not suffer from it.
+- Voice quality bitrate/preset apply only to the next connection, never hot — a real limit
+  of `librumble` (no accessor on `VoiceSession`'s internal `Encoder`), not of rumble.
