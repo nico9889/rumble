@@ -922,6 +922,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // to `VoicePath::process_render`, converted from `Mixer::last_rendered_mono`'s `f32` to the `i16`
     // the DSP pipeline works in.
     let mut far_end_scratch: Vec<i16> = Vec::new();
+    // The packets one pump tick captured, reused across ticks (CLAUDE.md hot-path rule).
+    let mut outgoing = voice::OutgoingFrames::default();
     let mut ptt_down = false;
     let mut self_deaf = self_audio.deaf;
     // STEP 7.2: `true` while the self-loopback ("echo test") path owns the shared capture/playback
@@ -1007,11 +1009,10 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 // own capture-drain/send *and* incoming-audio render both stand down entirely — see
                 // `ConnectionCommand::SetLoopbackEnabled`'s doc for why (one physical ring pair, one
                 // writer at a time) and its accepted trade-offs.
-                let capture_frames = if loopback_active {
-                    Vec::new()
-                } else if let Some(endpoints) = audio.endpoints.as_ref() {
+                outgoing.clear();
+                if let (false, Some(endpoints)) = (loopback_active, audio.endpoints.as_ref()) {
                     let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let frames = path.drain_capture(&mut guard.capture, ptt_down, Instant::now());
+                    path.drain_capture(&mut guard.capture, ptt_down, Instant::now(), &mut outgoing);
 
                     if let Some(mixer) = mixer.as_mut() {
                         let block_len = guard.playback_channels * crate::audio::FRAME_SAMPLES;
@@ -1052,14 +1053,13 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         }
                     }
-                    frames
-                } else {
-                    Vec::new()
-                };
+                }
 
                 let socket = udp_socket.as_ref().unwrap();
-                let capture_frames = if outgoing_voice_refused { Vec::new() } else { capture_frames };
-                for (pcm, is_terminator) in capture_frames {
+                if outgoing_voice_refused {
+                    outgoing.clear();
+                }
+                for (pcm, is_terminator) in outgoing.iter() {
                     // Bugfix: this used to always go straight to the UDP socket regardless of
                     // confirmed state, so voice silently stopped working entirely whenever real UDP
                     // was lost (e.g. a restrictive NAT/firewall) — even though the TCP `UDPTunnel`
@@ -1075,7 +1075,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // WP-R02: the tunnel carries the plaintext packet, so the frame is encoded for the
                     // transport chosen here rather than once for both.
                     if path.udp.confirmed() {
-                        match path.encode_frame(&pcm, is_terminator) {
+                        match path.encode_frame(pcm, is_terminator) {
                             Ok(packet) => {
                                 let _ = socket.send(&packet).await;
                             }
@@ -1088,7 +1088,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         continue;
                     }
-                    let payload = match path.encode_tunnel_frame(&pcm, is_terminator) {
+                    let payload = match path.encode_tunnel_frame(pcm, is_terminator) {
                         Ok(payload) => payload,
                         Err(e) => {
                             if refuse_outgoing_voice(&e, &mut outgoing_voice_refused, events).await {
