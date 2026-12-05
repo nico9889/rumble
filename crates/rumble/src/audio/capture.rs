@@ -15,11 +15,14 @@
 //! (`CaptureStreamInfo::duplicated_from_mono`) so the settings UI can warn that this isn't real stereo
 //! separation.
 
+use std::sync::Arc;
+
 use cpal::traits::{DeviceTrait, StreamTrait};
 use rtrb::{Consumer, RingBuffer};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::device::{self, AudioError};
+use crate::audio::recovery::StreamHealth;
 use crate::audio::{FRAME_SAMPLES, convert};
 
 /// Matches `playback::PLAYBACK_RING_MS`'s reasoning: generous, since the net thread's drain paces
@@ -102,7 +105,14 @@ pub struct CaptureStreamInfo {
 /// (STEP 7.1's "Dispositivi audio" settings page). Returns the live `cpal::Stream` (must be kept alive —
 /// dropping it stops capture), the ring consumer the network thread drains via [`CaptureDrain`], and
 /// [`CaptureStreamInfo`] describing what actually ended up in the ring (STEP 7.5).
-pub fn build_input_stream_on(device: cpal::Device, mode: CaptureChannels) -> Result<(cpal::Stream, Consumer<i16>, CaptureStreamInfo), AudioError> {
+///
+/// `health` (upstream Mumble PR #7134 port, see `audio::recovery`) is fed from both callbacks so
+/// `AudioController` can tell when this stream died and needs reopening.
+pub fn build_input_stream_on(
+    device: cpal::Device,
+    mode: CaptureChannels,
+    health: Arc<StreamHealth>,
+) -> Result<(cpal::Stream, Consumer<i16>, CaptureStreamInfo), AudioError> {
     let config = device::f32_config_at_sample_rate(&device, "input", false)?;
     let device_channels = config.channels() as usize;
     let stream_config = config.config();
@@ -116,20 +126,24 @@ pub fn build_input_stream_on(device: cpal::Device, mode: CaptureChannels) -> Res
     let stream = device
         .build_input_stream(
             &stream_config,
-            move |data: &[f32], _info: &cpal::InputCallbackInfo| {
-                for frame in data.chunks_exact(device_channels) {
-                    match ring_samples_for_frame(frame, device_channels, mode) {
-                        RingFrame::Mono(sample) => {
-                            let _ = producer.push(sample); // full ring: drop (overrun)
-                        }
-                        RingFrame::Stereo(left, right) => {
-                            let _ = producer.push(left);
-                            let _ = producer.push(right);
+            {
+                let health = health.clone();
+                move |data: &[f32], _info: &cpal::InputCallbackInfo| {
+                    health.note_callback();
+                    for frame in data.chunks_exact(device_channels) {
+                        match ring_samples_for_frame(frame, device_channels, mode) {
+                            RingFrame::Mono(sample) => {
+                                let _ = producer.push(sample); // full ring: drop (overrun)
+                            }
+                            RingFrame::Stereo(left, right) => {
+                                let _ = producer.push(left);
+                                let _ = producer.push(right);
+                            }
                         }
                     }
                 }
             },
-            |err: cpal::StreamError| tracing::warn!("capture stream error: {err}"),
+            move |err: cpal::StreamError| health.note_error("capture", &err),
             None,
         )
         .map_err(AudioError::Build)?;
