@@ -31,6 +31,25 @@ the `rev` of the `mumble-client` dependency in `crates/rumble/Cargo.toml` to the
 `Cargo.lock` (`cargo update -p mumble-client`). The devcontainer mounts the parent folder, so the same
 patch path works inside it.
 
+## Build disk space in cloud sessions
+
+Cloud sessions have a small, fixed disk allowance, and Rust build output is large: one debug `target/` of
+`rumble` (gpui, gpui-component, sonora, aws-lc) grows to 10-20 GB, `librumble`'s to 2-3 GB, `~/.cargo` to
+about 2.5 GB. Several agents building in parallel worktrees can fill the disk. Learned on 2026-12-05:
+
+- **Do not clean build caches routinely.** Deleting `target/debug/incremental` or running `cargo clean`
+  after every build throws away the cache, and Rust rebuilds are slow. Clean only when free space on the
+  disk drops below about 15 GB (check `df -h` before a long build), and then remove the largest, least
+  useful target first (a finished worktree's, an old lock's).
+- **Clean up what you created when the work ends:** `cargo clean` (or delete `target/`) in temporary
+  worktrees, then `git worktree remove` them once their branch is merged.
+- **One heavy `rumble` build at a time if possible.** Parallel agents that each need a full `rumble` build
+  should limit jobs (`CARGO_BUILD_JOBS=2` on a 4-CPU machine) and, when they build the same `Cargo.lock`,
+  consider one shared `CARGO_TARGET_DIR` instead of one `target/` per worktree.
+- No release builds and no `cargo doc` unless the task needs them.
+- The system libraries `gpui`/`cpal` need to link (see `.devcontainer/Dockerfile`) are not installed in a
+  fresh cloud container; install them with `apt-get` before the first build.
+
 ## Code-style guidelines (from a full architectural review, 2026-07-29)
 
 A cross-cutting review of `rumble` + `librumble` found the codebase already disciplined and idiomatic in
