@@ -36,7 +36,7 @@ use gpui::{
     div, prelude::*, px, size, Anchor, App, AsyncApp, Bounds, Context, Entity, Global, IntoElement, PathPromptOptions, Render, SharedString,
     Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions,
 };
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
@@ -227,6 +227,23 @@ impl SettingsWindow {
         self.identities = self.identity_store.as_ref().and_then(|s| s.list().ok()).unwrap_or_default();
     }
 
+    /// Deletes the identity at `path` (after the UX-02 confirmation) and clears the active-identity setting
+    /// if it pointed there.
+    fn delete_identity(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if let Some(store) = self.identity_store.as_ref() {
+            if let Err(e) = store.delete(path) {
+                self.last_error = Some(format!("Unable to delete identity: {e}"));
+            } else {
+                if cx.global::<SettingsStore>().settings().active_identity_path.as_deref() == Some(path) {
+                    cx.global_mut::<SettingsStore>().set_active_identity_path(None);
+                }
+                self.last_error = None;
+            }
+        }
+        self.refresh_identities();
+        cx.notify();
+    }
+
     /// STEP 9: re-syncs one shortcut row's *displayed* value from `SettingsStore` without going through
     /// a real capture — used both to revert a row the user canceled reassigning away from (nothing was
     /// persisted in that path, so this just redraws the pre-capture value already in the store) and to
@@ -327,6 +344,15 @@ fn migration_failure_message<T, E: std::fmt::Display>(
     format!("Unable to migrate {count} {noun} — nothing was changed: {detail}")
 }
 
+/// Title and description of the identity-delete confirmation (UX-02, STEP 9.5; wording from the review's
+/// F02 recommendation): names the identity and says what is lost.
+fn delete_identity_copy(label: &str) -> (String, String) {
+    (
+        format!("Delete identity \u{201c}{label}\u{201d}?"),
+        "Its private key is deleted. Servers where you registered an account with this identity will no longer recognise you. This can't be undone.".to_string(),
+    )
+}
+
 fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
     let active_path = cx.global::<SettingsStore>().settings().active_identity_path.clone();
 
@@ -411,24 +437,31 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                                 entity_for_select.update(cx, |_, cx| cx.notify());
                             },
                         ))
-                        .child(Button::new("delete").small().danger().label("Delete").on_click(
-                            move |_, _, cx| {
-                                entity_for_delete.update(cx, |this, cx| {
-                                    if let Some(store) = this.identity_store.as_ref() {
-                                        if let Err(e) = store.delete(&path_for_delete) {
-                                            this.last_error = Some(format!("Unable to delete identity: {e}"));
-                                        } else {
-                                            if cx.global::<SettingsStore>().settings().active_identity_path.as_deref() == Some(path_for_delete.as_path()) {
-                                                cx.global_mut::<SettingsStore>().set_active_identity_path(None);
-                                            }
-                                            this.last_error = None;
-                                        }
-                                    }
-                                    this.refresh_identities();
-                                    cx.notify();
+                        // UX-02 (STEP 9.5, review F02): deleting an identity destroys the private key that servers
+                        // use to recognise registered accounts, so it is confirmed first — same `AlertDialog`
+                        // pattern as `ui::server_list`'s "Remove favorite?" confirmation.
+                        .child(Button::new("delete").small().danger().label("Delete…").on_click({
+                            let label = label.clone();
+                            move |_, window, cx| {
+                                let entity_for_delete = entity_for_delete.clone();
+                                let path_for_delete = path_for_delete.clone();
+                                let (title, description) = delete_identity_copy(&label);
+                                window.open_alert_dialog(cx, move |alert, _window, _cx| {
+                                    let entity_for_delete = entity_for_delete.clone();
+                                    let path_for_delete = path_for_delete.clone();
+                                    alert
+                                        .title(title.clone())
+                                        .description(description.clone())
+                                        .ok_text("Delete identity")
+                                        .ok_variant(ButtonVariant::Danger)
+                                        .show_cancel(true)
+                                        .on_ok(move |_, _window, cx| {
+                                            entity_for_delete.update(cx, |this, cx| this.delete_identity(&path_for_delete, cx));
+                                            true
+                                        })
                                 });
-                            },
-                        )),
+                            }
+                        })),
                 )
                 .into_any_element()
         }));
@@ -1647,11 +1680,19 @@ fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_vad_threshold, default_label_for_path, load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options};
+    use super::{clamp_vad_threshold, default_label_for_path, delete_identity_copy, load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options};
     use crate::net::TransmitMode;
     use gpui::SharedString;
     use gpui_component::ThemeRegistry;
     use std::path::Path;
+
+    #[test]
+    fn the_delete_identity_confirmation_names_the_identity_and_the_consequence() {
+        let (title, description) = delete_identity_copy("Work laptop");
+        assert_eq!(title, "Delete identity \u{201c}Work laptop\u{201d}?");
+        assert!(description.contains("no longer recognise you"), "{description}");
+        assert!(description.contains("can't be undone"), "{description}");
+    }
 
     #[test]
     fn default_label_for_path_uses_the_file_stem() {
