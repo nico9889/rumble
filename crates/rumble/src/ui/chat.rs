@@ -1374,9 +1374,9 @@ fn render_message(
         .into_any_element()
 }
 
-/// A server-originated notice, rendered as one subtle inline line — "HH:MM Server: text" — instead of
-/// a bubble (see `render_message`'s early-return doc for why). Muted color throughout (timestamp,
-/// "Server:" label, and the message text itself — `base_style`'s color is overridden explicitly rather
+/// A notice (the client's own, or the server's welcome text), rendered as one subtle inline line — "HH:MM text" — instead of
+/// a bubble (see `render_message`'s early-return doc for why). Muted color throughout (timestamp
+/// and the message text itself — `base_style`'s color is overridden explicitly rather
 /// than relying on the container's `.text_color()` to cascade into already-built `TextRun`s, which
 /// carry their own baked-in color once constructed).
 fn render_system_message(
@@ -1396,9 +1396,11 @@ fn render_system_message(
         .text_xs()
         .text_color(colors.muted_fg)
         .child(format_timestamp(message.timestamp))
-        .child(div().font_weight(FontWeight::BOLD).child("Server:"))
+        // STEP 9.5 (review F13): no "Server:" label any more. Almost every notice is the client's own
+        // (connection errors, voice/UDP state, permission denials, roster activity); the muted inline
+        // style already sets the line apart from what people said.
         // `flex_1()` here (row context, unlike `render_message`'s column) so a long system message
-        // shares the row with the timestamp/"Server:" label instead of claiming it outright. `min_w_0()`
+        // shares the row with the timestamp instead of claiming it outright. `min_w_0()`
         // belongs on *this* element specifically (see `render_list`'s doc for why: only the element
         // that actually carries `flex_1()` needs it — putting it on an ancestor too, instead of just
         // here, is what caused a real live regression there).
