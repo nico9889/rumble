@@ -1713,6 +1713,23 @@ with `h_resizable` roster/chat, not an isolated `ChatView`) — cause isolated t
 `h_flex` row, not just on the `flex_1()` column that actually requires it. 475 tests total (up from 473), clippy
 clean. New reusable test infrastructure: `debug_selector` on `chat-bubble-{index}`/`chat-log`.
 
+### STEP 9.2 — Upstream Mumble fix port — ✅ done (see `STEP_9.2_upstream_fix_port.md`)
+Opened on 2026-12-05 from a triage of the upstream Mumble (`dedc8fbf..ca092bfa`, 2026-06-28 → 2026-12-04) and
+libmumble history (`reviews/2026-12_upstream_mumble_fixes.md`) plus the architecture review
+(`reviews/2026-12_architecture_code_review.md`). Ported: state keyed by recycled session/channel ids is forgotten
+(#7402, #7517); audio device loss recovery and end of a speech burst when capture stops (#7134); certificate hash
+frozen once known (#7541); plus our own bugs: bounded jitter-buffer silence on forward frame-number jumps (remote
+crash), 30 s connect/TLS/handshake deadline and dead-server detection after 4 unanswered TCP pings, UDP voice in the
+TCP peer's address family (IPv6), bracketed IPv6 hosts in `mumble://` links. 475 → 509 tests. The timeout logic is
+expected to move down into librumble (work package WP-L03, planned in `librumble/porting/plans/`); rumble aligns then.
+
+### STEP 9.3 — Dependency refresh, GPUI Kit 0.12, Rust 1.100, plaintext tunnel voice — ✅ done (see `STEP_9.3_dependency_refresh.md`)
+`mumble-client` pin moved from `67c1594` to librumble `188f1da` (WP-L01 + WP-L02 + a dependency refresh). GPUI stack
+moved to GPUI Kit 0.12 / `gpui-pre` 0.3.15 from crates.io with exact pins (owner decision, replacing STEP 5.9's
+`git` dependencies); this requires **Rust 1.100** (owner decision; `rust-toolchain.toml`). cpal 0.18, rodio 0.23,
+sonora `6f6aaa8`, keyring `=4.2.0` and a semver refresh of the rest. Tunnelled voice is sent and read as plaintext,
+as upstream and Murmur do (item 1 of `WP-R02-rumble-tunnel-and-udp.md`; its UDP-policy item is still open).
+
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.
@@ -1746,7 +1763,9 @@ Talking UI, already in v1 — STEP 7).
 | Area | Decision |
 |---|---|
 | Workspace | Separate `rumble/`, `librumble` as a path dependency |
-| GUI | `gpui` + `gpui-component` (crates.io, exact pinned versions — see STEP 1) |
+| GUI | `gpui` + `gpui-component` (crates.io, exact pinned versions — see STEP 1; back on crates.io as GPUI Kit 0.12 / `gpui-pre` in STEP 9.3, after STEP 5.9's `git` period) |
+| Toolchain | Rust 1.100 for rumble (`rust-toolchain.toml`, STEP 9.3), required by GPUI Kit 0.12 |
+| Legacy servers | Servers older than Mumble 1.5 (legacy voice format) are **not supported** for outgoing voice, by design in librumble (`LegacySendingNotSupported`); rumble shows a one-time notice and keeps the TCP channel (chat, roster) working (owner decision, 2026-12-05) |
 | Log/rich-text | Custom-sanitized HTML subset, no WebView, no JS |
 | Voice — assembly | `VoiceSession` in `librumble` (STEP 6a), I/O in `rumble` (STEP 6b) |
 | Voice DSP | **Revised in STEP 6c**: `sonora`/`sonora-agc2` (pure Rust), no longer `webrtc-audio-processing` (no VAD, broken build on Windows — see STEP 6c) |
