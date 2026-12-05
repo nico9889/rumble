@@ -42,6 +42,17 @@ fn next_transmit_mode(mode: TransmitMode) -> TransmitMode {
     }
 }
 
+/// UX-04 (STEP 9.5): whether a shortcut bound to `combo` may fire while the compose box has focus. Only
+/// function keys (F1-F24, with or without modifiers): they neither type text nor drive the text field's own
+/// editing (Ctrl+A/C/V/Z, Alt+arrows, ...), so a match can't steal a keystroke meant for the message. A
+/// bare letter, digit, Space, or a Ctrl/Alt combination stays suppressed while composing, as before (STEP 9:
+/// "does this key produce text" can't be decided for every layout and IME). The default push-to-talk key,
+/// F8, is a function key, so push-to-talk keeps working right after chatting.
+fn fires_while_composing(combo: &state::KeyCombo) -> bool {
+    let key = combo.key.to_ascii_lowercase();
+    key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n))
+}
+
 /// STEP 7.1: mirrors the original client's own silent `CertWizard::generateNewCert()` fallback
 /// (`main.cpp`) — if `IdentityStore::list()` is completely empty (first launch, or every identity was
 /// deleted), generate one now, quietly, and mark it active, instead of leaving `rumble` connecting
@@ -73,6 +84,8 @@ struct RumbleWindow {
     /// optimistically from the key edge itself (see `sound::SoundEvent::PttOn`'s doc: no server echo
     /// exists for either, same reasoning as `SelfMute`/`SelfDeaf`).
     sound_engine: Rc<Option<SoundEngine>>,
+    /// UX-03 (STEP 9.5): the OS window title last set, so `render` only calls `set_window_title` on change.
+    window_title: String,
     /// Keeps the system-appearance observer (see `new`) alive for the window's lifetime — dropping a
     /// `Subscription` cancels it.
     _subscriptions: Vec<Subscription>,
@@ -98,6 +111,16 @@ impl RumbleWindow {
         let appearance_subscription = window.observe_window_appearance(|window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
         });
+        // UX-03 (STEP 9.5): the title bar shows `ui::connection_status`, which other windows also change.
+        let status_subscription = ui::connection_status::observe(cx);
+        // The roster tells the title which channel the local user is in.
+        let roster_subscription = cx.observe(&roster, |_, _, cx| cx.notify());
+        // UX-04 (STEP 9.5): the roster's transmit indicator shows the transmit mode and PTT key, both
+        // settings that the Settings window, the audio wizard and the CycleTransmitMode shortcut change.
+        let settings_subscription = cx.observe_global::<state::SettingsStore>({
+            let roster = roster.clone();
+            move |_, cx| roster.update(cx, |_, cx| cx.notify())
+        });
         Self {
             connection: ConnectionState::default(),
             roster,
@@ -105,7 +128,8 @@ impl RumbleWindow {
             net_bridge,
             sound_engine,
             app_menu_bar,
-            _subscriptions: vec![appearance_subscription],
+            window_title: String::new(),
+            _subscriptions: vec![appearance_subscription, status_subscription, roster_subscription, settings_subscription],
         }
     }
 
@@ -168,7 +192,22 @@ impl RumbleWindow {
 }
 
 impl Render for RumbleWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // UX-03 (STEP 9.5, review F03): the connection state used to be invisible (the title always said
+        // "Rumble"). The OS title names channel and server; the title bar shows the same status, a Cancel
+        // button while connecting, and the reason when a connection failed or was lost.
+        let status = ui::connection_status::current(cx);
+        let channel = {
+            let roster = self.roster.read(cx).roster();
+            roster.my_channel_id().and_then(|id| roster.channel_display_name(id)).map(str::to_string)
+        };
+        let title = status.window_title(channel.as_deref());
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+        let status_element = connection_status_element(&status, channel.as_deref(), self.net_bridge.clone(), cx);
+
         v_flex()
             .size_full()
             // STEP 9: general local-shortcut dispatch, only while this window has keyboard focus —
@@ -181,20 +220,21 @@ impl Render for RumbleWindow {
             // dedicated PTT field this used to read with the unified `Settings::shortcuts` map — see
             // `fire_shortcut`/`release_shortcut` below and PLAN.md's STEP 9 entry for the full design.
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                // Suppress every shortcut (PTT included) while the compose box has focus — see
-                // `ChatView::compose_is_focused`'s doc for why this must be a focus check, not a
-                // per-keystroke "does this produce text" heuristic (can't be proven complete across
-                // every keyboard layout/IME).
-                if this.chat.read(cx).compose_is_focused(window, cx) {
-                    return;
-                }
                 // `is_held` marks OS auto-repeat; only the true press edge should (re-)fire an action —
                 // repeating it every autorepeat tick would be harmless but wasteful.
                 if event.is_held {
                     return;
                 }
+                // While the compose box has focus, only bindings that can't type or edit text fire (UX-04,
+                // review F04: push-to-talk on F8 used to stop working right after chatting). Every other
+                // binding stays suppressed — see `fires_while_composing` for why the allowed set is limited
+                // to function keys rather than "anything that doesn't produce text".
+                let composing = this.chat.read(cx).compose_is_focused(window, cx);
                 let shortcuts = cx.global::<state::SettingsStore>().settings().shortcuts.clone();
                 for (action, combo) in shortcuts {
+                    if composing && !fires_while_composing(&combo) {
+                        continue;
+                    }
                     if combo.matches(&event.keystroke) {
                         this.fire_shortcut(action, window, cx);
                     }
@@ -228,8 +268,10 @@ impl Render for RumbleWindow {
                     h_flex()
                         .gap_2()
                         .items_center()
+                        .min_w_0()
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Rumble"))
-                        .child(self.app_menu_bar.clone()),
+                        .child(self.app_menu_bar.clone())
+                        .children(status_element),
                 ),
             )
             .child(
@@ -240,6 +282,52 @@ impl Render for RumbleWindow {
                 ),
             )
     }
+}
+
+/// The title bar's connection status (UX-03): "Connecting to X…" with Cancel, "Lobby on X", or "Couldn't
+/// connect to X" plus the reason after an alert icon. `None` while idle.
+fn connection_status_element(
+    status: &ui::connection_status::ConnectionStatus,
+    channel: Option<&str>,
+    net_bridge: Rc<NetworkBridge>,
+    cx: &App,
+) -> Option<gpui::AnyElement> {
+    use gpui_component::button::Button;
+    use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
+
+    let line = status.status_line(channel)?;
+    let connecting = status.phase == ui::connection_status::Phase::Connecting;
+    let error = status.error().map(str::to_string);
+    Some(
+        h_flex()
+            .id("connection-status")
+            .debug_selector(|| "connection-status".to_string())
+            .gap_1p5()
+            .items_center()
+            .min_w_0()
+            .text_sm()
+            .child(crate::ui::toolbar_divider(cx))
+            .when(error.is_some(), |this| this.child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger)))
+            .child(div().whitespace_nowrap().text_color(cx.theme().foreground).child(line))
+            .when_some(error, |this, error| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(error),
+                )
+            })
+            .when(connecting, |this| {
+                this.child(Button::new("cancel-connect").small().label("Cancel").on_click(move |_, _, cx| {
+                    net_bridge.disconnect();
+                    ui::connection_status::cancel(cx);
+                }))
+            })
+            .into_any_element(),
+    )
 }
 
 /// Plays each roster event's sound and folds its message into the chat log — shared tail of
@@ -341,7 +429,7 @@ fn main() {
         // the one output stream.
         let sound_engine = Rc::new(SoundEngine::new().ok());
 
-        let roster = cx.new(|_| RosterView::new(net_bridge.clone(), sound_engine.clone(), settings_snapshot.self_mute, settings_snapshot.self_deaf));
+        let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), sound_engine.clone(), settings_snapshot.self_mute, settings_snapshot.self_deaf, cx));
 
         // STEP 7: builds the "Settings" menu (Settings.../Talking UI toggle — see
         // `ui::app_menu`'s doc) and, as a side effect of its own init, opens the Talking UI window
@@ -775,6 +863,7 @@ fn main() {
                     window_state.connection.apply(&event);
                     cx.notify();
                 });
+                cx.update(|cx| ui::connection_status::apply_event(&event, cx));
             }
         })
         .detach();
@@ -799,6 +888,22 @@ mod tests {
         assert_eq!(next_transmit_mode(TransmitMode::Ptt), TransmitMode::Voice);
         assert_eq!(next_transmit_mode(TransmitMode::Voice), TransmitMode::Continuous);
         assert_eq!(next_transmit_mode(TransmitMode::Continuous), TransmitMode::Ptt);
+    }
+
+    #[test]
+    fn only_function_keys_fire_while_composing() {
+        for key in ["f1", "f8", "F12", "f24"] {
+            assert!(fires_while_composing(&state::KeyCombo::bare(key)), "{key}");
+        }
+        let mut ctrl_f8 = state::KeyCombo::bare("f8");
+        ctrl_f8.modifiers.control = true;
+        assert!(fires_while_composing(&ctrl_f8));
+        for key in ["h", "f", "1", "space", "enter", "f0", "f25", "fx", "escape"] {
+            assert!(!fires_while_composing(&state::KeyCombo::bare(key)), "{key}");
+        }
+        let mut ctrl_v = state::KeyCombo::bare("v");
+        ctrl_v.modifiers.control = true;
+        assert!(!fires_while_composing(&ctrl_v), "editing shortcuts of the text field must stay suppressed");
     }
 
     /// Regression test for a reported bug ("messages received but not sent"): exercises the *real*
@@ -829,7 +934,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().my_session = Some(1);
                     view.roster_mut().apply_user_state(&UserState {
@@ -883,7 +988,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().my_session = Some(1);
                     view.roster_mut().apply_user_state(&UserState {
@@ -981,7 +1086,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().my_session = Some(1);
                     view.roster_mut().apply_user_state(&UserState {
@@ -1015,6 +1120,88 @@ mod tests {
         });
         roster.update(cx, |roster, _cx| {
             assert!(!roster.self_mute(), "the 'h' in \"hello\" must not have engaged self-mute while composing");
+        });
+    }
+
+    /// UX-04 (STEP 9.5) regression test: a shortcut on a function key (push-to-talk's default, F8, is one) must
+    /// still fire while the compose box has focus. Uses `MuteSelf` on F9 because its effect is observable
+    /// on `RosterView` (push-to-talk's own effect lives on the network thread).
+    #[gpui::test]
+    async fn a_function_key_shortcut_fires_while_the_compose_box_has_focus(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings_dir = TestSettingsDir::new();
+        cx.update(|cx| {
+            let mut store = state::SettingsStore::at(settings_dir.path.join("settings.toml"));
+            store.bind_shortcut(ShortcutAction::MuteSelf, state::KeyCombo::bare("f9"));
+            cx.set_global(store);
+        });
+
+        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+        let net_bridge = Rc::new(net_bridge);
+
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            let net_bridge = net_bridge.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
+                let app_menu_bar = AppMenuBar::new(cx);
+                let rumble_window =
+                    cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                *holder.borrow_mut() = Some(rumble_window.clone());
+                Root::new(rumble_window, window, cx)
+            })
+        };
+
+        let rumble_window = holder.borrow_mut().take().unwrap();
+        let roster = cx.update(|_window, cx| rumble_window.read(cx).roster.clone());
+
+        let bounds = cx.debug_bounds("chat-input").expect("chat-input element should have rendered bounds");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.simulate_input("hi");
+        cx.simulate_keystrokes("f9");
+
+        roster.update(cx, |roster, _cx| {
+            assert!(roster.self_mute(), "F9 must reach the shortcut dispatch even while composing");
+        });
+    }
+
+    /// UX-03 (STEP 9.5): while an attempt runs, the title bar says so and offers Cancel; the OS title follows.
+    #[gpui::test]
+    async fn the_title_bar_shows_a_connection_attempt(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings_dir = TestSettingsDir::new();
+        cx.update(|cx| cx.set_global(state::SettingsStore::at(settings_dir.path.join("settings.toml"))));
+
+        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+        let net_bridge = Rc::new(net_bridge);
+
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            let net_bridge = net_bridge.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
+                let app_menu_bar = AppMenuBar::new(cx);
+                let rumble_window =
+                    cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                *holder.borrow_mut() = Some(rumble_window.clone());
+                Root::new(rumble_window, window, cx)
+            })
+        };
+        let rumble_window = holder.borrow_mut().take().unwrap();
+
+        assert!(cx.debug_bounds("connection-status").is_none(), "nothing to show while idle");
+        cx.update(|_window, cx| {
+            ui::connection_status::begin_connecting(
+                ui::connection_status::ConnectTarget { label: "Home".into(), favorite_id: None },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("connection-status").is_some(), "the attempt must be visible in the title bar");
+        cx.update(|_window, cx| {
+            assert_eq!(rumble_window.read(cx).window_title, "Connecting to Home… - rumble");
         });
     }
 

@@ -22,12 +22,13 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputState};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Root, Selectable, Sizable, TitleBar, WindowExt};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Root, Selectable, Sizable, TitleBar, WindowExt};
 
 use crate::identity::{IdentityStore, StoredIdentity};
 use crate::net::{ConnectParams, NetworkBridge};
 use crate::servers::{self, Favorite, FavoritesStore};
 use crate::state::SettingsStore;
+use crate::ui::connection_status::{self, ConnectTarget};
 
 #[derive(Default)]
 struct ServerListWindowState {
@@ -83,6 +84,8 @@ struct ServerListWindow {
     favorites: Vec<Favorite>,
     identity_store: Option<IdentityStore>,
     last_error: Option<String>,
+    /// UX-03 (STEP 9.5): re-renders on connection status changes (Connecting… row, inline failure).
+    _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl ServerListWindow {
@@ -98,10 +101,11 @@ impl ServerListWindow {
 
         let identity_store = IdentityStore::open().ok();
 
-        Self { net_bridge, favorites_store, favorites, identity_store, last_error: None }
+        let status_subscription = connection_status::observe(cx);
+        Self { net_bridge, favorites_store, favorites, identity_store, last_error: None, _subscriptions: vec![status_subscription] }
     }
 
-    fn connect_to(&mut self, favorite: &Favorite, cx: &App) {
+    fn connect_to(&mut self, favorite: &Favorite, cx: &mut App) {
         let password = match self.favorites_store.resolve_password(favorite) {
             Ok(password) => password,
             Err(e) => {
@@ -137,6 +141,9 @@ impl ServerListWindow {
         };
 
         self.net_bridge.connect(ConnectParams { host: favorite.host.clone(), port: favorite.port, username: favorite.username.clone(), password, identity });
+        // UX-03: the row shows "Connecting…" with a Cancel button until the attempt ends; a failure is
+        // shown at the top of this window (where Connect was clicked), not only in the main chat log.
+        connection_status::begin_connecting(ConnectTarget { label: favorite.name.clone(), favorite_id: Some(favorite.id.clone()) }, cx);
         self.last_error = None;
     }
 
@@ -155,6 +162,7 @@ impl Render for ServerListWindow {
 
         let mut sorted = self.favorites.clone();
         sorted.sort_by_key(|f| f.name.to_lowercase());
+        let status = connection_status::current(cx);
 
         v_flex()
             .size_full()
@@ -165,8 +173,8 @@ impl Render for ServerListWindow {
                     .overflow_hidden()
                     .p_3()
                     .gap_3()
-                    .when_some(self.last_error.clone(), |this, error| {
-                        this.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                    .when_some(self.last_error.clone().or_else(|| connect_failure_message(&status)), |this, error| {
+                        this.child(inline_error(error, cx))
                     })
                     .child(
                         v_flex()
@@ -174,7 +182,10 @@ impl Render for ServerListWindow {
                             .flex_1()
                             .overflow_y_scroll()
                             .gap_2()
-                            .children(sorted.into_iter().map(|favorite| favorite_row(favorite, entity.clone(), cx))),
+                            .children(sorted.into_iter().map(|favorite| {
+                                let connecting = status.is_connecting_to(&favorite.id);
+                                favorite_row(favorite, connecting, entity.clone(), cx)
+                            })),
                     )
                     .child(
                         Button::new("add-favorite").label("Add Favorite...").on_click(move |_, window, cx| {
@@ -185,7 +196,31 @@ impl Render for ServerListWindow {
     }
 }
 
-fn favorite_row(favorite: Favorite, entity: Entity<ServerListWindow>, cx: &App) -> impl IntoElement {
+/// The failure of the last attempt started from this window, as one line for the top of the window (UX-03).
+/// A connection that was up and later lost is not shown here: this window is about connecting.
+fn connect_failure_message(status: &connection_status::ConnectionStatus) -> Option<String> {
+    match &status.phase {
+        connection_status::Phase::ConnectFailed { reason } => {
+            let server = status.target.as_ref().map_or("the server", |t| t.label.as_str());
+            Some(format!("Couldn't connect to {server}: {reason}"))
+        }
+        _ => None,
+    }
+}
+
+/// An error line with an alert icon, in the normal text colour (the icon carries the colour; review F12).
+fn inline_error(message: String, cx: &App) -> impl IntoElement {
+    h_flex()
+        .id("server-list-error")
+        .debug_selector(|| "server-list-error".to_string())
+        .gap_2()
+        .items_start()
+        .text_sm()
+        .child(gpui_component::Icon::new(gpui_component::IconName::TriangleAlert).text_color(crate::ui::colors::status_icon(cx.theme().danger, cx)))
+        .child(div().flex_1().min_w_0().text_color(cx.theme().foreground).child(message))
+}
+
+fn favorite_row(favorite: Favorite, connecting: bool, entity: Entity<ServerListWindow>, cx: &App) -> impl IntoElement {
     let id_for_connect = favorite.id.clone();
     let id_for_remove = favorite.id.clone();
     let favorite_for_edit = favorite.clone();
@@ -207,13 +242,35 @@ fn favorite_row(favorite: Favorite, entity: Entity<ServerListWindow>, cx: &App) 
         .child(
             h_flex()
                 .gap_1()
-                .child(Button::new(format!("connect-{id_for_connect}")).small().primary().label("Connect").on_click(move |_, _, cx| {
-                    entity_for_connect.update(cx, |this, cx| {
-                        let target = this.favorites.iter().find(|f| f.id == id_for_connect).cloned().unwrap_or_else(|| favorite.clone());
-                        this.connect_to(&target, cx);
-                        cx.notify();
-                    });
-                }))
+                .when(connecting, |this| {
+                    // UX-03: while this favorite's attempt runs, the row says so and offers Cancel instead of
+                    // a second Connect.
+                    let entity_for_cancel = entity.clone();
+                    this.child(
+                        Button::new(format!("connecting-{id_for_connect}"))
+                            .small()
+                            .primary()
+                            .loading(true)
+                            .label("Connecting…")
+                            .disabled(true),
+                    )
+                    .child(Button::new(format!("cancel-{id_for_connect}")).small().label("Cancel").on_click(move |_, _, cx| {
+                        entity_for_cancel.update(cx, |this, cx| {
+                            this.net_bridge.disconnect();
+                            connection_status::cancel(cx);
+                            cx.notify();
+                        });
+                    }))
+                })
+                .when(!connecting, |this| {
+                    this.child(Button::new(format!("connect-{id_for_connect}")).small().primary().label("Connect").on_click(move |_, _, cx| {
+                        entity_for_connect.update(cx, |this, cx| {
+                            let target = this.favorites.iter().find(|f| f.id == id_for_connect).cloned().unwrap_or_else(|| favorite.clone());
+                            this.connect_to(&target, cx);
+                            cx.notify();
+                        });
+                    }))
+                })
                 .child(Button::new(format!("edit-{}", favorite_for_edit.id)).small().label("Edit").on_click(move |_, window, cx| {
                     open_favorite_dialog(entity_for_edit.clone(), Some(favorite_for_edit.clone()), window, cx);
                 }))
@@ -268,6 +325,46 @@ struct FavoriteForm {
     port_input: Entity<InputState>,
     username_input: Entity<InputState>,
     password_input: Entity<InputState>,
+    /// STEP 9.5 (review F15): why the last Add/Save was refused, shown under the field it is about.
+    error: Option<FormError>,
+}
+
+/// The form field a validation message belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormField {
+    Host,
+    Port,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormError {
+    field: FormField,
+    message: &'static str,
+}
+
+/// Validates the favorite form's name, host and port (STEP 9.5, review F15). An empty or invalid host used
+/// to be saved and a mistyped port silently became 64738, so the user found out only when connecting.
+/// Host is required; an empty port means the default; a name left empty falls back to the host.
+fn validate_favorite(name: &str, host: &str, port: &str) -> Result<(String, String, u16), FormError> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(FormError { field: FormField::Host, message: "Enter the server's address, for example mumble.example.org." });
+    }
+    if host.contains(char::is_whitespace) {
+        return Err(FormError { field: FormField::Host, message: "The address can't contain spaces." });
+    }
+    let port = match port.trim() {
+        "" => DEFAULT_MUMBLE_PORT,
+        text => match text.parse::<u16>() {
+            Ok(port) if port > 0 => port,
+            _ => return Err(FormError { field: FormField::Port, message: "Enter a port from 1 to 65535 (Mumble's default is 64738)." }),
+        },
+    };
+    let name = match name.trim() {
+        "" => host.to_string(),
+        name => name.to_string(),
+    };
+    Ok((name, host.to_string(), port))
 }
 
 impl FavoriteForm {
@@ -308,17 +405,36 @@ impl FavoriteForm {
             port_input,
             username_input,
             password_input,
+            error: None,
         }
     }
 
-    fn values(&self, cx: &App) -> (String, String, u16, String, Option<String>, Option<String>, Option<PathBuf>) {
-        let name = self.name_input.read(cx).value().to_string();
-        let host = self.host_input.read(cx).value().to_string();
-        let port = self.port_input.read(cx).value().parse::<u16>().unwrap_or(DEFAULT_MUMBLE_PORT);
+    #[allow(clippy::type_complexity)]
+    fn values(&self, cx: &App) -> Result<(String, String, u16, String, Option<String>, Option<String>, Option<PathBuf>), FormError> {
+        let (name, host, port) = validate_favorite(
+            &self.name_input.read(cx).value(),
+            &self.host_input.read(cx).value(),
+            &self.port_input.read(cx).value(),
+        )?;
         let username = self.username_input.read(cx).value().to_string();
         let password_text = self.password_input.read(cx).value().to_string();
         let password = (!password_text.is_empty()).then_some(password_text);
-        (name, host, port, username, password, self.url.clone(), self.selected_identity.clone())
+        Ok((name, host, port, username, password, self.url.clone(), self.selected_identity.clone()))
+    }
+
+    /// The validation message for `field`, if the last Add/Save was refused because of it.
+    fn field_error(&self, field: FormField, cx: &App) -> Option<impl IntoElement> {
+        let error = self.error.as_ref().filter(|e| e.field == field)?;
+        Some(
+            div()
+                .id(match field {
+                    FormField::Host => "favorite-host-error",
+                    FormField::Port => "favorite-port-error",
+                })
+                .text_sm()
+                .text_color(crate::ui::colors::status_text(cx.theme().danger, cx))
+                .child(error.message),
+        )
     }
 }
 
@@ -386,10 +502,23 @@ impl Render for FavoriteForm {
 
         form = form
             .child(v_flex().gap_1().child(div().text_sm().child("Name")).child(Input::new(&self.name_input)))
-            .child(v_flex().gap_1().child(div().text_sm().child("Host")).child(Input::new(&self.host_input)))
-            .child(v_flex().gap_1().child(div().text_sm().child("Port")).child(Input::new(&self.port_input)))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child("Host"))
+                    .child(Input::new(&self.host_input))
+                    .children(self.field_error(FormField::Host, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child("Port"))
+                    .child(Input::new(&self.port_input))
+                    .children(self.field_error(FormField::Port, cx)),
+            )
             .child(v_flex().gap_1().child(div().text_sm().child("Username")).child(Input::new(&self.username_input)))
-            .child(v_flex().gap_1().child(div().text_sm().child("Password")).child(Input::new(&self.password_input)));
+            // UX-05 (STEP 9.5): GPUI Kit's own eye toggle, named "Show password"/"Hide password".
+            .child(v_flex().gap_1().child(div().text_sm().child("Password")).child(Input::new(&self.password_input).mask_toggle()));
 
         let mut identity_rows = v_flex().gap_1();
         let entity_for_none = entity.clone();
@@ -504,7 +633,18 @@ fn open_favorite_dialog(entity: Entity<ServerListWindow>, existing: Option<Favor
             .child(form.clone())
             .button_props(DialogButtonProps::default().ok_text(save_label).show_cancel(true))
             .on_ok(move |_, _window, cx| {
-                let (name, host, port, username, password, url, identity_path) = form.read(cx).values(cx);
+                // STEP 9.5 (F15): an invalid form keeps the dialog open and says what to fix.
+                let values = form.read(cx).values(cx);
+                let (name, host, port, username, password, url, identity_path) = match values {
+                    Ok(values) => values,
+                    Err(error) => {
+                        form.update(cx, |form, cx| {
+                            form.error = Some(error);
+                            cx.notify();
+                        });
+                        return false;
+                    }
+                };
                 entity_for_ok.update(cx, |this, cx| {
                     let saved = this.favorites_store.save(servers::NewFavorite {
                         id: existing_id.clone(),
@@ -527,4 +667,27 @@ fn open_favorite_dialog(entity: Entity<ServerListWindow>, existing: Option<Favor
                 true
             })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_favorite, FormField, DEFAULT_MUMBLE_PORT};
+
+    #[test]
+    fn a_favorite_needs_a_host_and_a_valid_port() {
+        assert_eq!(validate_favorite("Home", "  ", "64738").unwrap_err().field, FormField::Host);
+        assert_eq!(validate_favorite("Home", "my host", "64738").unwrap_err().field, FormField::Host);
+        for port in ["abc", "0", "70000", "-1"] {
+            assert_eq!(validate_favorite("Home", "example.org", port).unwrap_err().field, FormField::Port, "{port}");
+        }
+    }
+
+    #[test]
+    fn an_empty_port_means_the_default_and_an_empty_name_falls_back_to_the_host() {
+        assert_eq!(
+            validate_favorite("", " example.org ", "").unwrap(),
+            ("example.org".to_string(), "example.org".to_string(), DEFAULT_MUMBLE_PORT)
+        );
+        assert_eq!(validate_favorite("Home", "example.org", " 1234 ").unwrap(), ("Home".to_string(), "example.org".to_string(), 1234));
+    }
 }
