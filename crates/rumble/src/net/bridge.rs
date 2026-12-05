@@ -923,7 +923,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     Vec::new()
                 } else if let Some(endpoints) = audio.endpoints.as_ref() {
                     let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let frames = path.drain_capture(&mut guard.capture, ptt_down);
+                    let frames = path.drain_capture(&mut guard.capture, ptt_down, Instant::now());
 
                     if let Some(mixer) = mixer.as_mut() {
                         let block_len = guard.playback_channels * crate::audio::FRAME_SAMPLES;
