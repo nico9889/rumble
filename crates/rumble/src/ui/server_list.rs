@@ -420,7 +420,7 @@ impl Render for FavoriteForm {
             identity_rows = identity_rows.child(
                 Button::new(("identity-option", index as u64))
                     .small()
-                    .label(stored.identity.label.clone())
+                    .label(stored.label.clone())
                     .selected(is_selected)
                     .on_click(move |_, _, cx| {
                         entity_for_row.update(cx, |this, cx| {
@@ -449,7 +449,7 @@ fn open_favorite_dialog(entity: Entity<ServerListWindow>, existing: Option<Favor
         .active_identity_path
         .as_ref()
         .and_then(|active| identities.iter().find(|stored| stored.path == *active))
-        .map(|stored| stored.identity.label.clone());
+        .map(|stored| stored.label.clone());
     let initial_password = existing
         .as_ref()
         .and_then(|f| entity.read(cx).favorites_store.resolve_password(f).unwrap_or_else(|e| {

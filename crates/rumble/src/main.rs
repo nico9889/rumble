@@ -19,6 +19,7 @@ mod identity;
 mod migration;
 mod net;
 mod secret_store;
+mod secure_fs;
 mod servers;
 mod sound;
 mod state;
@@ -260,9 +261,13 @@ fn main() {
     // went nowhere, and the network bridge had no diagnostics of its own to enable in the first place.
     // `RUST_LOG` follows the usual `tracing_subscriber::EnvFilter` syntax, e.g. `RUST_LOG=rumble=debug`
     // for just this crate's own logging, or `RUST_LOG=debug` for everything including dependencies.
+    // Default: warnings from everything plus rumble's own info lines (device recovery, the startup
+    // version line below), so a log attached to a bug report says which build produced it.
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,rumble=info".into()))
         .init();
+    // Upstream PR #7252: the client version at startup.
+    tracing::info!("rumble {} starting on {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
 
     gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
@@ -327,6 +332,7 @@ fn main() {
         let level_stats = audio_controller.as_ref().map(|c| c.borrow().level_stats());
 
         let (net_bridge, net_events) = NetworkBridge::spawn(voice_endpoints, settings_snapshot.voice_options, level_stats);
+        net_bridge.seed_self_audio(net::SelfAudioState { mute: settings_snapshot.self_mute, deaf: settings_snapshot.self_deaf });
         let net_bridge = Rc::new(net_bridge);
         // Best-effort: a missing/unavailable audio output device must not prevent the app from
         // starting, only silence notification sounds. `Rc`-wrapped so both this event loop and

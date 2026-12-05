@@ -14,30 +14,39 @@ use serde::Serialize;
 /// resolved at all — callers degrade to defaults/in-memory-only in that case, same as every existing
 /// caller already did before this was factored out.
 pub fn default_path(filename: &str) -> Option<PathBuf> {
-    let (qualifier, organization, application) = crate::app_identity::PROJECT_DIRS_IDENTIFIER;
-    let project_dirs = directories::ProjectDirs::from(qualifier, organization, application)?;
-    Some(project_dirs.config_dir().join(filename))
+    Some(default_dir()?.join(filename))
 }
 
-/// Best-effort save: creates the parent directory if needed, serializes `value` as pretty TOML, and
-/// writes it — any failure (read-only filesystem, serialization error) is logged and swallowed, never
-/// surfaced to the caller. `what` names the file for the warning message (e.g. `"settings"`, `"trust
-/// store"`). A `None` path (home directory couldn't be resolved) is a silent no-op, matching the
-/// "never block on a missing home directory" precedent shared by every per-user store in this crate.
-pub fn save_pretty_toml<T: Serialize>(path: Option<&Path>, value: &T, what: &str) {
-    let Some(path) = path else { return };
+/// Serializes `value` as pretty TOML and writes it through [`crate::secure_fs::write_private`]
+/// (atomic, 0600 file, missing directories 0700). When `path` lies directly in rumble's own config
+/// directory, that directory is also tightened to 0700 (older versions created it with the umask
+/// default). Errors are returned, for callers that must not lose data silently (the TLS pin store).
+pub fn write_pretty_toml<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let contents = toml::to_string_pretty(value).map_err(std::io::Error::other)?;
+    crate::secure_fs::write_private(path, contents.as_bytes())?;
     if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!("failed to create the {what} directory: {e}");
-            return;
-        }
-    }
-    match toml::to_string_pretty(value) {
-        Ok(contents) => {
-            if let Err(e) = std::fs::write(path, contents) {
-                tracing::warn!("failed to save {what}: {e}");
+        if default_dir().as_deref() == Some(parent) {
+            if let Err(e) = crate::secure_fs::restrict_dir(parent) {
+                tracing::warn!("failed to restrict the permissions of {}: {e}", parent.display());
             }
         }
-        Err(e) => tracing::warn!("failed to serialize {what}: {e}"),
     }
+    Ok(())
+}
+
+/// Best-effort save over [`write_pretty_toml`]: any failure (read-only filesystem, serialization
+/// error) is logged and swallowed, never surfaced to the caller. `what` names the file for the warning
+/// message (e.g. `"settings"`). A `None` path (home directory couldn't be resolved) is a silent no-op,
+/// matching the "never block on a missing home directory" precedent shared by every per-user store.
+pub fn save_pretty_toml<T: Serialize>(path: Option<&Path>, value: &T, what: &str) {
+    let Some(path) = path else { return };
+    if let Err(e) = write_pretty_toml(path, value) {
+        tracing::warn!("failed to save {what}: {e}");
+    }
+}
+
+/// rumble's own per-user config directory, if a home directory can be resolved.
+fn default_dir() -> Option<PathBuf> {
+    let (qualifier, organization, application) = crate::app_identity::PROJECT_DIRS_IDENTIFIER;
+    Some(directories::ProjectDirs::from(qualifier, organization, application)?.config_dir().to_path_buf())
 }

@@ -381,7 +381,7 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
         let entity_for_delete = entity.clone();
         let path_for_select = stored.path.clone();
         let path_for_delete = stored.path.clone();
-        let label = stored.identity.label.clone();
+        let label = stored.label.clone();
 
         group = group.item(SettingItem::render(move |_, _, cx| {
             let path_for_select = path_for_select.clone();
