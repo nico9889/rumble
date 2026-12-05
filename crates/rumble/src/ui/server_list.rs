@@ -22,12 +22,13 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputState};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Root, Selectable, Sizable, TitleBar, WindowExt};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Root, Selectable, Sizable, TitleBar, WindowExt};
 
 use crate::identity::{IdentityStore, StoredIdentity};
 use crate::net::{ConnectParams, NetworkBridge};
 use crate::servers::{self, Favorite, FavoritesStore};
 use crate::state::SettingsStore;
+use crate::ui::connection_status::{self, ConnectTarget};
 
 #[derive(Default)]
 struct ServerListWindowState {
@@ -83,6 +84,8 @@ struct ServerListWindow {
     favorites: Vec<Favorite>,
     identity_store: Option<IdentityStore>,
     last_error: Option<String>,
+    /// UX-03 (STEP 9.5): re-renders on connection status changes (Connecting… row, inline failure).
+    _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl ServerListWindow {
@@ -98,10 +101,11 @@ impl ServerListWindow {
 
         let identity_store = IdentityStore::open().ok();
 
-        Self { net_bridge, favorites_store, favorites, identity_store, last_error: None }
+        let status_subscription = connection_status::observe(cx);
+        Self { net_bridge, favorites_store, favorites, identity_store, last_error: None, _subscriptions: vec![status_subscription] }
     }
 
-    fn connect_to(&mut self, favorite: &Favorite, cx: &App) {
+    fn connect_to(&mut self, favorite: &Favorite, cx: &mut App) {
         let password = match self.favorites_store.resolve_password(favorite) {
             Ok(password) => password,
             Err(e) => {
@@ -137,6 +141,9 @@ impl ServerListWindow {
         };
 
         self.net_bridge.connect(ConnectParams { host: favorite.host.clone(), port: favorite.port, username: favorite.username.clone(), password, identity });
+        // UX-03: the row shows "Connecting…" with a Cancel button until the attempt ends; a failure is
+        // shown at the top of this window (where Connect was clicked), not only in the main chat log.
+        connection_status::begin_connecting(ConnectTarget { label: favorite.name.clone(), favorite_id: Some(favorite.id.clone()) }, cx);
         self.last_error = None;
     }
 
@@ -155,6 +162,7 @@ impl Render for ServerListWindow {
 
         let mut sorted = self.favorites.clone();
         sorted.sort_by_key(|f| f.name.to_lowercase());
+        let status = connection_status::current(cx);
 
         v_flex()
             .size_full()
@@ -165,8 +173,8 @@ impl Render for ServerListWindow {
                     .overflow_hidden()
                     .p_3()
                     .gap_3()
-                    .when_some(self.last_error.clone(), |this, error| {
-                        this.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                    .when_some(self.last_error.clone().or_else(|| connect_failure_message(&status)), |this, error| {
+                        this.child(inline_error(error, cx))
                     })
                     .child(
                         v_flex()
@@ -174,7 +182,10 @@ impl Render for ServerListWindow {
                             .flex_1()
                             .overflow_y_scroll()
                             .gap_2()
-                            .children(sorted.into_iter().map(|favorite| favorite_row(favorite, entity.clone(), cx))),
+                            .children(sorted.into_iter().map(|favorite| {
+                                let connecting = status.is_connecting_to(&favorite.id);
+                                favorite_row(favorite, connecting, entity.clone(), cx)
+                            })),
                     )
                     .child(
                         Button::new("add-favorite").label("Add Favorite...").on_click(move |_, window, cx| {
@@ -185,7 +196,31 @@ impl Render for ServerListWindow {
     }
 }
 
-fn favorite_row(favorite: Favorite, entity: Entity<ServerListWindow>, cx: &App) -> impl IntoElement {
+/// The failure of the last attempt started from this window, as one line for the top of the window (UX-03).
+/// A connection that was up and later lost is not shown here: this window is about connecting.
+fn connect_failure_message(status: &connection_status::ConnectionStatus) -> Option<String> {
+    match &status.phase {
+        connection_status::Phase::ConnectFailed { reason } => {
+            let server = status.target.as_ref().map_or("the server", |t| t.label.as_str());
+            Some(format!("Couldn't connect to {server}: {reason}"))
+        }
+        _ => None,
+    }
+}
+
+/// An error line with an alert icon, in the normal text colour (the icon carries the colour; review F12).
+fn inline_error(message: String, cx: &App) -> impl IntoElement {
+    h_flex()
+        .id("server-list-error")
+        .debug_selector(|| "server-list-error".to_string())
+        .gap_2()
+        .items_start()
+        .text_sm()
+        .child(gpui_component::Icon::new(gpui_component::IconName::TriangleAlert).text_color(cx.theme().danger))
+        .child(div().flex_1().min_w_0().text_color(cx.theme().foreground).child(message))
+}
+
+fn favorite_row(favorite: Favorite, connecting: bool, entity: Entity<ServerListWindow>, cx: &App) -> impl IntoElement {
     let id_for_connect = favorite.id.clone();
     let id_for_remove = favorite.id.clone();
     let favorite_for_edit = favorite.clone();
@@ -207,13 +242,35 @@ fn favorite_row(favorite: Favorite, entity: Entity<ServerListWindow>, cx: &App) 
         .child(
             h_flex()
                 .gap_1()
-                .child(Button::new(format!("connect-{id_for_connect}")).small().primary().label("Connect").on_click(move |_, _, cx| {
-                    entity_for_connect.update(cx, |this, cx| {
-                        let target = this.favorites.iter().find(|f| f.id == id_for_connect).cloned().unwrap_or_else(|| favorite.clone());
-                        this.connect_to(&target, cx);
-                        cx.notify();
-                    });
-                }))
+                .when(connecting, |this| {
+                    // UX-03: while this favorite's attempt runs, the row says so and offers Cancel instead of
+                    // a second Connect.
+                    let entity_for_cancel = entity.clone();
+                    this.child(
+                        Button::new(format!("connecting-{id_for_connect}"))
+                            .small()
+                            .primary()
+                            .loading(true)
+                            .label("Connecting…")
+                            .disabled(true),
+                    )
+                    .child(Button::new(format!("cancel-{id_for_connect}")).small().label("Cancel").on_click(move |_, _, cx| {
+                        entity_for_cancel.update(cx, |this, cx| {
+                            this.net_bridge.disconnect();
+                            connection_status::cancel(cx);
+                            cx.notify();
+                        });
+                    }))
+                })
+                .when(!connecting, |this| {
+                    this.child(Button::new(format!("connect-{id_for_connect}")).small().primary().label("Connect").on_click(move |_, _, cx| {
+                        entity_for_connect.update(cx, |this, cx| {
+                            let target = this.favorites.iter().find(|f| f.id == id_for_connect).cloned().unwrap_or_else(|| favorite.clone());
+                            this.connect_to(&target, cx);
+                            cx.notify();
+                        });
+                    }))
+                })
                 .child(Button::new(format!("edit-{}", favorite_for_edit.id)).small().label("Edit").on_click(move |_, window, cx| {
                     open_favorite_dialog(entity_for_edit.clone(), Some(favorite_for_edit.clone()), window, cx);
                 }))

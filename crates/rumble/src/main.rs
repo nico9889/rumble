@@ -72,6 +72,8 @@ struct RumbleWindow {
     /// optimistically from the key edge itself (see `sound::SoundEvent::PttOn`'s doc: no server echo
     /// exists for either, same reasoning as `SelfMute`/`SelfDeaf`).
     sound_engine: Rc<Option<SoundEngine>>,
+    /// UX-03 (STEP 9.5): the OS window title last set, so `render` only calls `set_window_title` on change.
+    window_title: String,
     /// Keeps the system-appearance observer (see `new`) alive for the window's lifetime — dropping a
     /// `Subscription` cancels it.
     _subscriptions: Vec<Subscription>,
@@ -97,6 +99,10 @@ impl RumbleWindow {
         let appearance_subscription = window.observe_window_appearance(|window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
         });
+        // UX-03 (STEP 9.5): the title bar shows `ui::connection_status`, which other windows also change.
+        let status_subscription = ui::connection_status::observe(cx);
+        // The roster tells the title which channel the local user is in.
+        let roster_subscription = cx.observe(&roster, |_, _, cx| cx.notify());
         Self {
             connection: ConnectionState::default(),
             roster,
@@ -104,7 +110,8 @@ impl RumbleWindow {
             net_bridge,
             sound_engine,
             app_menu_bar,
-            _subscriptions: vec![appearance_subscription],
+            window_title: String::new(),
+            _subscriptions: vec![appearance_subscription, status_subscription, roster_subscription],
         }
     }
 
@@ -167,7 +174,22 @@ impl RumbleWindow {
 }
 
 impl Render for RumbleWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // UX-03 (STEP 9.5, review F03): the connection state used to be invisible (the title always said
+        // "Rumble"). The OS title names channel and server; the title bar shows the same status, a Cancel
+        // button while connecting, and the reason when a connection failed or was lost.
+        let status = ui::connection_status::current(cx);
+        let channel = {
+            let roster = self.roster.read(cx).roster();
+            roster.my_channel_id().and_then(|id| roster.channel_display_name(id)).map(str::to_string)
+        };
+        let title = status.window_title(channel.as_deref());
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+        let status_element = connection_status_element(&status, channel.as_deref(), self.net_bridge.clone(), cx);
+
         v_flex()
             .size_full()
             // STEP 9: general local-shortcut dispatch, only while this window has keyboard focus —
@@ -227,8 +249,10 @@ impl Render for RumbleWindow {
                     h_flex()
                         .gap_2()
                         .items_center()
+                        .min_w_0()
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Rumble"))
-                        .child(self.app_menu_bar.clone()),
+                        .child(self.app_menu_bar.clone())
+                        .children(status_element),
                 ),
             )
             .child(
@@ -239,6 +263,52 @@ impl Render for RumbleWindow {
                 ),
             )
     }
+}
+
+/// The title bar's connection status (UX-03): "Connecting to X…" with Cancel, "Lobby on X", or "Couldn't
+/// connect to X" plus the reason after an alert icon. `None` while idle.
+fn connection_status_element(
+    status: &ui::connection_status::ConnectionStatus,
+    channel: Option<&str>,
+    net_bridge: Rc<NetworkBridge>,
+    cx: &App,
+) -> Option<gpui::AnyElement> {
+    use gpui_component::button::Button;
+    use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
+
+    let line = status.status_line(channel)?;
+    let connecting = status.phase == ui::connection_status::Phase::Connecting;
+    let error = status.error().map(str::to_string);
+    Some(
+        h_flex()
+            .id("connection-status")
+            .debug_selector(|| "connection-status".to_string())
+            .gap_1p5()
+            .items_center()
+            .min_w_0()
+            .text_sm()
+            .child(crate::ui::toolbar_divider(cx))
+            .when(error.is_some(), |this| this.child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger)))
+            .child(div().whitespace_nowrap().text_color(cx.theme().foreground).child(line))
+            .when_some(error, |this, error| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(error),
+                )
+            })
+            .when(connecting, |this| {
+                this.child(Button::new("cancel-connect").small().label("Cancel").on_click(move |_, _, cx| {
+                    net_bridge.disconnect();
+                    ui::connection_status::cancel(cx);
+                }))
+            })
+            .into_any_element(),
+    )
 }
 
 /// Plays each roster event's sound and folds its message into the chat log — shared tail of
@@ -769,6 +839,7 @@ fn main() {
                     window_state.connection.apply(&event);
                     cx.notify();
                 });
+                cx.update(|cx| ui::connection_status::apply_event(&event, cx));
             }
         })
         .detach();
@@ -1009,6 +1080,47 @@ mod tests {
         });
         roster.update(cx, |roster, _cx| {
             assert!(!roster.self_mute(), "the 'h' in \"hello\" must not have engaged self-mute while composing");
+        });
+    }
+
+
+
+    /// UX-03 (STEP 9.5): while an attempt runs, the title bar says so and offers Cancel; the OS title follows.
+    #[gpui::test]
+    async fn the_title_bar_shows_a_connection_attempt(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings_dir = TestSettingsDir::new();
+        cx.update(|cx| cx.set_global(state::SettingsStore::at(settings_dir.path.join("settings.toml"))));
+
+        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+        let net_bridge = Rc::new(net_bridge);
+
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            let net_bridge = net_bridge.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let app_menu_bar = AppMenuBar::new(cx);
+                let rumble_window =
+                    cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                *holder.borrow_mut() = Some(rumble_window.clone());
+                Root::new(rumble_window, window, cx)
+            })
+        };
+        let rumble_window = holder.borrow_mut().take().unwrap();
+
+        assert!(cx.debug_bounds("connection-status").is_none(), "nothing to show while idle");
+        cx.update(|_window, cx| {
+            ui::connection_status::begin_connecting(
+                ui::connection_status::ConnectTarget { label: "Home".into(), favorite_id: None },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("connection-status").is_some(), "the attempt must be visible in the title bar");
+        cx.update(|_window, cx| {
+            assert_eq!(rumble_window.read(cx).window_title, "Connecting to Home… - rumble");
         });
     }
 

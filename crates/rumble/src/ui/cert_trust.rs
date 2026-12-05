@@ -88,6 +88,9 @@ struct CertTrustWindow {
     /// one-shot window) — a list of (label, value) rows for the "Certificate details" accordion body.
     details: Vec<(String, String)>,
     details_open: bool,
+    /// UX-03: closing this window any other way than Trust (Esc, the close button) also ends the
+    /// "waiting for the certificate decision" status.
+    _release: gpui::Subscription,
 }
 
 impl CertTrustWindow {
@@ -97,17 +100,38 @@ impl CertTrustWindow {
         presented_digest: [u8; DIGEST_LEN],
         previous_digest: Option<[u8; DIGEST_LEN]>,
         retry: ConnectParams,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
-        Self { net_bridge, presented_digest, previous_digest, retry, details: describe_certificate(&presented_cert_der), details_open: false }
+        let release = cx.on_release(|_, cx| {
+            if crate::ui::connection_status::current(cx).phase == crate::ui::connection_status::Phase::AwaitingTrust {
+                crate::ui::connection_status::cancel(cx);
+            }
+        });
+        Self {
+            net_bridge,
+            presented_digest,
+            previous_digest,
+            retry,
+            details: describe_certificate(&presented_cert_der),
+            details_open: false,
+            _release: release,
+        }
     }
 
-    fn accept(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.net_bridge.accept_certificate_and_connect(self.presented_digest, self.retry.clone());
+        // UX-03 (STEP 9.5): the retry is a new attempt for the same target (its label was recorded when
+        // Connect was clicked; `host:port` if this attempt somehow had none).
+        let target = crate::ui::connection_status::current(cx).target.unwrap_or_else(|| crate::ui::connection_status::ConnectTarget {
+            label: format!("{}:{}", self.retry.host, self.retry.port),
+            favorite_id: None,
+        });
+        crate::ui::connection_status::begin_connecting(target, cx);
         window.remove_window();
     }
 
-    fn reject(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn reject(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::ui::connection_status::cancel(cx);
         window.remove_window();
     }
 }
