@@ -24,7 +24,10 @@ use crate::secret_store::{KeyringSecretStore, SecretStore, SecretStoreError};
 /// Where a [`Favorite`]'s password currently lives — marks the format the same way `identity::store`'s
 /// `.p12`/`.cert` file extension does, just as a struct field instead (there's no per-favorite file to
 /// carry it on: every favorite lives inside the one `Settings::favorites` `Vec`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written and redacts the plaintext password (CLAUDE.md rule, review M8), which also
+/// keeps `Favorite`'s and `state::Settings`'s derived `Debug` free of it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum FavoritePassword {
     /// No password saved — the connect flow prompts for one, or connects without one, same as leaving
     /// the field blank in the original client's own `ConnectDialogEdit`.
@@ -35,6 +38,16 @@ pub enum FavoritePassword {
     Plaintext(String),
     /// Stored in the OS Keychain, under `FavoritesStore::keychain_id(&favorite.id)`.
     Keychain,
+}
+
+impl std::fmt::Debug for FavoritePassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FavoritePassword::None => f.write_str("None"),
+            FavoritePassword::Plaintext(_) => f.write_str("Plaintext(<redacted>)"),
+            FavoritePassword::Keychain => f.write_str("Keychain"),
+        }
+    }
 }
 
 /// One saved server. `id` is a creation-time UUID v4 — stable across a rename/edit, unlike `name`/
@@ -329,7 +342,10 @@ impl FavoritesStore {
 /// clipboard for one of these when it opens, mirroring the original client's own `ConnectDialogEdit::
 /// updateFromClipboard`/`ServerItem::fromUrl` (`mumble/src/mumble/ConnectDialog.cpp`). Fields the link
 /// doesn't carry are `None`, left for the form's own defaults/placeholders.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` is hand-written and redacts `password` (CLAUDE.md rule): a `mumble://user:pass@host` link
+/// carries one in clear.
+#[derive(Clone, PartialEq)]
 pub struct ParsedFavoriteUrl {
     pub name: Option<String>,
     pub host: String,
@@ -339,6 +355,19 @@ pub struct ParsedFavoriteUrl {
     /// The link's own `url` query parameter (a server-supplied redirect/info page), if present — see
     /// `Favorite::url`'s own doc.
     pub url: Option<String>,
+}
+
+impl std::fmt::Debug for ParsedFavoriteUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedFavoriteUrl")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("url", &self.url)
+            .finish()
+    }
 }
 
 /// Parses a `mumble://[user[:password]@]host[:port][/channel][?title=...&url=...]` link — the format
@@ -656,5 +685,29 @@ mod tests {
     #[test]
     fn rejects_plain_text_with_no_scheme() {
         assert_eq!(parse_mumble_url("just some plain text"), None);
+    }
+
+    /// CLAUDE.md rule / review M8: no `Debug` output of a type that carries a saved password may
+    /// contain it (`state::settings`'s tests cover the whole `Settings` that embeds the favorites list).
+    #[test]
+    fn debug_output_never_contains_a_plaintext_password() {
+        let secret = "hunter2-very-secret";
+        let favorite = Favorite {
+            id: "id".into(),
+            name: "name".into(),
+            host: "example.org".into(),
+            port: 64738,
+            username: "user".into(),
+            password: FavoritePassword::Plaintext(secret.into()),
+            url: None,
+            identity_path: None,
+        };
+        let parsed = parse_mumble_url(&format!("mumble://user:{secret}@example.org")).unwrap();
+        assert_eq!(parsed.password.as_deref(), Some(secret));
+
+        for output in [format!("{favorite:?}"), format!("{parsed:?}"), format!("{:#?}", favorite.password)] {
+            assert!(!output.contains(secret), "password leaked into Debug output: {output}");
+            assert!(output.contains("<redacted>"), "the redaction should be visible: {output}");
+        }
     }
 }

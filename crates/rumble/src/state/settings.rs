@@ -707,6 +707,26 @@ mod tests {
         assert!(!store.settings().audio_wizard_shown);
     }
 
+    /// CLAUDE.md rule / review M8: `Settings` derives `Debug` and embeds the favorites list, so its
+    /// output must not contain a plaintext saved password.
+    #[test]
+    fn settings_debug_output_redacts_saved_passwords() {
+        let favorite = crate::servers::Favorite {
+            id: "id".into(),
+            name: "name".into(),
+            host: "example.org".into(),
+            port: 64738,
+            username: "user".into(),
+            password: crate::servers::FavoritePassword::Plaintext("hunter2-very-secret".into()),
+            url: None,
+            identity_path: None,
+        };
+        let settings = Settings { favorites: vec![favorite], ..Default::default() };
+        let output = format!("{settings:?}");
+        assert!(!output.contains("hunter2-very-secret"));
+        assert!(output.contains("<redacted>"));
+    }
+
     /// Review AR-06: `settings.toml` can hold plaintext server passwords, so it is written owner-only
     /// in a directory created owner-only.
     #[cfg(unix)]
