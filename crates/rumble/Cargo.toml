@@ -48,7 +48,7 @@ async-channel = "2"
 # Bugfix (TCP-tunnel voice fallback): `net::voice::VoicePath::encode_frame`'s return type — already a
 # transitive dependency via `mumble-client`, pinned here to the exact same version for one resolved copy.
 bytes = "1.12.1"
-rodio = "0.22"
+rodio = "0.23"
 rustls-pki-types = "1.15"
 rustls = "0.23.42"
 tokio-rustls = "0.26.4"
@@ -99,12 +99,16 @@ toml = "1"
 # both already direct deps here), so this is a manifest-only promotion, same precedent as `rtrb`/`toml`
 # above, not a new crate in the build graph.
 rand = "0.10"
-# STEP 6b: mic capture / speaker playback. Pinned to the 0.17.x `rodio` already pulls transitively
-# (Cargo.lock resolves 0.17.3), so this adds no new crate to the build graph.
-cpal = "=0.17.3"
+# STEP 6b: mic capture / speaker playback. Pinned to the exact `cpal` that `rodio` already pulls
+# transitively (0.18.2 for `rodio` 0.23), so this adds no new crate to the build graph; `rodio` and
+# `cpal` move together. 0.18 unified the error types into `cpal::Error`, takes `StreamConfig` by value
+# and renamed hosts by case (`"Alsa"` -> `"ALSA"`, handled in `audio::device::resolve_host`).
+cpal = "=0.18.2"
 # STEP 6b: lock-free SPSC ring buffer for the cpal realtime callback <-> network-thread boundary
 # (approved explicitly by the user against the "only new dependency: cpal" note in PLAN.md — it's
 # already compiled transitively via `rodio`, same version, so this is a manifest-only promotion).
+# Kept at 0.3.4 although 0.4 exists: `rodio` 0.23 still depends on 0.3, and a separate 0.4 would add a
+# second copy for no gain.
 # Avoids hand-rolled `unsafe` memory-ordering code on the one path where a bug would be hardest to
 # debug.
 rtrb = "=0.3.4"

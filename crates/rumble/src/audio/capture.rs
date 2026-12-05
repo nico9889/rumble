@@ -115,7 +115,7 @@ pub fn build_input_stream_on(device: cpal::Device, mode: CaptureChannels) -> Res
 
     let stream = device
         .build_input_stream(
-            &stream_config,
+            stream_config,
             move |data: &[f32], _info: &cpal::InputCallbackInfo| {
                 for frame in data.chunks_exact(device_channels) {
                     match ring_samples_for_frame(frame, device_channels, mode) {
@@ -129,7 +129,7 @@ pub fn build_input_stream_on(device: cpal::Device, mode: CaptureChannels) -> Res
                     }
                 }
             },
-            |err: cpal::StreamError| tracing::warn!("capture stream error: {err}"),
+            |err: cpal::Error| tracing::warn!("capture stream error: {err}"),
             None,
         )
         .map_err(AudioError::Build)?;

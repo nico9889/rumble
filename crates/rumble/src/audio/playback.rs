@@ -31,14 +31,14 @@ pub fn build_output_stream_on(device: cpal::Device) -> Result<(cpal::Stream, Pro
 
     let stream = device
         .build_output_stream(
-            &stream_config,
+            stream_config,
             move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
                 let (_, remainder) = consumer.pop_partial_slice(data);
                 for sample in remainder {
                     *sample = 0.0; // underrun: silence, never stale or uninitialized data
                 }
             },
-            |err: cpal::StreamError| tracing::warn!("playback stream error: {err}"),
+            |err: cpal::Error| tracing::warn!("playback stream error: {err}"),
             None,
         )
         .map_err(AudioError::Build)?;

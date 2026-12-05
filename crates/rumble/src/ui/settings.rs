@@ -708,7 +708,10 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
             "Backend",
             SettingField::dropdown(
                 backend_options,
-                |cx: &App| device_setting_value(cx.global::<SettingsStore>().settings().audio_backend.as_deref()),
+                |cx: &App| {
+                    let backend = cx.global::<SettingsStore>().settings().audio_backend.as_deref().map(audio::device::canonical_host_name);
+                    device_setting_value(backend.as_deref())
+                },
                 move |value: SharedString, cx: &mut App| {
                     let name = device_setting_from_value(&value);
                     let controller = controller_for_backend.clone();
