@@ -260,7 +260,18 @@ impl Roster {
             user.priority_speaker = v;
         }
         if let Some(hash) = &us.hash {
-            user.cert_hash = if hash.is_empty() { None } else { Some(hash.clone()) };
+            let hash = if hash.is_empty() { None } else { Some(hash.clone()) };
+            match &user.cert_hash {
+                // Hardening (upstream Mumble PR #7541, commit `1051f779`, a server-side fix): a server
+                // only sets `hash` when the client authenticates, but servers without that fix relay a
+                // `hash` a client puts in its own `UserState`. Local Mute/Ignore/Volume/Nickname are keyed
+                // on it, so accepting a later change would let a locally muted user escape the mute (or
+                // borrow someone else's prefs) just by announcing a different hash.
+                Some(known) if hash.as_ref() != Some(known) => {
+                    tracing::warn!(session, "ignoring a certificate hash change for a session whose hash is already known");
+                }
+                _ => user.cert_hash = hash,
+            }
         }
         if let Some(texture) = &us.texture {
             // The server also uses an empty `texture` delta to mean "avatar cleared" (matching the
@@ -914,6 +925,28 @@ mod tests {
         assert_eq!(user.name, "alice");
         assert!(user.mute); // untouched by the second delta
         assert!(user.self_deaf);
+    }
+
+    #[test]
+    fn a_known_certificate_hash_cannot_be_changed_or_cleared_later() {
+        let mut roster = Roster::default();
+        roster.apply_user_state(&UserState { session: Some(5), name: Some("alice".into()), hash: Some("aaaa".into()), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(5), hash: Some("bbbb".into()), ..Default::default() });
+        assert_eq!(roster.users[&5].cert_hash.as_deref(), Some("aaaa"));
+        roster.apply_user_state(&UserState { session: Some(5), hash: Some(String::new()), ..Default::default() });
+        assert_eq!(roster.users[&5].cert_hash.as_deref(), Some("aaaa"));
+    }
+
+    #[test]
+    fn a_certificate_hash_is_accepted_when_none_is_known_yet() {
+        let mut roster = Roster::default();
+        roster.apply_user_state(&UserState { session: Some(5), name: Some("alice".into()), ..Default::default() });
+        assert_eq!(roster.users[&5].cert_hash, None);
+        roster.apply_user_state(&UserState { session: Some(5), hash: Some("aaaa".into()), ..Default::default() });
+        assert_eq!(roster.users[&5].cert_hash.as_deref(), Some("aaaa"));
+        // Re-sending the same hash is not a change.
+        roster.apply_user_state(&UserState { session: Some(5), hash: Some("aaaa".into()), ..Default::default() });
+        assert_eq!(roster.users[&5].cert_hash.as_deref(), Some("aaaa"));
     }
 
     #[test]
