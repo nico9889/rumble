@@ -1098,6 +1098,7 @@ impl Render for ChatView {
                                 Button::new("scroll-to-bottom")
                                     .icon(Icon::new(IconName::ArrowDown))
                                     .tooltip("Scroll to bottom")
+                                    .accessibility_label("Scroll to bottom")
                                     .on_click(move |_, _window, cx| {
                                         // STEP 5.5: real bug — used to need two clicks (see
                                         // `scroll_to_bottom_now`'s doc for why `window.refresh()` alone

@@ -232,7 +232,7 @@ impl Render for TalkingUiWindow {
                     )
                     .child(
                         div().pr_1().child(
-                            Button::new("talking-ui-close").icon(IconName::WindowClose).tooltip("Close").on_click(
+                            Button::new("talking-ui-close").icon(IconName::WindowClose).tooltip("Close").accessibility_label("Close Talking UI").on_click(
                                 cx.listener(|this, _, window, cx| {
                                     window.remove_window();
                                     (this.on_close)(cx);
