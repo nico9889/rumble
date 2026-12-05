@@ -39,11 +39,24 @@ use crate::audio::{SAMPLE_RATE, SAMPLES_PER_10MS};
 /// `mumble_client::voice` under a distinct name.
 pub use mumble_client::voice::build_resync_request;
 
-/// Where to point the voice UDP socket — the same host:port the TCP connection already used.
-#[derive(Debug, Clone)]
+/// Where to point the voice UDP socket: the exact address the TCP control connection reached
+/// (`TcpStream::peer_addr`), not a fresh resolution of the hostname. A second lookup could pick a
+/// different address than the one the TCP connection used (round-robin DNS, an AAAA vs. A answer), and
+/// the socket must be bound in that address's family — upstream's `ServerHandler` binds `AnyIPv6` for
+/// an IPv6 TCP peer for the same reason (PR #7345's UDP path).
+#[derive(Debug, Clone, Copy)]
 pub struct VoiceSetup {
-    pub host: String,
-    pub port: u16,
+    pub peer: std::net::SocketAddr,
+}
+
+/// The wildcard local address to bind the voice socket on for `peer`'s address family. Binding
+/// `0.0.0.0` (the old behavior) made `connect` fail for any IPv6 server, which left the whole
+/// connection without voice, not even the receive-only TCP tunnel.
+fn udp_bind_addr_for(peer: std::net::SocketAddr) -> std::net::SocketAddr {
+    match peer {
+        std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+        std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+    }
 }
 
 /// How a connection decides whether a captured frame is actually sent. `Ptt`/`Continuous` are
@@ -513,8 +526,8 @@ pub struct VoicePath {
 impl VoicePath {
     /// Builds the session from the handshake's initial `CryptSetup` and the server's negotiated
     /// version (decides `WireFormat` — see `voice::wire_format_for`'s doc). Binds an ephemeral local
-    /// UDP port and `connect()`s it to `setup`'s host:port, so the rest of the code can use
-    /// `send`/`recv` instead of `send_to`/`recv_from`.
+    /// UDP port in `setup.peer`'s address family and `connect()`s it to `setup.peer`, so the rest of
+    /// the code can use `send`/`recv` instead of `send_to`/`recv_from`.
     pub async fn start(
         setup: &VoiceSetup,
         outcome: &HandshakeOutcome,
@@ -537,8 +550,8 @@ impl VoicePath {
         let session =
             VoiceSession::new(crypt_setup, outcome.server_version.as_ref(), encoder).map_err(VoiceStartError::Session)?;
 
-        let socket = UdpSocket::bind(("0.0.0.0", 0)).await.map_err(VoiceStartError::Io)?;
-        socket.connect((setup.host.as_str(), setup.port)).await.map_err(VoiceStartError::Io)?;
+        let socket = UdpSocket::bind(udp_bind_addr_for(setup.peer)).await.map_err(VoiceStartError::Io)?;
+        socket.connect(setup.peer).await.map_err(VoiceStartError::Io)?;
 
         let transmit_mode = options.transmit_mode;
         let (vad, vad_gate) = match transmit_mode {
@@ -990,6 +1003,57 @@ mod tests {
         assert!(!policy.on_decrypt_failure(now));
     }
 
+    #[test]
+    fn the_voice_socket_binds_in_the_tcp_peers_address_family() {
+        assert_eq!(udp_bind_addr_for("192.0.2.1:64738".parse().unwrap()), "0.0.0.0:0".parse().unwrap());
+        assert_eq!(udp_bind_addr_for("[2001:db8::1]:64738".parse().unwrap()), "[::]:0".parse().unwrap());
+    }
+
+    /// X1: `VoicePath::start` must send to exactly `VoiceSetup::peer`, with no re-resolution and no
+    /// manual re-`connect` by the caller. Returns whether a packet arrived at a server socket bound on
+    /// `server_bind`, or `None` when this machine can't create a socket of that family at all.
+    async fn voice_reaches_the_tcp_peer(server_bind: &str) -> Option<bool> {
+        let server_socket = UdpSocket::bind(server_bind).await.ok()?;
+        let crypt_setup = CryptSetup { key: Some(vec![7u8; 16]), client_nonce: Some(vec![1u8; 16]), server_nonce: Some(vec![2u8; 16]) };
+        let outcome = HandshakeOutcome {
+            session: 1,
+            max_bandwidth: None,
+            welcome_text: None,
+            permissions: None,
+            crypt_setup: Some(crypt_setup),
+            server_version: Some(mumble_client::mumble_proto::tcp::Version {
+                version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)),
+                ..Default::default()
+            }),
+            channel_states: vec![],
+            user_states: vec![],
+        };
+        let setup = VoiceSetup { peer: server_socket.local_addr().unwrap() };
+        let options = VoiceOptions { aec_enabled: false, ..Default::default() };
+        let (client_socket, mut client_path) =
+            VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1).await.unwrap();
+        client_socket.send(&client_path.encode_frame(&[1i16; crate::audio::FRAME_SAMPLES], false).unwrap()).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), server_socket.recv_from(&mut buf)).await;
+        Some(matches!(received, Ok(Ok((n, from))) if n > 0 && from == client_socket.local_addr().unwrap()))
+    }
+
+    #[tokio::test]
+    async fn voice_path_sends_to_an_ipv4_tcp_peer_address() {
+        assert_eq!(voice_reaches_the_tcp_peer("127.0.0.1:0").await, Some(true));
+    }
+
+    /// The IPv6 case the old `0.0.0.0` bind broke outright. Skipped (passes vacuously, with a note on
+    /// stderr) where the machine has no IPv6 loopback, e.g. this project's CI sandbox.
+    #[tokio::test]
+    async fn voice_path_sends_to_an_ipv6_tcp_peer_address() {
+        match voice_reaches_the_tcp_peer("[::1]:0").await {
+            Some(reached) => assert!(reached),
+            None => eprintln!("skipped: no IPv6 loopback on this machine"),
+        }
+    }
+
     #[tokio::test]
     async fn encode_frame_then_manual_send_round_trips_over_a_real_udp_socket() {
         use mumble_client::mumble_proto::tcp::Version;
@@ -1023,7 +1087,7 @@ mod tests {
             user_states: vec![],
         };
 
-        let setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         // `start` binds its own socket to an ephemeral port; bind a second, independent socket to
         // stand in for "the server" and connect the two to each other, mirroring `VoiceSession`'s own
         // `real_udp_socket_round_trip` test.
@@ -1090,7 +1154,7 @@ mod tests {
             user_states: vec![],
         };
 
-        let setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         // Starts `Balanced` (this app's default), same as every other connection — the point of this
         // test is the mid-session *switch*, not the starting preset.
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
@@ -1638,7 +1702,7 @@ mod tests {
             user_states: vec![],
         };
 
-        let setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
         let (client_socket, mut client_path) =
             VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 2).await.unwrap();

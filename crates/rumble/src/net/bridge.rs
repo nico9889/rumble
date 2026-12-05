@@ -656,6 +656,15 @@ async fn run_connection_with_timeout(
         let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
         return;
     }
+    // The exact address the TCP connection reached — the voice UDP socket must use this one, not a
+    // fresh resolution of `params.host` (see `VoiceSetup`'s doc).
+    let peer = match tcp.peer_addr() {
+        Ok(peer) => peer,
+        Err(e) => {
+            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
+            return;
+        }
+    };
     tracing::debug!("TCP connected, starting TLS");
 
     let server_name = match ServerName::try_from(params.host.clone()) {
@@ -736,7 +745,7 @@ async fn run_connection_with_timeout(
     };
     tracing::debug!("handshake complete, session {}", outcome.session);
 
-    let voice_setup = VoiceSetup { host: params.host.clone(), port: params.port };
+    let voice_setup = VoiceSetup { peer };
     drive_connection(connection, outcome, &events, connection_commands, Some(voice_setup), voice_options, audio).await;
 }
 
@@ -1572,7 +1581,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        let voice_setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), VoiceOptions { aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
@@ -2332,7 +2341,7 @@ mod tests {
             .await
             .unwrap();
 
-        let voice_setup = VoiceSetup { host: "127.0.0.1".to_string(), port: 0 };
+        let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
