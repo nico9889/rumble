@@ -53,7 +53,7 @@ rustls-pki-types = "1.15"
 rustls = "0.23.42"
 tokio-rustls = "0.26.4"
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }
-p12-keystore = "0.3.1"
+p12-keystore = "0.4.2"
 # Bugfix (identity import showed a meaningless file-stem label instead of the certificate's own name):
 # reads an imported certificate's Subject Common Name (`identity::mumble_compat::common_name_of`).
 # Promoted from `[dev-dependencies]` (STEP 7's test-only use inspecting generated certs) to a real
@@ -61,9 +61,9 @@ p12-keystore = "0.3.1"
 # dependency) either way, so this adds no new crate to the build graph.
 x509-parser = "0.18.1"
 directories = "6.0.0"
-scraper = "0.20"
-ego-tree = "0.6"
-base64 = "0.22"
+scraper = "0.29"
+ego-tree = "0.11"
+base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # Real cross-app clipboard image support on Linux — `gpui`'s own `ClipboardItem`/`write_to_clipboard`
 # never offers an image mime type to the system clipboard on X11 or Wayland, verified unfixed even at
@@ -86,12 +86,13 @@ rust-embed = { version = "8.12", features = ["debug-embed"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # STEP 7: persisted settings (first one: the Talking UI's visibility, PLAN.md's own requirement that
-# the toggle survive a restart) — both already resolve transitively at the exact same version
-# (`serde` via nearly everything; `toml 0.8.23` via `rust-i18n-support`, pulled in by
-# `gpui-component`'s own `rust_i18n::i18n!` usage), so this adds no new crate to the build graph, same
-# "manifest-only promotion" precedent as `rtrb` in STEP 6b.
+# the toggle survive a restart) — both already resolve transitively (`serde` via nearly everything;
+# `toml` 1.x via several build-time dependencies of `gpui`/`gpui-component`), so this adds no new crate
+# to the build graph, same "manifest-only promotion" precedent as `rtrb` in STEP 6b. Moved from 0.8 to
+# 1 in the dependency refresh (`from_str`/`to_string`/`to_string_pretty` unchanged; 1.x implements
+# TOML 1.1, a superset, so settings files written by 0.8 still parse).
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1"
 # STEP 7.2: `audio::loopback`'s simulated packet loss/delay draws from `rand`'s thread-local generator
 # in production (tests use this project's established seeded-LCG pattern instead, see that module's
 # tests) -- already resolves transitively at `0.10.2` (`p12-keystore`'s and `rodio`'s own dependency,
@@ -133,8 +134,10 @@ sonora = { git = "https://github.com/dignifiedquire/sonora", rev = "70c673606e1d
 # the more mature monolithic v3.x on explicit user request in the STEP 7.7 `/grill-me` session. Default
 # features (`v1`) pull in exactly the three backend stores PLAN.md's design calls for: macOS Keychain
 # Services, Windows Credential Manager, and Linux Secret Service over D-Bus (`zbus`) — no extra feature
-# flags needed.
-keyring = "=4.1.5"
+# flags needed. Moved from 4.1.5 to 4.2.0 in the dependency refresh: the only code change is that the
+# one-time default-store initialization keeps its result (`Entry::store_status`) and a failed init is
+# reported as `NoDefaultStore` by every later `Entry::new`; same stores and default features.
+keyring = "=4.2.0"
 # STEP 8: stable per-favorite id for `servers::Favorite` (the Keychain entry name for a saved server's
 # password, and the handle `Settings::favorites` entries are matched by across a rename) — already
 # resolves transitively at `1.24.0` (several `gpui`/`gpui-component` dependencies), so this is a
