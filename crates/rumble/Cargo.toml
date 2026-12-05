@@ -29,7 +29,7 @@ mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "67c1594
 # independently auditable from this file the way `rev =` would have been; an explicit
 # `cargo update -p <crate>` is what moves it. `gpui-component` itself has no such internal
 # self-reference, so nothing stops pinning it directly — kept unpinned anyway for consistency with its
-# two siblings above, since all three are only ever bumped together. See `planning/STEP_5_9_gpui_git.md`.
+# two siblings above, since all three are only ever bumped together. See `planning/STEP_5.9_gpui_git.md`.
 gpui = { git = "https://github.com/zed-industries/zed" }
 # STEP 5.9: `gpui::Application::new()` (the old entry point) is gone at `git` HEAD — constructing an
 # `Application` now always requires an explicit `Rc<dyn Platform>`. `gpui_platform::application()` is
@@ -115,7 +115,7 @@ rtrb = "=0.3.4"
 # macOS, *and* Windows. Pinned to an explicit `rev` (unlike `gpui`'s STEP 5.9 bare dependency) since
 # here it actually works: `sonora-agc2` depends on its sibling crates via workspace `path =`, not a
 # second reference to this same git source, so there's no risk of two non-unified checkouts as long
-# as every one of our own `sonora*` lines below shares the same `rev`. See `planning/STEP_6c_*.md`.
+# as every one of our own `sonora*` lines below shares the same `rev`. See `planning/STEP_6c_voice_dsp_aec_ns_agc.md`.
 sonora-agc2 = { git = "https://github.com/dignifiedquire/sonora", rev = "70c673606e1db8442a8ba20659b2bc7355555274" }
 # `sonora-agc2`'s own `VoiceActivityDetectorWrapper::new` takes a `sonora_simd::SimdBackend` and the
 # runtime-detect function (`sonora_simd::detect_backend()`) lives in that crate, not re-exported by

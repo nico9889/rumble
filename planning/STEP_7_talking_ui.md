@@ -1,163 +1,162 @@
 # STEP 7 — Talking UI
 
-Finestra minimale always-on-top: solo canale corrente + stato "chi parla" degli utenti al suo
-interno (PLAN.md). Aperto da una richiesta diretta dell'utente (non da `/grill-me`, ma con diverse
-domande di chiarimento fatte lungo il percorso — vedi sotto): la Talking UI dev'essere disattivabile
-su richiesta come nell'originale, tramite un menu con le stesse shortcut di Mumble, e l'impostazione
-dev'essere persistita.
+A minimal always-on-top window: only the current channel + the "who is talking" state of the users inside it
+(PLAN.md). Opened by a direct request from the user (not by `/grill-me`, but with several
+clarifying questions asked along the way — see below): the Talking UI must be disableable
+on request as in the original, through a menu with the same shortcuts as Mumble, and the setting
+must be persisted.
 
-## Cosa è stato fatto
+## What was done
 
-**Contenuto della finestra — chiarito con l'utente prima di scrivere codice**, perché PLAN.md non
-specifica quale delle due liste possibili (l'originale distingue "utenti nel canale" da "utenti che
-stanno effettivamente parlando ora"): un utente compare nella Talking UI **solo mentre sta
-trasmettendo voce** (`User::talking`, STEP 6b), sparendo quando smette — stesso comportamento
-"decluttering" dell'originale (`TalkingUI::on_talkingStateChanged`,
-`mumble/src/mumble/TalkingUI.cpp`), deliberatamente senza l'opzione
-`Settings::bTalkingUI_LocalUserStaysVisible` (un secondo setting persistito che l'utente non ha
-chiesto qui). `ui::talking_ui::talking_users_in_channel` è la funzione pura testata (filtra per
-canale + `talking`, ordina per nome); il resto del rendering riusa gli stessi mattoncini di
-`ui::roster` (`Avatar`, icone mute/deafen) — entrambi i moduli ora condividono
-`ui::decode_avatar`/`ui::user_status_icon_path`, prima privati a `ui::roster` (piccola dedup fatta
-insieme allo STEP, non un giro `/simplify` separato).
+**Window content — clarified with the user before writing code**, because PLAN.md does not
+specify which of the two possible lists (the original distinguishes "users in the channel" from "users who
+are actually talking right now"): a user appears in the Talking UI **only while
+transmitting voice** (`User::talking`, STEP 6b), disappearing when they stop — the same
+"decluttering" behavior as the original (`TalkingUI::on_talkingStateChanged`,
+`mumble/src/mumble/TalkingUI.cpp`), deliberately without the
+`Settings::bTalkingUI_LocalUserStaysVisible` option (a second persisted setting that the user did not
+ask for here). `ui::talking_ui::talking_users_in_channel` is the tested pure function (filters by
+channel + `talking`, sorts by name); the rest of the rendering reuses the same building blocks as
+`ui::roster` (`Avatar`, mute/deafen icons) — both modules now share
+`ui::decode_avatar`/`ui::user_status_icon_path`, previously private to `ui::roster` (a small dedup done
+along with the STEP, not a separate `/simplify` pass).
 
-**Persistenza — prima volta in `rumble`**: nuovo `state::settings::SettingsStore` (TOML,
-`directories::ProjectDirs` con lo stesso identificatore `("info.mumble", "rumble", "rumble")` già
-usato da `identity::IdentityStore`, ma sotto `config_dir()` invece di `data_dir()`), un solo campo
-(`show_talking_ui`) — PLAN.md's STEP 9 è previsto crescere questo in una vera superficie di
-impostazioni, questo STEP resta minimo per quanto serve qui. `serde`/`toml` promossi da dipendenze
-transitive a dirette (`toml 0.8.23` arriva già via `rust-i18n-support`, usata internamente da
-`gpui-component`) — zero nuovi crate nel grafo di build, stesso precedente di `rtrb` in STEP 6b.
+**Persistence — a first in `rumble`**: new `state::settings::SettingsStore` (TOML,
+`directories::ProjectDirs` with the same identifier `("info.mumble", "rumble", "rumble")` already
+used by `identity::IdentityStore`, but under `config_dir()` instead of `data_dir()`), a single field
+(`show_talking_ui`) — PLAN.md's STEP 9 is expected to grow this into a real settings
+surface, this STEP stays minimal as far as needed here. `serde`/`toml` promoted from transitive
+dependencies to direct ones (`toml 0.8.23` already arrives via `rust-i18n-support`, used internally by
+`gpui-component`) — zero new crates in the build graph, same precedent as `rtrb` in STEP 6b.
 
-**Menu applicativo — nuovo in `rumble`, prima non esisteva**: `ui::app_menu`, un solo menu
-("Impostazioni") con una sola voce ("Talking UI", checkable). Deliberatamente non replica il resto
-del menu "Impostazioni" originale (procedura guidata audio/certificato, interfaccia minima, filtro
-canale, sintesi vocale) — appartengono a STEP che non esistono ancora (8/9/post-v1), aggiungere voci
-disabilitate ora sarebbe UI speculativa a metà, contro le convenzioni del progetto.
-`gpui::App::set_menus` **non renderizza nulla su Linux** (verificato in
-`gpui_linux::linux::platform::LinuxPlatform::set_menus`: memorizza soltanto i dati, nessuna
-integrazione con un menu globale GNOME) — `gpui_component::menu::AppMenuBar` è il fallback in-finestra
-della libreria per questo esatto caso ("for Windows and Linux", commento proprio del sorgente),
-renderizzato come figlio della `TitleBar` della finestra principale. **Shortcut**: la voce
-`qaTalkingUIToggle` dell'originale non porta alcuna shortcut locale (`MainWindow.ui`), solo uno slot
-di *shortcut globale* (`gsToggleTalkingUI`) senza combinazione di tasti di default — "copia le stesse
-shortcut di Mumble" si traduce quindi in: nessuna shortcut su questa voce, esattamente come a monte.
+**Application menu — new in `rumble`, it did not exist before**: `ui::app_menu`, a single menu
+("Settings") with a single item ("Talking UI", checkable). It deliberately does not replicate the rest of the
+original "Settings" menu (audio/certificate wizard, minimal interface, channel filter, text-to-speech) — they belong to STEPs that do not exist yet (8/9/post-v1), adding
+disabled items now would be half-baked speculative UI, against the project's conventions.
+`gpui::App::set_menus` **renders nothing on Linux** (verified in
+`gpui_linux::linux::platform::LinuxPlatform::set_menus`: it only stores the data, no
+integration with a global GNOME menu) — `gpui_component::menu::AppMenuBar` is the library's in-window
+fallback for this exact case ("for Windows and Linux", the source's own comment),
+rendered as a child of the main window's `TitleBar`. **Shortcuts**: the original's
+`qaTalkingUIToggle` item carries no local shortcut (`MainWindow.ui`), only a
+*global shortcut* slot (`gsToggleTalkingUI`) with no default key combination — "copy the same
+shortcuts as Mumble" therefore translates to: no shortcut on this item, exactly as upstream.
 
-**Finestra — `WindowKind`, due round, entrambi guidati da verifica dal vivo, non da una scelta
-teorica azzeccata al primo colpo.** Prima scelta: `WindowKind::PopUp`, dopo aver letto il sorgente di
-tutti e quattro i backend — reale always-on-top su macOS (`NSPopUpWindowLevel`) e Windows
-(`WS_EX_TOPMOST`), verificati solo da sorgente (nessun Mac/Windows in questo ambiente); su X11
-diventa `override_redirect` + tipo "notification". **Su Wayland non faceva nulla di speciale** —
-confermato leggendo `WaylandSurfaceState::new`: `PopUp` cadeva nel ramo "tutti gli altri `WindowKind`
-producono una xdg surface ordinaria", nessun parent, nessun hint di stacking — e dal vivo la finestra
-non restava sopra **nemmeno alla finestra principale**. L'utente ha giustamente rifiutato "è un
-limite noto di Wayland" come risposta finale finché restava sul tavolo un'alternativa più mirata:
-**passato a `WindowKind::Floating`**, che sullo stesso backend Wayland (`WaylandClient::open_window`:
-"Popups name their parent explicitly. Other kinds are parented to the focused window") chiama
-`xdg_toplevel::set_parent` verso la finestra che ha il focus da tastiera al momento dell'apertura —
-`set_parent` è una richiesta *core* di `xdg_shell`, non un'estensione wlr, quindi Mutter la rispetta
-davvero. Risultato confermato dal vivo: la Talking UI ora resta sopra alla finestra principale di
-`rumble` quando riattivata dal menu (la finestra principale ha sempre il focus in quel momento).
-**Costo accettato**: il sorgente di `gpui_windows` mostra che `Floating` non porta `WS_EX_TOPMOST` su
-Windows (lo aveva `PopUp`) — solo verificato da sorgente, mai testato dal vivo comunque. **Limite
-residuo dichiarato**: il ripristino automatico all'avvio (`restore_startup_visibility`, chiamato
-subito dopo l'apertura della finestra principale) può in teoria correre contro l'evento Wayland
-asincrono di keyboard-focus della finestra principale appena creata — non risolvibile con un
-"aspetta un po'" (lo stesso principio già fissato in STEP 5.8), `gpui` non espone un hook pubblico di
-osservazione dell'attivazione finestra; lasciato come nota, il percorso interattivo (toggle dal menu)
-non ne risente.
+**Window — `WindowKind`, two rounds, both driven by live verification, not by a
+theoretical choice that got it right the first time.** First choice: `WindowKind::PopUp`, after reading the source of
+all four backends — real always-on-top on macOS (`NSPopUpWindowLevel`) and Windows
+(`WS_EX_TOPMOST`), verified from source only (no Mac/Windows in this environment); on X11
+it becomes `override_redirect` + "notification" type. **On Wayland it did nothing special** —
+confirmed by reading `WaylandSurfaceState::new`: `PopUp` fell into the "all other `WindowKind`s
+produce an ordinary xdg surface" branch, no parent, no stacking hint — and live the window
+did not stay on top **even of the main window**. The user rightly rejected "it's a
+known Wayland limitation" as the final answer as long as a more targeted alternative was on the table:
+**switched to `WindowKind::Floating`**, which on the same Wayland backend (`WaylandClient::open_window`:
+"Popups name their parent explicitly. Other kinds are parented to the focused window") calls
+`xdg_toplevel::set_parent` towards the window that has keyboard focus at the time of opening —
+`set_parent` is a *core* `xdg_shell` request, not a wlr extension, so Mutter really honors it.
+Result confirmed live: the Talking UI now stays on top of `rumble`'s main window when re-enabled from the menu
+(the main window always has focus at that moment).
+**Accepted cost**: the `gpui_windows` source shows that `Floating` does not carry `WS_EX_TOPMOST` on
+Windows (`PopUp` had it) — verified from source only, never tested live anyway. **Declared
+residual limit**: the automatic restore at startup (`restore_startup_visibility`, called
+right after opening the main window) can in theory race against the asynchronous Wayland
+keyboard-focus event of the just-created main window — not solvable with a
+"wait a bit" (the same principle already set in STEP 5.8), `gpui` does not expose a public hook for
+observing window activation; left as a note, the interactive path (toggle from the menu)
+is not affected.
 
-**Investigato fino in fondo, poi chiuso come limite di piattaforma permanente, non un bug da
-rincorrere**: anche con `Floating`, la Talking UI non resta sopra alle finestre di *altre*
-applicazioni su questo desktop (solo sopra alla finestra principale di `rumble` stessa) —
-comportamento diverso dall'originale Qt, come segnalato dall'utente. Verificato con `wayland-info`
-contro la sessione Mutter reale (non solo per sorgente/supposizione): `zwlr_layer_shell_v1` (l'unica
-estensione Wayland che darebbe davvero stacking sopra-tutto) **non è tra i protocolli annunciati dal
-compositor**. `xdg_shell` di per sé non ha alcuna richiesta "stai sopra a tutto"; anche passando al
-backend X11 non aiuterebbe, dato che la tabella di atomi `_NET_WM_STATE` di `gpui`
-(`gpui_linux::linux::x11::window`) non include `_NET_WM_STATE_ABOVE`. **L'utente ha verificato di
-persona che il client Qt originale ha lo stesso identico limite su questa stessa sessione Wayland** —
-conferma indipendente che non è uno scarto di `rumble`. Registrato come limite di piattaforma accettato
-in via definitiva (vedi il commento dedicato in `ui::talking_ui`), non riaperto ogni volta che
-riemerge.
+**Investigated all the way, then closed as a permanent platform limit, not a bug to
+chase**: even with `Floating`, the Talking UI does not stay on top of windows of *other*
+applications on this desktop (only above `rumble`'s own main window) —
+behavior different from the original Qt client, as reported by the user. Verified with `wayland-info`
+against the real Mutter session (not just from source/assumption): `zwlr_layer_shell_v1` (the only
+Wayland extension that would actually give above-everything stacking) **is not among the protocols advertised by the
+compositor**. `xdg_shell` by itself has no "stay above everything" request; even switching to the
+X11 backend would not help, since `gpui`'s `_NET_WM_STATE` atom table
+(`gpui_linux::linux::x11::window`) does not include `_NET_WM_STATE_ABOVE`. **The user verified in
+person that the original Qt client has the exact same limit on this same Wayland session** —
+independent confirmation that it is not a `rumble` shortfall. Recorded as an accepted platform limit
+once and for all (see the dedicated comment in `ui::talking_ui`), not reopened every time it
+resurfaces.
 
-## Quattro correzioni reali, tutte trovate dall'utente verificando dal vivo (non ipotizzate)
+## Four real fixes, all found by the user verifying live (not hypothesized)
 
-(la quarta, il cambio `PopUp` → `Floating`, è descritta sopra insieme al resto della sezione
-"Finestra" — elencata qui solo per completezza del conteggio.)
+(the fourth, the `PopUp` → `Floating` change, is described above together with the rest of the
+"Window" section — listed here only to complete the count.)
 
-**1. Nessuna decorazione/drag/chiusura sulla Talking UI.** Prima versione: `window_decorations`
-lasciato al default, nessun bottone di chiusura, sul presupposto che fosse "solo un pannello di sola
-lettura, si chiude dal menu". Segnalato dall'utente come lo stesso identico errore già fatto (e
-corretto) in STEP 5.8 per `ui::image_viewer`. Corretto con lo stesso pattern già stabilito:
-`window_decorations: Client`, `window_border()` per il resize, una striscia superiore trascinabile
-(`Window::start_window_move()` su mouse-down) come sibling flex del pulsante di chiusura — mai
-sovrapposti geometricamente, per non ripetere la regressione "sfondo intero trascinabile mangia il
-click sui bottoni" già presa in STEP 5.8. Chiudere dalla X e disattivare dal menu ora convergono sullo
-stesso stato persistito (`ui::app_menu`'s `on_close`, condiviso tra i due percorsi).
+**1. No decoration/drag/close on the Talking UI.** First version: `window_decorations`
+left at the default, no close button, on the assumption that it was "just a read-only panel, closed
+from the menu". Reported by the user as the exact same mistake already made (and
+fixed) in STEP 5.8 for `ui::image_viewer`. Fixed with the same pattern already established:
+`window_decorations: Client`, `window_border()` for resizing, a draggable top strip
+(`Window::start_window_move()` on mouse-down) as a flex sibling of the close button — never
+geometrically overlapping, so as not to repeat the "whole draggable background eats the
+click on the buttons" regression already hit in STEP 5.8. Closing via the X and disabling from the menu now converge on the
+same persisted state (`ui::app_menu`'s `on_close`, shared between the two paths).
 
-**2. Ordine delle label nella title bar della finestra principale.** Richiesta esplicita dell'utente
-durante la verifica: "Rumble" come prima label, poi il menu "Impostazioni", poi il resto. `TitleBar`
-di `gpui-component` avvolge i propri figli in una riga `justify_between` — due figli separati
-(etichetta e menu) sarebbero finiti ai due estremi opposti; corretto raggruppandoli in un unico figlio
-(`h_flex` con gap) così restano adiacenti all'inizio della riga.
+**2. Label order in the main window's title bar.** Explicit request from the user
+during verification: "Rumble" as the first label, then the "Settings" menu, then the rest. `TitleBar`
+from `gpui-component` wraps its children in a `justify_between` row — two separate children
+(label and menu) would have ended up at the two opposite ends; fixed by grouping them into a single child
+(`h_flex` with gap) so they stay adjacent at the start of the row.
 
-**3. Chiudere la finestra principale non terminava l'app.** Bug reale, preesistente a questo STEP ma
-mai notato prima: `QuitMode` di default di `gpui` (`LastWindowClosed` su Linux/Windows) termina
-l'app solo quando **ogni** finestra è chiusa, non quando si chiude specificamente quella principale —
-e né la Talking UI né `ui::image_viewer` sono mai stati "figli" (parent) della finestra principale
-(nessun `WM_TRANSIENT_FOR`/`set_parent`, cablato da `gpui` solo per `WindowKind::Floating`/`Dialog`,
-non `PopUp`/`Normal`). Segnalato dall'utente per la Talking UI; verificato che `ui::image_viewer` ha
-esattamente lo stesso gap latente (semplicemente meno probabile da notare, un viewer di solito si
-chiude ben prima della finestra principale). Corretto una sola volta, in `main.rs`, non window per
-window: `cx.on_window_closed` confronta l'id della finestra appena chiusa con quello della finestra
-principale e chiama `cx.quit()` se coincidono — copre automaticamente ogni finestra secondaria
-presente e futura.
+**3. Closing the main window did not terminate the app.** A real bug, pre-existing to this STEP but
+never noticed before: `gpui`'s default `QuitMode` (`LastWindowClosed` on Linux/Windows) terminates
+the app only when **every** window is closed, not when specifically the main one is closed —
+and neither the Talking UI nor `ui::image_viewer` were ever "children" (parent) of the main window
+(no `WM_TRANSIENT_FOR`/`set_parent`, wired by `gpui` only for `WindowKind::Floating`/`Dialog`,
+not `PopUp`/`Normal`). Reported by the user for the Talking UI; verified that `ui::image_viewer` has
+exactly the same latent gap (just less likely to be noticed, a viewer is usually
+closed well before the main window). Fixed once, in `main.rs`, not window by
+window: `cx.on_window_closed` compares the id of the just-closed window with that of the main
+window and calls `cx.quit()` if they match — automatically covering every present and future
+secondary window.
 
-## Copertura test
+## Test coverage
 
-8 nuovi test (231 → 239), clippy pulito (a parte l'unico warning preesistente su
-`chat::model::Inline::CodeBlock`, non toccato):
-- `state::settings`: default nascosto, file mancante/corrotto ricade sul default, un valore impostato
-  sopravvive a un `SettingsStore` riaperto sullo stesso path, le directory padre mancanti vengono
-  create al salvataggio.
-- `ui::talking_ui::talking_users_in_channel`: solo gli utenti del canale giusto E che stanno parlando,
-  ordinamento per nome, canale vuoto/sconosciuto produce lista vuota.
+8 new tests (231 → 239), clippy clean (apart from the one pre-existing warning on
+`chat::model::Inline::CodeBlock`, not touched):
+- `state::settings`: hidden default, missing/corrupt file falls back to the default, a set value
+  survives a `SettingsStore` reopened on the same path, missing parent directories are
+  created on save.
+- `ui::talking_ui::talking_users_in_channel`: only users in the right channel AND who are talking,
+  sorting by name, empty/unknown channel produces an empty list.
 
-Nessuna logica pura da testare per `ui::app_menu` (wiring di azioni/menu, solo verificabile dal vivo)
-né per la correzione del `TitleBar`/`on_window_closed` (puro comportamento a runtime di `gpui`).
+No pure logic to test for `ui::app_menu` (action/menu wiring, only verifiable live)
+nor for the `TitleBar`/`on_window_closed` fix (pure `gpui` runtime behavior).
 
-## Verificato dal vivo (non solo per sorgente)
+## Verified live (not just from source)
 
-Build/test/clippy nel devcontainer; app lanciata dal vivo contro la sessione Wayland reale
-dell'host (nessun tool di screenshot funzionante da dentro il container contro Mutter — sia `grim`
-che `gnome-screenshot` falliscono per limiti del protocollo/D-Bus, non rilevante oltre questa nota)
-— ogni verifica visiva è stata fatta direttamente dall'utente, non da schermate catturate da questa
-sessione. Confermato dal vivo: menu visibile e funzionante, toggle apre/chiude la Talking UI, la
-finestra è trascinabile e chiudibile con la X, chiudere la finestra principale termina tutto, la
-persistenza sopravvive a un riavvio reale del processo (`show_talking_ui = true` scritto su disco,
-riletto al lancio successivo, finestra riaperta automaticamente con la voce di menu già spuntata), e
-la Talking UI resta sopra alla finestra principale di `rumble` dopo il passaggio a `Floating`. L'unico
-comportamento **non** ottenuto, per nessuno dei due client (confermato dall'utente anche
-sull'originale), è restare sopra alle finestre di *altre* applicazioni — limite di piattaforma
-verificato empiricamente (non solo per sorgente) e accettato in via definitiva, vedi sopra.
+Build/test/clippy in the devcontainer; app launched live against the host's real Wayland session
+(no working screenshot tool from inside the container against Mutter — both `grim`
+and `gnome-screenshot` fail due to protocol/D-Bus limits, not relevant beyond this note)
+— every visual check was done directly by the user, not from screenshots captured by this
+session. Confirmed live: menu visible and working, toggle opens/closes the Talking UI, the
+window is draggable and closable with the X, closing the main window terminates everything, the
+persistence survives a real restart of the process (`show_talking_ui = true` written to disk,
+re-read on the next launch, window automatically reopened with the menu item already checked), and
+the Talking UI stays on top of `rumble`'s main window after the switch to `Floating`. The only
+behavior **not** achieved, for either client (confirmed by the user on the original as
+well), is staying on top of the windows of *other* applications — a platform limit
+verified empirically (not just from source) and accepted once and for all, see above.
 
-## Note aperte per STEP futuri
+## Open notes for future STEPs
 
-- **Problema aperto, permanente, non di `rumble`**: la Talking UI non resta sopra alle finestre di
-  altre applicazioni su Wayland/Mutter (solo sopra alla finestra principale di `rumble`) — condiviso
-  con l'originale, verificato empiricamente non risolvibile da codice applicativo su questo
-  compositor (nessun protocollo Wayland disponibile). Da riconsiderare solo se in futuro Mutter
-  implementasse `wlr-layer-shell` o un protocollo equivalente standardizzato — nulla che `rumble`
-  possa forzare da sé.
-- **Posizione della finestra non persistita** (solo la visibilità) — l'originale salva
-  `qpTalkingUI_Position` alla chiusura dell'app; `rumble` non ha ancora un hook "on app close"
-  dedicato e l'utente non l'ha richiesto per questo STEP.
-- **Nessun ridimensionamento automatico al contenuto** — dimensione fissa con scroll, per non
-  riaprire la classe di bug di timing Wayland (`configure` asincrono) già presa e risolta in STEP 5.8
-  per un'altra feature di dimensionamento dinamico.
-- **`Settings::bTalkingUI_LocalUserStaysVisible`** (utente locale sempre visibile anche in silenzio)
-  non implementato — deliberatamente, vedi sopra.
-- Il resto della voce "Impostazioni" originale (procedura guidata audio/certificato, interfaccia
-  minima, filtro canale, sintesi vocale) resta da aggiungere quando i rispettivi STEP (8/9/post-v1)
-  atterrano — `ui::app_menu::build_menus` è già strutturato per crescere senza rework.
+- **Open problem, permanent, not `rumble`'s**: the Talking UI does not stay on top of windows of
+  other applications on Wayland/Mutter (only above `rumble`'s main window) — shared
+  with the original, verified empirically not solvable from application code on this
+  compositor (no Wayland protocol available). To be reconsidered only if Mutter
+  one day implements `wlr-layer-shell` or an equivalent standardized protocol — nothing `rumble`
+  can force on its own.
+- **Window position not persisted** (only visibility) — the original saves
+  `qpTalkingUI_Position` on app close; `rumble` does not yet have a dedicated "on app close" hook
+  and the user did not ask for it for this STEP.
+- **No automatic resizing to content** — fixed size with scroll, so as not to
+  reopen the class of Wayland timing bugs (asynchronous `configure`) already hit and solved in STEP 5.8
+  for another dynamic-sizing feature.
+- **`Settings::bTalkingUI_LocalUserStaysVisible`** (local user always visible even when silent)
+  not implemented — deliberately, see above.
+- The rest of the original "Settings" menu (audio/certificate wizard, minimal interface,
+  channel filter, text-to-speech) remains to be added when the respective STEPs (8/9/post-v1)
+  land — `ui::app_menu::build_menus` is already structured to grow without rework.

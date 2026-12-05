@@ -1,48 +1,47 @@
-# Feature mancanti per la parità con il client originale
+# Missing features for parity with the original client
 
-Elenco di funzionalità presenti nel client Qt originale, non ancora pianificate in nessuno STEP di
-`PLAN.md`, individuate durante l'esecuzione di uno STEP e posticipate di comune accordo con l'utente
-(vedi la regola in `PLAN.md` → "Convenzioni"). Non è un backlog prioritizzato: ogni voce va ripresa con
-una sessione `/grill-me` dedicata quando si decide di pianificarla in uno STEP vero e proprio.
+A list of features present in the original Qt client that are not yet planned in any STEP of
+`PLAN.md`, identified while executing a STEP and deferred by mutual agreement with the user
+(see the rule in `PLAN.md` → "Conventions"). It is not a prioritized backlog: each item should be picked up
+with a dedicated `/grill-me` session when it is decided to plan it into a proper STEP.
 
-## Individuate durante STEP 9 (grilling del 2026-07-30)
+## Identified during STEP 9 (grilling of 2026-07-30)
 
-Emerse confrontando `GlobalShortcutType` (`mumble/src/mumble/GlobalShortcutTypes.h`) con le feature che
-STEP 9 rende bindabili — queste sei non hanno *alcuna* feature sottostante in `rumble` oggi, non solo la
-scorciatoia:
+These emerged from comparing `GlobalShortcutType` (`mumble/src/mumble/GlobalShortcutTypes.h`) with the features
+that STEP 9 makes bindable — these six have *no* underlying feature in `rumble` today, not just the
+shortcut:
 
-- **Controllo volume di uscita globale** (originale: `VolumeUp`/`VolumeDown`). `rumble` ha solo
-  `LocalUserPrefs::local_volume`, un guadagno *per singolo utente remoto* (STEP 8.1) — non esiste un
-  controllo di volume master per l'intero output.
-- **Ricerca in-app** (originale: `ToggleSearch`, `Search::SearchDialog`). Nessun dialogo di ricerca
-  (roster/canali/messaggi) esiste in `rumble`.
-- **Whisper/Shout** (originale: `Whisper_Shout`, `ShortcutTarget` configurabile — parla verso un
-  bersaglio specifico, es. un canale o un gruppo di utenti, invece che al canale corrente). Non
-  implementato.
-- **Listen to Channel** (ascolto collegato di un canale diverso da quello in cui si è entrati).
-  Non implementato.
-- **Invio messaggi di testo preimpostati** (originale: `SendTextMessage`/`SendTextMessageClipboard`,
-  testo e bersaglio configurabili in anticipo, inviati con una scorciatoia). Non implementato — oggi
-  l'unico modo di inviare un messaggio in `rumble` è comporlo a mano in `ui::chat`.
-- **Riduci a icona nella system tray** (originale: `ToggleMainWindowVisibility`, richiede
-  `bHideInTray`/`QSystemTrayIcon`). `rumble` non ha nessuna icona nella system tray né logica di
-  minimize-to-tray.
+- **Global output volume control** (original: `VolumeUp`/`VolumeDown`). `rumble` only has
+  `LocalUserPrefs::local_volume`, a gain *per individual remote user* (STEP 8.1) — there is no
+  master volume control for the whole output.
+- **In-app search** (original: `ToggleSearch`, `Search::SearchDialog`). No search dialog
+  (roster/channels/messages) exists in `rumble`.
+- **Whisper/Shout** (original: `Whisper_Shout`, configurable `ShortcutTarget` — speak towards a
+  specific target, e.g. a channel or a group of users, instead of the current channel). Not
+  implemented.
+- **Listen to Channel** (linked listening to a channel other than the one you have joined).
+  Not implemented.
+- **Sending preset text messages** (original: `SendTextMessage`/`SendTextMessageClipboard`,
+  text and target configured in advance, sent with a shortcut). Not implemented — today
+  the only way to send a message in `rumble` is to compose it by hand in `ui::chat`.
+- **Minimize to the system tray** (original: `ToggleMainWindowVisibility`, requires
+  `bHideInTray`/`QSystemTrayIcon`). `rumble` has no system tray icon and no
+  minimize-to-tray logic.
 
-## Individuate durante STEP 9, parte B (implementazione, 2026-07-30)
+## Identified during STEP 9, part B (implementation, 2026-07-30)
 
-- **Always on top** per la finestra principale (originale: `LookConfig.ui`'s "Always on top mode").
-  Non implementabile con l'attuale `gpui` 0.2.2: `WindowKind` non offre nessuna opzione live-togglable
-  per una finestra normale (`PopUp`/`Floating` sono impostati una sola volta alla creazione della
-  finestra, e `Floating` è comunque relativo a una finestra *parent*, che la finestra principale non
-  ha). Anche a livello di piattaforma, su Wayland (target di sviluppo primario di questo progetto) il
-  protocollo `xdg-shell` non espone affatto il concetto di "sempre in primo piano" per una finestra
-  top-level normale — non è quindi solo una lacuna di `gpui`, ma un vincolo reale della piattaforma.
-  Da rivalutare se in futuro emergerà un'API o un workaround diverso.
+- **Always on top** for the main window (original: `LookConfig.ui`'s "Always on top mode").
+  Not implementable with the current `gpui` 0.2.2: `WindowKind` offers no live-togglable option
+  for a normal window (`PopUp`/`Floating` are set only once at window creation, and `Floating` is
+  in any case relative to a *parent* window, which the main window does not have). At the platform level too, on Wayland (this project's primary development target) the
+  `xdg-shell` protocol does not expose the concept of "always on top" at all for a normal
+  top-level window — so it is not just a `gpui` gap, but a real platform constraint.
+  To be reassessed if a different API or workaround emerges in the future.
 
-## Individuate durante STEP 9, parte B (grilling del 2026-07-30)
+## Identified during STEP 9, part B (grilling of 2026-07-30)
 
-- **Personalizzazione aspetto della Talking UI** (originale: `LookConfig.ui`, gruppo "Talking UI" —
-  colore di sfondo, sostituzione per nomi abbreviati, lunghezza massima del nome canale, dimensione
-  font relativa, "always keep users visible"). La Talking UI di `rumble` (STEP 7) esiste già ma non ha
-  nessuna di queste opzioni di personalizzazione — sottoprogetto a sé, distinto dalle "preferenze UI"
-  generiche pianificate in STEP 9.
+- **Talking UI appearance customization** (original: `LookConfig.ui`, "Talking UI" group —
+  background color, substitution for abbreviated names, maximum channel name length, relative
+  font size, "always keep users visible"). `rumble`'s Talking UI (STEP 7) already exists but has
+  none of these customization options — a sub-project of its own, distinct from the generic "UI preferences"
+  planned in STEP 9.

@@ -71,7 +71,7 @@ mod tests {
     // password), not round-tripped through our own writer — this is what proves `pkcs12::read`
     // actually interoperates with the encryption schemes a real OpenSSL-linked Mumble client would
     // produce, in both the legacy and modern default configurations (see
-    // `rumble/planning/STEP_3_identita_e_certificati.md` for how these were generated).
+    // `rumble/planning/STEP_3_identity_and_certificates.md` for how these were generated).
     const BACKUP_LEGACY: &[u8] = include_bytes!("../../tests/fixtures/mumble_backup_legacy.p12");
     const BACKUP_MODERN: &[u8] = include_bytes!("../../tests/fixtures/mumble_backup_modern.p12");
 

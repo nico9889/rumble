@@ -1,6 +1,6 @@
 //! Persisted app settings (PLAN.md STEP 7 requirement: the Talking UI's on/off state must survive a
 //! restart). STEP 7.1 grows this considerably (identity/audio-device/voice-DSP settings, anticipating
-//! part of STEP 9's original "Impostazioni & persistenza config" scope — see PLAN.md).
+//! part of STEP 9's original "Settings & config persistence" scope — see PLAN.md).
 //!
 //! Stored as TOML under the OS-standard per-user config directory (`directories::ProjectDirs`, same
 //! `app_identity::PROJECT_DIRS_IDENTIFIER` `identity::IdentityStore` already uses for its own

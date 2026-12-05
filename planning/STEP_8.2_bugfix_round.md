@@ -1,165 +1,164 @@
-# STEP 8.2 — Giro di bugfix da uso reale post-STEP-8.1
+# STEP 8.2 — Bugfix round from real-world use after STEP 8.1
 
-Stato: **fatto** (implementazione + test automatici; verifica interattiva dal vivo di alcuni punti
-ancora da fare dall'utente — vedi "Verifica dal vivo" in fondo).
+Status: **done** (implementation + automated tests; interactive live verification of some points
+still to be done by the user — see "Live verification" at the bottom).
 
-Aperto da una lista di 10 segnalazioni dell'utente dopo aver usato dal vivo `rumble` con STEP 8.1
-completato. Sessione `/grill-me` dedicata: per ciascun punto, indagine nel codice (e nel client Qt
-originale come riferimento read-only) **prima** di fare domande, poi una domanda di scoping alla volta
-con raccomandazione. Due segnalazioni si sono rivelate, dopo indagine, più serie di come descritte
-inizialmente dall'utente.
+Opened by a list of 10 reports from the user after using `rumble` live with STEP 8.1
+complete. A dedicated `/grill-me` session: for each item, investigation in the code (and in the original Qt
+client as a read-only reference) **before** asking questions, then one scoping question at a time
+with a recommendation. Two reports turned out, after investigation, to be more serious than as initially
+described by the user.
 
-## 1. Self-mute non fermava davvero la trasmissione (più serio del previsto)
+## 1. Self-mute did not really stop transmission (more serious than expected)
 
-Segnalato come "spreco di risorse" (il cerchio "sta parlando" si illumina anche da muto). L'indagine ha
-trovato qualcosa di più serio: `net::voice::VoicePath` non aveva **alcun** concetto di `self_mute` — era
-tracciato solo in `RosterView`/`net::bridge` per mandare `UserState.self_mute` al server, a beneficio
-della UI *degli altri client*. Nulla nella pipeline di cattura/encode/invio lo consultava. Confermato
-contro il client Qt originale (`AudioInput.cpp:993-997`): `bMute` forza `bIsSpeech = false`
-incondizionatamente, fermando la trasmissione reale, non solo l'indicatore. Prima di questo fix,
-`rumble` poteva continuare a **inviare audio vocale reale al server mentre il microfono risultava
-muto** — un bug di privacy, non solo estetico.
+Reported as a "waste of resources" (the "is talking" circle lights up even while muted). The investigation
+found something more serious: `net::voice::VoicePath` had **no** concept of `self_mute` — it was
+tracked only in `RosterView`/`net::bridge` to send `UserState.self_mute` to the server, for the benefit of the
+*other clients'* UI. Nothing in the capture/encode/send pipeline consulted it. Confirmed
+against the original Qt client (`AudioInput.cpp:993-997`): `bMute` forces `bIsSpeech = false`
+unconditionally, stopping the real transmission, not just the indicator. Before this fix,
+`rumble` could keep **sending real voice audio to the server while the microphone appeared
+muted** — a privacy bug, not just a cosmetic one.
 
-**Fix**: `VoicePath::set_self_mute` fa cortocircuitare `should_transmit` del tutto quando attivo (né
-pacchetti inviati, né VAD calcolato — il probe del VU/mic-peak resta invece sempre attivo, per design
-già esistente: "utile vedere la barra reagire prima di premere PTT", stessa logica di `drain_capture`).
-`net::bridge`'s `ConnectionCommand::SetSelfMute` ora chiama anche `path.set_self_mute(...)` oltre a
-mandare lo `UserState` al server.
+**Fix**: `VoicePath::set_self_mute` makes `should_transmit` short-circuit entirely when active (no
+packets sent, no VAD computed — the VU/mic-peak probe instead always stays active, by already-existing
+design: "useful to see the bar react before pressing PTT", the same logic as `drain_capture`).
+`net::bridge`'s `ConnectionCommand::SetSelfMute` now also calls `path.set_self_mute(...)` in addition to
+sending the `UserState` to the server.
 
-## 2. Preset "Ultra" rompeva l'audio fino a riconnessione
+## 2. The "Ultra" preset broke audio until reconnection
 
-Causa reale trovata nel sorgente di libopus (`opus_encoder.c`): il gestore di
-`OPUS_SET_APPLICATION_REQUEST` rifiuta **qualunque** cambio di `application` una volta che l'encoder ha
-codificato il primo frame (`!st->first && st->application != value` → `OPUS_BAD_ARG`) — non un bug del
-wrapper `opus`/`librumble`, un vincolo reale e non aggirabile della libreria C. Il codice esistente
-assumeva che l'hot-apply del preset fosse "risolto" da un accessor `librumble` già esistente
-(`VoiceSession::set_encoder_preset`), ma quell'accessor delegava a `opus_encoder_ctl` sull'encoder live,
-che fallisce sempre una volta iniziata la trasmissione. Non specifico a "Ultra": qualunque cambio di
-preset che cambia l'`application` risolta (es. anche Low→Balanced) avrebbe lo stesso problema.
+Real cause found in the libopus source (`opus_encoder.c`): the handler for
+`OPUS_SET_APPLICATION_REQUEST` rejects **any** change of `application` once the encoder has
+encoded the first frame (`!st->first && st->application != value` → `OPUS_BAD_ARG`) — not a bug of the
+`opus`/`librumble` wrapper, a real and unavoidable constraint of the C library. The existing code
+assumed the preset hot-apply was "solved" by an already-existing `librumble` accessor
+(`VoiceSession::set_encoder_preset`), but that accessor delegated to `opus_encoder_ctl` on the live encoder,
+which always fails once transmission has started. Not specific to "Ultra": any preset change
+that changes the resolved `application` (e.g. even Low→Balanced) would have the same problem.
 
-**Fix** (in `librumble`, `codec::Encoder::set_preset`): ricostruisce l'`opus::Encoder` da zero invece di
-richiamare il CTL sul vivo, riapplicando il bitrate corrente al nuovo encoder (canali/sample-rate fissi
-per tutta la vita dell'encoder comunque). `VoicePath::update_options` in `rumble` resta invariato — il
-fix è interamente dentro `librumble`.
+**Fix** (in `librumble`, `codec::Encoder::set_preset`): rebuilds the `opus::Encoder` from scratch instead of
+calling the CTL on the live one, reapplying the current bitrate to the new encoder (channels/sample-rate fixed
+for the whole life of the encoder anyway). `VoicePath::update_options` in `rumble` stays unchanged — the
+fix is entirely inside `librumble`.
 
-## 3. Input numerici che si stringono a finestra larga
+## 3. Numeric inputs that shrink in a wide window
 
-Causa trovata leggendo `gpui_component::setting::SettingItem::render_item`: la riga è
-`h_flex().justify_between()` con la colonna titolo limitata a `.max_w_3_5()` (60%) e la colonna del
-campo senza alcuna larghezza esplicita — `.w_full()` di `NumberInput` significa solo "riempi quello che
-`div#field` risulta essere", che a finestra larga viene compresso invece di crescere.
+Cause found by reading `gpui_component::setting::SettingItem::render_item`: the row is
+`h_flex().justify_between()` with the title column limited to `.max_w_3_5()` (60%) and the field column
+with no explicit width — `NumberInput`'s `.w_full()` only means "fill whatever
+`div#field` turns out to be", which in a wide window gets compressed instead of growing.
 
-**Fix**: `number_field` avvolge il `NumberInput` in un `div().min_w(px(140.))` — un pavimento che un
-elemento flex non può attraversare indipendentemente dal calcolo del contenitore esterno. **Non
-verificabile automaticamente** (comportamento di layout flex reale), da confermare ridimensionando una
-finestra vera.
+**Fix**: `number_field` wraps the `NumberInput` in a `div().min_w(px(140.))` — a floor that a flex
+element cannot cross regardless of the outer container's calculation. **Not
+automatically verifiable** (real flex layout behavior), to be confirmed by resizing a real window.
 
-## 4. Messaggio di benvenuto del server mai stampato
+## 4. Server welcome message never printed
 
-`HandshakeOutcome.welcome_text` (da `ServerSync`) era già decodificato da `librumble` ma mai letto da
-`rumble`. `ServerConfig.welcome_text` (l'altro punto in cui il client originale lo legge,
-`MainWindow::msgServerSync`/`msgServerConfig`) veniva scartato allo stesso modo.
+`HandshakeOutcome.welcome_text` (from `ServerSync`) was already decoded by `librumble` but never read by
+`rumble`. `ServerConfig.welcome_text` (the other place where the original client reads it,
+`MainWindow::msgServerSync`/`msgServerConfig`) was discarded in the same way.
 
-**Fix**: nuovo `NetEvent::WelcomeText(String)`, emesso da entrambe le fonti (mai se il testo è vuoto,
-mirror di `!str.isEmpty()` dell'originale) e mostrato via `ChatLog::push_sanitized_system_message` (il
-testo passa per `chat::sanitize`, non mostrato come tag grezzi — gli admin spesso ci mettono HTML vero,
-e l'originale lo renderizza come rich text).
+**Fix**: new `NetEvent::WelcomeText(String)`, emitted from both sources (never if the text is empty,
+mirroring the original's `!str.isEmpty()`) and shown via `ChatLog::push_sanitized_system_message` (the
+text goes through `chat::sanitize`, not shown as raw tags — admins often put real HTML in it,
+and the original renders it as rich text).
 
-## 5. Stato mute del microfono non persistito
+## 5. Microphone mute state not persisted
 
-`state::Settings` non aveva alcun campo `self_mute`/`self_deaf` — lo stato viveva solo in
-`RosterView`, perso a ogni riavvio. Il client originale persiste `Settings::bMute`/`bDeaf`.
+`state::Settings` had no `self_mute`/`self_deaf` field — the state lived only in
+`RosterView`, lost on every restart. The original client persists `Settings::bMute`/`bDeaf`.
 
-**Fix**: nuovi campi `self_mute`/`self_deaf` in `Settings` (save-on-change, stesso pattern di ogni altro
-campo). `RosterView::new` li legge per inizializzare subito la toolbar; `toggle_self_mute`/
-`toggle_self_deaf` li persistono a ogni click; rinviati al server a ogni `NetEvent::ServerConnected`
-(il server non ha memoria di una sessione precedente).
+**Fix**: new `self_mute`/`self_deaf` fields in `Settings` (save-on-change, same pattern as every other
+field). `RosterView::new` reads them to initialize the toolbar right away; `toggle_self_mute`/
+`toggle_self_deaf` persist them on every click; resent to the server on every `NetEvent::ServerConnected`
+(the server has no memory of a previous session).
 
-## 6. Link/Unlink entrambi nel menu contestuale del canale
+## 6. Link/Unlink both in the channel context menu
 
-Verificato che il client Qt fa esattamente lo stesso (`MainWindow.cpp:2701-2706`): entrambe le voci
-sempre presenti, abilitate solo dal permesso ACL, non dallo stato di link reale — lo screenshot
-dell'utente mostrava lo stub STEP 8.1 correttamente disabilitato (grigio), non un bug di rendering.
-**Nessuna modifica di codice**: nota di design registrata nel paragrafo STEP 11 di `PLAN.md`, da
-rivalutare quando queste voci diventano reali.
+Verified that the Qt client does exactly the same (`MainWindow.cpp:2701-2706`): both entries
+always present, enabled only by the ACL permission, not by the real link state — the user's screenshot
+showed the STEP 8.1 stub correctly disabled (gray), not a rendering bug.
+**No code change**: design note recorded in the STEP 11 paragraph of `PLAN.md`, to be
+reassessed when these items become real.
 
-## 7. "Copy" dal menu del log non faceva nulla senza selezione
+## 7. "Copy" from the log menu did nothing without a selection
 
-Il "Copy" a livello di contenitore (`#chat-log`, dal giro STEP 8.1) funziona solo con una selezione di
-testo già attiva — comportamento corretto ma non quello che l'utente si aspettava cliccando col destro
-direttamente su un messaggio.
+The container-level "Copy" (`#chat-log`, from the STEP 8.1 round) only works with a text
+selection already active — correct behavior but not what the user expected when right-clicking
+directly on a message.
 
-**Fix**: ogni bolla-messaggio ha ora il proprio context menu con "Copy message", che copia sempre il
-testo di quel messaggio specifico indipendentemente da qualunque selezione. Nuovo
-`chat::model::Document::to_plain_text()` (formattazione scartata, un link mantiene il testo visibile non
-l'href, un'immagine diventa il placeholder `[image]`). Il menu a livello di contenitore resta per
-Select All/Clear quando si clicca in un'area vuota.
+**Fix**: each message bubble now has its own context menu with "Copy message", which always copies the
+text of that specific message regardless of any selection. New
+`chat::model::Document::to_plain_text()` (formatting discarded, a link keeps the visible text not
+the href, an image becomes the `[image]` placeholder). The container-level menu remains for
+Select All/Clear when clicking in an empty area.
 
-## 8. Identità importate mostravano un'etichetta poco significativa
+## 8. Imported identities showed an unhelpful label
 
-L'import "from file" derivava l'etichetta di default dal nome del file sorgente
-(`default_label_for_path`), potenzialmente arbitrario; l'import "from Mumble backup" aveva l'etichetta
-hardcoded a `"imported"`. Nessuno dei due leggeva il Common Name del certificato.
+The "from file" import derived the default label from the source file name
+(`default_label_for_path`), potentially arbitrary; the "from Mumble backup" import had the label
+hardcoded to `"imported"`. Neither read the certificate's Common Name.
 
-**Fix**: `import_official_backup` legge ora il CN del certificato (`x509-parser`, promosso da
-dev-dependency a dipendenza reale — già risolto transitivamente via `p12-keystore` comunque) e lo usa
-sempre quando presente, anche se è il valore generico "Mumble User" che questo stesso client usa come
-fallback per un CN vuoto in fase di generazione (decisione esplicita dell'utente: un CN riconoscibile
-batte comunque un'etichetta illeggibile). Ricade sull'etichetta di default (comportamento attuale) solo
-quando il certificato non ha alcun CN.
+**Fix**: `import_official_backup` now reads the certificate's CN (`x509-parser`, promoted from
+dev-dependency to a real dependency — already resolved transitively via `p12-keystore` anyway) and always uses it
+when present, even if it is the generic "Mumble User" value that this same client uses as a
+fallback for an empty CN at generation time (explicit decision by the user: a recognizable CN
+beats an unreadable label anyway). It falls back to the default label (current behavior) only
+when the certificate has no CN at all.
 
-## 9. Nessun fallback TCP quando UDP si perde
+## 9. No TCP fallback when UDP is lost
 
-Limite noto e già documentato da STEP 6b: l'invio voce andava sempre e solo sul socket UDP reale,
-indipendentemente dallo stato "confermato" — quindi la voce smetteva di funzionare del tutto quando UDP
-non era raggiungibile (NAT restrittivo, perdita temporanea), anche se la ricezione via tunnel TCP
-funzionava già gratis. L'utente ha corretto la mia stima iniziale di scope: la logica di decisione
-esisteva già, testata, in `librumble` (`udp::UdpFallbackPolicy::should_tunnel_over_tcp`, mai
-consultata da `rumble`), e i byte del pacchetto audio sono già transport-agnostic per design
-(`VoiceSession::encode_audio_frame`'s doc). L'unico pezzo mancante era una funzione sottile per scrivere
-quei byte già corretti come frame `UdpTunnel`.
+A known limit already documented since STEP 6b: voice sending always and only went over the real UDP socket,
+regardless of the "confirmed" state — so voice stopped working altogether when UDP
+was unreachable (restrictive NAT, temporary loss), even though receiving via the TCP tunnel
+already worked for free. The user corrected my initial scope estimate: the decision logic
+already existed, tested, in `librumble` (`udp::UdpFallbackPolicy::should_tunnel_over_tcp`, never
+consulted by `rumble`), and the audio packet bytes are already transport-agnostic by design
+(`VoiceSession::encode_audio_frame`'s doc). The only missing piece was a thin function to write
+those already-correct bytes as an `UdpTunnel` frame.
 
-**Fix**: nuovo `Connection::send_udp_tunnel` in `librumble` (espone il primitivo `tcp::write_frame` già
-esistente). `VoicePath::send_frame` diventa `encode_frame` (solo encoding, nessun I/O) così
-`drive_connection` — l'unico punto con accesso sia al socket UDP che alla `Connection` TCP — sceglie il
-trasporto in base a `path.udp.confirmed()`, tornando a UDP automaticamente appena i ping lo riconfermano.
+**Fix**: new `Connection::send_udp_tunnel` in `librumble` (exposes the already-existing `tcp::write_frame`
+primitive). `VoicePath::send_frame` becomes `encode_frame` (encoding only, no I/O) so that
+`drive_connection` — the only point with access to both the UDP socket and the TCP `Connection` — picks the
+transport based on `path.udp.confirmed()`, automatically going back to UDP as soon as the pings reconfirm it.
 
-## 10. Log di "Buffer underrun" alla perdita di connessione
+## 10. "Buffer underrun" log on connection loss
 
-Ridimensionato dopo chiarimento dell'utente: non spam continuo, solo 2 messaggi al momento reale della
-disconnessione — probabile falso allarme legato al bug #9 (senza fallback TCP, un drop UDP poteva
-degradare fino a interrompere il flusso audio del tutto). **Nessuna modifica**: l'utente ha
-correttamente segnalato che sospendere lo stream sarebbe ora pericoloso (con il fallback TCP di #9, la
-connessione può restare viva anche con UDP compromesso, e lo stream deve restare pronto a riattivarsi
-subito). Da riverificare dal vivo dopo aver validato la fix di #9; riaperto solo se lo spam si ripresenta.
+Downsized after clarification from the user: not continuous spam, only 2 messages at the real moment of
+disconnection — probably a false alarm tied to bug #9 (without a TCP fallback, a UDP drop could
+degrade until it interrupted the audio flow altogether). **No change**: the user
+correctly pointed out that suspending the stream would now be dangerous (with the TCP fallback of #9, the
+connection can stay alive even with UDP compromised, and the stream must stay ready to reactivate
+immediately). To be rechecked live after validating the fix for #9; reopened only if the spam reappears.
 
 ## Test coverage
 
-409 → 416 test totali (dichiarato onestamente). Coperti con test automatici: self-mute che blocca
-`drain_capture` anche in modalità Continuous, encoder che sopravvive a un cambio di preset dopo il primo
-frame codificato (regression test diretto sul bug reale), `Connection::send_udp_tunnel` che scrive i
-byte grezzi verbatim, `NetEvent::WelcomeText` da entrambe le fonti (incluso il caso vuoto→nessun
-evento), persistenza `self_mute`/`self_deaf`, CN del certificato che vince sull'etichetta di default,
-`Document::to_plain_text` (formattazione/link/immagine/break/blocchi multipli).
+409 → 416 tests in total (honestly declared). Covered with automated tests: self-mute blocking
+`drain_capture` even in Continuous mode, encoder surviving a preset change after the first
+encoded frame (a direct regression test on the real bug), `Connection::send_udp_tunnel` writing the raw
+bytes verbatim, `NetEvent::WelcomeText` from both sources (including the empty case → no
+event), `self_mute`/`self_deaf` persistence, certificate CN winning over the default label,
+`Document::to_plain_text` (formatting/link/image/break/multiple blocks).
 
-**Non testato automaticamente**: il fix del layout degli input numerici (comportamento flex reale di
-`gpui`), l'instradamento UDP-vs-tunnel dentro `drive_connection`'s pump tick (la logica dei singoli
-pezzi — encoding puro, scrittura del frame tunnel, default di `UdpPolicy` — è testata separatamente, ma
-non esiste un test end-to-end che feed audio reale attraverso `drive_connection` e osservi quale
-trasporto viene scelto — costruire quell'harness richiede simulare `audio::VoiceEndpoints` con un ring
-di cattura reale, giudicato non necessario dato il rischio/costo).
+**Not tested automatically**: the numeric input layout fix (real `gpui` flex behavior), the
+UDP-vs-tunnel routing inside `drive_connection`'s pump tick (the logic of the individual
+pieces — pure encoding, tunnel frame writing, `UdpPolicy` defaults — is tested separately, but
+there is no end-to-end test that feeds real audio through `drive_connection` and observes which
+transport is chosen — building that harness requires simulating `audio::VoiceEndpoints` with a real capture
+ring, judged unnecessary given the risk/cost).
 
-## Verifica dal vivo
+## Live verification
 
-Build/test/clippy puliti nel devcontainer per ogni fix. **Da verificare interattivamente dall'utente**
-(nessun tool di controllo GUI disponibile in questa sessione):
-- Il layout degli input numerici a finestra larga (#3) — unico punto con incertezza reale sulla causa
-  esatta, il fix è un'ipotesi ragionevole ma non confermata.
-- Che l'audio smetta davvero di essere inviato mentre muti (#1) — verificabile ad esempio osservando il
-  traffico di rete o chiedendo a un secondo client se sente ancora audio da un client mutato.
-- Che il preset Ultra non rompa più l'audio a connessione attiva (#2).
-- Il fallback TCP quando UDP viene bloccato artificialmente (#9) — richiede un modo di bloccare/simulare
-  la perdita UDP per un test reale.
-- Il messaggio di benvenuto (#4), la persistenza del mute (#5), "Copy message" per-messaggio (#7),
-  l'etichetta CN per un'identità importata (#8) — tutti a basso rischio ma mai cliccati/osservati
-  davvero in una finestra reale.
+Build/test/clippy clean in the devcontainer for every fix. **To be verified interactively by the user**
+(no GUI control tool available in this session):
+- The numeric input layout in a wide window (#3) — the only point with real uncertainty about the exact
+  cause, the fix is a reasonable hypothesis but not confirmed.
+- That audio really stops being sent while muted (#1) — verifiable for example by observing
+  network traffic or by asking a second client whether it still hears audio from a muted client.
+- That the Ultra preset no longer breaks audio on an active connection (#2).
+- The TCP fallback when UDP is artificially blocked (#9) — requires a way to block/simulate
+  UDP loss for a real test.
+- The welcome message (#4), mute persistence (#5), per-message "Copy message" (#7),
+  the CN label for an imported identity (#8) — all low-risk but never really clicked/observed
+  in a real window.

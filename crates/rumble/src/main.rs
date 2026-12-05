@@ -64,7 +64,7 @@ struct RumbleWindow {
     roster: Entity<RosterView>,
     chat: Entity<ChatView>,
     net_bridge: Rc<NetworkBridge>,
-    /// STEP 7: the "Impostazioni" menu (currently just the "Talking UI" toggle) — see
+    /// STEP 7: the "Settings" menu (currently just the "Talking UI" toggle) — see
     /// `ui::app_menu`'s doc for why this is rendered here rather than relying on `gpui`'s native
     /// OS menu bar (only macOS actually shows one).
     app_menu_bar: Entity<AppMenuBar>,
@@ -349,7 +349,7 @@ fn main() {
 
         let roster = cx.new(|_| RosterView::new(net_bridge.clone(), sound_engine.clone(), settings_snapshot.self_mute, settings_snapshot.self_deaf));
 
-        // STEP 7: builds the "Impostazioni" menu (Impostazioni.../Talking UI toggle — see
+        // STEP 7: builds the "Settings" menu (Settings.../Talking UI toggle — see
         // `ui::app_menu`'s doc) and, as a side effect of its own init, opens the Talking UI window
         // right away if the persisted setting says it should already be visible.
         let app_menu_bar = ui::app_menu::init(roster.clone(), net_bridge.clone(), audio_controller.clone(), cx);
