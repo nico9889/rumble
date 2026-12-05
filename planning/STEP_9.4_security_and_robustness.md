@@ -31,9 +31,10 @@ New module `secure_fs`, the one place that writes these files:
 All of it is `cfg(unix)`; on Windows the per-user profile ACL applies and no explicit ACL is set (deviation
 from the review's "restricted ACL on Windows").
 
-**Not changed (open owner decision):** whether the OS Keychain becomes the default store for identity keys and
-server passwords (`Settings::use_keychain_for_identities`/`use_keychain_for_servers` stay `false`). The review's
-ADR-5 asks for this decision; with §1 done, the default file storage is at least owner-only.
+**Not changed (owner decision AR-06a, 2026-12-05):** the OS Keychain stays opt-in for identity keys and server
+passwords (`Settings::use_keychain_for_identities`/`use_keychain_for_servers` stay `false`), as already decided in
+STEP 7.7 (no unrequested migration; file portability). This answers the review's ADR-5; with §1 done, the default
+file storage is owner-only.
 
 ## 2. M4 — damaged TLS pin store fails closed (`65a1e21`)
 
