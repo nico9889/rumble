@@ -43,6 +43,7 @@ use crate::chat::{markdown_to_html, plain_to_html, Block, Document, Image as Cha
 use crate::net::NetworkBridge;
 use crate::sound::SoundEvent;
 use crate::state::{format_timestamp, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, RowKind};
+use crate::ui::colors;
 use crate::ui::image_actions;
 use crate::ui::image_viewer;
 use crate::ui::RosterView;
@@ -86,7 +87,16 @@ struct MessageColors {
     own_bubble_fg: Hsla,
     other_bubble_bg: Hsla,
     other_bubble_fg: Hsla,
+    /// Secondary text (timestamps, "To #channel" badges, list markers, server notices). Set for the
+    /// log background here; [`MessageColors::for_bubble`] swaps in the variant for the bubble being drawn.
     muted_fg: Hsla,
+    /// STEP 9.5 (review F10): `muted_fg` and `link` re-derived per bubble surface, because the theme's
+    /// `muted_foreground` is tuned for `background` and drops below 4.5:1 on a bubble (4.35:1 in the
+    /// default light theme, below in 32 of 37 bundled variants).
+    own_muted_fg: Hsla,
+    other_muted_fg: Hsla,
+    own_link: Hsla,
+    other_link: Hsla,
     /// Bugfix (queued mid-STEP-8.1, user-reported): a `<a href>` link's text rendered with no visual
     /// distinction from plain text at all — `Inline::Link`'s inner runs went through `text_run_for` the
     /// same as any other text, which only ever applies bold/italic/color/strikethrough/code *from the
@@ -94,6 +104,14 @@ struct MessageColors {
     /// this token and underlines it (see that function's `Inline::Link` arm).
     link: Hsla,
     is_dark: bool,
+}
+
+impl MessageColors {
+    /// The colours to draw inside one bubble: secondary text and links checked against that bubble.
+    fn for_bubble(self, own: bool) -> Self {
+        let (muted_fg, link) = if own { (self.own_muted_fg, self.own_link) } else { (self.other_muted_fg, self.other_link) };
+        Self { muted_fg, link, ..self }
+    }
 }
 
 /// Shared drag-to-select state for the chat log (STEP 5.5 — real feature request: message text wasn't
@@ -616,7 +634,52 @@ pub struct ChatView {
     /// the container's builder reads (and clears, via `Option::take`) this to decide whether to prepend
     /// a "Copy message" item, so a later right-click elsewhere doesn't stick to a stale message.
     right_clicked_message: Option<usize>,
+    /// UX-01 (STEP 9.5): why the last Enter did not send (not connected, still joining) — shown above the
+    /// compose box until a send succeeds or a channel becomes available. The typed text is kept.
+    send_blocked: Option<&'static str>,
+    /// The placeholder last pushed into `input`, so `render` only calls `set_placeholder` when the target
+    /// actually changed (F14: the placeholder names the channel a message will go to).
+    placeholder: String,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Where a message typed into the compose box would go right now (UX-01/F14, STEP 9.5). The compose box
+/// always targets the local user's *current* channel, never the roster selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposeTarget {
+    /// No connection (no local session).
+    NotConnected,
+    /// Connected, but the local user's own `UserState` (and so their channel) has not arrived yet.
+    Joining,
+    Channel { id: u32, name: String },
+}
+
+fn compose_target(roster: &crate::state::Roster) -> ComposeTarget {
+    if roster.my_session.is_none() {
+        return ComposeTarget::NotConnected;
+    }
+    match roster.my_channel_id() {
+        Some(id) => ComposeTarget::Channel { id, name: roster.channel_display_name(id).unwrap_or("channel").to_string() },
+        None => ComposeTarget::Joining,
+    }
+}
+
+/// The compose box placeholder for `target` (F14): says where the text goes, or why it can't go anywhere.
+fn compose_placeholder(target: ComposeTarget) -> String {
+    match target {
+        ComposeTarget::NotConnected => "Not connected".to_string(),
+        ComposeTarget::Joining => "Joining the server…".to_string(),
+        ComposeTarget::Channel { name, .. } => format!("Message {name}"),
+    }
+}
+
+/// Why a message can't be sent to `target`, shown above the compose box after Enter (UX-01); `None` if it can.
+fn send_blocked_reason(target: &ComposeTarget) -> Option<&'static str> {
+    match target {
+        ComposeTarget::NotConnected => Some("Not sent: you're not connected to a server. Your text is kept."),
+        ComposeTarget::Joining => Some("Not sent: still joining the server. Try again in a moment."),
+        ComposeTarget::Channel { .. } => None,
+    }
 }
 
 impl ChatView {
@@ -628,7 +691,11 @@ impl ChatView {
         // STEP 5.3: grows with the message up to 5 rows (matching the original client's own compose
         // box behavior of expanding for multi-line messages) before scrolling internally — replaces the
         // fixed 2-row `.multi_line(true)` default.
-        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5).placeholder("Message…"));
+        //
+        // Deliberately not `submit_on_enter(true)` (tried for UX-01, STEP 9.5): in that mode `InputBaseState::
+        // enter` calls `cx.propagate()`, so the Enter keystroke also falls through to text input and a newline
+        // still lands in the box — after `PressEnter` was handled. See `on_input_event` for the undo instead.
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5).placeholder(compose_placeholder(ComposeTarget::NotConnected)));
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
         Self {
             log: ChatLog::default(),
@@ -640,6 +707,8 @@ impl ChatView {
             selection: SelectionState::default(),
             focus_handle: cx.focus_handle(),
             right_clicked_message: None,
+            send_blocked: None,
+            placeholder: compose_placeholder(ComposeTarget::NotConnected),
             _subscriptions: vec![subscription],
         }
     }
@@ -747,41 +816,65 @@ impl ChatView {
         self.my_name = name;
     }
 
-    /// A multi-line `TextareaState` (GPUI Kit 0.12 split multi-line text out of `InputState`) inserts a
-    /// literal `\n` at the cursor *before* emitting `PressEnter` for a plain Enter (see `gpui-base`'s
-    /// `InputBaseState::enter`) — there's no pre-insert hook to stop it, so this undoes that one
-    /// insertion before treating the rest as the message; Ctrl/Cmd+Enter inserts nothing. `secondary` is
-    /// `true` for Ctrl+Enter (gpui's `"secondary-enter"` binding), matching the original's Ctrl+Enter
-    /// plain-text path; plain Enter runs the Markdown path. Shift+Enter never reaches this handler at
-    /// all — it's bound to `InsertNewline` (see `on_insert_newline`/module `init`) instead of `Enter`,
-    /// so it just inserts a line without emitting `PressEnter` (STEP 5.3 — previously a known gap).
+    /// Sends the compose box's text on Enter. A multi-line `TextareaState` (GPUI Kit 0.12 split multi-line
+    /// text out of `InputState`) inserts a literal `\n` at the cursor *before* emitting `PressEnter` for a
+    /// plain Enter (see `gpui-base`'s `InputBaseState::enter`) — there's no pre-insert hook to stop it, so
+    /// this takes that one insertion back out (at the cursor, where it landed, not only at the end of the
+    /// text); Ctrl/Cmd+Enter inserts nothing. `secondary` is `true` for Ctrl+Enter (gpui's
+    /// `"secondary-enter"` binding), matching the original's Ctrl+Enter plain-text path; plain Enter runs the
+    /// Markdown path. Shift+Enter is bound to `InsertNewline` (see `on_insert_newline`/module `init`), which
+    /// inserts a line without sending (STEP 5.3).
+    ///
+    /// UX-01 (review F01): the text is cleared only after it was actually sent. While not connected (or
+    /// still joining) it stays in the box and `send_blocked` says why, instead of being silently dropped.
     fn on_input_event(&mut self, input: &Entity<TextareaState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Shift+Enter normally never reaches this handler (see the doc above). GPUI Kit 0.12 also binds
-        // `"shift-enter"` itself, to `Enter { shift: true }`, which inserts the newline and then emits
-        // `PressEnter { shift: true }`: if that binding ever wins over ours, it must still only add a
-        // line, never send.
+        // GPUI Kit 0.12 also binds `"shift-enter"` itself, to `Enter { shift: true }`, which inserts the
+        // newline and then emits `PressEnter { shift: true }`: if that binding ever wins over ours, it must
+        // still only add a line, never send.
         let InputEvent::PressEnter { secondary, shift } = event else { return };
         if *shift {
             return;
         }
         let secondary = *secondary;
-        let raw = input.read(cx).text().to_string();
-        let raw = raw.strip_suffix('\n').unwrap_or(&raw).to_string();
-
-        if !raw.trim().is_empty() {
-            let roster = self.roster.read(cx).roster();
-            if let Some(channel_id) = roster.my_channel_id() {
-                let my_session = roster.my_session;
-                let html = if secondary { plain_to_html(&raw) } else { markdown_to_html(&raw) };
-                self.net.send_text_message(channel_id, html.clone());
-                self.log.push_outgoing(MessageScope::Channel, self.my_name.clone(), my_session, Some(channel_id), None, &html);
-                // STEP 5.2: a sent message should never leave the sender scrolled away from their own
-                // just-composed text — unlike an *incoming* message, which shouldn't yank someone's
-                // scroll position away from whatever they were reading further up the log.
-                self.scroll_to_bottom_now();
-            }
+        let (mut raw, cursor) = {
+            let input = input.read(cx);
+            (input.text().to_string(), input.cursor())
+        };
+        // Plain Enter's own newline sits just before the cursor.
+        let enter_newline = !secondary && cursor > 0 && raw.as_bytes().get(cursor - 1) == Some(&b'\n');
+        if enter_newline {
+            raw.remove(cursor - 1);
         }
 
+        let roster = self.roster.read(cx).roster();
+        let target = compose_target(roster);
+        let blocked = send_blocked_reason(&target).filter(|_| !raw.trim().is_empty());
+        let ComposeTarget::Channel { id: channel_id, .. } = target.clone() else {
+            // UX-01: not sent, so the text stays, minus the newline Enter just added.
+            if enter_newline {
+                let utf16_cursor = raw[..cursor - 1].encode_utf16().count() + 1;
+                input.update(cx, |input, cx| {
+                    gpui::EntityInputHandler::replace_text_in_range(input, Some(utf16_cursor - 1..utf16_cursor), "", window, cx);
+                });
+            }
+            self.send_blocked = blocked;
+            cx.notify();
+            return;
+        };
+        if raw.trim().is_empty() {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
+        let my_session = roster.my_session;
+        let html = if secondary { plain_to_html(&raw) } else { markdown_to_html(&raw) };
+        self.net.send_text_message(channel_id, html.clone());
+        self.log.push_outgoing(MessageScope::Channel, self.my_name.clone(), my_session, Some(channel_id), None, &html);
+        // STEP 5.2: a sent message should never leave the sender scrolled away from their own
+        // just-composed text — unlike an *incoming* message, which shouldn't yank someone's
+        // scroll position away from whatever they were reading further up the log.
+        self.scroll_to_bottom_now();
+        self.send_blocked = None;
         input.update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
@@ -891,15 +984,25 @@ impl Render for ChatView {
             base_style.font_family = default_chat_font_family().into();
         }
         let theme = cx.theme();
+        // STEP 9.5 (review F09-F11): own and other bubbles used to be `accent` and `muted`, the same colour
+        // in both default themes. The own bubble is now `muted` moved toward `primary` until it is visibly
+        // different, and every text colour on a bubble is checked against that bubble (`ui::colors`).
+        let background = theme.background;
+        let other_bubble_bg = colors::over(theme.muted, background);
+        let own_bubble_bg = colors::distinct_surface(other_bubble_bg, theme.primary);
         let colors = MessageColors {
             border: theme.border,
             code_block_bg: theme.muted,
-            own_bubble_bg: theme.accent,
-            own_bubble_fg: theme.accent_foreground,
-            other_bubble_bg: theme.muted,
-            other_bubble_fg: theme.foreground,
-            muted_fg: theme.muted_foreground,
-            link: theme.link,
+            own_bubble_bg,
+            own_bubble_fg: colors::readable_on(theme.foreground, own_bubble_bg, colors::TEXT),
+            other_bubble_bg,
+            other_bubble_fg: colors::readable_on(theme.foreground, other_bubble_bg, colors::TEXT),
+            muted_fg: colors::readable_on(theme.muted_foreground, background, colors::TEXT),
+            own_muted_fg: colors::readable_on(theme.muted_foreground, own_bubble_bg, colors::TEXT),
+            other_muted_fg: colors::readable_on(theme.muted_foreground, other_bubble_bg, colors::TEXT),
+            link: colors::readable_on(theme.link, background, colors::TEXT),
+            own_link: colors::readable_on(theme.link, own_bubble_bg, colors::TEXT),
+            other_link: colors::readable_on(theme.link, other_bubble_bg, colors::TEXT),
             is_dark: theme.is_dark(),
         };
         // STEP 5.5: snapshotted once per render (not re-read per message) — dispatching a header/badge
@@ -924,6 +1027,19 @@ impl Render for ChatView {
         // `is_scrolled_to_bottom`'s auto-follow check (both read as their zero defaults before the
         // first paint too, same correct-by-construction default).
         let show_scroll_to_bottom = self.scroll_handle.max_offset().y > px(0.) && !self.is_scrolled_to_bottom();
+
+        // UX-01/F14: keep the placeholder naming the current target, and drop a "not sent" notice once a
+        // channel is available again (the kept text can now be sent with Enter).
+        let target = compose_target(self.roster.read(cx).roster());
+        if send_blocked_reason(&target).is_none() {
+            self.send_blocked = None;
+        }
+        let placeholder = compose_placeholder(target);
+        if placeholder != self.placeholder {
+            self.placeholder = placeholder.clone();
+            self.input.update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
+        }
+        let send_blocked = self.send_blocked;
 
         v_flex()
             .size_full()
@@ -1010,6 +1126,7 @@ impl Render for ChatView {
                                 Button::new("scroll-to-bottom")
                                     .icon(Icon::new(IconName::ArrowDown))
                                     .tooltip("Scroll to bottom")
+                                    .accessibility_label("Scroll to bottom")
                                     .on_click(move |_, _window, cx| {
                                         // STEP 5.5: real bug — used to need two clicks (see
                                         // `scroll_to_bottom_now`'s doc for why `window.refresh()` alone
@@ -1024,14 +1141,29 @@ impl Render for ChatView {
                     ),
             )
             .child(
-                h_flex()
-                    .id("chat-input")
-                    .debug_selector(|| "chat-input".to_string())
-                    .p_2()
-                    .gap_2()
+                v_flex()
                     .border_t_1()
                     .border_color(cx.theme().colors.border)
-                    .child(Textarea::new(&self.input).flex_1()),
+                    .when_some(send_blocked, |this, notice| {
+                        this.child(
+                            div()
+                                .id("chat-send-blocked")
+                                .debug_selector(|| "chat-send-blocked".to_string())
+                                .px_2()
+                                .pt_2()
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .child(notice),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .id("chat-input")
+                            .debug_selector(|| "chat-input".to_string())
+                            .p_2()
+                            .gap_2()
+                            .child(Textarea::new(&self.input).flex_1()),
+                    ),
             )
     }
 }
@@ -1121,11 +1253,13 @@ fn render_message(
     let sender = message.sender_name.as_deref().unwrap_or("Server");
     let mut row_counter = 0usize;
     let (bg, fg) = if message.own { (colors.own_bubble_bg, colors.own_bubble_fg) } else { (colors.other_bubble_bg, colors.other_bubble_fg) };
+    let colors = colors.for_bubble(message.own);
     // Sender name color (STEP 5.2): a deterministic hash→hue for *other* users' names, an intentional
     // deviation from the reference client (which has no such algorithm at all — verified by searching
     // `Log.cpp`/the bundled `.qss` themes; see this STEP's summary). Left off the local user's own
-    // messages, whose bubble is already accent-tinted and needs `accent_foreground` for contrast instead.
-    let sender_color = if message.own { fg } else { username_color(sender, colors.is_dark) };
+    // messages, whose bubble has its own tint and uses the bubble's text colour instead. STEP 9.5 (F11):
+    // the hue is kept but its lightness is clamped to 4.5:1 against the bubble (`ui::colors`).
+    let sender_color = if message.own { fg } else { colors::username_color(sender, colors.other_bubble_bg, colors.is_dark) };
 
     // STEP 8.1: a private message's header reads "To <name>" (own — the recipient, via
     // `target_session`, see `ChatMessage::target_session`'s doc) or "From <name>" (incoming — the
@@ -1240,9 +1374,9 @@ fn render_message(
         .into_any_element()
 }
 
-/// A server-originated notice, rendered as one subtle inline line — "HH:MM Server: text" — instead of
-/// a bubble (see `render_message`'s early-return doc for why). Muted color throughout (timestamp,
-/// "Server:" label, and the message text itself — `base_style`'s color is overridden explicitly rather
+/// A notice (the client's own, or the server's welcome text), rendered as one subtle inline line — "HH:MM text" — instead of
+/// a bubble (see `render_message`'s early-return doc for why). Muted color throughout (timestamp
+/// and the message text itself — `base_style`'s color is overridden explicitly rather
 /// than relying on the container's `.text_color()` to cascade into already-built `TextRun`s, which
 /// carry their own baked-in color once constructed).
 fn render_system_message(
@@ -1262,29 +1396,16 @@ fn render_system_message(
         .text_xs()
         .text_color(colors.muted_fg)
         .child(format_timestamp(message.timestamp))
-        .child(div().font_weight(FontWeight::BOLD).child("Server:"))
+        // STEP 9.5 (review F13): no "Server:" label any more. Almost every notice is the client's own
+        // (connection errors, voice/UDP state, permission denials, roster activity); the muted inline
+        // style already sets the line apart from what people said.
         // `flex_1()` here (row context, unlike `render_message`'s column) so a long system message
-        // shares the row with the timestamp/"Server:" label instead of claiming it outright. `min_w_0()`
+        // shares the row with the timestamp instead of claiming it outright. `min_w_0()`
         // belongs on *this* element specifically (see `render_list`'s doc for why: only the element
         // that actually carries `flex_1()` needs it — putting it on an ancestor too, instead of just
         // here, is what caused a real live regression there).
         .child(div().flex_1().min_w_0().child(render_document(index, &mut row_counter, &message.document, &muted_style, colors, selection)))
         .into_any_element()
-}
-
-/// Deterministic username → hue (STEP 5.2, intentional deviation — see `render_message`'s doc). FNV-1a
-/// over the raw bytes (simple, stable across runs/platforms, no need for cryptographic strength — this is
-/// a cosmetic hash, not a security boundary), mapped to a hue and fixed saturation/lightness calibrated
-/// per light/dark mode so every name stays legible against `other_bubble_bg`/`other_bubble_fg`.
-fn username_color(name: &str, is_dark: bool) -> Hsla {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in name.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let hue = (hash % 360) as f32 / 360.0;
-    let (saturation, lightness) = if is_dark { (0.65, 0.68) } else { (0.55, 0.38) };
-    gpui::hsla(hue, saturation, lightness, 1.0)
 }
 
 fn render_document(
@@ -1681,7 +1802,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().my_session = Some(1);
                     view.roster_mut().apply_user_state(&UserState {
@@ -1740,7 +1861,7 @@ mod tests {
             let net_bridge = net_bridge.clone();
             let long = long.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 let chat = cx.new(|cx| ChatView::new(window, cx, net_bridge.clone(), roster));
                 chat.update(cx, |chat, _cx| {
                     for text in [short, medium, long.as_str()] {
@@ -1783,7 +1904,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().my_session = Some(1);
                     view.roster_mut().apply_user_state(&UserState {
@@ -1825,6 +1946,65 @@ mod tests {
         });
     }
 
+    /// UX-01 (review F01) regression test: pressing Enter while not connected used to clear the compose box
+    /// without sending anything. The text must stay, nothing is logged, and the "not sent" notice appears.
+    #[gpui::test]
+    async fn enter_while_not_connected_keeps_the_text_and_explains_why(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let holder: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+        let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
+
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            let net_bridge = net_bridge.clone();
+            cx.add_window_view(move |window, cx| {
+                // No `my_session`: the state right after startup, before any connection.
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
+                let chat = cx.new(|cx| ChatView::new(window, cx, net_bridge.clone(), roster));
+                let input_state = chat.read(cx).input.clone();
+                input_state.update(cx, |input, cx| input.focus(window, cx));
+                *holder.borrow_mut() = Some(chat.clone());
+                Root::new(chat, window, cx)
+            })
+        };
+        let chat = holder.borrow_mut().take().unwrap();
+
+        cx.simulate_input("hello");
+        cx.simulate_keystrokes("enter");
+
+        chat.update(cx, |chat, cx| {
+            assert_eq!(chat.log.messages.len(), 0, "nothing can be sent while not connected");
+            assert_eq!(chat.input.read(cx).text().to_string(), "hello", "the typed text must be kept, without a stray newline");
+            assert_eq!(chat.send_blocked, send_blocked_reason(&ComposeTarget::NotConnected));
+        });
+        assert!(cx.debug_bounds("chat-send-blocked").is_some(), "the reason must be visible above the compose box");
+    }
+
+    #[test]
+    fn compose_target_distinguishes_not_connected_joining_and_a_channel() {
+        let mut roster = crate::state::Roster::default();
+        assert_eq!(compose_target(&roster), ComposeTarget::NotConnected);
+        roster.my_session = Some(1);
+        assert_eq!(compose_target(&roster), ComposeTarget::Joining);
+        roster.apply_channel_state(&ChannelState {
+            channel_id: Some(0),
+            name: Some("Lobby".into()),
+            ..Default::default()
+        });
+        roster.apply_user_state(&UserState { session: Some(1), name: Some("me".into()), channel_id: Some(0), ..Default::default() });
+        assert_eq!(compose_target(&roster), ComposeTarget::Channel { id: 0, name: "Lobby".into() });
+    }
+
+    #[test]
+    fn the_placeholder_names_the_target_and_only_a_channel_can_be_sent_to() {
+        assert_eq!(compose_placeholder(ComposeTarget::Channel { id: 3, name: "Lobby".into() }), "Message Lobby");
+        assert_eq!(compose_placeholder(ComposeTarget::NotConnected), "Not connected");
+        assert!(send_blocked_reason(&ComposeTarget::NotConnected).is_some());
+        assert!(send_blocked_reason(&ComposeTarget::Joining).is_some());
+        assert!(send_blocked_reason(&ComposeTarget::Channel { id: 3, name: "Lobby".into() }).is_none());
+    }
+
     /// Bugfix regression test: a message bubble used to have its own `.context_menu(...)` nested
     /// inside the log container's — both fired on the very same right-click (`gpui-component`'s
     /// `ContextMenu` element never calls `stop_propagation`), showing two overlapping popups where
@@ -1840,7 +2020,7 @@ mod tests {
         let (chat, cx) = {
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 ChatView::new(window, cx, net_bridge.clone(), roster)
             })
         };
@@ -1870,7 +2050,7 @@ mod tests {
         let (chat, cx) = {
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 ChatView::new(window, cx, net_bridge.clone(), roster)
             })
         };
@@ -2050,7 +2230,7 @@ mod tests {
         let (chat, cx) = {
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().apply_channel_state(&ChannelState { channel_id: Some(7), name: Some("general".into()), ..Default::default() });
                     view.roster_mut().apply_user_state(&UserState { session: Some(42), name: Some("Bob".into()), ..Default::default() });

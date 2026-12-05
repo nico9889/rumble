@@ -707,6 +707,40 @@ mod tests {
         assert!(!store.settings().audio_wizard_shown);
     }
 
+    /// CLAUDE.md rule / review M8: `Settings` derives `Debug` and embeds the favorites list, so its
+    /// output must not contain a plaintext saved password.
+    #[test]
+    fn settings_debug_output_redacts_saved_passwords() {
+        let favorite = crate::servers::Favorite {
+            id: "id".into(),
+            name: "name".into(),
+            host: "example.org".into(),
+            port: 64738,
+            username: "user".into(),
+            password: crate::servers::FavoritePassword::Plaintext("hunter2-very-secret".into()),
+            url: None,
+            identity_path: None,
+        };
+        let settings = Settings { favorites: vec![favorite], ..Default::default() };
+        let output = format!("{settings:?}");
+        assert!(!output.contains("hunter2-very-secret"));
+        assert!(output.contains("<redacted>"));
+    }
+
+    /// Review AR-06: `settings.toml` can hold plaintext server passwords, so it is written owner-only
+    /// in a directory created owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn the_settings_file_is_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+        let mut store = SettingsStore::at(path.clone());
+        store.set_show_talking_ui(true);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
     /// `set_audio_wizard_shown` follows the exact same persist-immediately pattern as every other
     /// setter.
     #[test]

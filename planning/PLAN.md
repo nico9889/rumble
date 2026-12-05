@@ -1730,6 +1730,27 @@ moved to GPUI Kit 0.12 / `gpui-pre` 0.3.15 from crates.io with exact pins (owner
 sonora `6f6aaa8`, keyring `=4.2.0` and a semver refresh of the rest. Tunnelled voice is sent and read as plaintext,
 as upstream and Murmur do (item 1 of `WP-R02-rumble-tunnel-and-udp.md`; its UDP-policy item is still open).
 
+### STEP 9.4 — Security and robustness fixes from the architecture review — ✅ done (see `STEP_9.4_security_and_robustness.md`)
+From `reviews/2026-12_architecture_code_review.md` (2026-12-05): secrets, settings and the trust store written
+owner-only (0600 files, 0700 directories) and atomically (`secure_fs`); a damaged TLS pin store fails closed with a
+`.bck` copy instead of silently becoming empty; identities are listed without reading private keys (no Keychain
+call when opening Settings); a connection starts in the user's self-mute/deafen state and drops audio captured
+before it; redacting `Debug` for every type holding a saved password; no per-packet allocation in rumble's voice
+pump; client version logged at startup and the peer endpoint on every connection log line (upstream #7252,
+#7342). Owner decisions: the damaged pin store keeps the current behaviour (explicit error, then a fresh store);
+the default log filter becomes `warn,rumble=info`. Allocations left inside librumble are WP-L04's subject.
+514 → 534 tests.
+
+### STEP 9.5 — UX and accessibility fixes from the UI/UX review — ✅ done (see `STEP_9.5_ux_and_accessibility.md`)
+From `reviews/2026-12_ui_ux_review.md` (2026-12-05): unsent chat text is kept with a reason, and the placeholder
+names the target channel; deleting an identity asks for confirmation; connection state in the window title, the
+title bar (with Cancel) and the Server List; F1-F24 push-to-talk keys work while typing and the wizard names the
+key; accessible names on icon-only buttons and pressed state on mute/deafen; keyboard navigation and collapse in
+the roster with a transmit indicator; theme-derived colours that reach WCAG AA contrast (own and others' bubbles
+distinct); a show-password toggle on password fields (owner request); "Server:" label dropped from client
+notices; favorite form validation. Not done: screen-reader roles for chat log and VU meters (F07), shortcut Clear
+(F27), roster empty state (F34). 534 → 563 tests after the merge with STEP 9.4.
+
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.

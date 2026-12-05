@@ -461,6 +461,40 @@ pub enum IncomingOutcome {
     MalformedTunnelPacket,
 }
 
+/// The outgoing packets one [`VoicePath::drain_capture`] call produced, as `(pcm, is_terminator)`.
+/// Owned by the caller and reused across pump ticks: the per-packet `Vec<i16>` buffers are kept and
+/// overwritten, so a steady stream of packets allocates nothing once warmed up (CLAUDE.md hot-path rule).
+#[derive(Default)]
+pub struct OutgoingFrames {
+    packets: Vec<Vec<i16>>,
+    terminators: Vec<bool>,
+    len: usize,
+}
+
+impl OutgoingFrames {
+    /// Forgets the packets of the previous tick, keeping their buffers.
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&[i16], bool)> {
+        self.packets[..self.len].iter().map(Vec::as_slice).zip(self.terminators[..self.len].iter().copied())
+    }
+
+    /// Appends one packet holding a copy of `pcm`, reusing a previous tick's buffer when there is one.
+    fn push(&mut self, pcm: &[i16], is_terminator: bool) {
+        if self.len == self.packets.len() {
+            self.packets.push(Vec::with_capacity(pcm.len()));
+            self.terminators.push(false);
+        }
+        let buffer = &mut self.packets[self.len];
+        buffer.clear();
+        buffer.extend_from_slice(pcm);
+        self.terminators[self.len] = is_terminator;
+        self.len += 1;
+    }
+}
+
 /// The per-connection voice pipeline: one `VoiceSession`, the two policies above, and outgoing
 /// `frame_number` sequencing. Does not own the `UdpSocket` — `drive_connection` does, exactly like it
 /// already owns the TCP `Connection` — so this stays a plain value `drive_connection`'s `select!` can
@@ -537,6 +571,8 @@ pub struct VoicePath {
     /// Reused output buffer of [`Self::encode_tunnel_frame`], so tunnelled voice (50 packets/s while
     /// talking) does not allocate a fresh buffer per packet.
     tunnel_scratch: BytesMut,
+    /// Reused 20 ms capture frame of [`Self::drain_capture`] (CLAUDE.md hot-path rule).
+    capture_scratch: Vec<i16>,
 }
 
 impl VoicePath {
@@ -609,6 +645,7 @@ impl VoicePath {
                 level_stats,
                 vad_mono_scratch: Vec::new(),
                 tunnel_scratch: BytesMut::new(),
+                capture_scratch: Vec::new(),
                 self_mute: false,
             },
         ))
@@ -718,8 +755,8 @@ impl VoicePath {
     /// once the guard is dropped. The ring is drained unconditionally regardless of whether this
     /// tick is transmitting (so it can never overflow while transmission is off); frames are simply
     /// discarded when [`Self::should_transmit`] says no, `false` marking each as not a terminator.
-    /// Returns `(pcm, is_terminator)` pairs — almost always zero or one per tick, occasionally more
-    /// if a tick was late.
+    /// Fills `frames` (cleared first) with `(pcm, is_terminator)` packets — almost always zero or one
+    /// per tick, occasionally more if a tick was late.
     ///
     /// `ptt_down` is only consulted by [`TransmitMode::Ptt`]; under `Voice`/`Continuous` it's still
     /// accepted (so the caller doesn't need to know which mode is active) but ignored.
@@ -761,9 +798,11 @@ impl VoicePath {
     /// key says. Without this, a microphone unplugged mid-spurt left the local talking indicator on and
     /// never sent a terminator. Transmission resumes on its own once frames flow again (e.g. after
     /// `audio::AudioController`'s device recovery splices in a fresh capture ring).
-    pub fn drain_capture(&mut self, ring: &mut rtrb::Consumer<i16>, ptt_down: bool, now: Instant) -> Vec<(Vec<i16>, bool)> {
-        let mut frames = Vec::new();
-        let mut scratch = Vec::new();
+    pub fn drain_capture(&mut self, ring: &mut rtrb::Consumer<i16>, ptt_down: bool, now: Instant, frames: &mut OutgoingFrames) {
+        frames.clear();
+        // Taken out of `self` (no allocation: `take` leaves an empty, capacity-less `Vec`) so it can be
+        // borrowed alongside `&mut self` methods, and put back at the end with its capacity intact.
+        let mut scratch = std::mem::take(&mut self.capture_scratch);
         let mut transmitting = match self.transmit_mode {
             TransmitMode::Ptt => ptt_down,
             TransmitMode::Continuous => true,
@@ -801,8 +840,8 @@ impl VoicePath {
                 // raw `i16`s long, same as `capture_drain`'s own `FRAME_SAMPLES * channels` grain.
                 let packet_len = self.packet_samples * self.channels;
                 while self.packet_acc.len() >= packet_len {
-                    let remainder = self.packet_acc.split_off(packet_len);
-                    frames.push((std::mem::replace(&mut self.packet_acc, remainder), false));
+                    frames.push(&self.packet_acc[..packet_len], false);
+                    self.packet_acc.drain(..packet_len);
                 }
             }
         }
@@ -824,11 +863,12 @@ impl VoicePath {
             }
             if !self.packet_acc.is_empty() || stalled {
                 self.packet_acc.resize(self.packet_samples * self.channels, 0);
-                frames.push((std::mem::take(&mut self.packet_acc), true));
+                frames.push(&self.packet_acc, true);
+                self.packet_acc.clear();
             }
         }
         self.was_talking = transmitting;
-        frames
+        self.capture_scratch = scratch;
     }
 
     /// Whether this tick is actually transmitting — `false` until the first frame is evaluated by
@@ -1322,7 +1362,7 @@ mod tests {
         }
 
         let mut path = test_voice_path();
-        let frames = path.drain_capture(&mut consumer, false, Instant::now());
+        let frames = drain(&mut path, &mut consumer, false, Instant::now());
         assert!(frames.is_empty(), "a full frame must be drained (so the ring can't overflow) but not transmitted");
     }
 
@@ -1334,7 +1374,7 @@ mod tests {
         }
 
         let mut path = test_voice_path();
-        let frames = path.drain_capture(&mut consumer, true, Instant::now());
+        let frames = drain(&mut path, &mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 1);
         // STEP 6c phase 2: `DspStage::process_capture` runs unconditionally before the transmit
         // decision, so the samples are no longer a byte-for-byte echo of what went in (NS/AGC legitimately
@@ -1354,9 +1394,9 @@ mod tests {
         let mut path = test_voice_path();
         // PTT down with less than a full frame buffered: nothing to send yet, but this is the edge
         // that primes `was_talking` for the release below.
-        assert!(path.drain_capture(&mut consumer, true, Instant::now()).is_empty());
+        assert!(drain(&mut path, &mut consumer, true, Instant::now()).is_empty());
 
-        let frames = path.drain_capture(&mut consumer, false, Instant::now());
+        let frames = drain(&mut path, &mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert!(is_terminator);
@@ -1377,28 +1417,28 @@ mod tests {
         let mut path = test_voice_path();
         path.transmit_mode = TransmitMode::Continuous;
         let t0 = Instant::now();
-        assert_eq!(path.drain_capture(&mut consumer, false, t0).len(), 1);
+        assert_eq!(drain(&mut path, &mut consumer, false, t0).len(), 1);
         assert!(path.is_transmitting());
 
         // Still within the stall window: nothing sent, still talking.
-        assert!(path.drain_capture(&mut consumer, false, t0 + Duration::from_millis(100)).is_empty());
+        assert!(drain(&mut path, &mut consumer, false, t0 + Duration::from_millis(100)).is_empty());
         assert!(path.is_transmitting());
 
         // Past it: exactly one (silent, full-length) terminator, indicator off.
-        let frames = path.drain_capture(&mut consumer, false, t0 + Duration::from_millis(250));
+        let frames = drain(&mut path, &mut consumer, false, t0 + Duration::from_millis(250));
         assert_eq!(frames.len(), 1);
         assert!(frames[0].1, "the stall must send a terminator");
         assert_eq!(frames[0].0.len(), crate::audio::FRAME_SAMPLES);
         assert!(!path.is_transmitting());
 
         // And only once.
-        assert!(path.drain_capture(&mut consumer, false, t0 + Duration::from_millis(400)).is_empty());
+        assert!(drain(&mut path, &mut consumer, false, t0 + Duration::from_millis(400)).is_empty());
 
         // Capture coming back resumes transmission.
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(3).unwrap();
         }
-        assert_eq!(path.drain_capture(&mut consumer, false, t0 + Duration::from_millis(420)).len(), 1);
+        assert_eq!(drain(&mut path, &mut consumer, false, t0 + Duration::from_millis(420)).len(), 1);
         assert!(path.is_transmitting());
     }
 
@@ -1411,8 +1451,8 @@ mod tests {
         }
         let mut path = test_voice_path();
         let t0 = Instant::now();
-        assert_eq!(path.drain_capture(&mut consumer, true, t0).len(), 1);
-        let frames = path.drain_capture(&mut consumer, true, t0 + Duration::from_millis(250));
+        assert_eq!(drain(&mut path, &mut consumer, true, t0).len(), 1);
+        let frames = drain(&mut path, &mut consumer, true, t0 + Duration::from_millis(250));
         assert_eq!(frames.len(), 1);
         assert!(frames[0].1);
         assert!(!path.is_transmitting());
@@ -1425,8 +1465,8 @@ mod tests {
         let (_producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES);
         let mut path = test_voice_path();
         let t0 = Instant::now();
-        path.drain_capture(&mut consumer, true, t0);
-        path.drain_capture(&mut consumer, true, t0 + Duration::from_millis(250));
+        drain(&mut path, &mut consumer, true, t0);
+        drain(&mut path, &mut consumer, true, t0 + Duration::from_millis(250));
         assert!(!path.is_transmitting());
     }
 
@@ -1434,7 +1474,30 @@ mod tests {
     fn drain_capture_is_a_noop_release_edge_when_never_talking() {
         let (_producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES);
         let mut path = test_voice_path();
-        assert!(path.drain_capture(&mut consumer, false, Instant::now()).is_empty());
+        assert!(drain(&mut path, &mut consumer, false, Instant::now()).is_empty());
+    }
+
+    /// CLAUDE.md hot-path rule: steady-state ticks reuse the packet buffers and the capture scratch
+    /// instead of allocating per packet.
+    #[test]
+    fn drain_capture_reuses_its_buffers_across_ticks() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        let mut path = test_voice_path();
+        path.transmit_mode = TransmitMode::Continuous;
+        let mut frames = OutgoingFrames::default();
+
+        let mut first_packet_ptr = None;
+        for _ in 0..3 {
+            for _ in 0..crate::audio::FRAME_SAMPLES {
+                producer.push(3).unwrap();
+            }
+            path.drain_capture(&mut consumer, false, Instant::now(), &mut frames);
+            assert_eq!(frames.iter().count(), 1);
+            let ptr = frames.packets[0].as_ptr();
+            assert_eq!(*first_packet_ptr.get_or_insert(ptr), ptr, "the packet buffer must be reused, not reallocated");
+        }
+        assert!(path.capture_scratch.capacity() >= crate::audio::FRAME_SAMPLES, "the capture scratch keeps its capacity");
+        assert!(path.packet_acc.is_empty());
     }
 
     #[test]
@@ -1447,7 +1510,7 @@ mod tests {
         let mut path = test_voice_path();
         path.transmit_mode = TransmitMode::Continuous;
         // `ptt_down: false` — a plain `Ptt`-mode path would discard this; `Continuous` must not.
-        let frames = path.drain_capture(&mut consumer, false, Instant::now());
+        let frames = drain(&mut path, &mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES); // NS/AGC changes the samples, see phase 2's other tests
@@ -1468,7 +1531,7 @@ mod tests {
         let mut path = test_voice_path();
         path.transmit_mode = TransmitMode::Continuous;
         path.set_self_mute(true);
-        let frames = path.drain_capture(&mut consumer, false, Instant::now());
+        let frames = drain(&mut path, &mut consumer, false, Instant::now());
         assert!(frames.is_empty(), "a self-muted user must not transmit, even in Continuous mode");
         assert!(!path.is_transmitting(), "the talking indicator must not light up while self-muted");
     }
@@ -1485,13 +1548,13 @@ mod tests {
         let mut path = test_voice_path();
         path.transmit_mode = TransmitMode::Continuous;
         path.set_self_mute(true);
-        assert!(path.drain_capture(&mut consumer, false, Instant::now()).is_empty());
+        assert!(drain(&mut path, &mut consumer, false, Instant::now()).is_empty());
 
         path.set_self_mute(false);
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(3).unwrap();
         }
-        let frames = path.drain_capture(&mut consumer, false, Instant::now());
+        let frames = drain(&mut path, &mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
         assert!(path.is_transmitting());
     }
@@ -1513,7 +1576,7 @@ mod tests {
 
         assert_eq!(path.transmit_mode, TransmitMode::Continuous);
         // `ptt_down: false` — only `Continuous` (not the `Ptt` this path started as) transmits here.
-        let frames = path.drain_capture(&mut consumer, false, Instant::now());
+        let frames = drain(&mut path, &mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
     }
 
@@ -1698,17 +1761,17 @@ mod tests {
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(5).unwrap();
         }
-        assert!(path.drain_capture(&mut consumer, true, Instant::now()).is_empty());
+        assert!(drain(&mut path, &mut consumer, true, Instant::now()).is_empty());
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(5).unwrap();
         }
-        assert!(path.drain_capture(&mut consumer, true, Instant::now()).is_empty());
+        assert!(drain(&mut path, &mut consumer, true, Instant::now()).is_empty());
 
         // Third 20ms capture completes the 60ms packet.
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(5).unwrap();
         }
-        let frames = path.drain_capture(&mut consumer, true, Instant::now());
+        let frames = drain(&mut path, &mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert_eq!(pcm.len(), packet_samples);
@@ -1724,7 +1787,7 @@ mod tests {
         }
 
         let mut path = test_voice_path_with_packetization(packet_samples, 1, 1);
-        let frames = path.drain_capture(&mut consumer, true, Instant::now());
+        let frames = drain(&mut path, &mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 2, "one 20ms capture cycle must yield two 10ms packets");
         for (pcm, is_terminator) in &frames {
             assert_eq!(pcm.len(), packet_samples);
@@ -1742,9 +1805,9 @@ mod tests {
         for _ in 0..crate::audio::FRAME_SAMPLES {
             producer.push(4).unwrap();
         }
-        assert!(path.drain_capture(&mut consumer, true, Instant::now()).is_empty());
+        assert!(drain(&mut path, &mut consumer, true, Instant::now()).is_empty());
 
-        let frames = path.drain_capture(&mut consumer, false, Instant::now());
+        let frames = drain(&mut path, &mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert!(is_terminator);
@@ -1794,7 +1857,7 @@ mod tests {
         }
 
         let mut path = test_voice_path_with_packetization(packet_samples, 2, 2);
-        let frames = path.drain_capture(&mut consumer, true, Instant::now());
+        let frames = drain(&mut path, &mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert_eq!(pcm.len(), packet_samples * 2, "a stereo packet must be twice the per-channel sample count, interleaved");
@@ -1812,9 +1875,9 @@ mod tests {
         }
 
         let mut path = test_voice_path_with_packetization(packet_samples, 2, 2);
-        assert!(path.drain_capture(&mut consumer, true, Instant::now()).is_empty());
+        assert!(drain(&mut path, &mut consumer, true, Instant::now()).is_empty());
 
-        let frames = path.drain_capture(&mut consumer, false, Instant::now());
+        let frames = drain(&mut path, &mut consumer, false, Instant::now());
         assert_eq!(frames.len(), 1);
         let (pcm, is_terminator) = &frames[0];
         assert!(is_terminator);
@@ -1837,7 +1900,7 @@ mod tests {
 
         path.update_options(VoiceOptions { ns_level: NsLevel::Off, ..Default::default() });
 
-        let frames = path.drain_capture(&mut consumer, true, Instant::now());
+        let frames = drain(&mut path, &mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].0.len(), packet_samples * 2, "channel count must survive a hot-apply update_options call");
     }
@@ -1954,7 +2017,16 @@ mod tests {
             level_stats: Arc::new(LevelStats::default()),
             vad_mono_scratch: Vec::new(),
             tunnel_scratch: BytesMut::new(),
+            capture_scratch: Vec::new(),
             self_mute: false,
         }
+    }
+
+    /// Test adapter: one [`VoicePath::drain_capture`] call, returned as owned `(pcm, is_terminator)`
+    /// pairs (the shape every test below was written against).
+    fn drain(path: &mut VoicePath, ring: &mut rtrb::Consumer<i16>, ptt_down: bool, now: Instant) -> Vec<(Vec<i16>, bool)> {
+        let mut frames = OutgoingFrames::default();
+        path.drain_capture(ring, ptt_down, now, &mut frames);
+        frames.iter().map(|(pcm, is_terminator)| (pcm.to_vec(), is_terminator)).collect()
     }
 }

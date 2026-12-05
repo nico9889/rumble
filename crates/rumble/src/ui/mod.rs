@@ -6,6 +6,8 @@ pub mod assets;
 pub mod audio_wizard;
 pub mod cert_trust;
 mod chat;
+pub mod colors;
+pub mod connection_status;
 mod image_actions;
 pub mod image_viewer;
 pub mod keystroke_capture;
@@ -16,10 +18,16 @@ pub mod settings;
 pub mod talking_ui;
 pub mod vu_meter;
 
-pub use chat::{init, ChatView};
+pub use chat::ChatView;
 pub use roster::RosterView;
 
 use std::sync::Arc;
+
+/// Registers the main window's key bindings: the chat's (STEP 5.3/5.5) and the roster's (F06, STEP 9.5).
+pub fn init(cx: &mut gpui::App) {
+    chat::init(cx);
+    roster::init(cx);
+}
 
 use gpui::{px, App, IntoElement, ParentElement, Styled};
 use gpui_component::ActiveTheme;

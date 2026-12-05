@@ -356,18 +356,21 @@ impl Render for ImageViewer {
                                     Button::new("viewer-minimize")
                                         .icon(IconName::WindowMinimize)
                                         .tooltip("Minimize")
+                                        .accessibility_label("Minimize")
                                         .on_click(|_, window, _cx| window.minimize_window()),
                                 )
                                 .child(
                                     Button::new("viewer-maximize")
                                         .icon(if is_maximized { IconName::WindowRestore } else { IconName::WindowMaximize })
                                         .tooltip(if is_maximized { "Restore" } else { "Maximize" })
+                                        .accessibility_label(if is_maximized { "Restore" } else { "Maximize" })
                                         .on_click(|_, window, _cx| window.zoom_window()),
                                 )
                                 .child(
                                     Button::new("viewer-close")
                                         .icon(IconName::WindowClose)
                                         .tooltip("Close (Esc)")
+                                        .accessibility_label("Close")
                                         .on_click(|_, window, cx| ImageViewer::close(window, cx)),
                                 ),
                         ),
@@ -377,6 +380,7 @@ impl Render for ImageViewer {
                         Button::new("viewer-save")
                             .icon(Icon::empty().path("icons/rumble/download.svg"))
                             .tooltip("Save image")
+                            .accessibility_label("Save image")
                             .on_click(move |_, _window, cx| image_actions::save_image(image_for_save.clone(), cx)),
                     ),
                 )

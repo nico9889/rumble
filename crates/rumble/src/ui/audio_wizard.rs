@@ -363,7 +363,7 @@ impl Render for AudioWizard {
             WizardScreen::Welcome => render_welcome(),
             WizardScreen::Devices => render_devices(self, entity.clone(), cx),
             WizardScreen::Test => render_test(self, entity, cx),
-            WizardScreen::Done => render_done(),
+            WizardScreen::Done => render_done(cx),
         };
 
         v_flex()
@@ -404,15 +404,36 @@ fn render_welcome() -> AnyElement {
         .into_any_element()
 }
 
-fn render_done() -> AnyElement {
+fn render_done(cx: &App) -> AnyElement {
+    let settings = cx.global::<SettingsStore>().settings();
+    let hint = done_transmit_hint(
+        settings.voice_options.transmit_mode,
+        settings.shortcuts.get(&crate::state::ShortcutAction::PushToTalk),
+    );
     v_flex()
         .gap_3()
         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("You're all set"))
+        .child(div().text_sm().child(hint))
         .child(div().text_sm().child(
-            "Your audio devices are ready. You can fine-tune quality, noise suppression, and push-to-talk \
-             any time from the Settings window.",
+            "You can fine-tune quality, noise suppression, and push-to-talk any time from the Settings window.",
         ))
         .into_any_element()
+}
+
+/// The Done screen's "how you will be heard" line (UX-04, STEP 9.5, review F04c): push-to-talk is the
+/// default mode, so the key must be named here or a new user may speak and nobody hears them.
+fn done_transmit_hint(mode: TransmitMode, ptt: Option<&crate::state::KeyCombo>) -> String {
+    match mode {
+        TransmitMode::Ptt => match ptt.filter(|combo| !combo.key.is_empty()) {
+            Some(combo) => format!(
+                "Hold {} to talk. The key works while the rumble window is in front.",
+                crate::ui::keystroke_capture::format_combo(combo)
+            ),
+            None => "Push-to-talk has no key yet. Set one in Settings > Shortcuts before you connect.".to_string(),
+        },
+        TransmitMode::Voice => "rumble sends your voice when it detects speech.".to_string(),
+        TransmitMode::Continuous => "Your microphone is sent all the time while you are connected.".to_string(),
+    }
 }
 
 fn render_devices(this: &AudioWizard, entity: Entity<AudioWizard>, cx: &App) -> AnyElement {
@@ -622,6 +643,15 @@ fn dropdown_field(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_done_screen_names_the_push_to_talk_key() {
+        let hint = done_transmit_hint(TransmitMode::Ptt, Some(&crate::state::KeyCombo::bare("f8")));
+        assert!(hint.starts_with("Hold F8 to talk."), "{hint}");
+        assert!(done_transmit_hint(TransmitMode::Ptt, None).contains("Settings > Shortcuts"));
+        assert!(done_transmit_hint(TransmitMode::Ptt, Some(&crate::state::KeyCombo::bare(""))).contains("no key"));
+        assert!(!done_transmit_hint(TransmitMode::Voice, None).contains("Hold"));
+    }
 
     #[test]
     fn screens_advance_in_order_from_welcome_to_done() {
