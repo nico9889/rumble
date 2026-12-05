@@ -519,7 +519,14 @@ async fn command_loop(
                         // Persisted before connecting, not after: `run_connection`'s own digest check
                         // re-reads the store fresh (see its doc), so the retry must already see this
                         // accepted digest as trusted, or it would just fail the exact same check again.
-                        TrustStore::open().accept(&params.host, params.port, digest);
+                        // Review M4: a store that cannot be read or saved ends the attempt with an
+                        // explicit reason instead of connecting (a failed save would otherwise ask again
+                        // on every reconnect, forever).
+                        if let Err(e) = TrustStore::open().and_then(|mut store| store.accept(&params.host, params.port, digest)) {
+                            tracing::warn!(server = %format!("{}:{}", params.host, params.port), "{e}");
+                            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
+                            continue;
+                        }
                         active = Some(spawn_connection(params, active.take(), &connection_commands, events.clone(), voice_options, audio.clone()));
                     }
                     NetCommand::Disconnect => {
@@ -708,7 +715,17 @@ async fn run_connection_with_timeout(
     // this is unreachable in practice, not a real case to special-case around.
     let leaf_der = tls::peer_certificates(&stream).and_then(|chain| chain.first()).map(|cert| cert.as_ref().to_vec()).unwrap_or_default();
     let presented_digest = trust_store::digest_of(&leaf_der);
-    let (trusted, previous_digest) = TrustStore::open().check(&params.host, params.port, &presented_digest);
+    // Review M4: fail closed. A store that cannot be read is never treated as empty, which would show a
+    // changed certificate as "first time seen".
+    let trust_store = match TrustStore::open() {
+        Ok(store) => store,
+        Err(e) => {
+            tracing::warn!("{e}");
+            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
+            return;
+        }
+    };
+    let (trusted, previous_digest) = trust_store.check(&params.host, params.port, &presented_digest);
     if !trusted {
         tracing::warn!(
             host = %params.host, port = params.port,
