@@ -13,36 +13,30 @@ path = "src/main.rs"
 
 [dependencies]
 mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "3f6344827888673e4d9b19a3edad56c1b4429fa2" }
-# STEP 5.9: moved off crates.io (frozen at 0.2.2, the last version ever published there) onto `git`.
-# None of the three below carry an explicit `rev =`, even though that was the original intent —
-# verified it doesn't work, the same way for both repos: `gpui-component`'s own manifest depends on
-# `gpui` via a bare, un-pinned `git` workspace dependency, and *also* depends on `gpui-component-assets`
-# via a `path`-relative workspace dependency *within its own checkout* of the same repo. Cargo does not
-# consult a git dependency's own committed `Cargo.lock`, only its manifest, so pinning just our own
-# entry with `rev =` makes Cargo see two non-identical sources for the same crate (ours pinned, the
-# other floating/path-relative) and build two incompatible copies — confirmed for both `gpui` (a type
-# mismatch once both compiled) and `gpui-component-assets` (a hard "links" conflict, Cargo refusing to
-# link two copies of the same native library). The natural fix, `[patch]` overriding one to a specific
-# `rev`, is a documented Cargo limitation: `[patch]` refuses to replace a git source with another
-# reference to the *same* repository URL ("points to the same source"). So the real pin here is the
-# committed `Cargo.lock` — reproducible in practice (a plain `cargo build` never touches it), just not
-# independently auditable from this file the way `rev =` would have been; an explicit
-# `cargo update -p <crate>` is what moves it. `gpui-component` itself has no such internal
-# self-reference, so nothing stops pinning it directly — kept unpinned anyway for consistency with its
-# two siblings above, since all three are only ever bumped together. See `planning/STEP_5_9_gpui_git.md`.
-gpui = { git = "https://github.com/zed-industries/zed" }
-# STEP 5.9: `gpui::Application::new()` (the old entry point) is gone at `git` HEAD — constructing an
-# `Application` now always requires an explicit `Rc<dyn Platform>`. `gpui_platform::application()` is
-# upstream's own replacement (used the same way in `gpui-component-assets`' doc example) — picks the
-# right platform backend (`gpui_linux`/`gpui_windows`/`gpui_macos`) for the current OS internally.
-# `gpui_platform`'s own `default = []` enables neither Linux windowing backend — nobody else in the
-# dependency graph turns these on for it (`gpui` only requests them as one of *its own* dev-deps, for
-# its internal test suite, which doesn't propagate to us), so the binary panicked at startup
-# ("At least one of the wayland or x11 features must be enabled") until this crate requested them
-# directly. Both, not just one, to support either compositor (matches what `gpui`'s own tests request).
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["wayland", "x11"] }
-gpui-component = { git = "https://github.com/longbridge/gpui-component" }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-component" }
+# GPUI stack. STEP 5.9 had moved it off crates.io onto bare, un-pinned `git` dependencies (zed's `gpui`/
+# `gpui_platform`, longbridge's `gpui-component`/`gpui-component-assets`), pinned only through the
+# committed `Cargo.lock`: `gpui-component` named `gpui` as a bare git dependency and `gpui-component-
+# assets` by a path inside its own checkout, so a `rev =` on our side built two incompatible copies, and
+# `[patch]` cannot re-point a git source at the same URL. See `planning/STEP_5_9_gpui_git.md`.
+# Dependency refresh: upstream has since split `gpui-component` into GPUI Kit (`gpui-base`,
+# `gpui-component`, `gpui-kit-assets`, ...) published on crates.io, built on `gpui-pre`, a crates.io
+# snapshot of Zed's `gpui` crates (0.3.15 = zed@a36d485). Every crate below is now an exact `=` pin on
+# crates.io, the same snapshot `gpui-component` 0.12.0 itself pins (its workspace requires
+# `gpui-pre = "=0.3.15"`), so the pin is auditable here again and only one copy of each crate is built.
+# Bump them together: a `gpui-pre` snapshot may change GPUI's API, and `gpui-component` names the exact
+# snapshot it was built against. `package =` keeps the Rust crate names `gpui`/`gpui_platform`.
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+# STEP 5.9: `gpui::Application::new()` (the old entry point) is gone — constructing an `Application`
+# requires an explicit `Rc<dyn Platform>`. `gpui_platform::application()` is upstream's own replacement
+# — picks the right platform backend (`gpui_linux`/`gpui_windows`/`gpui_macos`) for the current OS
+# internally. Both Linux windowing backends are requested explicitly, to support either compositor:
+# the binary panics at startup ("At least one of the wayland or x11 features must be enabled") if
+# neither is on, and nothing else in the graph is guaranteed to enable `x11` for us (`gpui-component`
+# only asks for `wayland`).
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["wayland", "x11"] }
+gpui-component = "=0.12.0"
+# Was `gpui-component-assets` (the bundled default icon set); renamed upstream with the GPUI Kit split.
+gpui-kit-assets = "=0.12.0"
 tokio = { version = "1.53", features = ["rt", "net", "time", "macros"] }
 async-channel = "2"
 # Bugfix (TCP-tunnel voice fallback): `net::voice::VoicePath::encode_frame`'s return type — already a
@@ -76,12 +70,12 @@ regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 percent-encoding = "2"
 # Not used directly — forces Cargo's feature unification to enable `debug-embed` on the
-# `rust-embed` dependency that `gpui-component-assets` uses internally, so its bundled icon SVGs
+# `rust-embed` dependency that `gpui-kit-assets` uses internally, so its bundled icon SVGs
 # embed at compile time instead of falling back (in debug builds) to reading from disk relative to
 # that crate's own path at *its* compile time. Confirmed the asset-loading and SVG-render paths
 # both work correctly either way in this checkout (see STEP 5.2 notes) — kept anyway as legitimate
 # hardening against a real latent difference-in-environment failure mode. Version pinned to match
-# what Cargo.lock actually resolves for gpui-component-assets' own dependency.
+# what Cargo.lock actually resolves for gpui-kit-assets' own dependency.
 rust-embed = { version = "8.12", features = ["debug-embed"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -166,4 +160,4 @@ subtle = "2.6.1"
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["io-util"] }
-gpui = { git = "https://github.com/zed-industries/zed", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }

@@ -51,11 +51,11 @@ impl AssetSource for Assets {
         if let Some(bytes) = rumble_icon {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_component_assets::Assets.load(path)
+        gpui_kit_assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut items = gpui_component_assets::Assets.list(path)?;
+        let mut items = gpui_kit_assets::Assets.list(path)?;
         const RUMBLE_ICONS: &[&str] = &[
             "icons/rumble/mic.svg",
             "icons/rumble/mic-off.svg",

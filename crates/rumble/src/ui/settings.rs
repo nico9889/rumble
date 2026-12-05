@@ -280,7 +280,7 @@ fn make_shortcut_on_change(action: ShortcutAction, entity: Entity<SettingsWindow
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
 
         v_flex()
@@ -297,11 +297,6 @@ impl Render for SettingsWindow {
                         .page(appearance_page(self, entity, cx)),
                 ),
             )
-            // Fix: `Root::render` doesn't mount the Dialog layer itself — see `main.rs`'s
-            // `RumbleWindow::render` for the full explanation. Without this, "Create new identity" and
-            // "Import from file"'s password prompt (this window's two `window.open_dialog` calls) never
-            // actually appeared, silently.
-            .children(Root::render_dialog_layer(window, cx))
     }
 }
 
@@ -466,7 +461,6 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                     let entity_for_create = entity_for_create.clone();
                     alert
                         .title("Create new identity")
-                        .overlay_closable(true)
                         .close_button(true)
                         .child(
                             v_flex()
@@ -651,7 +645,6 @@ async fn import_from_picked_file(entity: Entity<SettingsWindow>, path: std::path
             let label = label.clone();
             alert
                 .title("Import from file")
-                .overlay_closable(true)
                 .close_button(true)
                 .child(
                     v_flex()
@@ -1200,7 +1193,7 @@ fn theme_field(cx: &App, bundled: Vec<SharedString>, user: Vec<SharedString>) ->
             let bundled = bundled.clone();
             let user = user.clone();
             Button::new("theme-picker")
-                .when(options.layout.is_vertical(), |this| this.w_full())
+                .when(options.layout().is_vertical(), |this| this.w_full())
                 .label(current_label.clone())
                 .dropdown_caret(true)
                 .outline()
@@ -1408,7 +1401,7 @@ fn number_field(
         // own `.w_full()` alone just means "fill whatever `div#field` turns out to be", which a wider
         // window's flex-shrink apparently squeezes down rather than growing. `min_w` on this wrapper
         // is a hard floor a flex item can't shrink below regardless of that outer computation.
-        div().min_w(px(140.)).child(NumberInput::new(&state.read(cx).input).disabled(options.disabled).w_full())
+        div().min_w(px(140.)).child(NumberInput::new(&state.read(cx).input).disabled(options.is_disabled()).w_full())
     })
 }
 

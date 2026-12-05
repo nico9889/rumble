@@ -4,7 +4,10 @@
 # STEP 5.9: bumped 1.93.1 -> 1.95.0 for the `gpui`/`gpui-component` git migration — `gpui`'s own
 # `rust-toolchain.toml` pins exactly `1.95.0`, and its `git` HEAD uses `std::hint::cold_path`
 # (stabilized only as of that version; 1.93.1 rejected it as an unstable-feature error).
-FROM rust:1.95.0-slim-bookworm
+# Dependency refresh: bumped 1.95.0 -> 1.100.1 for the move to GPUI Kit 0.12 / `gpui-pre` 0.3.15 (Zed
+# snapshot a36d485, whose `rust-toolchain.toml` pins 1.100.0): `gpui-pre-macros` uses
+# `str::trim_prefix`/`trim_suffix`, which 1.97 still rejects as unstable (`trim_prefix_suffix`).
+FROM rust:1.100.1-slim-bookworm
 
 # Linux build dependencies for gpui (same set documented by zed-industries/zed
 # for building gpui/Zed on Linux), plus cpal's ALSA headers for later STEPs.

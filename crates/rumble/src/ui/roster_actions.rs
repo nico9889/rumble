@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use gpui::{div, prelude::*, px, App, Context, Entity, Window};
 use gpui_component::dialog::DialogButtonProps;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderState};
 use gpui_component::{v_flex, WindowExt};
@@ -288,7 +288,6 @@ fn open_reason_dialog(window: &mut Window, cx: &mut App, title: String, ok_label
         let net = net.clone();
         alert
             .title(title.clone())
-            .overlay_closable(true)
             .close_button(true)
             .child(v_flex().gap_1().child(Input::new(&reason_input)))
             .button_props(DialogButtonProps::default().ok_text(ok_label).show_cancel(true))
@@ -325,7 +324,6 @@ fn open_local_nickname_dialog(
         let prefs = prefs.clone();
         alert
             .title(format!("Local nickname for {display_name}"))
-            .overlay_closable(true)
             .close_button(true)
             .child(v_flex().gap_1().child(Input::new(&name_input)))
             .button_props(DialogButtonProps::default().ok_text("Set").show_cancel(true))
@@ -367,7 +365,6 @@ fn open_local_volume_dialog(
         let prefs = prefs.clone();
         alert
             .title(format!("Local volume for {display_name}"))
-            .overlay_closable(true)
             .close_button(true)
             .child(
                 v_flex()
@@ -401,16 +398,15 @@ fn my_identity(view: &RosterView) -> (String, Option<u32>) {
 /// plain text — see PLAN.md's STEP 8.1 entry). Local echo goes through `ChatView::log_outgoing` — see
 /// that method's doc for why a private message needs its own local echo at all.
 fn open_private_message_dialog(window: &mut Window, cx: &mut App, recipient_name: String, view: Entity<RosterView>, net: Rc<NetworkBridge>, session: u32) {
-    let compose = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 8).placeholder("Message…"));
+    let compose = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message…"));
     window.open_alert_dialog(cx, move |alert, _window, _cx| {
         let compose = compose.clone();
         let view = view.clone();
         let net = net.clone();
         alert
             .title(format!("Message to {recipient_name}"))
-            .overlay_closable(true)
             .close_button(true)
-            .child(v_flex().gap_1().w(px(360.)).child(Input::new(&compose)))
+            .child(v_flex().gap_1().w(px(360.)).child(Textarea::new(&compose)))
             .button_props(DialogButtonProps::default().ok_text("Send").show_cancel(true))
             .on_ok(move |_, _window, cx| {
                 let raw = compose.read(cx).text().to_string();
@@ -437,7 +433,7 @@ fn open_private_message_dialog(window: &mut Window, cx: &mut App, recipient_name
 /// via the channel context menu, with an optional "tree" (recursive to sub-channels) checkbox — same
 /// compose pipeline as [`open_private_message_dialog`], see that function's doc.
 fn open_channel_message_dialog(window: &mut Window, cx: &mut App, channel_name: String, view: Entity<RosterView>, net: Rc<NetworkBridge>, channel_id: u32) {
-    let compose = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 8).placeholder("Message…"));
+    let compose = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message…"));
     let recursive = cx.new(|_| false);
     window.open_alert_dialog(cx, move |alert, _window, _cx| {
         let compose = compose.clone();
@@ -446,13 +442,12 @@ fn open_channel_message_dialog(window: &mut Window, cx: &mut App, channel_name: 
         let recursive = recursive.clone();
         alert
             .title(format!("Message to #{channel_name}"))
-            .overlay_closable(true)
             .close_button(true)
             .child(
                 v_flex()
                     .gap_2()
                     .w(px(360.))
-                    .child(Input::new(&compose))
+                    .child(Textarea::new(&compose))
                     .child(gpui_component::checkbox::Checkbox::new("channel-message-tree").label("Include sub-channels").on_click({
                         let recursive = recursive.clone();
                         move |checked, _window, cx| {
