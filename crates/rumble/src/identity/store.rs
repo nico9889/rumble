@@ -15,13 +15,32 @@ use crate::secret_store::{KeyringSecretStore, SecretStore};
 const KEYCHAIN_EXTENSION: &str = "cert";
 const FILE_EXTENSION: &str = "p12";
 
-/// One identity as found on disk, with the stable file handle a caller needs to `delete` or re-`load`
-/// it later — filenames are a creation-time timestamp, not derived from the (mutable, free-text)
-/// label, so callers must not try to guess a path from a label.
-#[derive(Clone)]
+/// One identity as found on disk, with the stable file handle a caller needs to `delete` or `load` it
+/// later — filenames are a creation-time timestamp, not derived from the (mutable, free-text) label, so
+/// callers must not try to guess a path from a label.
+///
+/// Metadata only (review M5): no certificate or private key is read to build one, so listing
+/// identities never touches the Keychain (a D-Bus round-trip, or an authorisation prompt on macOS, per
+/// identity) and never holds key material that only a connect needs. [`IdentityStore::load`] reads
+/// the key, at connect time.
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoredIdentity {
     pub path: PathBuf,
-    pub identity: Identity,
+    /// What the identity pickers show; the file stem, exactly as [`IdentityStore::load`] labels the
+    /// loaded `Identity`.
+    pub label: String,
+}
+
+impl StoredIdentity {
+    fn from_path(path: PathBuf) -> Self {
+        let label = label_for(&path);
+        Self { path, label }
+    }
+}
+
+/// The label of the identity stored at `path` (its file stem).
+fn label_for(path: &Path) -> String {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or("identity").to_string()
 }
 
 /// The result of migrating one identity between file and Keychain storage (STEP 7.7) —
@@ -140,7 +159,7 @@ impl IdentityStore {
     pub fn generate(&self, label: &str, subject: CertificateSubject) -> Result<StoredIdentity, IdentityError> {
         let identity = generate_identity(label, subject)?;
         let path = self.save(&identity)?;
-        Ok(StoredIdentity { path, identity })
+        Ok(StoredIdentity::from_path(path))
     }
 
     /// Writes `identity` as a new file and returns its path — a `.cert` (Keychain-backed) file if
@@ -180,22 +199,21 @@ impl IdentityStore {
     }
 
     /// Lists every identity currently on disk (both storage formats — see this module's own
-    /// `KEYCHAIN_EXTENSION`/`FILE_EXTENSION` doc). Errors reading or parsing an individual file (or, for
-    /// a `.cert` file, reading its key back from the Keychain) are skipped rather than failing the
-    /// whole listing — a single corrupt or inaccessible identity shouldn't hide every other one.
+    /// `KEYCHAIN_EXTENSION`/`FILE_EXTENSION` doc), from the directory listing alone: no file is read and
+    /// no Keychain entry is fetched (review M5, see [`StoredIdentity`]). A damaged identity therefore
+    /// still shows up here and fails at [`Self::load`] time, with an error the connect flow reports.
+    /// Sorted by path (= creation time), so the pickers show a stable order.
     pub fn list(&self) -> Result<Vec<StoredIdentity>, IdentityError> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let Ok(entry) = entry else { continue };
             let path = entry.path();
             let ext = path.extension().and_then(|ext| ext.to_str());
-            if ext != Some(FILE_EXTENSION) && ext != Some(KEYCHAIN_EXTENSION) {
-                continue;
-            }
-            if let Ok(identity) = self.load(&path) {
-                found.push(StoredIdentity { path, identity });
+            if (ext == Some(FILE_EXTENSION) || ext == Some(KEYCHAIN_EXTENSION)) && path.is_file() {
+                found.push(StoredIdentity::from_path(path));
             }
         }
+        found.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(found)
     }
 
@@ -203,7 +221,7 @@ impl IdentityStore {
     /// not on `use_keychain`: an identity's own file tells you unambiguously how it's stored,
     /// independent of what a *new* `save` would currently do.
     pub fn load(&self, path: &Path) -> Result<Identity, IdentityError> {
-        let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or("identity").to_string();
+        let label = label_for(path);
         if path.extension().and_then(|ext| ext.to_str()) == Some(KEYCHAIN_EXTENSION) {
             let cert_der = std::fs::read(path)?;
             let key_der = self.secrets.get_secret(&label)?;
@@ -398,12 +416,13 @@ mod tests {
     fn generate_then_list_finds_it() {
         let (store, _dir) = temp_store();
         let generated = store.generate("test-identity", CertificateSubject::default()).unwrap();
+        let original = store.load(&generated.path).unwrap();
 
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].path, generated.path);
-        assert_eq!(listed[0].identity.cert_der, generated.identity.cert_der);
-        assert_eq!(listed[0].identity.key_der, generated.identity.key_der);
+        assert_eq!(store.load(&listed[0].path).unwrap().cert_der, original.cert_der);
+        assert_eq!(store.load(&listed[0].path).unwrap().key_der, original.key_der);
     }
 
     #[test]
@@ -431,12 +450,13 @@ mod tests {
         store.set_use_keychain(true);
 
         let generated = store.generate("keychain-identity", CertificateSubject::default()).unwrap();
+        let original = store.load(&generated.path).unwrap();
         assert_eq!(generated.path.extension().and_then(|e| e.to_str()), Some(KEYCHAIN_EXTENSION));
 
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].identity.cert_der, generated.identity.cert_der);
-        assert_eq!(listed[0].identity.key_der, generated.identity.key_der);
+        assert_eq!(store.load(&listed[0].path).unwrap().cert_der, original.cert_der);
+        assert_eq!(store.load(&listed[0].path).unwrap().key_der, original.key_der);
     }
 
     #[test]
@@ -459,17 +479,19 @@ mod tests {
         store.set_use_keychain(true);
 
         let generated = store.generate("test-identity", CertificateSubject::default()).unwrap();
+        let original = store.load(&generated.path).unwrap();
 
         assert_eq!(generated.path.extension().and_then(|e| e.to_str()), Some(FILE_EXTENSION));
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].identity.key_der, generated.identity.key_der);
+        assert_eq!(store.load(&listed[0].path).unwrap().key_der, original.key_der);
     }
 
     #[test]
     fn migrate_all_moves_legacy_p12_files_into_the_keychain() {
         let (store, _dir) = temp_store();
         let generated = store.generate("legacy-identity", CertificateSubject::default()).unwrap();
+        let original = store.load(&generated.path).unwrap();
         assert_eq!(generated.path.extension().and_then(|e| e.to_str()), Some(FILE_EXTENSION));
 
         let outcome = store.migrate_all(true).unwrap();
@@ -482,8 +504,8 @@ mod tests {
 
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].identity.cert_der, generated.identity.cert_der);
-        assert_eq!(listed[0].identity.key_der, generated.identity.key_der);
+        assert_eq!(store.load(&listed[0].path).unwrap().cert_der, original.cert_der);
+        assert_eq!(store.load(&listed[0].path).unwrap().key_der, original.key_der);
     }
 
     #[test]
@@ -491,6 +513,7 @@ mod tests {
         let (store, _dir) = temp_store();
         store.set_use_keychain(true);
         let generated = store.generate("keychain-identity", CertificateSubject::default()).unwrap();
+        let original = store.load(&generated.path).unwrap();
         assert_eq!(generated.path.extension().and_then(|e| e.to_str()), Some(KEYCHAIN_EXTENSION));
 
         let outcome = store.migrate_all(false).unwrap();
@@ -504,8 +527,8 @@ mod tests {
 
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].identity.cert_der, generated.identity.cert_der);
-        assert_eq!(listed[0].identity.key_der, generated.identity.key_der);
+        assert_eq!(store.load(&listed[0].path).unwrap().cert_der, original.cert_der);
+        assert_eq!(store.load(&listed[0].path).unwrap().key_der, original.key_der);
     }
 
     #[test]
@@ -609,5 +632,25 @@ mod tests {
         assert_eq!(mode_of(&old), 0o600);
         assert_eq!(mode_of(dir.path()), 0o700);
         assert_eq!(mode_of(&unrelated), 0o644, "only identity files are touched");
+    }
+
+    /// Review M5: listing must not fetch any private key from the Keychain (one secret read, and possibly
+    /// one authorisation prompt, per identity every time Settings opened). A Keychain that fails every
+    /// read proves `list()` never asked it.
+    #[test]
+    fn list_reads_no_key_material() {
+        let dir = TestDir::new("identity-store-list-metadata");
+        let generated = {
+            let store = IdentityStore::at(dir.path().to_path_buf());
+            store.set_use_keychain(true);
+            store.generate("keychain-identity", CertificateSubject::default()).unwrap()
+        };
+        assert_eq!(generated.path.extension().and_then(|e| e.to_str()), Some(KEYCHAIN_EXTENSION));
+
+        let store = IdentityStore::at_with_poisoned_keychain(dir.path().to_path_buf());
+        let listed = store.list().unwrap();
+        assert_eq!(listed, vec![generated.clone()]);
+        assert_eq!(listed[0].label, generated.path.file_stem().unwrap().to_str().unwrap());
+        assert!(store.load(&generated.path).is_err(), "the key itself is only read by load()");
     }
 }
