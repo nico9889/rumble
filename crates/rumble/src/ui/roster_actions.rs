@@ -397,7 +397,7 @@ fn my_identity(view: &RosterView) -> (String, Option<u32>) {
 /// plain-text input, matching the original client's own `TextMessage` dialog (a rich-text editor, not
 /// plain text — see PLAN.md's STEP 8.1 entry). Local echo goes through `ChatView::log_outgoing` — see
 /// that method's doc for why a private message needs its own local echo at all.
-fn open_private_message_dialog(window: &mut Window, cx: &mut App, recipient_name: String, view: Entity<RosterView>, net: Rc<NetworkBridge>, session: u32) {
+pub(crate) fn open_private_message_dialog(window: &mut Window, cx: &mut App, recipient_name: String, view: Entity<RosterView>, net: Rc<NetworkBridge>, session: u32) {
     let compose = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message…"));
     window.open_alert_dialog(cx, move |alert, _window, _cx| {
         let compose = compose.clone();

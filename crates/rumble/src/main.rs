@@ -114,6 +114,12 @@ impl RumbleWindow {
         let status_subscription = ui::connection_status::observe(cx);
         // The roster tells the title which channel the local user is in.
         let roster_subscription = cx.observe(&roster, |_, _, cx| cx.notify());
+        // UX-04 (STEP 9.5): the roster's transmit indicator shows the transmit mode and PTT key, both
+        // settings that the Settings window, the audio wizard and the CycleTransmitMode shortcut change.
+        let settings_subscription = cx.observe_global::<state::SettingsStore>({
+            let roster = roster.clone();
+            move |_, cx| roster.update(cx, |_, cx| cx.notify())
+        });
         Self {
             connection: ConnectionState::default(),
             roster,
@@ -122,7 +128,7 @@ impl RumbleWindow {
             sound_engine,
             app_menu_bar,
             window_title: String::new(),
-            _subscriptions: vec![appearance_subscription, status_subscription, roster_subscription],
+            _subscriptions: vec![appearance_subscription, status_subscription, roster_subscription, settings_subscription],
         }
     }
 
@@ -417,7 +423,7 @@ fn main() {
         // the one output stream.
         let sound_engine = Rc::new(SoundEngine::new().ok());
 
-        let roster = cx.new(|_| RosterView::new(net_bridge.clone(), sound_engine.clone(), settings_snapshot.self_mute, settings_snapshot.self_deaf));
+        let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), sound_engine.clone(), settings_snapshot.self_mute, settings_snapshot.self_deaf, cx));
 
         // STEP 7: builds the "Settings" menu (Settings.../Talking UI toggle — see
         // `ui::app_menu`'s doc) and, as a side effect of its own init, opens the Talking UI window
@@ -922,7 +928,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().my_session = Some(1);
                     view.roster_mut().apply_user_state(&UserState {
@@ -976,7 +982,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().my_session = Some(1);
                     view.roster_mut().apply_user_state(&UserState {
@@ -1074,7 +1080,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().my_session = Some(1);
                     view.roster_mut().apply_user_state(&UserState {
@@ -1132,7 +1138,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 let app_menu_bar = AppMenuBar::new(cx);
                 let rumble_window =
                     cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
@@ -1169,7 +1175,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 let app_menu_bar = AppMenuBar::new(cx);
                 let rumble_window =
                     cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));

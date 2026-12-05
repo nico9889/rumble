@@ -1785,7 +1785,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().my_session = Some(1);
                     view.roster_mut().apply_user_state(&UserState {
@@ -1844,7 +1844,7 @@ mod tests {
             let net_bridge = net_bridge.clone();
             let long = long.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 let chat = cx.new(|cx| ChatView::new(window, cx, net_bridge.clone(), roster));
                 chat.update(cx, |chat, _cx| {
                     for text in [short, medium, long.as_str()] {
@@ -1887,7 +1887,7 @@ mod tests {
             let holder = holder.clone();
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().my_session = Some(1);
                     view.roster_mut().apply_user_state(&UserState {
@@ -1943,7 +1943,7 @@ mod tests {
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
                 // No `my_session`: the state right after startup, before any connection.
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 let chat = cx.new(|cx| ChatView::new(window, cx, net_bridge.clone(), roster));
                 let input_state = chat.read(cx).input.clone();
                 input_state.update(cx, |input, cx| input.focus(window, cx));
@@ -2003,7 +2003,7 @@ mod tests {
         let (chat, cx) = {
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 ChatView::new(window, cx, net_bridge.clone(), roster)
             })
         };
@@ -2033,7 +2033,7 @@ mod tests {
         let (chat, cx) = {
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 ChatView::new(window, cx, net_bridge.clone(), roster)
             })
         };
@@ -2213,7 +2213,7 @@ mod tests {
         let (chat, cx) = {
             let net_bridge = net_bridge.clone();
             cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 roster.update(cx, |view, _cx| {
                     view.roster_mut().apply_channel_state(&ChannelState { channel_id: Some(7), name: Some("general".into()), ..Default::default() });
                     view.roster_mut().apply_user_state(&UserState { session: Some(42), name: Some("Bob".into()), ..Default::default() });
