@@ -205,9 +205,40 @@ impl CaptureDrain {
     }
 }
 
+/// Drops every sample currently buffered in the capture ring, keeping whole interleaved frames
+/// (`channels` samples each) so a stereo ring stays L/R-aligned. Called when a connection's voice path
+/// starts (review M9): the ring fills while disconnected (the capture stream runs for the app's whole
+/// lifetime) and that stale audio must never be transmitted. Returns how many samples were dropped.
+pub fn discard_buffered(ring: &mut Consumer<i16>, channels: usize) -> usize {
+    let channels = channels.max(1);
+    let available = ring.slots();
+    let n = available - available % channels;
+    match ring.read_chunk(n) {
+        Ok(chunk) => {
+            chunk.commit_all();
+            n
+        }
+        Err(_) => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discard_buffered_empties_the_ring_in_whole_frames() {
+        let (mut producer, mut consumer) = RingBuffer::<i16>::new(16);
+        for sample in 0..7 {
+            producer.push(sample).unwrap();
+        }
+        assert_eq!(discard_buffered(&mut consumer, 2), 6, "an odd trailing sample is a half frame and stays");
+        assert_eq!(consumer.pop().ok(), Some(6));
+        assert_eq!(discard_buffered(&mut consumer, 1), 0);
+        producer.push(1).unwrap();
+        assert_eq!(discard_buffered(&mut consumer, 1), 1);
+        assert!(consumer.is_empty());
+    }
 
     #[test]
     fn two_and_a_half_frames_in_yields_two_frames_out_with_the_tail_retained() {

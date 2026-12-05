@@ -328,6 +328,7 @@ fn main() {
         let level_stats = audio_controller.as_ref().map(|c| c.borrow().level_stats());
 
         let (net_bridge, net_events) = NetworkBridge::spawn(voice_endpoints, settings_snapshot.voice_options, level_stats);
+        net_bridge.seed_self_audio(net::SelfAudioState { mute: settings_snapshot.self_mute, deaf: settings_snapshot.self_deaf });
         let net_bridge = Rc::new(net_bridge);
         // Best-effort: a missing/unavailable audio output device must not prevent the app from
         // starting, only silence notification sounds. `Rc`-wrapped so both this event loop and
