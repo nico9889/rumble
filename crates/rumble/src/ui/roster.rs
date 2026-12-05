@@ -829,9 +829,11 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                                 .placeholder(Icon::new(IconName::CircleUser).text_color(cx.theme().muted_foreground))
                                 .when_some(avatar, |avatar, image| avatar.src(image))
                                 .with_size(Size::Small)
-                                .when(talking, |el| el.border_2().border_color(cx.theme().success)),
+                                .when(talking, |el| el.border_2().border_color(crate::ui::colors::talking_ring(cx))),
                         )
-                        .child(name.clone())
+                        // STEP 9.5 (F08): a talking user's name is also bold, so the state isn't carried by
+                        // the ring's colour alone (the row's accessible name says "talking" too).
+                        .child(div().when(talking, |el| el.font_weight(FontWeight::BOLD)).child(name.clone()))
                         // Mute/deafen status as an icon (STEP 5.2) instead of a text label — reuses the
                         // same vendored mic/volume icons as the self mute/deafen toolbar buttons.
                         .children(status_icon.map(|path| Icon::empty().path(path).text_color(cx.theme().muted_foreground))),

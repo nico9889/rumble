@@ -43,6 +43,7 @@ use crate::chat::{markdown_to_html, plain_to_html, Block, Document, Image as Cha
 use crate::net::NetworkBridge;
 use crate::sound::SoundEvent;
 use crate::state::{format_timestamp, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, RowKind};
+use crate::ui::colors;
 use crate::ui::image_actions;
 use crate::ui::image_viewer;
 use crate::ui::RosterView;
@@ -86,7 +87,16 @@ struct MessageColors {
     own_bubble_fg: Hsla,
     other_bubble_bg: Hsla,
     other_bubble_fg: Hsla,
+    /// Secondary text (timestamps, "To #channel" badges, list markers, server notices). Set for the
+    /// log background here; [`MessageColors::for_bubble`] swaps in the variant for the bubble being drawn.
     muted_fg: Hsla,
+    /// STEP 9.5 (review F10): `muted_fg` and `link` re-derived per bubble surface, because the theme's
+    /// `muted_foreground` is tuned for `background` and drops below 4.5:1 on a bubble (4.35:1 in the
+    /// default light theme, below in 32 of 37 bundled variants).
+    own_muted_fg: Hsla,
+    other_muted_fg: Hsla,
+    own_link: Hsla,
+    other_link: Hsla,
     /// Bugfix (queued mid-STEP-8.1, user-reported): a `<a href>` link's text rendered with no visual
     /// distinction from plain text at all — `Inline::Link`'s inner runs went through `text_run_for` the
     /// same as any other text, which only ever applies bold/italic/color/strikethrough/code *from the
@@ -94,6 +104,14 @@ struct MessageColors {
     /// this token and underlines it (see that function's `Inline::Link` arm).
     link: Hsla,
     is_dark: bool,
+}
+
+impl MessageColors {
+    /// The colours to draw inside one bubble: secondary text and links checked against that bubble.
+    fn for_bubble(self, own: bool) -> Self {
+        let (muted_fg, link) = if own { (self.own_muted_fg, self.own_link) } else { (self.other_muted_fg, self.other_link) };
+        Self { muted_fg, link, ..self }
+    }
 }
 
 /// Shared drag-to-select state for the chat log (STEP 5.5 — real feature request: message text wasn't
@@ -966,15 +984,25 @@ impl Render for ChatView {
             base_style.font_family = default_chat_font_family().into();
         }
         let theme = cx.theme();
+        // STEP 9.5 (review F09-F11): own and other bubbles used to be `accent` and `muted`, the same colour
+        // in both default themes. The own bubble is now `muted` moved toward `primary` until it is visibly
+        // different, and every text colour on a bubble is checked against that bubble (`ui::colors`).
+        let background = theme.background;
+        let other_bubble_bg = colors::over(theme.muted, background);
+        let own_bubble_bg = colors::distinct_surface(other_bubble_bg, theme.primary);
         let colors = MessageColors {
             border: theme.border,
             code_block_bg: theme.muted,
-            own_bubble_bg: theme.accent,
-            own_bubble_fg: theme.accent_foreground,
-            other_bubble_bg: theme.muted,
-            other_bubble_fg: theme.foreground,
-            muted_fg: theme.muted_foreground,
-            link: theme.link,
+            own_bubble_bg,
+            own_bubble_fg: colors::readable_on(theme.foreground, own_bubble_bg, colors::TEXT),
+            other_bubble_bg,
+            other_bubble_fg: colors::readable_on(theme.foreground, other_bubble_bg, colors::TEXT),
+            muted_fg: colors::readable_on(theme.muted_foreground, background, colors::TEXT),
+            own_muted_fg: colors::readable_on(theme.muted_foreground, own_bubble_bg, colors::TEXT),
+            other_muted_fg: colors::readable_on(theme.muted_foreground, other_bubble_bg, colors::TEXT),
+            link: colors::readable_on(theme.link, background, colors::TEXT),
+            own_link: colors::readable_on(theme.link, own_bubble_bg, colors::TEXT),
+            other_link: colors::readable_on(theme.link, other_bubble_bg, colors::TEXT),
             is_dark: theme.is_dark(),
         };
         // STEP 5.5: snapshotted once per render (not re-read per message) — dispatching a header/badge
@@ -1225,11 +1253,13 @@ fn render_message(
     let sender = message.sender_name.as_deref().unwrap_or("Server");
     let mut row_counter = 0usize;
     let (bg, fg) = if message.own { (colors.own_bubble_bg, colors.own_bubble_fg) } else { (colors.other_bubble_bg, colors.other_bubble_fg) };
+    let colors = colors.for_bubble(message.own);
     // Sender name color (STEP 5.2): a deterministic hash→hue for *other* users' names, an intentional
     // deviation from the reference client (which has no such algorithm at all — verified by searching
     // `Log.cpp`/the bundled `.qss` themes; see this STEP's summary). Left off the local user's own
-    // messages, whose bubble is already accent-tinted and needs `accent_foreground` for contrast instead.
-    let sender_color = if message.own { fg } else { username_color(sender, colors.is_dark) };
+    // messages, whose bubble has its own tint and uses the bubble's text colour instead. STEP 9.5 (F11):
+    // the hue is kept but its lightness is clamped to 4.5:1 against the bubble (`ui::colors`).
+    let sender_color = if message.own { fg } else { colors::username_color(sender, colors.other_bubble_bg, colors.is_dark) };
 
     // STEP 8.1: a private message's header reads "To <name>" (own — the recipient, via
     // `target_session`, see `ChatMessage::target_session`'s doc) or "From <name>" (incoming — the
@@ -1374,21 +1404,6 @@ fn render_system_message(
         // here, is what caused a real live regression there).
         .child(div().flex_1().min_w_0().child(render_document(index, &mut row_counter, &message.document, &muted_style, colors, selection)))
         .into_any_element()
-}
-
-/// Deterministic username → hue (STEP 5.2, intentional deviation — see `render_message`'s doc). FNV-1a
-/// over the raw bytes (simple, stable across runs/platforms, no need for cryptographic strength — this is
-/// a cosmetic hash, not a security boundary), mapped to a hue and fixed saturation/lightness calibrated
-/// per light/dark mode so every name stays legible against `other_bubble_bg`/`other_bubble_fg`.
-fn username_color(name: &str, is_dark: bool) -> Hsla {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in name.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let hue = (hash % 360) as f32 / 360.0;
-    let (saturation, lightness) = if is_dark { (0.65, 0.68) } else { (0.55, 0.38) };
-    gpui::hsla(hue, saturation, lightness, 1.0)
 }
 
 fn render_document(

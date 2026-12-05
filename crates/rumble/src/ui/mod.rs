@@ -6,6 +6,7 @@ pub mod assets;
 pub mod audio_wizard;
 pub mod cert_trust;
 mod chat;
+pub mod colors;
 pub mod connection_status;
 mod image_actions;
 pub mod image_viewer;

@@ -274,9 +274,10 @@ fn render_talker(user: &User, cx: &App) -> impl IntoElement {
                 .when_some(avatar, |avatar, image| avatar.src(image))
                 .with_size(Size::Small)
                 .border_2()
-                .border_color(cx.theme().success),
+                .border_color(crate::ui::colors::talking_ring(cx)),
         )
-        .child(user.name.clone())
+        // STEP 9.5 (F08): bold as well as ringed, so the state isn't carried by colour alone.
+        .child(div().font_weight(gpui::FontWeight::BOLD).child(user.name.clone()))
         .children(status_icon.map(|path| Icon::empty().path(path).text_color(cx.theme().muted_foreground)))
 }
 

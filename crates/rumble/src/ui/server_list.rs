@@ -216,7 +216,7 @@ fn inline_error(message: String, cx: &App) -> impl IntoElement {
         .gap_2()
         .items_start()
         .text_sm()
-        .child(gpui_component::Icon::new(gpui_component::IconName::TriangleAlert).text_color(cx.theme().danger))
+        .child(gpui_component::Icon::new(gpui_component::IconName::TriangleAlert).text_color(crate::ui::colors::status_icon(cx.theme().danger, cx)))
         .child(div().flex_1().min_w_0().text_color(cx.theme().foreground).child(message))
 }
 

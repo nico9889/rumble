@@ -393,7 +393,7 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
 
     let mut group = SettingGroup::new().title("Saved identities");
     if let Some(error) = this.last_error.clone() {
-        group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(cx.theme().danger).child(error.clone())));
+        group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(crate::ui::colors::status_text(cx.theme().danger, cx)).child(error.clone())));
     }
     if this.identity_store.is_none() {
         group = group.item(SettingItem::render(|_, _, cx| {
@@ -425,7 +425,7 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                         .child(Icon::new(IconName::CircleUser).text_color(cx.theme().muted_foreground))
                         .child(label.clone())
                         .when(is_active, |this| {
-                            this.child(div().text_xs().text_color(cx.theme().success).child("(active)"))
+                            this.child(div().text_xs().text_color(crate::ui::colors::status_text(cx.theme().success, cx)).child("(active)"))
                         }),
                 )
                 .child(
@@ -605,7 +605,7 @@ fn servers_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, _cx: &App
 
     let mut group = SettingGroup::new().title("Saved servers");
     if let Some(error) = this.servers_error.clone() {
-        group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(cx.theme().danger).child(error.clone())));
+        group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(crate::ui::colors::status_text(cx.theme().danger, cx)).child(error.clone())));
     }
     group = group.item(SettingItem::render(|_, _, cx| {
         div()
@@ -714,7 +714,7 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
         return SettingPage::new("Audio Devices").icon(device_icon()).group(group);
     }
     if let Some(error) = this.last_error.clone() {
-        group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(cx.theme().danger).child(error.clone())));
+        group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(crate::ui::colors::status_text(cx.theme().danger, cx)).child(error.clone())));
     }
 
     // STEP 7.4: the input/output lists below must reflect whichever backend is *currently selected*
@@ -867,7 +867,7 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
         group = group.item(SettingItem::render(|_, _, cx| {
             div()
                 .text_sm()
-                .text_color(cx.theme().warning)
+                .text_color(crate::ui::colors::status_text(cx.theme().warning, cx))
                 .child("Stereo is selected, but the current input device only has one channel — the same signal is duplicated into both channels. This is not real stereo separation.")
         }));
     }

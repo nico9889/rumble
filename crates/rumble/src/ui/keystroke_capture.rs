@@ -155,7 +155,12 @@ impl Render for KeystrokeCapture {
                     .text_sm()
                     .map(|el| {
                         if recording {
-                            el.border_color(cx.theme().danger).bg(cx.theme().danger.opacity(0.08)).text_color(cx.theme().danger)
+                            {
+                            // STEP 9.5 (F12): `danger` as text on its own 8% tint was 3.39:1 in the light theme.
+                            let tint = cx.theme().danger.opacity(0.08);
+                            let text = crate::ui::colors::status_text_on(cx.theme().danger, tint, cx);
+                            el.border_color(cx.theme().danger).bg(tint).text_color(text)
+                        }
                         } else {
                             el.border_color(cx.theme().border).bg(cx.theme().muted)
                         }
