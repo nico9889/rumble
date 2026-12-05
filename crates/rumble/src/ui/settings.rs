@@ -683,7 +683,8 @@ async fn import_from_picked_file(entity: Entity<SettingsWindow>, path: std::path
                     v_flex()
                         .gap_3()
                         .child("This file needs a password to decrypt:")
-                        .child(Input::new(&password_input)),
+                        // UX-05 (STEP 9.5): GPUI Kit's own eye toggle, named "Show password"/"Hide password".
+                        .child(Input::new(&password_input).mask_toggle()),
                 )
                 .button_props(DialogButtonProps::default().ok_text("Import").show_cancel(true))
                 .on_ok(move |_, _window, cx| {

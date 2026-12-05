@@ -446,7 +446,8 @@ impl Render for FavoriteForm {
             .child(v_flex().gap_1().child(div().text_sm().child("Host")).child(Input::new(&self.host_input)))
             .child(v_flex().gap_1().child(div().text_sm().child("Port")).child(Input::new(&self.port_input)))
             .child(v_flex().gap_1().child(div().text_sm().child("Username")).child(Input::new(&self.username_input)))
-            .child(v_flex().gap_1().child(div().text_sm().child("Password")).child(Input::new(&self.password_input)));
+            // UX-05 (STEP 9.5): GPUI Kit's own eye toggle, named "Show password"/"Hide password".
+            .child(v_flex().gap_1().child(div().text_sm().child("Password")).child(Input::new(&self.password_input).mask_toggle()));
 
         let mut identity_rows = v_flex().gap_1();
         let entity_for_none = entity.clone();
