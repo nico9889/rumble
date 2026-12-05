@@ -13,7 +13,7 @@ mod window_geometry;
 pub use chat::{format_permission_denied, format_timestamp, ChatLog, ChatMessage, MessageScope};
 pub use key_combo::KeyCombo;
 pub use preferences::LinkWarningPreference;
-pub use roster::{Roster, RosterEvent, Row, RowFilters, RowKind, User};
+pub use roster::{forget_channels, forget_session, Roster, RosterEvent, Row, RowFilters, RowKind, User};
 pub use settings::{LocalUserPrefs, SettingsStore};
 pub use shortcuts::{ShortcutAction, TriggerKind};
 pub use window_geometry::WindowGeometry;

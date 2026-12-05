@@ -5,10 +5,13 @@
 //! zero-fills any underrun — no allocation, no lock, no blocking, and (crucially) no `Vec<i16>`/`f32`
 //! frame is ever dropped on this thread, since the ring only ever holds plain `f32` samples.
 
+use std::sync::Arc;
+
 use cpal::traits::{DeviceTrait, StreamTrait};
 use rtrb::{Producer, RingBuffer};
 
 use crate::audio::device::{self, AudioError};
+use crate::audio::recovery::StreamHealth;
 
 /// One playback ring buffer's capacity, in samples (post-interleaving, i.e. already multiplied by the
 /// device's channel count) — sized generously (`PLAYBACK_RING_MS`) since the net thread's pump paces
@@ -21,7 +24,10 @@ pub const PLAYBACK_RING_MS: usize = 250;
 /// (STEP 7.1's "Dispositivi audio" settings page). Returns the live `cpal::Stream` (must be kept alive by
 /// the caller — dropping it stops playback), the ring producer the network thread pushes mixed audio
 /// into, and the device's channel count (needed to size each render block correctly).
-pub fn build_output_stream_on(device: cpal::Device) -> Result<(cpal::Stream, Producer<f32>, usize), AudioError> {
+///
+/// `health` (upstream Mumble PR #7134 port, see `audio::recovery`) is fed from both callbacks so
+/// `AudioController` can tell when this stream died and needs reopening.
+pub fn build_output_stream_on(device: cpal::Device, health: Arc<StreamHealth>) -> Result<(cpal::Stream, Producer<f32>, usize), AudioError> {
     let config = device::f32_config_at_sample_rate(&device, "output", true)?;
     let channels = config.channels() as usize;
     let stream_config = config.config();
@@ -32,13 +38,17 @@ pub fn build_output_stream_on(device: cpal::Device) -> Result<(cpal::Stream, Pro
     let stream = device
         .build_output_stream(
             stream_config,
-            move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
-                let (_, remainder) = consumer.pop_partial_slice(data);
-                for sample in remainder {
-                    *sample = 0.0; // underrun: silence, never stale or uninitialized data
+            {
+                let health = health.clone();
+                move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
+                    health.note_callback();
+                    let (_, remainder) = consumer.pop_partial_slice(data);
+                    for sample in remainder {
+                        *sample = 0.0; // underrun: silence, never stale or uninitialized data
+                    }
                 }
             },
-            |err: cpal::Error| tracing::warn!("playback stream error: {err}"),
+            move |err: cpal::Error| health.note_error("playback", &err),
             None,
         )
         .map_err(AudioError::Build)?;

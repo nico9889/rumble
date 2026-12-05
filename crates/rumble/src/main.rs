@@ -395,6 +395,25 @@ fn main() {
         let root = rumble_window_holder.borrow_mut().take().expect("open_window's callback runs synchronously");
         let chat = root.read(cx).chat.clone();
 
+        // Upstream Mumble PR #7134 port: a lost audio device (USB unplug, default device change, a
+        // stream the backend invalidated) used to leave voice dead until a restart. Polls the audio
+        // controller for lost streams, which reopens them itself, and shows what happened in the chat
+        // log. See `audio::recovery`'s module doc for why this polls instead of listening for events.
+        if let Some(controller) = audio_controller.clone() {
+            let chat = chat.clone();
+            cx.spawn(async move |cx| loop {
+                cx.background_executor().timer(audio::recovery::RECOVERY_POLL_INTERVAL).await;
+                let events = controller.borrow_mut().poll_recovery(std::time::Instant::now());
+                for event in events {
+                    chat.update(cx, |view, cx| {
+                        view.push_system_message(event.to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+
         // STEP 9: captures the window's current size/position on every close attempt (regardless of
         // how it's answered below — a canceled close still means the user was looking at *this* size a
         // moment ago) and, while connected, asks for confirmation before actually disconnecting and
@@ -566,8 +585,11 @@ fn main() {
                         let channel_id = channel_remove.channel_id;
                         let removed = roster.update(cx, |view, cx| {
                             let removed = view.roster_mut().apply_channel_remove(channel_id);
+                            if let Some(subtree) = &removed {
+                                view.forget_channels(subtree);
+                            }
                             cx.notify();
-                            removed
+                            removed.is_some()
                         });
                         if !removed {
                             // Mirrors the original's `MainWindow::msgChannelRemove`: a well-behaved server
@@ -632,6 +654,7 @@ fn main() {
                                 view.roster_mut().apply_user_remove(user_remove.session);
                                 Vec::new()
                             };
+                            view.forget_session(user_remove.session);
                             cx.notify();
                             events
                         });
