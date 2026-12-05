@@ -45,3 +45,27 @@ shortcut:
   font size, "always keep users visible"). `rumble`'s Talking UI (STEP 7) already exists but has
   none of these customization options — a sub-project of its own, distinct from the generic "UI preferences"
   planned in STEP 9.
+
+## Identified during the upstream fix triage (2026-12-05)
+
+From the upstream Mumble history `dedc8fbf..ca092bfa` (`reviews/2026-12_upstream_mumble_fixes.md`, section 2).
+The owner asked to record all of them; none is scheduled in a STEP yet.
+
+- **Password re-prompt and "don't save password"** (upstream PR #6820, `FailedConnectionDialog`). rumble has no
+  dialog after a rejected connection: a `WrongServerPw`/`WrongUserPw` reject only prints "Wrong password." in the
+  chat log. The original asks for the password (or a new username) again and, since #6820, lets the user choose
+  not to save it. Favorites already allow a blank, unsaved password.
+- **Ctrl + mouse wheel adjusts a user's local volume** (upstream PR #6629), over a user in the roster and in the
+  Talking UI. rumble has the per-user local volume only as a context-menu slider (STEP 8.1).
+- **Force TCP mode** (upstream setting, made consistent by PR #7302): send voice only through the TCP tunnel and
+  stop UDP pings. rumble falls back to the tunnel automatically (plaintext since STEP 9.3) but has no setting to
+  force it. Related to the open UDP-policy item of `WP-R02-rumble-tunnel-and-udp.md`.
+- **QoS marking of voice packets** (upstream, fixed in PR #7345): `IP_TOS`/`IPV6_TCLASS` (0xe0 for voice, 0x80
+  otherwise) on the UDP socket, qWAVE on Windows. rumble sets no DSCP/TOS.
+- **Client version in the log at startup** (upstream PR #7252). Trivial.
+- **Peer endpoint in connection log messages** (upstream PR #7342). Partly there: bridge warnings already carry
+  `host:port`. Trivial.
+- **macOS local-network and microphone permission** (upstream PR #7473). Needed once rumble ships a `.app`
+  bundle (STEP 10): macOS 15+ blocks connections to local-network servers without
+  `NSLocalNetworkUsageDescription`. Best-effort template in `packaging/macos/Info.plist` (untested, no macOS
+  hardware); ad-hoc code signing of the bundle (upstream PR #7458) is also part of STEP 10.

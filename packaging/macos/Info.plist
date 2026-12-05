@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Best-effort template for the future macOS .app bundle (STEP 10, untested: no macOS hardware yet).
+  The bundle identifier matches app_identity::PROJECT_DIRS_IDENTIFIER, so ProjectDirs keeps the same
+  configuration folder. The two usage descriptions are what macOS shows when it asks the user for
+  permission; without NSLocalNetworkUsageDescription, macOS 15+ silently blocks connections to servers
+  on the local network (upstream Mumble PR #7473), and without NSMicrophoneUsageDescription the
+  microphone stays muted.
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>me.nico9889.rumble</string>
+    <key>CFBundleName</key>
+    <string>Rumble</string>
+    <key>CFBundleDisplayName</key>
+    <string>Rumble</string>
+    <key>CFBundleExecutable</key>
+    <string>rumble</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Rumble uses the microphone to send your voice to the Mumble server you are connected to.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Rumble connects to Mumble servers, including servers on your local network.</string>
+</dict>
+</plist>
