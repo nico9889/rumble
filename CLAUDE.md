@@ -16,31 +16,16 @@ authoritative, living record. This file only holds durable **code-style / Rust-i
 from real mistakes, so they aren't repeated in future STEPs — it does not duplicate architecture decisions
 already in `PLAN.md`.
 
-## Where the work is planned and decided: read this before starting
+## Where the work is planned and decided
 
-`rumble` is one of four related repositories: `librumble` (protocol library), `librumble-bot` (bot layer on
-librumble), `near` (the Mello backend, which uses librumble-bot) and `rumble` itself. Each repository keeps
-the plans, decisions and work logs of its own work:
+`rumble` depends only on `librumble` (protocol library); it does not depend on any project that uses
+`librumble`, and none of them depends on `rumble`. `rumble`'s own plans, decisions and work logs live in
+`planning/` (`PLAN.md`, `STEP_*.md`, `reviews/`, `MISSING_FEATURES.md`); `librumble`'s live in its
+`porting/` directory (`STEP_*.md`, `WP-L*.md`) — read the latest `WP-L*.md` there before moving the
+`mumble-client` pin.
 
-| Repository | Where |
-| --- | --- |
-| `rumble` | `planning/` (`PLAN.md`, `STEP_*.md`, `reviews/`, `MISSING_FEATURES.md`) |
-| `librumble` | `porting/` (`STEP_*.md`, `WP-L*.md`) |
-| `librumble-bot` | `docs/` (`WP-B*.md`) |
-| `near` | `docs/plans/`, `docs/decisions/`, `docs/PROGRESS.md` for near's own work |
-
-Rules:
-
-- Plans and decisions about a library belong in that library's repository. `near`'s plans may *ask* for
-  library work (what near needs and why), but the library's design decisions are recorded in the library.
-- Some library plans and ADRs ended up in `near` by mistake (e.g. `docs/plans/WP-L01-*`, `WP-L02-*`,
-  `WP-B01-*`, `WP-R02-*`, ADR-0012, ADR-0014, ADR-0015). Until they are moved, clone `near` next to this
-  repository (read-only is enough) and read them, together with `near`'s `docs/PROGRESS.md`, before
-  starting work here. They are the most recent records and take priority unless they are wrong; then
-  raise it with the owner.
-- A change that belongs at a lower layer (e.g. a connection timeout that both `rumble` and `librumble-bot`
-  need) goes into `librumble` first, coordinated with the `near` sessions; the upper layers align
-  afterwards, when the owner says so.
+A change that belongs at a lower layer (e.g. a connection timeout that other users of `librumble` need too)
+goes into `librumble` first, as a work package recorded there; `rumble` aligns afterwards.
 
 ## Developing against a local librumble checkout
 
