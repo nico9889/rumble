@@ -707,6 +707,20 @@ mod tests {
         assert!(!store.settings().audio_wizard_shown);
     }
 
+    /// Review AR-06: `settings.toml` can hold plaintext server passwords, so it is written owner-only
+    /// in a directory created owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn the_settings_file_is_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+        let mut store = SettingsStore::at(path.clone());
+        store.set_show_talking_ui(true);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
     /// `set_audio_wizard_shown` follows the exact same persist-immediately pattern as every other
     /// setter.
     #[test]

@@ -10,6 +10,8 @@ use super::error::IdentityError;
 /// password, same as the original Qt client's `CertWizard::exportCert` default
 /// (`PKCS12_create(SSL_STRING(""), ...)`) — the file's confidentiality already rests on filesystem
 /// permissions in the per-user app-data directory, same trust boundary the original client relies on.
+/// Those permissions are set explicitly since review AR-06 (`crate::secure_fs`: 0600 files in a 0700
+/// directory on Unix), not left to the umask.
 pub(super) const EMPTY_PASSWORD: &str = "";
 
 /// Packages a certificate + private key (both DER) into PKCS#12 bytes with a single alias, `label`.

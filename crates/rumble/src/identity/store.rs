@@ -95,7 +95,8 @@ impl IdentityStore {
         let project_dirs =
             directories::ProjectDirs::from(qualifier, organization, application).ok_or(IdentityError::NoHomeDirectory)?;
         let dir = project_dirs.data_dir().join("identities");
-        std::fs::create_dir_all(&dir)?;
+        crate::secure_fs::create_private_dir_all(&dir)?;
+        restrict_existing(&dir);
         let secrets = KeyringSecretStore::new(crate::app_identity::keychain_service_name());
         Ok(Self { dir, secrets: Box::new(secrets), use_keychain: AtomicBool::new(false) })
     }
@@ -163,7 +164,7 @@ impl IdentityStore {
             match self.secrets.set_secret(&id, &identity.key_der) {
                 Ok(()) => {
                     let path = self.dir.join(format!("{id}.{KEYCHAIN_EXTENSION}"));
-                    std::fs::write(&path, &identity.cert_der)?;
+                    crate::secure_fs::write_private(&path, &identity.cert_der)?;
                     return Ok(path);
                 }
                 Err(e) => {
@@ -174,7 +175,7 @@ impl IdentityStore {
 
         let bytes = pkcs12::write(&identity.label, &identity.cert_der, &identity.key_der)?;
         let path = self.dir.join(format!("{id}.{FILE_EXTENSION}"));
-        std::fs::write(&path, bytes)?;
+        crate::secure_fs::write_private(&path, &bytes)?;
         Ok(path)
     }
 
@@ -303,7 +304,7 @@ impl IdentityStore {
         }
 
         let new_path = path.with_extension(KEYCHAIN_EXTENSION);
-        std::fs::write(&new_path, &cert_der)?;
+        crate::secure_fs::write_private(&new_path, &cert_der)?;
         Ok(StagedMigration { old_path: path.to_path_buf(), new_path, id, direction: MigrationDirection::ToKeychain })
     }
 
@@ -319,7 +320,7 @@ impl IdentityStore {
 
         let bytes = pkcs12::write(&id, &cert_der, &key_der)?;
         let new_path = path.with_extension(FILE_EXTENSION);
-        std::fs::write(&new_path, &bytes)?;
+        crate::secure_fs::write_private(&new_path, &bytes)?;
         let (verify_cert, verify_key) = pkcs12::read(&std::fs::read(&new_path)?, pkcs12::EMPTY_PASSWORD)?;
         if verify_cert != cert_der || verify_key != key_der {
             let _ = std::fs::remove_file(&new_path);
@@ -358,6 +359,26 @@ impl IdentityStore {
             }
             MigrationDirection::ToFile => {
                 let _ = std::fs::remove_file(&staged.new_path);
+            }
+        }
+    }
+}
+
+/// Tightens the identities directory to 0700 and every identity file in it to 0600 (Unix). Identity
+/// files are written once and never rewritten, so files created by a version before review AR-06 (umask
+/// default, often 0644) would otherwise stay readable by other local users. Best-effort: a failure is
+/// logged and does not stop the store from opening.
+fn restrict_existing(dir: &Path) {
+    if let Err(e) = crate::secure_fs::restrict_dir(dir) {
+        tracing::warn!("failed to restrict the permissions of {}: {e}", dir.display());
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ext = path.extension().and_then(|ext| ext.to_str());
+        if ext == Some(FILE_EXTENSION) || ext == Some(KEYCHAIN_EXTENSION) {
+            if let Err(e) = crate::secure_fs::restrict_file(&path) {
+                tracing::warn!("failed to restrict the permissions of {}: {e}", path.display());
             }
         }
     }
@@ -545,5 +566,48 @@ mod tests {
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 2, "both identities must still be present, as .p12 files, after the rollback");
         assert!(listed.iter().all(|s| s.path.extension().and_then(|e| e.to_str()) == Some(FILE_EXTENSION)));
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Review AR-06: a private key file must never be readable by other local users.
+    #[cfg(unix)]
+    #[test]
+    fn saved_identity_files_are_owner_only() {
+        let (store, _dir) = temp_store();
+        let p12 = store.generate("file-identity", CertificateSubject::default()).unwrap();
+        assert_eq!(mode_of(&p12.path), 0o600);
+
+        store.set_use_keychain(true);
+        let cert = store.generate("keychain-identity", CertificateSubject::default()).unwrap();
+        assert_eq!(mode_of(&cert.path), 0o600);
+
+        let outcome = store.migrate_all(false).unwrap();
+        assert!(outcome.all_succeeded());
+        assert_eq!(mode_of(&outcome.migrated[0].new_path), 0o600, "a migrated .p12 is written privately too");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_existing_tightens_identity_files_from_older_versions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new("identity-store-restrict");
+        let old = dir.path().join("identity-1.p12");
+        let unrelated = dir.path().join("notes.txt");
+        std::fs::write(&old, b"key").unwrap();
+        std::fs::write(&unrelated, b"x").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        restrict_existing(dir.path());
+
+        assert_eq!(mode_of(&old), 0o600);
+        assert_eq!(mode_of(dir.path()), 0o700);
+        assert_eq!(mode_of(&unrelated), 0o644, "only identity files are touched");
     }
 }

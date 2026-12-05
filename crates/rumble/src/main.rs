@@ -19,6 +19,7 @@ mod identity;
 mod migration;
 mod net;
 mod secret_store;
+mod secure_fs;
 mod servers;
 mod sound;
 mod state;
