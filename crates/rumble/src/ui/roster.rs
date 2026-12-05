@@ -35,7 +35,7 @@ use gpui_component::{avatar::Avatar, ActiveTheme, Disableable, Icon, IconName, S
 
 use crate::net::NetworkBridge;
 use crate::sound::{SoundEngine, SoundEvent};
-use crate::state::{LocalUserPrefs, Roster, RowFilters, RowKind, SettingsStore};
+use crate::state::{forget_channels, forget_session, LocalUserPrefs, Roster, RowFilters, RowKind, SettingsStore};
 use crate::ui::ChatView;
 use crate::ui::roster_actions;
 
@@ -181,6 +181,23 @@ impl RosterView {
         let prefs = self.effective_local_prefs(cx, session, Some(cert_hash));
         self.net.set_local_mute(session, prefs.local_mute);
         self.net.set_local_volume(session, prefs.local_volume);
+    }
+
+    /// Forgets this view's per-session state for a departed user (upstream Mumble PR #7402: the server
+    /// recycles session ids) — called from `main.rs`'s `NetEvent::UserRemove` handler.
+    pub fn forget_session(&mut self, session: u32) {
+        forget_session(session, &mut self.session_only_prefs, &mut self.selected);
+    }
+
+    /// Forgets this view's per-channel state for a removed channel subtree (the ids returned by
+    /// `Roster::apply_channel_remove`) — temporary channel ids are reused by the server, see
+    /// `state::roster::forget_channels`.
+    pub fn forget_channels(&mut self, removed: &BTreeSet<u32>) {
+        forget_channels(
+            removed,
+            &mut [&mut self.collapsed, &mut self.hidden_channels, &mut self.pinned_channels],
+            &mut self.selected,
+        );
     }
 
     pub fn roster_mut(&mut self) -> &mut Roster {

@@ -191,15 +191,24 @@ impl Roster {
     /// reparenting orphans or leaving `parent`/`channel_id` fields dangling — this was the actual bug
     /// found in review: the channel entry was removed with no thought for child channels' `parent` or
     /// users' `channel_id` still pointing at it.
-    pub fn apply_channel_remove(&mut self, channel_id: u32) -> bool {
+    ///
+    /// On success returns the removed subtree's ids, so the caller can forget its own per-channel state
+    /// (collapse/hide/pin/selection, see [`forget_channels`]). Every user's `listening_channels` is also
+    /// stripped of those ids here: the server reuses a temporary channel's id once it's gone (upstream
+    /// Mumble PR #7402, commit `4e90a996`, and the listener part of #7517), so a stale entry would make a
+    /// user show up as "listening" to an unrelated channel created later with the same id.
+    pub fn apply_channel_remove(&mut self, channel_id: u32) -> Option<BTreeSet<u32>> {
         let subtree = self.channel_subtree(channel_id);
         if self.users.values().any(|u| subtree.contains(&u.channel_id)) {
-            return false;
+            return None;
         }
         for id in &subtree {
             self.channels.remove(id);
         }
-        true
+        for user in self.users.values_mut() {
+            user.listening_channels.retain(|id| !subtree.contains(id));
+        }
+        Some(subtree)
     }
 
     /// `channel_id` plus every descendant channel, walked iteratively (an explicit stack, not
@@ -715,6 +724,30 @@ fn user_order_key(u: &User) -> (String, String) {
     (u.name.to_lowercase(), u.name.clone())
 }
 
+/// Drops every id in `removed` from per-channel local display state (`sets`: collapsed/hidden/pinned)
+/// and clears `selected` if it points at one of them. Session and temporary-channel ids are recycled by
+/// the server (upstream Mumble PR #7402, commit `4e90a996`), so state left behind here would silently
+/// apply to an unrelated channel that later gets the same id. Kept outside `ui::RosterView` so it's
+/// testable without a gpui context.
+pub fn forget_channels(removed: &BTreeSet<u32>, sets: &mut [&mut BTreeSet<u32>], selected: &mut Option<RowKind>) {
+    for set in sets.iter_mut() {
+        set.retain(|id| !removed.contains(id));
+    }
+    if matches!(selected, Some(RowKind::Channel(id)) if removed.contains(id)) {
+        *selected = None;
+    }
+}
+
+/// Session counterpart of [`forget_channels`]: drops `session`'s entry from a per-session map (the
+/// view's in-memory prefs for certificate-less users) and clears a selection pointing at that user, so
+/// the next user the server hands the recycled session id doesn't inherit either.
+pub fn forget_session<T>(session: u32, per_session: &mut BTreeMap<u32, T>, selected: &mut Option<RowKind>) {
+    per_session.remove(&session);
+    if *selected == Some(RowKind::User(session)) {
+        *selected = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,7 +813,7 @@ mod tests {
     fn apply_channel_remove_removes_the_channel() {
         let mut roster = Roster::default();
         roster.apply_channel_state(&ChannelState { channel_id: Some(0), ..Default::default() });
-        assert!(roster.apply_channel_remove(0));
+        assert_eq!(roster.apply_channel_remove(0), Some(BTreeSet::from([0])));
         assert!(roster.channels.is_empty());
     }
 
@@ -791,7 +824,7 @@ mod tests {
         roster.apply_channel_state(&ChannelState { channel_id: Some(1), parent: Some(0), ..Default::default() });
         roster.apply_channel_state(&ChannelState { channel_id: Some(2), parent: Some(1), ..Default::default() });
 
-        assert!(roster.apply_channel_remove(0));
+        assert_eq!(roster.apply_channel_remove(0), Some(BTreeSet::from([0, 1, 2])));
 
         assert!(roster.channels.is_empty(), "removing a channel must cascade to its whole (empty) subtree");
     }
@@ -806,8 +839,62 @@ mod tests {
         // A user sits in a *descendant* channel, not channel 0 itself — still refused, matching the
         // original's recursive `ModelItem::iUsers` check over the whole subtree, not just the one
         // named channel.
-        assert!(!roster.apply_channel_remove(0), "must refuse removal: a user is still in the subtree");
+        assert_eq!(roster.apply_channel_remove(0), None, "must refuse removal: a user is still in the subtree");
         assert_eq!(roster.channels.len(), 2, "nothing should be removed when the removal is refused");
+    }
+
+    /// Upstream Mumble #7402/#7517: a temporary channel's id is reused once it's gone, so listening to
+    /// the old channel must not carry over to a new channel created with the same id.
+    #[test]
+    fn apply_channel_remove_drops_listeners_so_a_reused_channel_id_starts_clean() {
+        let mut roster = synced_roster();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(5), parent: Some(0), temporary: Some(true), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(1), listening_channel_add: vec![5, 1], ..Default::default() });
+
+        assert_eq!(roster.apply_channel_remove(5), Some(BTreeSet::from([5])));
+        roster.apply_channel_state(&ChannelState { channel_id: Some(5), parent: Some(0), temporary: Some(true), ..Default::default() });
+
+        assert_eq!(roster.users[&1].listening_channels, BTreeSet::from([1]), "only the unrelated listener survives");
+    }
+
+    #[test]
+    fn forget_channels_prunes_every_set_and_a_selection_inside_the_removed_subtree() {
+        let removed = BTreeSet::from([5, 6]);
+        let mut collapsed = BTreeSet::from([1, 5]);
+        let mut hidden = BTreeSet::from([6]);
+        let mut pinned = BTreeSet::from([2, 6]);
+        let mut selected = Some(RowKind::Channel(6));
+
+        forget_channels(&removed, &mut [&mut collapsed, &mut hidden, &mut pinned], &mut selected);
+
+        assert_eq!(collapsed, BTreeSet::from([1]));
+        assert!(hidden.is_empty());
+        assert_eq!(pinned, BTreeSet::from([2]));
+        assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn forget_channels_keeps_an_unrelated_selection() {
+        let mut selected = Some(RowKind::Channel(1));
+        forget_channels(&BTreeSet::from([5]), &mut [], &mut selected);
+        assert_eq!(selected, Some(RowKind::Channel(1)));
+        let mut selected = Some(RowKind::User(5));
+        forget_channels(&BTreeSet::from([5]), &mut [], &mut selected);
+        assert_eq!(selected, Some(RowKind::User(5)), "a user row with the same number is not a channel");
+    }
+
+    #[test]
+    fn forget_session_drops_its_prefs_and_its_selection_only() {
+        let mut prefs = BTreeMap::from([(7, "muted"), (8, "loud")]);
+        let mut selected = Some(RowKind::User(7));
+        forget_session(7, &mut prefs, &mut selected);
+        assert_eq!(prefs, BTreeMap::from([(8, "loud")]));
+        assert_eq!(selected, None);
+
+        let mut selected = Some(RowKind::Channel(8));
+        forget_session(8, &mut prefs, &mut selected);
+        assert!(prefs.is_empty());
+        assert_eq!(selected, Some(RowKind::Channel(8)));
     }
 
     #[test]

@@ -793,17 +793,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // below only sends on an actual edge — mirrors how the jitter buffer only reports remote
     // speakers' talk-spurt *boundaries*, not their steady-state per tick.
     let mut reported_local_talking = false;
-    // STEP 8.1: Local Mute — sessions whose incoming voice `Mixer::render` skips, owned entirely by
-    // this connection task (no `Arc<Mutex<_>>`, see `ConnectionCommand::SetLocalMute`'s doc). Reset
-    // implicitly on reconnect (a fresh `drive_connection` call starts a fresh empty set) — Local Mute
-    // is keyed by session, which is only valid for the connection it was assigned in; the *persisted*
-    // per-certificate preference (`state::Settings::local_user_prefs`) is what the UI re-applies as
-    // this set is rebuilt from `NetEvent::UserState`'s `hash` on each reconnect.
-    let mut locally_muted: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    // STEP 8.1: Local Volume — same session-scoped, reconnect-reset, UI-reapplied shape as
-    // `locally_muted` just above (see `ConnectionCommand::SetLocalVolume`'s doc). A session absent here
-    // plays at unity gain; only non-default entries are ever inserted (see the match arm below).
-    let mut local_volumes: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
+    // STEP 8.1: Local Mute/Volume for this connection's sessions — see `LocalAudioPrefs`'s doc (it also
+    // forgets a session on `UserRemove`, since the server recycles session ids: upstream PR #7402).
+    let mut local_audio = LocalAudioPrefs::default();
 
     for channel_state in outcome.channel_states {
         let _ = events.send(NetEvent::ChannelState(channel_state)).await;
@@ -865,7 +857,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     if let Some(mixer) = mixer.as_mut() {
                         let block_len = guard.playback_channels * crate::audio::FRAME_SAMPLES;
                         if guard.playback.slots() >= block_len {
-                            mixer.render(path.jitter_mut(), Instant::now(), &mut playback_block, &locally_muted, &local_volumes);
+                            mixer.render(path.jitter_mut(), Instant::now(), &mut playback_block, &local_audio.muted, &local_audio.volumes);
                             // Deafened: still render (so the jitter buffer keeps draining normally
                             // and remote speakers still correctly report talking/not-talking) but
                             // discard the mixed audio instead of pushing it to the device -- silence,
@@ -1005,6 +997,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         if let Some(path) = voice_path.as_mut() {
                             path.jitter_mut().remove_speaker(user_remove.session);
                         }
+                        // The server hands this session id to the next user who connects — Local
+                        // Mute/Volume must not carry over to them.
+                        local_audio.forget_session(user_remove.session);
                         let _ = events.send(NetEvent::UserRemove(user_remove)).await;
                     }
                     Message::PermissionDenied(permission_denied) => {
@@ -1180,19 +1175,11 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         connection.send_text_message(&text_message).await
                     }
                     ConnectionCommand::SetLocalMute { session, muted } => {
-                        if muted {
-                            locally_muted.insert(session);
-                        } else {
-                            locally_muted.remove(&session);
-                        }
+                        local_audio.set_mute(session, muted);
                         Ok(())
                     }
                     ConnectionCommand::SetLocalVolume { session, volume } => {
-                        if (volume - 1.0).abs() < f32::EPSILON {
-                            local_volumes.remove(&session);
-                        } else {
-                            local_volumes.insert(session, volume);
-                        }
+                        local_audio.set_volume(session, volume);
                         Ok(())
                     }
                 };
@@ -1215,6 +1202,44 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     tracing::debug!("disconnected: {}", reason.as_deref().unwrap_or("clean disconnect"));
     let _ = events.send(NetEvent::ServerDisconnected { reason }).await;
+}
+
+/// STEP 8.1's Local Mute (sessions whose incoming voice `Mixer::render` skips) and Local Volume
+/// (per-session gain; a session absent here plays at unity, only non-default entries are stored), owned
+/// entirely by one connection task (no `Arc<Mutex<_>>`, see `ConnectionCommand::SetLocalMute`'s doc).
+/// Reset implicitly on reconnect (a fresh `drive_connection` starts a fresh value): it's keyed by
+/// session, valid only for the connection it was assigned in, and the UI re-applies the persisted
+/// per-certificate prefs as `UserState` hashes arrive.
+#[derive(Debug, Default)]
+struct LocalAudioPrefs {
+    muted: std::collections::HashSet<u32>,
+    volumes: std::collections::HashMap<u32, f32>,
+}
+
+impl LocalAudioPrefs {
+    fn set_mute(&mut self, session: u32, muted: bool) {
+        if muted {
+            self.muted.insert(session);
+        } else {
+            self.muted.remove(&session);
+        }
+    }
+
+    fn set_volume(&mut self, session: u32, volume: f32) {
+        if (volume - 1.0).abs() < f32::EPSILON {
+            self.volumes.remove(&session);
+        } else {
+            self.volumes.insert(session, volume);
+        }
+    }
+
+    /// Drops everything stored for a departed session. Mirrors upstream Mumble PR #7402 (commit
+    /// `4e90a996`, "Drop listener vol adj of disconnected users"): the server recycles session ids, so
+    /// without this the next user given the same id starts locally muted or volume-adjusted.
+    fn forget_session(&mut self, session: u32) {
+        self.muted.remove(&session);
+        self.volumes.remove(&session);
+    }
 }
 
 /// Decrypts and dispatches one incoming voice packet (a real UDP datagram, or an unwrapped
@@ -1257,6 +1282,33 @@ async fn handle_voice_incoming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_audio_prefs_forget_a_departed_session_so_a_recycled_id_starts_clean() {
+        let mut prefs = LocalAudioPrefs::default();
+        prefs.set_mute(7, true);
+        prefs.set_volume(7, 0.25);
+        prefs.set_mute(8, true);
+        prefs.set_volume(8, 2.0);
+
+        prefs.forget_session(7);
+
+        assert!(!prefs.muted.contains(&7));
+        assert!(!prefs.volumes.contains_key(&7));
+        assert!(prefs.muted.contains(&8), "other sessions are untouched");
+        assert_eq!(prefs.volumes.get(&8), Some(&2.0));
+    }
+
+    #[test]
+    fn local_audio_prefs_store_only_non_default_volumes() {
+        let mut prefs = LocalAudioPrefs::default();
+        prefs.set_volume(7, 0.5);
+        prefs.set_volume(7, 1.0);
+        assert!(prefs.volumes.is_empty());
+        prefs.set_mute(7, true);
+        prefs.set_mute(7, false);
+        assert!(prefs.muted.is_empty());
+    }
 
     fn test_client_info() -> handshake::ClientInfo {
         handshake::ClientInfo { release: "rumble-test".into(), os: "Linux".into(), os_version: "6.0".into(), ..Default::default() }

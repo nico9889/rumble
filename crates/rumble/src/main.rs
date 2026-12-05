@@ -578,8 +578,11 @@ fn main() {
                         let channel_id = channel_remove.channel_id;
                         let removed = roster.update(cx, |view, cx| {
                             let removed = view.roster_mut().apply_channel_remove(channel_id);
+                            if let Some(subtree) = &removed {
+                                view.forget_channels(subtree);
+                            }
                             cx.notify();
-                            removed
+                            removed.is_some()
                         });
                         if !removed {
                             // Mirrors the original's `MainWindow::msgChannelRemove`: a well-behaved server
@@ -644,6 +647,7 @@ fn main() {
                                 view.roster_mut().apply_user_remove(user_remove.session);
                                 Vec::new()
                             };
+                            view.forget_session(user_remove.session);
                             cx.notify();
                             events
                         });
