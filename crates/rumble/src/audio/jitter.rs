@@ -32,6 +32,13 @@ const UNITY_GAIN: f32 = 1.0;
 /// (the reset can only ever jump *down* to a small number, never partway).
 const RESTART_GAP_FRAMES: u64 = 1000;
 
+/// The widest forward `frame_number` gap still treated as lost packets and filled with silence: no
+/// more than the buffer would ever keep queued anyway (`drop_samples`, 400 ms by default). Anything
+/// wider is a stream restart (see `SpeakerStream::fill_residual`).
+fn max_gap_frames(config: &JitterConfig) -> u64 {
+    (config.drop_samples / SAMPLES_PER_10MS) as u64
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct JitterConfig {
     pub target_samples: usize,
@@ -161,14 +168,23 @@ impl SpeakerStream {
                     let (_, pcm) = self.queue.pop_first().unwrap();
                     self.queued_samples -= pcm.len();
                     let frames_10ms = (pcm.len() / SAMPLES_PER_10MS).max(1) as u64;
-                    self.next_frame_number = Some(next + frames_10ms);
+                    // `frame_number` is chosen by the remote client and relayed unchanged, so it can sit
+                    // right at `u64::MAX`: on overflow, drop the cursor and let the next packet reseed it
+                    // instead of panicking (debug) or wrapping (release).
+                    self.next_frame_number = next.checked_add(frames_10ms);
                     self.residual.extend(pcm);
                 }
                 (Some((&key, _)), Some(next)) => {
-                    // A gap before the next queued packet: exactly `(key - next) * 10ms` of silence.
+                    // A gap before the next queued packet: normally exactly `(key - next) * 10ms` of
+                    // silence. A gap wider than the buffer could ever hold (`max_gap_frames`) isn't
+                    // packet loss but a stream restart or a hostile `frame_number` jump — e.g. one
+                    // packet at +200,000 frames used to allocate ~190 MB and queue 33 minutes of
+                    // silence in one go. Jump the cursor without inserting any silence instead.
                     let gap_frames = key - next;
                     self.next_frame_number = Some(key);
-                    self.residual.extend(std::iter::repeat_n(0i16, gap_frames as usize * SAMPLES_PER_10MS));
+                    if gap_frames <= max_gap_frames(config) {
+                        self.residual.extend(std::iter::repeat_n(0i16, gap_frames as usize * SAMPLES_PER_10MS));
+                    }
                 }
                 _ => {
                     if self.terminated {
@@ -317,6 +333,52 @@ mod tests {
         let mut out = vec![0.0f32; n];
         buffer.render_into(&mut out, now, &HashSet::new(), &HashMap::new());
         out
+    }
+
+    /// Code review finding: one packet with a hostile forward `frame_number` jump used to turn into a
+    /// single silence allocation proportional to the jump (190 MB for +200,000 frames). The gap must
+    /// now be skipped, not filled, and the real audio on both sides must still play.
+    #[test]
+    fn a_huge_forward_frame_number_jump_is_a_restart_not_a_silence_allocation() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(2, 100), false, t0);
+        buffer.push(1, 200_000, frame(2, 200), false, t0);
+
+        let first = render(&mut buffer, SAMPLES_PER_10MS * 2, t0);
+        assert!(first.iter().all(|&s| s == norm(100)));
+        let second = render(&mut buffer, SAMPLES_PER_10MS * 2, t0);
+        assert!(second.iter().all(|&s| s == norm(200)), "the far packet plays right away, with no silence before it");
+        let speaker = buffer.speakers.get(&1).unwrap();
+        assert!(speaker.residual.capacity() < SAMPLES_PER_10MS * 100, "no huge silence buffer was allocated");
+    }
+
+    #[test]
+    fn a_small_forward_gap_is_still_filled_with_silence() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(2, 100), false, t0);
+        buffer.push(1, 5, frame(2, 200), false, t0); // frames 2..5 lost: 30 ms of silence
+
+        let out = render(&mut buffer, SAMPLES_PER_10MS * 7, t0);
+        assert!(out[..SAMPLES_PER_10MS * 2].iter().all(|&s| s == norm(100)));
+        assert!(out[SAMPLES_PER_10MS * 2..SAMPLES_PER_10MS * 5].iter().all(|&s| s == 0.0));
+        assert!(out[SAMPLES_PER_10MS * 5..].iter().all(|&s| s == norm(200)));
+    }
+
+    #[test]
+    fn frame_numbers_at_the_top_of_the_u64_range_do_not_overflow() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        buffer.push(1, u64::MAX - 1, frame(2, 100), false, t0);
+        buffer.push(1, u64::MAX, frame(2, 200), false, t0);
+        // Must not panic (debug overflow) and must keep producing audio afterwards.
+        render(&mut buffer, SAMPLES_PER_10MS * 2, t0);
+        render(&mut buffer, SAMPLES_PER_10MS * 2, t0);
+        buffer.push(1, 0, frame(2, 300), false, t0);
+        buffer.push(1, 2, frame(2, 300), false, t0);
+        let out = render(&mut buffer, SAMPLES_PER_10MS * 2, t0);
+        assert!(out.iter().any(|&s| s == norm(300)), "the stream recovers after the cursor overflowed");
     }
 
     #[test]
