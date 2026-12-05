@@ -908,18 +908,11 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
                 let socket = udp_socket.as_ref().unwrap();
                 for (pcm, is_terminator) in capture_frames {
-                    let packet = match path.encode_frame(&pcm, is_terminator) {
-                        Ok(packet) => packet,
-                        Err(e) => {
-                            tracing::warn!("voice encode failed: {e}");
-                            continue;
-                        }
-                    };
                     // Bugfix: this used to always go straight to the UDP socket regardless of
                     // confirmed state, so voice silently stopped working entirely whenever real UDP
                     // was lost (e.g. a restrictive NAT/firewall) — even though the TCP `UDPTunnel`
                     // fallback (`Connection::send_udp_tunnel`) has existed since STEP 6b for exactly
-                    // this case (same bytes either way, §5.1), nothing ever routed through it.
+                    // this case, nothing ever routed through it.
                     // `path.udp`'s own ping loop (the `udp_ping_timer` arm below) keeps probing UDP
                     // regardless of which transport is currently carrying audio, so this reverts to
                     // UDP automatically the moment it's confirmed again. A dropped UDP datagram stays
@@ -927,9 +920,30 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // write is a broken TCP stream — same fatal treatment as every other `connection.*`
                     // call in this loop, since a partial write corrupts the frame boundary for
                     // everything sent after it.
+                    // WP-R02: the tunnel carries the plaintext packet, so the frame is encoded for the
+                    // transport chosen here rather than once for both.
                     if path.udp.confirmed() {
-                        let _ = socket.send(&packet).await;
-                    } else if let Err(e) = connection.send_udp_tunnel(&packet).await {
+                        match path.encode_frame(&pcm, is_terminator) {
+                            Ok(packet) => {
+                                let _ = socket.send(&packet).await;
+                            }
+                            Err(e) => tracing::warn!("voice encode failed: {e}"),
+                        }
+                        continue;
+                    }
+                    let payload = match path.encode_tunnel_frame(&pcm, is_terminator) {
+                        Ok(payload) => payload,
+                        Err(e) => {
+                            tracing::warn!("voice encode failed: {e}");
+                            continue;
+                        }
+                    };
+                    if let Err(e) = connection.send_udp_tunnel(payload).await {
+                        // A locally refused frame never reached the wire: drop it, as UDP would.
+                        if !e.is_fatal() {
+                            tracing::warn!("tunnelled voice frame refused locally: {e}");
+                            continue;
+                        }
                         // Labeled: this `break` is inside the `for` loop above, not directly inside
                         // the outer `'connection: loop` — an unlabeled `break` here would only exit
                         // the `for`, silently continuing the connection with a broken TCP stream.
@@ -1041,10 +1055,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         }
                     }
-                    // Receive-only tunnel fallback — free per §5.1 (identical bytes to a UDP
-                    // datagram). Sending through the tunnel is NOT possible this STEP: the payload is
-                    // raw bytes, `Connection::send_raw` requires `M: prost::Message`, and `Connection`
-                    // exposes no `&mut S` — see `NetEvent::UdpStateChanged`'s doc.
+                    // Incoming tunnelled voice: a plaintext voice packet (WP-R02), decoded without
+                    // decryption by `VoicePath::handle_incoming`, so it never triggers a resync request.
                     Message::UdpTunnel(payload) => {
                         if let Some(path) = voice_path.as_mut() {
                             let resend_resync = handle_voice_incoming(path, &payload, Transport::Tunnel, events).await;
@@ -1245,6 +1257,10 @@ async fn handle_voice_incoming(
         // dependency declaration, so this variant is always compiled in here.
         voice::IncomingOutcome::UnsupportedLegacyCodec { sender_session, codec } => {
             tracing::debug!(sender_session, ?codec, "unsupported legacy voice codec");
+            false
+        }
+        voice::IncomingOutcome::MalformedTunnelPacket => {
+            tracing::debug!("malformed tunnelled voice packet ignored");
             false
         }
         voice::IncomingOutcome::DecryptFailed { resend_resync_request } => {
