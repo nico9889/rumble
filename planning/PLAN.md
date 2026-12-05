@@ -1787,6 +1787,7 @@ Talking UI, already in v1 — STEP 7).
 | GUI | `gpui` + `gpui-component` (crates.io, exact pinned versions — see STEP 1; back on crates.io as GPUI Kit 0.12 / `gpui-pre` in STEP 9.3, after STEP 5.9's `git` period) |
 | Toolchain | Rust 1.100 for rumble (`rust-toolchain.toml`, STEP 9.3), required by GPUI Kit 0.12 |
 | Legacy servers | Servers older than Mumble 1.5 (legacy voice format) are **not supported** for outgoing voice, by design in librumble (`LegacySendingNotSupported`); rumble shows a one-time notice and keeps the TCP channel (chat, roster) working (owner decision, 2026-12-05) |
+| System Keychain default | The system Keychain stays **opt-in** (off by default) for identity keys and server passwords, as decided in STEP 7.7; re-confirmed after the 2026-12 review (AR-06a), since STEP 9.4 already makes the file storage owner-only (0600/0700) (owner decision, 2026-12-05) |
 | Log/rich-text | Custom-sanitized HTML subset, no WebView, no JS |
 | Voice — assembly | `VoiceSession` in `librumble` (STEP 6a), I/O in `rumble` (STEP 6b) |
 | Voice DSP | **Revised in STEP 6c**: `sonora`/`sonora-agc2` (pure Rust), no longer `webrtc-audio-processing` (no VAD, broken build on Windows — see STEP 6c) |
