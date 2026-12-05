@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use mumble_client::codec::{Bitrate, Encoder, OpusError, Preset};
 use mumble_client::handshake::HandshakeOutcome;
 use mumble_client::mumble_proto::tcp::CryptSetup;
@@ -37,7 +37,7 @@ use crate::audio::{SAMPLE_RATE, SAMPLES_PER_10MS};
 /// Re-exported so `bridge.rs` can write `voice::build_resync_request()` against this module (which it
 /// already imports for `VoicePath`/`VoiceSetup`/`Transport`) instead of also importing
 /// `mumble_client::voice` under a distinct name.
-pub use mumble_client::voice::build_resync_request;
+pub use mumble_client::voice::{build_resync_request, MAX_UDP_PACKET_SIZE};
 
 /// Where to point the voice UDP socket — the same host:port the TCP connection already used.
 #[derive(Debug, Clone)]
@@ -315,7 +315,8 @@ impl std::error::Error for VoiceStartError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Udp,
-    /// The TCP `UDPTunnel` fallback (`Message::UdpTunnel`) — identical bytes to a UDP datagram, but a
+    /// The TCP `UDPTunnel` fallback (`Message::UdpTunnel`). Its payload is the *plaintext* voice packet
+    /// (the TLS stream already protects it; the server neither expects nor sends OCB2 inside it), and a
     /// `Ping` arriving this way proves nothing about UDP reachability.
     Tunnel,
 }
@@ -436,6 +437,9 @@ pub enum IncomingOutcome {
     /// Decryption failed; `resend_resync_request` is `true` exactly when `ResyncPolicy` says to send
     /// `voice::build_resync_request()` on the TCP control channel now.
     DecryptFailed { resend_resync_request: bool },
+    /// A plaintext `UDPTunnel` payload that does not parse as a voice packet. Never counts towards
+    /// `ResyncPolicy`: no crypto is involved, so a resync cannot help.
+    MalformedTunnelPacket,
 }
 
 /// The per-connection voice pipeline: one `VoiceSession`, the two policies above, and outgoing
@@ -508,6 +512,9 @@ pub struct VoicePath {
     /// interleaved frame is downmixed to mono here before analysis. Only ever populated when
     /// `channels == 2`; stays empty (and unread) for mono capture.
     vad_mono_scratch: Vec<i16>,
+    /// Reused output buffer of [`Self::encode_tunnel_frame`], so tunnelled voice (50 packets/s while
+    /// talking) does not allocate a fresh buffer per packet.
+    tunnel_scratch: BytesMut,
 }
 
 impl VoicePath {
@@ -578,6 +585,7 @@ impl VoicePath {
                 vad_gate,
                 level_stats,
                 vad_mono_scratch: Vec::new(),
+                tunnel_scratch: BytesMut::new(),
                 self_mute: false,
             },
         ))
@@ -834,9 +842,9 @@ impl VoicePath {
         }
     }
 
-    /// Encodes one outgoing frame (`target` fixed at 0 — normal talking, §4.3), ready to send over
-    /// either transport — a real UDP datagram or a TCP `UDPTunnel` message are byte-for-byte identical
-    /// (§5.1) — without sending it itself. Bugfix: this used to always send straight over the `UdpSocket`
+    /// Encodes one outgoing frame (`target` fixed at 0 — normal talking, §4.3) as an OCB2-encrypted UDP
+    /// datagram, without sending it itself. For the TCP `UDPTunnel` fallback use
+    /// [`Self::encode_tunnel_frame`] instead: the tunnel carries the plaintext packet, not these bytes. Bugfix: this used to always send straight over the `UdpSocket`
     /// unconditionally, so voice stopped working entirely whenever UDP was lost, even though a TCP
     /// fallback (`Connection::send_udp_tunnel`) has existed since §5.1 for exactly this case — nothing
     /// ever routed through it. Pure encoding + no I/O now, so `drive_connection` (the only place that
@@ -848,6 +856,17 @@ impl VoicePath {
         Ok(packet)
     }
 
+    /// Encodes one outgoing frame as a plaintext `UDPTunnel` payload (WP-R02): the TCP fallback used
+    /// while UDP is unconfirmed. Shares [`Self::encode_frame`]'s `frame_number` sequence, so a switch
+    /// between transports mid-burst keeps the numbering continuous. The returned slice borrows a
+    /// scratch buffer that the next call overwrites. The OCB2 state is not touched.
+    pub fn encode_tunnel_frame(&mut self, pcm: &[i16], is_terminator: bool) -> Result<&[u8], VoiceSessionError> {
+        self.tunnel_scratch.clear();
+        self.session.encode_tunnel_audio_frame_into(pcm, 0, self.frame_number, is_terminator, &mut self.tunnel_scratch)?;
+        self.frame_number += self.frame_number_step;
+        Ok(&self.tunnel_scratch)
+    }
+
     /// Sends a UDP keepalive ping (§6.1 point 6 — alongside, not instead of, the TCP `Ping`
     /// `drive_connection` already sends).
     pub async fn send_udp_ping(&mut self, udp: &UdpSocket, timestamp: u64) -> Result<(), VoiceSessionError> {
@@ -856,11 +875,15 @@ impl VoicePath {
         Ok(())
     }
 
-    /// Decrypts and dispatches one incoming packet — a real UDP datagram, or an unwrapped
-    /// `Message::UdpTunnel` payload (identical bytes either way, §5.1). `Audio` events feed the jitter
-    /// buffer directly here (see [`Self::jitter_mut`]); `Ping` events feed `UdpPolicy`.
+    /// Decodes and dispatches one incoming packet — a real UDP datagram (decrypted first), or an
+    /// unwrapped `Message::UdpTunnel` payload (plaintext, never decrypted). `Audio` events feed the
+    /// jitter buffer directly here (see [`Self::jitter_mut`]); `Ping` events feed `UdpPolicy`.
     pub fn handle_incoming(&mut self, packet: &[u8], transport: Transport, now: Instant) -> IncomingOutcome {
-        match self.session.decode_packet(packet) {
+        let decoded = match transport {
+            Transport::Udp => self.session.decode_packet(packet),
+            Transport::Tunnel => self.session.decode_tunnel_packet(packet),
+        };
+        match decoded {
             Ok(VoiceEvent::Audio { sender_session, frame_number, pcm, is_terminator, .. }) => {
                 let samples = pcm.len();
                 self.jitter.push(sender_session, frame_number, pcm, is_terminator, now);
@@ -872,6 +895,7 @@ impl VoicePath {
             Ok(VoiceEvent::UnsupportedLegacyCodec { sender_session, codec, .. }) => {
                 IncomingOutcome::UnsupportedLegacyCodec { sender_session, codec }
             }
+            Err(_) if transport == Transport::Tunnel => IncomingOutcome::MalformedTunnelPacket,
             Err(_) => IncomingOutcome::DecryptFailed { resend_resync_request: self.resync.on_decrypt_failure(now) },
         }
     }
@@ -1118,6 +1142,82 @@ mod tests {
             }
             other => panic!("expected VoiceEvent::Audio, got {other:?}"),
         }
+    }
+
+    /// A peer `VoiceSession` for the tunnel tests: crypto keys are irrelevant there, since the tunnel
+    /// payload is plaintext.
+    fn tunnel_peer_session() -> VoiceSession {
+        VoiceSession::new(
+            &CryptSetup { key: Some(vec![5u8; 16]), client_nonce: Some(vec![6u8; 16]), server_nonce: Some(vec![7u8; 16]) },
+            None,
+            Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// WP-R02: outgoing tunnel frames are plaintext voice packets a peer decodes without any shared
+    /// crypto state, and they share `encode_frame`'s `frame_number` sequence across transport switches.
+    #[test]
+    fn tunnel_frames_are_plaintext_and_share_the_frame_sequence() {
+        let mut path = test_voice_path();
+        let mut peer = tunnel_peer_session();
+        let pcm = vec![123i16; crate::audio::FRAME_SAMPLES];
+
+        let payload = path.encode_tunnel_frame(&pcm, false).unwrap().to_vec();
+        match peer.decode_tunnel_packet(&payload).unwrap() {
+            VoiceEvent::Audio { frame_number, pcm, is_terminator, .. } => {
+                assert_eq!(frame_number, 0);
+                assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES);
+                assert!(!is_terminator);
+            }
+            other => panic!("expected VoiceEvent::Audio, got {other:?}"),
+        }
+
+        // The encrypted UDP datagram is not a valid tunnel payload, which is what the old code sent.
+        let datagram = path.encode_frame(&pcm, false).unwrap();
+        assert!(peer.decode_tunnel_packet(&datagram).is_err());
+
+        let payload = path.encode_tunnel_frame(&pcm, true).unwrap().to_vec();
+        assert!(payload.len() <= MAX_UDP_PACKET_SIZE);
+        match peer.decode_tunnel_packet(&payload).unwrap() {
+            VoiceEvent::Audio { frame_number, is_terminator, .. } => {
+                assert_eq!(frame_number, 2 * FRAME_NUMBER_STEP);
+                assert!(is_terminator);
+            }
+            other => panic!("expected VoiceEvent::Audio, got {other:?}"),
+        }
+    }
+
+    /// WP-R02: an incoming tunnel payload is decoded as plaintext and fed to the jitter buffer; a payload
+    /// that does not parse is dropped without ever counting towards a crypt resync request.
+    #[test]
+    fn tunnelled_voice_is_decoded_without_decryption_and_never_requests_resync() {
+        let mut path = test_voice_path();
+        let mut peer = tunnel_peer_session();
+        let pcm = vec![321i16; crate::audio::FRAME_SAMPLES];
+        let mut payload = BytesMut::new();
+        peer.encode_tunnel_audio_frame_into(&pcm, 0, 0, false, &mut payload).unwrap();
+
+        let now = Instant::now();
+        match path.handle_incoming(&payload, Transport::Tunnel, now) {
+            IncomingOutcome::Audio { frame_number, samples, is_terminator, .. } => {
+                assert_eq!(frame_number, 0);
+                assert_eq!(samples, crate::audio::FRAME_SAMPLES);
+                assert!(!is_terminator);
+            }
+            _ => panic!("expected IncomingOutcome::Audio"),
+        }
+        let crypt = path.ping_stats();
+        assert_eq!((crypt.good, crypt.late, crypt.lost, crypt.resync), (0, 0, 0, 0), "the tunnel must not touch the OCB2 state");
+
+        // An encrypted datagram (what a peer would send over UDP) arriving through the tunnel, many times
+        // over, well past `ResyncPolicy`'s threshold.
+        let datagram = peer.encode_audio_frame(&pcm, 0, 1, false).unwrap();
+        for i in 0..64u64 {
+            let outcome = path.handle_incoming(&datagram, Transport::Tunnel, now + Duration::from_secs(i));
+            assert!(matches!(outcome, IncomingOutcome::MalformedTunnelPacket));
+        }
+        assert!(matches!(path.handle_incoming(&[0x20], Transport::Tunnel, now), IncomingOutcome::MalformedTunnelPacket));
     }
 
     #[test]
@@ -1694,6 +1794,7 @@ mod tests {
             vad_gate: None,
             level_stats: Arc::new(LevelStats::default()),
             vad_mono_scratch: Vec::new(),
+            tunnel_scratch: BytesMut::new(),
             self_mute: false,
         }
     }

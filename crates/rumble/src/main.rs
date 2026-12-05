@@ -167,7 +167,7 @@ impl RumbleWindow {
 }
 
 impl Render for RumbleWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
             // STEP 9: general local-shortcut dispatch, only while this window has keyboard focus —
@@ -238,18 +238,6 @@ impl Render for RumbleWindow {
                         .child(resizable_panel().child(self.chat.clone())),
                 ),
             )
-            // Fix (found live-testing STEP 8's "Add Favorite" dialog): `Root::render` does *not* mount
-            // the Dialog layer itself — confirmed reading `gpui_component`'s own test harness
-            // (`crates/ui/src/text/window_selection.rs`'s `ModalScopeTestView`, whose doc comment says so
-            // explicitly: "which `Root::render` does not mount itself"). Every window wrapped in
-            // `Root::new(view, window, cx)` must have its own top-level `view` embed
-            // `Root::render_dialog_layer` somewhere in its own render tree, or every `window.open_dialog`/
-            // `open_alert_dialog` call on that window silently does nothing — no panic, no log, the
-            // dialog is simply never in the element tree gpui paints. This was true of every dialog in
-            // `rumble` from the very first one (STEP 7.1's "Create new identity"), not something STEP 8
-            // introduced — it just hadn't been click-tested live until now. See `ui::settings::
-            // SettingsWindow`/`ui::server_list::ServerListWindow`'s own `render` for the same fix.
-            .children(Root::render_dialog_layer(window, cx))
     }
 }
 

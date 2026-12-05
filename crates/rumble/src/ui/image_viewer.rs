@@ -287,7 +287,7 @@ impl Render for ImageViewer {
                             }
                         }),
                 )
-                .on_scroll_wheel({
+                .on_scroll({
                     let view = view.clone();
                     move |event, _window, cx| {
                         let lines = match event.delta {
