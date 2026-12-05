@@ -1,6 +1,8 @@
 use std::thread;
 use std::time::Instant;
 
+use tracing::Instrument;
+
 use mumble_client::connection::{Connection, Event};
 use mumble_client::handshake::{HandshakeError, HandshakeOutcome};
 use mumble_client::message::Message;
@@ -622,7 +624,11 @@ fn spawn_connection(
         handle.abort();
     }
     while connection_commands.try_recv().is_ok() {}
-    tokio::task::spawn(run_connection(params, self_audio, events, connection_commands.clone(), voice_options, audio))
+    // Upstream PR #7342: every log line of this connection (setup, voice, disconnect) carries the
+    // server it targets and, once TCP connects, the peer address actually reached (`run_connection`
+    // records it). A `warn` span so the fields are there under the default `warn` filter too.
+    let span = tracing::warn_span!("connection", server = %format!("{}:{}", params.host, params.port), peer = tracing::field::Empty);
+    tokio::task::spawn(run_connection(params, self_audio, events, connection_commands.clone(), voice_options, audio).instrument(span))
 }
 
 /// Upper bound on TCP connect + TLS handshake + Mumble handshake together. Without it, a server that
@@ -712,6 +718,7 @@ async fn run_connection_with_timeout(
             return;
         }
     };
+    tracing::Span::current().record("peer", tracing::field::display(peer));
     tracing::debug!("TCP connected, starting TLS");
 
     let server_name = match ServerName::try_from(params.host.clone()) {

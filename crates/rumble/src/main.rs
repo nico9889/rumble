@@ -261,9 +261,13 @@ fn main() {
     // went nowhere, and the network bridge had no diagnostics of its own to enable in the first place.
     // `RUST_LOG` follows the usual `tracing_subscriber::EnvFilter` syntax, e.g. `RUST_LOG=rumble=debug`
     // for just this crate's own logging, or `RUST_LOG=debug` for everything including dependencies.
+    // Default: warnings from everything plus rumble's own info lines (device recovery, the startup
+    // version line below), so a log attached to a bug report says which build produced it.
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,rumble=info".into()))
         .init();
+    // Upstream PR #7252: the client version at startup.
+    tracing::info!("rumble {} starting on {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
 
     gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
