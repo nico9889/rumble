@@ -16,30 +16,31 @@ authoritative, living record. This file only holds durable **code-style / Rust-i
 from real mistakes, so they aren't repeated in future STEPs — it does not duplicate architecture decisions
 already in `PLAN.md`.
 
-## Where the work is planned: read this before starting
+## Where the work is planned and decided: read this before starting
 
 `rumble` is one of four related repositories: `librumble` (protocol library), `librumble-bot` (bot layer on
-librumble), `near` (the Mello backend, which uses librumble-bot) and `rumble` itself. Work that touches
-`librumble`, `librumble-bot` or `rumble` is planned and decided **in the `near` repository**
-(`https://github.com/Mello-Bot/near`), not here:
+librumble), `near` (the Mello backend, which uses librumble-bot) and `rumble` itself. Each repository keeps
+the plans, decisions and work logs of its own work:
 
-| Path in `near` | Content |
+| Repository | Where |
 | --- | --- |
-| `docs/PROGRESS.md` | Current state of every work package, open follow-ups. Read first. |
-| `docs/plans/WP-L*.md`, `WP-B*.md`, `WP-R*.md` | Plans (and their reviews) for librumble, librumble-bot and rumble work packages. |
-| `docs/decisions/NNNN-*.md` | ADRs, including dependency decisions (e.g. ADR-0011 crate baseline, ADR-0014, ADR-0015). |
-| `docs/FOLLOW-UPS.md` | Open follow-ups, some of them on these libraries. |
+| `rumble` | `planning/` (`PLAN.md`, `STEP_*.md`, `reviews/`, `MISSING_FEATURES.md`) |
+| `librumble` | `porting/` (`STEP_*.md`, `WP-L*.md`) |
+| `librumble-bot` | `docs/` (`WP-B*.md`) |
+| `near` | `docs/plans/`, `docs/decisions/`, `docs/PROGRESS.md` for near's own work |
 
 Rules:
 
-- **Before starting any work here, clone `near` next to this repository (read-only is enough) and check
-  `docs/PROGRESS.md` and `docs/plans/` for a work package that already covers it.** `near`'s plans and
-  decisions are the more recent ones and take priority, unless they are wrong; then raise it with the owner.
+- Plans and decisions about a library belong in that library's repository. `near`'s plans may *ask* for
+  library work (what near needs and why), but the library's design decisions are recorded in the library.
+- Some library plans and ADRs ended up in `near` by mistake (e.g. `docs/plans/WP-L01-*`, `WP-L02-*`,
+  `WP-B01-*`, `WP-R02-*`, ADR-0012, ADR-0014, ADR-0015). Until they are moved, clone `near` next to this
+  repository (read-only is enough) and read them, together with `near`'s `docs/PROGRESS.md`, before
+  starting work here. They are the most recent records and take priority unless they are wrong; then
+  raise it with the owner.
 - A change that belongs at a lower layer (e.g. a connection timeout that both `rumble` and `librumble-bot`
-  need) goes into `librumble` first, as a work package coordinated with the `near` sessions; the upper
-  layers align afterwards, when the owner says so.
-- `rumble/planning/` keeps this repository's own history (`PLAN.md`, `STEP_*.md`, `reviews/`); it does not
-  replace `near`'s records for cross-repository work.
+  need) goes into `librumble` first, coordinated with the `near` sessions; the upper layers align
+  afterwards, when the owner says so.
 
 ## Developing against a local librumble checkout
 
