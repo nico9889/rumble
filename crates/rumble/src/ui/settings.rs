@@ -1097,13 +1097,14 @@ fn voice_icon() -> Icon {
 /// Capturing a combo already bound to a different action doesn't happen inline here — see
 /// `make_shortcut_on_change`'s doc for the confirm-and-reassign flow.
 fn shortcuts_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, _cx: &App) -> SettingPage {
-    let mut group = SettingGroup::new().title("Key bindings");
+    // UX-04 (STEP 9.5, review F04d/F27): the instructions are said once for the group instead of on every
+    // row, together with the window-focus limit (no global shortcuts yet, PLAN.md STEP 12).
+    let mut group = SettingGroup::new().title("Key bindings").description(
+        "Select Record, then press the key combination. Esc cancels and keeps the previous binding. Shortcuts work only while the rumble window is in front. Function keys (such as F8) also work while you type a message; other shortcuts don't.",
+    );
     for action in ShortcutAction::ALL {
         let capture = this.shortcut_captures.get(&action).expect("every ShortcutAction has a capture entity, built in SettingsWindow::new").clone();
-        group = group.item(
-            SettingItem::new(action.label(), SettingField::render(move |_options, _window, _cx| capture.clone()))
-                .description("Click Record, then press the key combination — Esc cancels and keeps the previous binding."),
-        );
+        group = group.item(SettingItem::new(action.label(), SettingField::render(move |_options, _window, _cx| capture.clone())));
     }
 
     SettingPage::new("Shortcuts").icon(shortcuts_icon()).group(group)

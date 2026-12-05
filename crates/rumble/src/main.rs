@@ -41,6 +41,17 @@ fn next_transmit_mode(mode: TransmitMode) -> TransmitMode {
     }
 }
 
+/// UX-04 (STEP 9.5): whether a shortcut bound to `combo` may fire while the compose box has focus. Only
+/// function keys (F1-F24, with or without modifiers): they neither type text nor drive the text field's own
+/// editing (Ctrl+A/C/V/Z, Alt+arrows, ...), so a match can't steal a keystroke meant for the message. A
+/// bare letter, digit, Space, or a Ctrl/Alt combination stays suppressed while composing, as before (STEP 9:
+/// "does this key produce text" can't be decided for every layout and IME). The default push-to-talk key,
+/// F8, is a function key, so push-to-talk keeps working right after chatting.
+fn fires_while_composing(combo: &state::KeyCombo) -> bool {
+    let key = combo.key.to_ascii_lowercase();
+    key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n))
+}
+
 /// STEP 7.1: mirrors the original client's own silent `CertWizard::generateNewCert()` fallback
 /// (`main.cpp`) — if `IdentityStore::list()` is completely empty (first launch, or every identity was
 /// deleted), generate one now, quietly, and mark it active, instead of leaving `rumble` connecting
@@ -202,20 +213,21 @@ impl Render for RumbleWindow {
             // dedicated PTT field this used to read with the unified `Settings::shortcuts` map — see
             // `fire_shortcut`/`release_shortcut` below and PLAN.md's STEP 9 entry for the full design.
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                // Suppress every shortcut (PTT included) while the compose box has focus — see
-                // `ChatView::compose_is_focused`'s doc for why this must be a focus check, not a
-                // per-keystroke "does this produce text" heuristic (can't be proven complete across
-                // every keyboard layout/IME).
-                if this.chat.read(cx).compose_is_focused(window, cx) {
-                    return;
-                }
                 // `is_held` marks OS auto-repeat; only the true press edge should (re-)fire an action —
                 // repeating it every autorepeat tick would be harmless but wasteful.
                 if event.is_held {
                     return;
                 }
+                // While the compose box has focus, only bindings that can't type or edit text fire (UX-04,
+                // review F04: push-to-talk on F8 used to stop working right after chatting). Every other
+                // binding stays suppressed — see `fires_while_composing` for why the allowed set is limited
+                // to function keys rather than "anything that doesn't produce text".
+                let composing = this.chat.read(cx).compose_is_focused(window, cx);
                 let shortcuts = cx.global::<state::SettingsStore>().settings().shortcuts.clone();
                 for (action, combo) in shortcuts {
+                    if composing && !fires_while_composing(&combo) {
+                        continue;
+                    }
                     if combo.matches(&event.keystroke) {
                         this.fire_shortcut(action, window, cx);
                     }
@@ -866,6 +878,22 @@ mod tests {
         assert_eq!(next_transmit_mode(TransmitMode::Continuous), TransmitMode::Ptt);
     }
 
+    #[test]
+    fn only_function_keys_fire_while_composing() {
+        for key in ["f1", "f8", "F12", "f24"] {
+            assert!(fires_while_composing(&state::KeyCombo::bare(key)), "{key}");
+        }
+        let mut ctrl_f8 = state::KeyCombo::bare("f8");
+        ctrl_f8.modifiers.control = true;
+        assert!(fires_while_composing(&ctrl_f8));
+        for key in ["h", "f", "1", "space", "enter", "f0", "f25", "fx", "escape"] {
+            assert!(!fires_while_composing(&state::KeyCombo::bare(key)), "{key}");
+        }
+        let mut ctrl_v = state::KeyCombo::bare("v");
+        ctrl_v.modifiers.control = true;
+        assert!(!fires_while_composing(&ctrl_v), "editing shortcuts of the text field must stay suppressed");
+    }
+
     /// Regression test for a reported bug ("messages received but not sent"): exercises the *real*
     /// window layout (`RosterView` + `ChatView` side by side, exactly as `main` constructs it) with a
     /// real simulated mouse click on the compose box — not a programmatic `InputState::focus()` call,
@@ -1083,7 +1111,48 @@ mod tests {
         });
     }
 
+    /// UX-04 (STEP 9.5) regression test: a shortcut on a function key (push-to-talk's default, F8, is one) must
+    /// still fire while the compose box has focus. Uses `MuteSelf` on F9 because its effect is observable
+    /// on `RosterView` (push-to-talk's own effect lives on the network thread).
+    #[gpui::test]
+    async fn a_function_key_shortcut_fires_while_the_compose_box_has_focus(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings_dir = TestSettingsDir::new();
+        cx.update(|cx| {
+            let mut store = state::SettingsStore::at(settings_dir.path.join("settings.toml"));
+            store.bind_shortcut(ShortcutAction::MuteSelf, state::KeyCombo::bare("f9"));
+            cx.set_global(store);
+        });
 
+        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+        let net_bridge = Rc::new(net_bridge);
+
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            let net_bridge = net_bridge.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|_| RosterView::new(net_bridge.clone(), Rc::new(None), false, false));
+                let app_menu_bar = AppMenuBar::new(cx);
+                let rumble_window =
+                    cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                *holder.borrow_mut() = Some(rumble_window.clone());
+                Root::new(rumble_window, window, cx)
+            })
+        };
+
+        let rumble_window = holder.borrow_mut().take().unwrap();
+        let roster = cx.update(|_window, cx| rumble_window.read(cx).roster.clone());
+
+        let bounds = cx.debug_bounds("chat-input").expect("chat-input element should have rendered bounds");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.simulate_input("hi");
+        cx.simulate_keystrokes("f9");
+
+        roster.update(cx, |roster, _cx| {
+            assert!(roster.self_mute(), "F9 must reach the shortcut dispatch even while composing");
+        });
+    }
 
     /// UX-03 (STEP 9.5): while an attempt runs, the title bar says so and offers Cancel; the OS title follows.
     #[gpui::test]
