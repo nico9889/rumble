@@ -43,9 +43,7 @@ async-channel = "2"
 # transitive dependency via `mumble-client`, pinned here to the exact same version for one resolved copy.
 bytes = "1.12.1"
 rodio = "0.23"
-rustls-pki-types = "1.15"
 rustls = "0.23.42"
-tokio-rustls = "0.26.4"
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }
 p12-keystore = "0.4.2"
 # Bugfix (identity import showed a meaningless file-stem label instead of the certificate's own name):
@@ -160,4 +158,6 @@ subtle = "2.6.1"
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["io-util", "test-util"] }
+# The TLS acceptor of `net::client_cert_tls`'s test server (already in the graph via `mumble-client`).
+tokio-rustls = "0.26.4"
 gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }

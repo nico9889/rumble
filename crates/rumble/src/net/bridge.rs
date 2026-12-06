@@ -3,7 +3,8 @@ use std::time::Instant;
 
 use tracing::Instrument;
 
-use mumble_client::connection::{Connection, Event};
+use mumble_client::connect::{self, ConnectError, Timeouts};
+use mumble_client::connection::{Connection, ConnectionOptions, Event};
 use mumble_client::handshake::{HandshakeError, HandshakeOutcome};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp::reject::RejectType;
@@ -12,9 +13,8 @@ use mumble_client::ping;
 use mumble_client::tcp::MessageType;
 use mumble_client::voice::CryptSetupUpdate;
 use mumble_client::{handshake, tls};
-use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
@@ -631,23 +631,33 @@ fn spawn_connection(
     tokio::task::spawn(run_connection(params, self_audio, events, connection_commands.clone(), voice_options, audio).instrument(span))
 }
 
-/// Upper bound on TCP connect + TLS handshake + Mumble handshake together. Without it, a server that
-/// accepts the TCP connection (or the SYN never gets an answer) but never completes the handshake left
-/// the UI "connecting" forever: `librumble` deliberately leaves this timeout to the caller
-/// (`handshake.rs`'s module doc). 30 s matches the original client's default
-/// `Settings::iConnectionTimeoutDurationMsec` (`ServerHandler::serverConnectionTimeoutOnConnect`).
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// How many TCP pings may go unanswered before the connection is declared dead — the original
-/// client's `Settings::iMaxInFlightTCPPings` default (4, at one ping per `ping::PING_INTERVAL` = 5 s),
-/// checked the same way in `ServerHandler::sendPingInternal` ("Server is not responding to TCP pings").
-/// Catches a peer that vanished without closing the socket, which the OS would otherwise only notice
-/// after its own (minutes-long) TCP retransmission timeout.
-const MAX_IN_FLIGHT_TCP_PINGS: u32 = 4;
-
-/// The disconnect reason shown when [`CONNECT_TIMEOUT`] runs out, naming the stage that hung.
+/// The disconnect reason shown when a stage of establishing the connection runs out of time, naming
+/// the stage that hung. Text unchanged since STEP 9.2; the stage names are `ConnectStage`'s `Display`
+/// ("host name resolution", "TCP connect", "TLS handshake", "Mumble handshake").
 fn connect_timeout_reason(host: &str, port: u16, stage: &str, timeout: std::time::Duration) -> String {
     format!("Connection to {host}:{port} timed out ({stage}, no answer within {} s).", timeout.as_secs())
+}
+
+/// Curates a failure of `connect::connect_host` or `Connection::establish` into a message for the chat
+/// log. A timeout names its stage and the time that stage had: `overall` (rumble's "connected or failed
+/// within 30 s" promise) when the overall deadline ended it, otherwise the stage's own bound (25 s for a
+/// Mumble handshake that started early enough). The other texts are the ones rumble showed before
+/// librumble owned these steps (STEP 9.2), plus the two resolution failures, which tokio used to report
+/// as a "TCP connect" failure.
+fn describe_connect_error(host: &str, port: u16, error: &ConnectError, overall: std::time::Duration) -> String {
+    match error {
+        ConnectError::TimedOut { stage, after, overall: by_deadline } => {
+            connect_timeout_reason(host, port, &stage.to_string(), if *by_deadline { overall } else { *after })
+        }
+        ConnectError::Resolve(e) => format!("Could not resolve {host}: {e}"),
+        ConnectError::NoAddress => format!("Could not resolve {host}: no address found."),
+        ConnectError::InvalidServerName(_) => format!("invalid server hostname {host:?}"),
+        ConnectError::Tcp(e) => format!("TCP connect to {host}:{port} failed: {e}"),
+        ConnectError::Tls(e) => format!("TLS handshake failed: {e}"),
+        ConnectError::Handshake(e) => describe_handshake_error(e),
+        // `ConnectError` is `#[non_exhaustive]`: a future variant still gets a readable text.
+        other => other.to_string(),
+    }
 }
 
 /// Connects over TCP+TLS and runs the handshake — the one part of this module that talks to a real
@@ -661,25 +671,33 @@ async fn run_connection(
     voice_options: VoiceOptions,
     audio: AudioHandles,
 ) {
-    run_connection_with_timeout(params, self_audio, events, connection_commands, voice_options, audio, CONNECT_TIMEOUT).await;
+    // 30 s, the original client's `Settings::iConnectionTimeoutDurationMsec` default, used here as one
+    // overall deadline (STEP 9.2's promise), see `run_connection_with_deadline`.
+    run_connection_with_deadline(params, self_audio, events, connection_commands, voice_options, audio, connect::CONNECT_TIMEOUT)
+        .await;
 }
 
-/// [`run_connection`] with the connect timeout as a parameter, so a test can use a short one.
-async fn run_connection_with_timeout(
+/// [`run_connection`] with the overall connect deadline as a parameter, so a test can use a short one.
+///
+/// The time rules are librumble's (WP-L03): `connect_host` gives each resolved address 30 s for TCP
+/// connect plus TLS handshake (upstream's connect timer covers both) and moves on to the next address
+/// after a TCP error or a timeout; `Connection::establish` bounds the Mumble handshake to 25 s (the time
+/// in which upstream's ping rule gives up on a server that never completes it). On top of those,
+/// `Timeouts::deadline` keeps rumble's user-visible promise: connected or failed within `overall` of the
+/// start, whatever the number of addresses, with the stage that was running named in the message.
+async fn run_connection_with_deadline(
     params: ConnectParams,
     self_audio: SelfAudioState,
     events: async_channel::Sender<NetEvent>,
     connection_commands: async_channel::Receiver<ConnectionCommand>,
     voice_options: VoiceOptions,
     audio: AudioHandles,
-    timeout: std::time::Duration,
+    overall: std::time::Duration,
 ) {
-    // One deadline shared by every network stage below: the user-visible promise is "connected or
-    // failed within `timeout`", not `timeout` per stage.
-    let deadline = tokio::time::Instant::now() + timeout;
+    let timeouts = Timeouts::default().with_deadline(tokio::time::Instant::now() + overall);
     let (target_host, target_port) = (params.host.clone(), params.port);
-    let timed_out = |stage: &str| {
-        let reason = connect_timeout_reason(&target_host, target_port, stage, timeout);
+    let failed = |error: ConnectError| {
+        let reason = describe_connect_error(&target_host, target_port, &error, overall);
         tracing::warn!("{reason}");
         NetEvent::ServerDisconnected { reason: Some(reason) }
     };
@@ -692,72 +710,36 @@ async fn run_connection_with_timeout(
         if params.identity.is_some() { " with a client certificate" } else { " anonymously" }
     );
 
-    let tcp = match tokio::time::timeout_at(deadline, TcpStream::connect((params.host.as_str(), params.port))).await {
-        Err(_elapsed) => {
-            let _ = events.send(timed_out("TCP connect")).await;
-            return;
-        }
-        Ok(Ok(tcp)) => tcp,
-        Ok(Err(e)) => {
-            let reason = format!("TCP connect to {}:{} failed: {e}", params.host, params.port);
-            tracing::warn!("{reason}");
-            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
-            return;
-        }
+    // Presenting an identity is a TLS client certificate (STEP 3). The config is built before any
+    // connection, so an unusable key fails without costing one of the server's connection attempts.
+    let tls_config = match &params.identity {
+        Some(identity) => match client_cert_tls::config_for(identity) {
+            Ok(config) => config,
+            Err(e) => {
+                let reason = format!("TLS handshake failed: the identity's certificate cannot be used: {e}");
+                tracing::warn!("{reason}");
+                let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
+                return;
+            }
+        },
+        None => std::sync::Arc::new(tls::client_config()),
     };
-    if let Err(e) = tcp.set_nodelay(true) {
-        let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
-        return;
-    }
-    // The exact address the TCP connection reached — the voice UDP socket must use this one, not a
-    // fresh resolution of `params.host` (see `VoiceSetup`'s doc).
-    let peer = match tcp.peer_addr() {
-        Ok(peer) => peer,
+
+    // `peer` is the exact address the TCP connection reached — the voice UDP socket must use this one,
+    // not a fresh resolution of `params.host` (see `VoiceSetup`'s doc).
+    let (stream, peer) = match connect::connect_host(&params.host, params.port, tls_config, &timeouts).await {
+        Ok(connected) => connected,
         Err(e) => {
-            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
+            let _ = events.send(failed(e)).await;
             return;
         }
     };
     tracing::Span::current().record("peer", tracing::field::display(peer));
-    tracing::debug!("TCP connected, starting TLS");
-
-    let server_name = match ServerName::try_from(params.host.clone()) {
-        Ok(name) => name,
-        Err(e) => {
-            let reason = format!("invalid server hostname {:?}: {e}", params.host);
-            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
-            return;
-        }
-    };
-
-    // Both branches return the same `tokio_rustls::client::TlsStream<TcpStream>` type, so the rest of
-    // the function doesn't need to know which path was taken.
-    let tls_result = tokio::time::timeout_at(deadline, async {
-        match &params.identity {
-            Some(identity) => client_cert_tls::connect(tcp, server_name, identity).await,
-            None => tls::connect(tcp, server_name).await,
-        }
-    })
-    .await;
-    let stream = match tls_result {
-        Err(_elapsed) => {
-            let _ = events.send(timed_out("TLS handshake")).await;
-            return;
-        }
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => {
-            let reason = format!("TLS handshake failed: {e}");
-            tracing::warn!("{reason}");
-            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
-            return;
-        }
-    };
     tracing::debug!("TLS established, checking the server certificate against the trust store");
 
-    // STEP 8.3: TLS certificate pinning (`net::trust_store`'s own doc has the full design). Both TLS
-    // paths above produce the same `TlsStream` type, so `mumble_client::tls::peer_certificates` reads
-    // the presented chain regardless of which one actually ran the handshake — no need for a second,
-    // `client_cert_tls`-specific accessor. A missing/empty chain is treated as a mismatch (fail
+    // STEP 8.3: TLS certificate pinning (`net::trust_store`'s own doc has the full design).
+    // `mumble_client::tls::peer_certificates` reads the presented chain whichever config ran the
+    // handshake. Time spent here counts against the same overall deadline. A missing/empty chain is treated as a mismatch (fail
     // closed): `rustls` cannot complete a client-side TLS handshake with zero server certificates, so
     // this is unreachable in practice, not a real case to special-case around.
     let leaf_der = tls::peer_certificates(&stream).and_then(|chain| chain.first()).map(|cert| cert.as_ref().to_vec()).unwrap_or_default();
@@ -795,15 +777,11 @@ async fn run_connection_with_timeout(
     let credentials =
         handshake::Credentials { username: params.username, password: params.password, tokens: vec![] };
 
-    let (connection, outcome) = match tokio::time::timeout_at(deadline, Connection::from_stream(stream, &client_info, &credentials)).await {
-        Err(_elapsed) => {
-            let _ = events.send(timed_out("Mumble handshake")).await;
-            return;
-        }
-        Ok(Ok(result)) => result,
-        Ok(Err(e)) => {
-            tracing::warn!("handshake failed connecting to {}:{}: {e}", params.host, params.port);
-            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(describe_handshake_error(&e)) }).await;
+    let established = Connection::establish(stream, &client_info, &credentials, ConnectionOptions::default(), &timeouts).await;
+    let (connection, outcome) = match established {
+        Ok(result) => result,
+        Err(e) => {
+            let _ = events.send(failed(e.into())).await;
             return;
         }
     };
@@ -967,15 +945,18 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let _ = events.send(NetEvent::InitialSyncComplete).await;
 
-    let mut ping_timer = tokio::time::interval(ping::PING_INTERVAL);
-    ping_timer.tick().await; // the first tick fires immediately; the handshake just completed
+    // Keep-alive and dead-connection detection, librumble's `ping::KeepAlive` (WP-L03): a TCP `Ping`
+    // every 5 s, the first one 5 s from now; a tick that finds 4 unanswered (`ping::MAX_IN_FLIGHT_PINGS`,
+    // the original client's `iMaxInFlightTCPPings`, checked in `ServerHandler::sendPingInternal`) ends the
+    // connection. Catches a peer that vanished without closing the socket, which the OS would otherwise
+    // only notice after its own (minutes-long) TCP retransmission timeout. A late tick (stalled process)
+    // is delayed, not burst, so a stall cannot count several pings at once and drop a healthy server.
+    let mut keepalive = ping::KeepAlive::new(&Timeouts::default());
     let mut timestamp: u64 = 0;
-    // TCP pings sent since the server last answered one — see `MAX_IN_FLIGHT_TCP_PINGS`.
-    let mut in_flight_tcp_pings: u32 = 0;
 
     // STEP 6b: drains capture, encodes+sends whatever's ready, and refills the playback ring, every
     // `audio::FRAME_MS`. Ticks even with no voice path (`if voice_path.is_some()` below gates whether
-    // it does anything), same pattern as `ping_timer`.
+    // it does anything).
     let mut voice_pump_timer = tokio::time::interval(std::time::Duration::from_millis(crate::audio::FRAME_MS));
     voice_pump_timer.tick().await;
     // STEP 6b: drives both `UdpPolicy::on_tick` (unconfirm-on-timeout) and, once the interval it
@@ -988,18 +969,13 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut udp_ping_timestamp: u64 = 0;
 
     let reason = 'connection: loop {
+        // `biased;`: the arms are polled in the order written, not at random. The two periodic voice
+        // timers come first: each is ready at most once per period, so they cannot starve the others,
+        // and a busy TCP stream can no longer delay the 20 ms voice pump. `next_event` comes before the
+        // keep-alive tick, so a pong that has already arrived is counted before a tick that would
+        // otherwise find it missing (librumble's `ping` docs). Both arms are cancel-safe.
         tokio::select! {
-            _ = ping_timer.tick() => {
-                if in_flight_tcp_pings >= MAX_IN_FLIGHT_TCP_PINGS {
-                    break Some("Server is not responding to TCP pings.".to_string());
-                }
-                let stats = voice_path.as_ref().map(VoicePath::ping_stats).unwrap_or_default();
-                timestamp += 1;
-                if let Err(e) = connection.send_ping(timestamp, &stats).await {
-                    break Some(e.to_string());
-                }
-                in_flight_tcp_pings += 1;
-            }
+            biased;
             _ = voice_pump_timer.tick(), if voice_path.is_some() => {
                 let path = voice_path.as_mut().unwrap();
 
@@ -1157,23 +1133,6 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     last_udp_ping_sent = Some(now);
                 }
             }
-            result = async { udp_socket.as_ref().unwrap().recv(&mut udp_recv_buf).await }, if udp_socket.is_some() => {
-                match result {
-                    Ok(n) => {
-                        let path = voice_path.as_mut().unwrap();
-                        let resend_resync = handle_voice_incoming(path, &udp_recv_buf[..n], Transport::Udp, events).await;
-                        if resend_resync {
-                            let reply = voice::build_resync_request();
-                            if let Err(e) = connection.send_raw(MessageType::CryptSetup, &reply).await {
-                                break Some(e.to_string());
-                            }
-                        }
-                    }
-                    // A UDP error is never fatal to the connection — the TCP control channel is
-                    // unaffected.
-                    Err(e) => tracing::warn!("UDP recv failed: {e}"),
-                }
-            }
             event = connection.next_event() => match event {
                 Ok(Event::Message(message)) => match *message {
                     Message::ChannelState(channel_state) => {
@@ -1246,7 +1205,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     // A Ping reply proves the server is still there (`ServerHandler::message`
                     // resets `iInFlightTCPPings` the same way).
-                    Message::Ping(_) => in_flight_tcp_pings = 0,
+                    Message::Ping(_) => keepalive.on_pong(),
                     // Version/Authenticate/Reject/ServerSync only matter during the handshake
                     // (already consumed by `Connection::from_stream`). Everything else here is now
                     // decoded by `librumble` (STEP 5.7's dependency — see `mumble_client::message`'s
@@ -1277,6 +1236,36 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 Ok(Event::Closed) => break None,
                 Err(e) => break Some(e.to_string()),
             },
+            tick = keepalive.tick() => match tick {
+                ping::Tick::Ping => {
+                    let stats = voice_path.as_ref().map(VoicePath::ping_stats).unwrap_or_default();
+                    timestamp += 1;
+                    if let Err(e) = connection.send_ping(timestamp, &stats).await {
+                        break Some(e.to_string());
+                    }
+                }
+                ping::Tick::Dead { unanswered } => {
+                    tracing::warn!(unanswered, "server stopped answering TCP pings");
+                    break Some("Server is not responding to TCP pings.".to_string());
+                }
+            },
+            result = async { udp_socket.as_ref().unwrap().recv(&mut udp_recv_buf).await }, if udp_socket.is_some() => {
+                match result {
+                    Ok(n) => {
+                        let path = voice_path.as_mut().unwrap();
+                        let resend_resync = handle_voice_incoming(path, &udp_recv_buf[..n], Transport::Udp, events).await;
+                        if resend_resync {
+                            let reply = voice::build_resync_request();
+                            if let Err(e) = connection.send_raw(MessageType::CryptSetup, &reply).await {
+                                break Some(e.to_string());
+                            }
+                        }
+                    }
+                    // A UDP error is never fatal to the connection — the TCP control channel is
+                    // unaffected.
+                    Err(e) => tracing::warn!("UDP recv failed: {e}"),
+                }
+            }
             command = connection_commands.recv() => {
                 let Ok(command) = command else { continue };
                 let result = match command {
@@ -1640,7 +1629,7 @@ mod tests {
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
         let started = Instant::now();
-        run_connection_with_timeout(params, SelfAudioState::default(), events_tx, commands_rx, VoiceOptions::default(), no_audio(), std::time::Duration::from_millis(300))
+        run_connection_with_deadline(params, SelfAudioState::default(), events_tx, commands_rx, VoiceOptions::default(), no_audio(), std::time::Duration::from_millis(300))
             .await;
 
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "must give up at the deadline, not hang");
@@ -1654,8 +1643,72 @@ mod tests {
         silent_server.abort();
     }
 
+    /// WP-L03: a refused TCP connect (nothing listens on the port) keeps STEP 9.2's text, now reported
+    /// by librumble's `connect_host`.
+    #[tokio::test]
+    async fn run_connection_reports_a_refused_tcp_connect() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        }; // dropped: the port is closed again
+        let params = ConnectParams { host: "127.0.0.1".into(), port, username: "u".into(), password: None, identity: None };
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        run_connection_with_deadline(params, SelfAudioState::default(), events_tx, commands_rx, VoiceOptions::default(), no_audio(), std::time::Duration::from_secs(10))
+            .await;
+        match events_rx.recv().await.unwrap() {
+            NetEvent::ServerDisconnected { reason: Some(reason) } => {
+                assert!(reason.starts_with(&format!("TCP connect to 127.0.0.1:{port} failed: ")), "{reason}");
+            }
+            other => panic!("expected a ServerDisconnected with a reason, got {other:?}"),
+        }
+    }
+
+    /// WP-L03: a timeout names its stage; the time shown is rumble's overall promise when the overall
+    /// deadline ended the stage, and the stage's own bound otherwise (the 25 s handshake bound).
+    #[test]
+    fn a_connect_timeout_names_the_stage_and_the_time_it_had() {
+        let overall = std::time::Duration::from_secs(30);
+        let by_deadline = ConnectError::TimedOut {
+            stage: connect::ConnectStage::TlsHandshake,
+            after: std::time::Duration::from_millis(29_990),
+            overall: true,
+        };
+        assert_eq!(
+            describe_connect_error("example.org", 64738, &by_deadline, overall),
+            "Connection to example.org:64738 timed out (TLS handshake, no answer within 30 s)."
+        );
+        let handshake_bound = ConnectError::from(mumble_client::connection::EstablishError::TimedOut {
+            after: Timeouts::default().handshake_bound(),
+            overall: false,
+        });
+        assert_eq!(
+            describe_connect_error("example.org", 64738, &handshake_bound, overall),
+            "Connection to example.org:64738 timed out (Mumble handshake, no answer within 25 s)."
+        );
+        let resolve = ConnectError::TimedOut { stage: connect::ConnectStage::Resolve, after: overall, overall: false };
+        assert_eq!(
+            describe_connect_error("example.org", 64738, &resolve, overall),
+            "Connection to example.org:64738 timed out (host name resolution, no answer within 30 s)."
+        );
+    }
+
+    /// The non-timeout failures keep their STEP 5.4/9.2 texts; a handshake rejection still goes through
+    /// `describe_handshake_error`.
+    #[test]
+    fn connect_failures_keep_their_texts() {
+        let overall = std::time::Duration::from_secs(30);
+        let refused = ConnectError::Tcp(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"));
+        assert_eq!(describe_connect_error("h", 1, &refused, overall), "TCP connect to h:1 failed: refused");
+        let tls = ConnectError::Tls(std::io::Error::other("bad record"));
+        assert_eq!(describe_connect_error("h", 1, &tls, overall), "TLS handshake failed: bad record");
+        let rejected = ConnectError::Handshake(rejected(Some(RejectType::WrongServerPw), None));
+        assert_eq!(describe_connect_error("h", 1, &rejected, overall), "Server connection rejected: Wrong password.");
+        assert_eq!(describe_connect_error("h", 1, &ConnectError::NoAddress, overall), "Could not resolve h: no address found.");
+    }
+
     /// Dead-connection detection: a server that keeps the socket open but stops answering TCP pings is
-    /// dropped after `MAX_IN_FLIGHT_TCP_PINGS` unanswered pings, like the original client. Runs on
+    /// dropped after `ping::MAX_IN_FLIGHT_PINGS` unanswered pings, like the original client. Runs on
     /// tokio's paused clock, so the ~25 s of ping intervals take no real time.
     #[tokio::test(start_paused = true)]
     async fn drive_connection_disconnects_when_tcp_pings_go_unanswered() {
@@ -1691,7 +1744,54 @@ mod tests {
             events_rx.recv().await.unwrap(),
             NetEvent::ServerDisconnected { reason: Some("Server is not responding to TCP pings.".to_string()) }
         );
-        assert_eq!(server.await.unwrap(), MAX_IN_FLIGHT_TCP_PINGS);
+        assert_eq!(server.await.unwrap(), ping::MAX_IN_FLIGHT_PINGS);
+    }
+
+    /// The other half of the keep-alive rule: a server that answers every ping stays connected well past
+    /// the 25 s at which a silent one is dropped (`KeepAlive::on_pong` on every received `Ping`). Paused
+    /// clock, like the test above.
+    #[tokio::test(start_paused = true)]
+    async fn drive_connection_stays_connected_while_the_server_answers_pings() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(
+                &mut server_io,
+                mumble_client::tcp::MessageType::ServerSync,
+                &mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            // Answer 12 pings (one minute of keep-alive), then hang up cleanly.
+            let mut answered = 0u32;
+            while answered < 12 {
+                let frame = mumble_client::tcp::read_frame(&mut server_io).await.unwrap();
+                if frame.type_id == mumble_client::tcp::MessageType::Ping as u16 {
+                    mumble_client::message::write_message(
+                        &mut server_io,
+                        mumble_client::tcp::MessageType::Ping,
+                        &mumble_client::mumble_proto::tcp::Ping::default(),
+                    )
+                    .await
+                    .unwrap();
+                    answered += 1;
+                }
+            }
+            answered
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, no_audio()).await;
+
+        assert_eq!(server.await.unwrap(), 12);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
     }
 
     #[tokio::test]

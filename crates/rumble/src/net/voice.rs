@@ -45,9 +45,10 @@ pub use mumble_client::voice::{build_resync_request, MAX_UDP_PACKET_SIZE};
 /// stands in for it (normal capture delivers a frame every 20 ms).
 const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Where to point the voice UDP socket: the exact address the TCP control connection reached
-/// (`TcpStream::peer_addr`), not a fresh resolution of the hostname. A second lookup could pick a
-/// different address than the one the TCP connection used (round-robin DNS, an AAAA vs. A answer), and
+/// Where to point the voice UDP socket: the exact address the TCP control connection reached (the
+/// address `connect::connect_host` returns), not a fresh resolution of the hostname. A second lookup
+/// could pick a different address than the one the TCP connection used (round-robin DNS, an AAAA vs. A
+/// answer), and
 /// the socket must be bound in that address's family — upstream's `ServerHandler` binds `AnyIPv6` for
 /// an IPv6 TCP peer for the same reason (PR #7345's UDP path).
 #[derive(Debug, Clone, Copy)]
