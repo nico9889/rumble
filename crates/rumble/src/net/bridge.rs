@@ -1505,14 +1505,17 @@ impl LocalAudioPrefs {
 
 /// Sends `NetEvent::VoiceTransportChanged` for an automatic transition, or when the shown state (the
 /// policy's state and its "UDP confirmed" hint, `VoicePath::transport_state`) differs from the last one
-/// reported.
+/// reported. Nothing at all for a legacy session (`state` is `None`, STEP 9.8).
 async fn report_transport(
-    state: VoiceTransportState,
+    state: Option<VoiceTransportState>,
     reported: &mut Option<VoiceTransportState>,
     transition: Option<TransportTransition>,
     server: &str,
     events: &async_channel::Sender<NetEvent>,
 ) {
+    let Some(state) = state else {
+        return;
+    };
     if transition.is_none() && *reported == Some(state) {
         return;
     }
@@ -3175,6 +3178,22 @@ mod tests {
         assert_eq!(seen.tcp_pings.len(), 12);
         assert!(seen.udp_datagrams.is_empty(), "{seen:?}");
         assert!(seen.tunnel_pings.is_empty());
-        assert_eq!(seen.transport_events, vec![(0, VoiceTransportState::Udp { confirmed: false }, None)]);
+        // STEP 9.8: no transport is reported on a legacy session, so the roster shows no icon.
+        assert!(seen.transport_events.is_empty(), "{seen:?}");
+    }
+
+    /// STEP 9.8: Force TCP on a pre-1.5 server reports nothing either (the icon stays hidden there).
+    #[tokio::test(start_paused = true)]
+    async fn drive_connection_reports_no_transport_on_a_legacy_session_under_force_tcp() {
+        let rig = TransportRig {
+            legacy_server: true,
+            force_tcp: true,
+            udp_works: |_| false,
+            end: std::time::Duration::from_secs(21),
+            ..Default::default()
+        };
+        let seen = run_transport_rig(rig).await;
+        assert!(seen.transport_events.is_empty(), "{seen:?}");
+        assert!(seen.udp_datagrams.is_empty(), "{seen:?}");
     }
 }

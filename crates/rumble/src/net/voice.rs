@@ -1005,9 +1005,14 @@ impl VoicePath {
         self.transport.ping_plan()
     }
 
-    /// The transport state to show (roster icon, tooltip).
-    pub fn transport_state(&self) -> VoiceTransportState {
-        VoiceTransportState::from_policy(self.transport.state(), self.transport.udp_confirmed())
+    /// The transport state to show (roster icon, tooltip), or `None` on a legacy (pre-1.5) session: no
+    /// UDP ping goes there, so the state would stay "UDP, checking" for the whole connection although
+    /// outgoing voice is refused there (AR-03a). STEP 9.8: nothing is reported, and no icon is shown.
+    pub fn transport_state(&self) -> Option<VoiceTransportState> {
+        if self.session.format() != WireFormat::Protobuf {
+            return None;
+        }
+        Some(VoiceTransportState::from_policy(self.transport.state(), self.transport.udp_confirmed()))
     }
 
     /// A TCP `Ping` reply arrived: feeds the server's count of our datagrams (`good`) and ours of its
