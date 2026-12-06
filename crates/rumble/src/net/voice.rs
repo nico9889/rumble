@@ -18,11 +18,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use mumble_client::codec::{Bitrate, Encoder, OpusError, Preset};
 use mumble_client::handshake::HandshakeOutcome;
 use mumble_client::mumble_proto::tcp::CryptSetup;
-use mumble_client::voice::{self, CryptSetupUpdate, VoiceEvent, VoiceSession, VoiceSessionError};
+use mumble_client::voice::{self, CryptSetupUpdate, DecodedVoice, VoiceSession, VoiceSessionError};
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 
@@ -45,9 +45,15 @@ pub use mumble_client::voice::{build_resync_request, MAX_UDP_PACKET_SIZE};
 /// stands in for it (normal capture delivers a frame every 20 ms).
 const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Where to point the voice UDP socket: the exact address the TCP control connection reached
-/// (`TcpStream::peer_addr`), not a fresh resolution of the hostname. A second lookup could pick a
-/// different address than the one the TCP connection used (round-robin DNS, an AAAA vs. A answer), and
+/// Capacity of a received frame's PCM buffer: the largest Opus frame (120 ms) at rumble's decode
+/// layout, mono (librumble's `DecodeChannels` default, which rumble never changes: the jitter buffer
+/// and the mixer are mono). With it, `decode_packet_into` never grows the buffer.
+const DECODED_PCM_CAPACITY: usize = voice::MAX_FRAME_SAMPLES_PER_CHANNEL;
+
+/// Where to point the voice UDP socket: the exact address the TCP control connection reached (the
+/// address `connect::connect_host` returns), not a fresh resolution of the hostname. A second lookup
+/// could pick a different address than the one the TCP connection used (round-robin DNS, an AAAA vs. A
+/// answer), and
 /// the socket must be bound in that address's family — upstream's `ServerHandler` binds `AnyIPv6` for
 /// an IPv6 TCP peer for the same reason (PR #7345's UDP path).
 #[derive(Debug, Clone, Copy)]
@@ -568,9 +574,11 @@ pub struct VoicePath {
     /// interleaved frame is downmixed to mono here before analysis. Only ever populated when
     /// `channels == 2`; stays empty (and unread) for mono capture.
     vad_mono_scratch: Vec<i16>,
-    /// Reused output buffer of [`Self::encode_tunnel_frame`], so tunnelled voice (50 packets/s while
-    /// talking) does not allocate a fresh buffer per packet.
-    tunnel_scratch: BytesMut,
+    /// Reused output buffer of [`Self::encode_frame`], [`Self::encode_tunnel_frame`] and
+    /// [`Self::encode_udp_ping`] (librumble's `_into` encoders, WP-L04), so outgoing voice (up to 100
+    /// packets/s) and pings allocate nothing per packet. Each returns a slice of it that the next call
+    /// overwrites. Created with room for the largest datagram, so it never grows.
+    packet_scratch: BytesMut,
     /// Reused 20 ms capture frame of [`Self::drain_capture`] (CLAUDE.md hot-path rule).
     capture_scratch: Vec<i16>,
 }
@@ -644,7 +652,7 @@ impl VoicePath {
                 vad_gate,
                 level_stats,
                 vad_mono_scratch: Vec::new(),
-                tunnel_scratch: BytesMut::new(),
+                packet_scratch: BytesMut::with_capacity(MAX_UDP_PACKET_SIZE),
                 capture_scratch: Vec::new(),
                 self_mute: false,
             },
@@ -747,6 +755,13 @@ impl VoicePath {
     /// departed user's stream immediately instead of waiting for the spurt timeout.
     pub fn jitter_mut(&mut self) -> &mut JitterBuffer {
         &mut self.jitter
+    }
+
+    /// A user left: drop their jitter stream and their Opus decoder. The server hands the session id to the
+    /// next user who connects, who must start from a fresh decoder (upstream PR #7402).
+    pub fn forget_sender(&mut self, session: u32) {
+        self.jitter.remove_speaker(session);
+        self.session.forget_sender(session);
     }
 
     /// Drains whatever the capture ring gives us this tick into raw PCM frames, ready to be
@@ -932,11 +947,13 @@ impl VoicePath {
     /// fallback (`Connection::send_udp_tunnel`) has existed since §5.1 for exactly this case — nothing
     /// ever routed through it. Pure encoding + no I/O now, so `drive_connection` (the only place that
     /// holds both the `UdpSocket` and the TCP `Connection`) can decide which transport to use per
-    /// [`Self::udp`]'s confirmed state and send the result itself.
-    pub fn encode_frame(&mut self, pcm: &[i16], is_terminator: bool) -> Result<Bytes, VoiceSessionError> {
-        let packet = self.session.encode_audio_frame(pcm, 0, self.frame_number, is_terminator)?;
+    /// [`Self::udp`]'s confirmed state and send the result itself. The returned slice borrows a
+    /// scratch buffer that the next encode overwrites (STEP 9.6: no allocation per packet).
+    pub fn encode_frame(&mut self, pcm: &[i16], is_terminator: bool) -> Result<&[u8], VoiceSessionError> {
+        self.packet_scratch.clear();
+        self.session.encode_audio_frame_into(pcm, 0, self.frame_number, is_terminator, &mut self.packet_scratch)?;
         self.frame_number += self.frame_number_step;
-        Ok(packet)
+        Ok(&self.packet_scratch)
     }
 
     /// Encodes one outgoing frame as a plaintext `UDPTunnel` payload (WP-R02): the TCP fallback used
@@ -944,43 +961,56 @@ impl VoicePath {
     /// between transports mid-burst keeps the numbering continuous. The returned slice borrows a
     /// scratch buffer that the next call overwrites. The OCB2 state is not touched.
     pub fn encode_tunnel_frame(&mut self, pcm: &[i16], is_terminator: bool) -> Result<&[u8], VoiceSessionError> {
-        self.tunnel_scratch.clear();
-        self.session.encode_tunnel_audio_frame_into(pcm, 0, self.frame_number, is_terminator, &mut self.tunnel_scratch)?;
+        self.packet_scratch.clear();
+        self.session.encode_tunnel_audio_frame_into(pcm, 0, self.frame_number, is_terminator, &mut self.packet_scratch)?;
         self.frame_number += self.frame_number_step;
-        Ok(&self.tunnel_scratch)
+        Ok(&self.packet_scratch)
     }
 
     /// Sends a UDP keepalive ping (§6.1 point 6 — alongside, not instead of, the TCP `Ping`
     /// `drive_connection` already sends).
     pub async fn send_udp_ping(&mut self, udp: &UdpSocket, timestamp: u64) -> Result<(), VoiceSessionError> {
-        let packet = self.session.encode_ping(timestamp)?;
-        let _ = udp.send(&packet).await;
+        let packet = self.encode_udp_ping(timestamp)?;
+        let _ = udp.send(packet).await;
         Ok(())
+    }
+
+    /// Encodes one encrypted UDP ping into the scratch buffer [`Self::encode_frame`] uses.
+    fn encode_udp_ping(&mut self, timestamp: u64) -> Result<&[u8], VoiceSessionError> {
+        self.packet_scratch.clear();
+        self.session.encode_ping_into(timestamp, &mut self.packet_scratch)?;
+        Ok(&self.packet_scratch)
     }
 
     /// Decodes and dispatches one incoming packet — a real UDP datagram (decrypted first), or an
     /// unwrapped `Message::UdpTunnel` payload (plaintext, never decrypted). `Audio` events feed the
     /// jitter buffer directly here (see [`Self::jitter_mut`]); `Ping` events feed `UdpPolicy`.
+    ///
+    /// STEP 9.6: decodes with librumble's `_into` decoders into a PCM buffer the jitter buffer hands out
+    /// and takes back once the frame is rendered, so a steady stream allocates nothing per packet.
     pub fn handle_incoming(&mut self, packet: &[u8], transport: Transport, now: Instant) -> IncomingOutcome {
+        let mut pcm = self.jitter.take_pcm_buffer(DECODED_PCM_CAPACITY);
         let decoded = match transport {
-            Transport::Udp => self.session.decode_packet(packet),
-            Transport::Tunnel => self.session.decode_tunnel_packet(packet),
+            Transport::Udp => self.session.decode_packet_into(packet, &mut pcm),
+            Transport::Tunnel => self.session.decode_tunnel_packet_into(packet, &mut pcm),
         };
-        match decoded {
-            Ok(VoiceEvent::Audio { sender_session, frame_number, pcm, is_terminator, .. }) => {
-                let samples = pcm.len();
+        let outcome = match decoded {
+            Ok(DecodedVoice::Audio { sender_session, frame_number, pcm_len, is_terminator, .. }) => {
                 self.jitter.push(sender_session, frame_number, pcm, is_terminator, now);
-                IncomingOutcome::Audio { sender_session, frame_number, samples, is_terminator }
+                return IncomingOutcome::Audio { sender_session, frame_number, samples: pcm_len, is_terminator };
             }
-            Ok(VoiceEvent::Ping { timestamp }) => {
+            Ok(DecodedVoice::Ping { timestamp }) => {
                 IncomingOutcome::Ping { timestamp, udp_confirmed_changed: self.udp.on_ping(transport, now) }
             }
-            Ok(VoiceEvent::UnsupportedLegacyCodec { sender_session, codec, .. }) => {
+            Ok(DecodedVoice::UnsupportedLegacyCodec { sender_session, codec, .. }) => {
                 IncomingOutcome::UnsupportedLegacyCodec { sender_session, codec }
             }
             Err(_) if transport == Transport::Tunnel => IncomingOutcome::MalformedTunnelPacket,
             Err(_) => IncomingOutcome::DecryptFailed { resend_resync_request: self.resync.on_decrypt_failure(now) },
-        }
+        };
+        // Nothing was decoded into the buffer: it goes straight back.
+        self.jitter.recycle_pcm_buffer(pcm);
+        outcome
     }
 
     /// Routes a `Message::CryptSetup` arriving over the *ongoing* connection (§6.1 point 4 shapes
@@ -1015,6 +1045,7 @@ mod tests {
     // Only used by tests since STEP 7.3 (see the constant's own now-`#[cfg(test)]` doc in
     // `audio::mod`) — a live connection reads `VoicePath::frame_number_step` instead.
     use crate::audio::FRAME_NUMBER_STEP;
+    use mumble_client::voice::VoiceEvent;
 
     #[test]
     fn udp_policy_confirms_on_a_udp_ping_but_not_a_tunnel_ping() {
@@ -1126,7 +1157,7 @@ mod tests {
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
         let (client_socket, mut client_path) =
             VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1).await.unwrap();
-        client_socket.send(&client_path.encode_frame(&[1i16; crate::audio::FRAME_SAMPLES], false).unwrap()).await.unwrap();
+        client_socket.send(client_path.encode_frame(&[1i16; crate::audio::FRAME_SAMPLES], false).unwrap()).await.unwrap();
 
         let mut buf = [0u8; 2048];
         let received = tokio::time::timeout(std::time::Duration::from_secs(5), server_socket.recv_from(&mut buf)).await;
@@ -1195,7 +1226,7 @@ mod tests {
         let mut server_session = VoiceSession::new(&server_crypt_setup, Some(&server_version), server_encoder).unwrap();
 
         let pcm = vec![123i16; crate::audio::FRAME_SAMPLES];
-        client_socket.send(&client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
+        client_socket.send(client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
 
         let mut buf = [0u8; 2048];
         let n = server_socket.recv(&mut buf).await.unwrap();
@@ -1209,7 +1240,7 @@ mod tests {
         }
 
         // `frame_number` steps by `FRAME_NUMBER_STEP` per packet (10ms-frame counting, not per-packet).
-        client_socket.send(&client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
+        client_socket.send(client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
         let n = server_socket.recv(&mut buf).await.unwrap();
         match server_session.decode_packet(&buf[..n]).unwrap() {
             VoiceEvent::Audio { frame_number, .. } => assert_eq!(frame_number, FRAME_NUMBER_STEP),
@@ -1265,7 +1296,7 @@ mod tests {
         client_path.update_options(VoiceOptions { quality_preset: QualityPreset::Ultra, aec_enabled: false, ..Default::default() });
 
         let pcm = vec![321i16; crate::audio::FRAME_SAMPLES];
-        client_socket.send(&client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
+        client_socket.send(client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
 
         let mut buf = [0u8; 2048];
         let n = server_socket.recv(&mut buf).await.unwrap();
@@ -1308,7 +1339,7 @@ mod tests {
         }
 
         // The encrypted UDP datagram is not a valid tunnel payload, which is what the old code sent.
-        let datagram = path.encode_frame(&pcm, false).unwrap();
+        let datagram = path.encode_frame(&pcm, false).unwrap().to_vec();
         assert!(peer.decode_tunnel_packet(&datagram).is_err());
 
         let payload = path.encode_tunnel_frame(&pcm, true).unwrap().to_vec();
@@ -1970,11 +2001,271 @@ mod tests {
         // Interleaved stereo PCM -- `crate::audio::FRAME_SAMPLES` per-channel samples, twice as many
         // raw `i16`s, matching what `VoicePath::start(.., capture_channels: 2)` builds its `Encoder` for.
         let pcm: Vec<i16> = (0..(crate::audio::FRAME_SAMPLES * 2)).map(|i| ((i % 2000) as i16) - 1000).collect();
-        client_socket.send(&client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
+        client_socket.send(client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
 
         let mut buf = [0u8; 2048];
         let n = server_socket.recv(&mut buf).await.unwrap();
         assert!(n > 0, "a real Opus/OCB2 packet must have been sent for a stereo-shaped capture frame");
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // STEP 9.6: allocation counts of the voice hot path (CLAUDE.md hot-path rule), with the counting
+    // allocator of `crate::alloc_count`. Same method as librumble's `tests/alloc_free_voice.rs`: a
+    // warm-up, then every measured call must allocate nothing.
+    // ------------------------------------------------------------------------------------------
+
+    const ALLOC_KEY: [u8; 16] = [0x42; 16];
+    const ALLOC_WARM_UP_TICKS: usize = 50;
+    const ALLOC_MEASURED_TICKS: usize = 500;
+
+    fn alloc_nonce(epoch: u8) -> [u8; 16] {
+        let mut n = [0u8; 16];
+        n[1] = epoch;
+        n
+    }
+
+    /// A `VoicePath` on a modern (protobuf) session, and the server's side of its crypto: `server`
+    /// encrypts what the path decrypts, as a server relaying other users' voice.
+    fn relay_rig() -> (VoicePath, mumble_client::voice_crypto::VoiceCryptState) {
+        let mut path = test_voice_path();
+        let setup = CryptSetup {
+            key: Some(ALLOC_KEY.to_vec()),
+            client_nonce: Some(alloc_nonce(1).to_vec()),
+            server_nonce: Some(alloc_nonce(2).to_vec()),
+        };
+        let version = mumble_client::mumble_proto::tcp::Version {
+            version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)),
+            ..Default::default()
+        };
+        path.session = VoiceSession::new(&setup, Some(&version), Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap()).unwrap();
+        let server = mumble_client::voice_crypto::VoiceCryptState::new(&ALLOC_KEY, alloc_nonce(2), alloc_nonce(1));
+        (path, server)
+    }
+
+    /// The plaintext of an `Audio` packet as the server relays it.
+    fn relayed_audio(sender_session: u32, frame_number: u64, opus: &[u8]) -> Vec<u8> {
+        let audio = mumble_client::mumble_proto::udp::Audio {
+            header: Some(mumble_client::mumble_proto::udp::audio::Header::Context(0)),
+            sender_session,
+            frame_number,
+            opus_data: opus.to_vec(),
+            ..Default::default()
+        };
+        mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Audio(audio)).to_vec()
+    }
+
+    /// 20 ms of a sine, a different pitch per speaker.
+    fn alloc_sine(step: f32) -> Vec<i16> {
+        (0..crate::audio::FRAME_SAMPLES).map(|i| ((i as f32 * step).sin() * 8000.0) as i16).collect()
+    }
+
+    /// One tick of three continuous speakers, as plaintext packets in arrival order: every speaker
+    /// sends one 20 ms frame per tick; every 10th tick two speakers' frames swap places and the
+    /// previous tick's frame of speaker 12 arrives late after its successor; every 25th tick
+    /// speaker 13's frame is lost; every 7th tick the server's UDP ping comes along.
+    fn speaker_tick(tick: usize, encoders: &mut [(u32, Encoder, Vec<i16>)], held: &mut Option<Vec<u8>>) -> Vec<Vec<u8>> {
+        let frame_number = tick as u64 * FRAME_NUMBER_STEP;
+        let mut packets = Vec::new();
+        for (session, encoder, pcm) in encoders.iter_mut() {
+            let mut opus = vec![0u8; 960];
+            let len = encoder.encode_i16(pcm, &mut opus).unwrap();
+            opus.truncate(len);
+            let plaintext = relayed_audio(*session, frame_number, &opus);
+            if *session == 13 && tick % 25 == 24 {
+                continue; // lost
+            }
+            if *session == 12 && tick % 10 == 4 {
+                *held = Some(plaintext); // arrives after the next one
+                continue;
+            }
+            packets.push(plaintext);
+            if *session == 12 {
+                if let Some(late) = held.take() {
+                    packets.push(late);
+                }
+            }
+        }
+        if tick % 10 == 9 {
+            packets.swap(0, 1);
+        }
+        if tick % 7 == 6 {
+            packets.push(mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Ping(
+                mumble_client::mumble_proto::udp::Ping { timestamp: tick as u64, ..Default::default() },
+            ))
+            .to_vec());
+        }
+        packets
+    }
+
+    /// Per-call allocation counts of one measured run: (calls, total allocations, worst call).
+    #[derive(Debug, Default)]
+    struct AllocTally {
+        calls: u64,
+        total: u64,
+        worst: u64,
+    }
+
+    impl AllocTally {
+        fn add(&mut self, n: u64) {
+            self.calls += 1;
+            self.total += n;
+            self.worst = self.worst.max(n);
+        }
+    }
+
+    /// Network to jitter buffer to mixer, the way `drive_connection` runs it: every received packet
+    /// goes through `handle_incoming` (UDP decrypts, the tunnel does not), and every 20 ms pump tick
+    /// renders one block from the jitter buffer and collects the talking changes. Three continuous
+    /// speakers, reordering, loss, pings. After the warm-up, nothing may allocate.
+    #[test]
+    fn the_receive_path_allocates_nothing_per_packet_or_tick() {
+        for transport in [Transport::Udp, Transport::Tunnel] {
+            let (mut path, mut server) = relay_rig();
+            let mut encoders: Vec<(u32, Encoder, Vec<i16>)> = [(11u32, 0.05f32), (12, 0.07), (13, 0.11)]
+                .into_iter()
+                .map(|(session, step)| (session, Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap(), alloc_sine(step)))
+                .collect();
+            let mut held = None;
+            let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
+            let mut block = Vec::new();
+            let (muted, volumes) = (std::collections::HashSet::new(), std::collections::HashMap::new());
+            let (mut incoming, mut render, mut changes) = (AllocTally::default(), AllocTally::default(), AllocTally::default());
+            let (mut audio, mut pings) = (0, 0);
+            let t0 = Instant::now();
+            for tick in 0..ALLOC_WARM_UP_TICKS + ALLOC_MEASURED_TICKS {
+                let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * tick as u64);
+                let measured = tick >= ALLOC_WARM_UP_TICKS;
+                for plaintext in speaker_tick(tick, &mut encoders, &mut held) {
+                    let packet = match transport {
+                        Transport::Udp => server.encrypt(&plaintext).unwrap(),
+                        Transport::Tunnel => plaintext,
+                    };
+                    let (n, outcome) = crate::alloc_count::count(|| path.handle_incoming(&packet, transport, now));
+                    match outcome {
+                        IncomingOutcome::Audio { samples, .. } => {
+                            assert_eq!(samples, crate::audio::FRAME_SAMPLES);
+                            audio += 1;
+                        }
+                        IncomingOutcome::Ping { .. } => pings += 1,
+                        _ => panic!("unexpected outcome on {transport:?} at tick {tick}"),
+                    }
+                    if measured {
+                        incoming.add(n);
+                    }
+                }
+                let (n, contributors) =
+                    crate::alloc_count::count(|| mixer.render(path.jitter_mut(), now, &mut block, &muted, &volumes));
+                if measured {
+                    render.add(n);
+                    assert_eq!(contributors, 3, "tick {tick}: all three speakers must be playing");
+                }
+                let (n, talking) = crate::alloc_count::count(|| path.jitter_mut().take_talking_changes().len());
+                if measured {
+                    changes.add(n);
+                    assert_eq!(talking, 0, "tick {tick}: continuous speech has no talk-spurt edges");
+                }
+            }
+            assert!(audio > 1_500 && pings > 70, "audio {audio}, pings {pings}");
+            assert_eq!(
+                (incoming.total, render.total, changes.total),
+                (0, 0, 0),
+                "{transport:?}: handle_incoming {incoming:?}, render {render:?}, take_talking_changes {changes:?}"
+            );
+        }
+    }
+
+    /// Talk-spurt edges are where the receive path may still allocate (STEP 9.6 residual): a speaker's
+    /// first packet creates their jitter stream and a talking change, the end of the spurt removes it.
+    /// Measured per spurt after a first spurt has warmed the buffers up; the frames inside a spurt
+    /// allocate nothing.
+    #[test]
+    fn a_talk_spurt_allocates_only_at_its_edges() {
+        let (mut path, mut server) = relay_rig();
+        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let pcm = alloc_sine(0.05);
+        let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
+        let mut block = Vec::new();
+        let (muted, volumes) = (std::collections::HashSet::new(), std::collections::HashMap::new());
+        let t0 = Instant::now();
+        let mut tick = 0u64;
+        let mut per_spurt = Vec::new();
+        let mut inside = AllocTally::default();
+        for spurt in 0..6u64 {
+            let mut edges = 0;
+            let mut talking = Vec::new();
+            for frame in 0..50u64 {
+                let mut opus = vec![0u8; 960];
+                let len = encoder.encode_i16(&pcm, &mut opus).unwrap();
+                opus.truncate(len);
+                let is_last = frame == 49;
+                let audio = mumble_client::mumble_proto::udp::Audio {
+                    header: Some(mumble_client::mumble_proto::udp::audio::Header::Context(0)),
+                    sender_session: 11,
+                    frame_number: (spurt * 50 + frame) * FRAME_NUMBER_STEP,
+                    opus_data: opus,
+                    is_terminator: is_last,
+                    ..Default::default()
+                };
+                let packet = server.encrypt(&mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Audio(audio))).unwrap();
+                let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * tick);
+                tick += 1;
+                let (n, changes) = crate::alloc_count::count(|| {
+                    path.handle_incoming(&packet, Transport::Udp, now);
+                    mixer.render(path.jitter_mut(), now, &mut block, &muted, &volumes);
+                    path.jitter_mut().take_talking_changes()
+                });
+                talking.extend(changes);
+                // Frame 0 creates the stream, frame 1 reaches the 40 ms target and starts playback.
+                if frame <= 1 || frame >= 48 {
+                    edges += n;
+                } else if spurt > 0 {
+                    inside.add(n);
+                }
+            }
+            // Drain what the jitter target still holds, until the speaker is removed.
+            for _ in 0..10 {
+                let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * tick);
+                tick += 1;
+                let (n, changes) = crate::alloc_count::count(|| {
+                    mixer.render(path.jitter_mut(), now, &mut block, &muted, &volumes);
+                    path.jitter_mut().take_talking_changes()
+                });
+                edges += n;
+                talking.extend(changes);
+            }
+            assert_eq!(talking, vec![(11, true), (11, false)], "spurt {spurt}");
+            per_spurt.push(edges);
+        }
+        // Measured on 2026-12-06: 10 for the first spurt (the PCM buffers and the maps warm up), then
+        // 5 per spurt: the talking change and the stream's queue node at the
+        // start, its residual buffer when playback starts, the finished list and the talking change at
+        // the end (STEP 9.6 §4).
+        assert!(per_spurt[1..].iter().all(|&n| n <= 5), "{per_spurt:?}");
+        assert_eq!(inside.total, 0, "{inside:?}");
+    }
+
+    /// The send path of `drive_connection`'s pump: UDP datagram, tunnel payload and UDP ping are encoded
+    /// into the path's scratch buffer, so a steady stream allocates nothing.
+    #[test]
+    fn the_send_path_allocates_nothing_per_packet() {
+        let (mut path, _server) = relay_rig();
+        let pcm = alloc_sine(0.05);
+        let (mut udp, mut tunnel, mut ping) = (AllocTally::default(), AllocTally::default(), AllocTally::default());
+        for i in 0..ALLOC_WARM_UP_TICKS + ALLOC_MEASURED_TICKS {
+            let is_terminator = i % 50 == 49;
+            let (n_udp, len) = crate::alloc_count::count(|| path.encode_frame(&pcm, is_terminator).unwrap().len());
+            assert!(len > 0);
+            let (n_tunnel, len) = crate::alloc_count::count(|| path.encode_tunnel_frame(&pcm, is_terminator).unwrap().len());
+            assert!(len > 0);
+            let (n_ping, len) = crate::alloc_count::count(|| path.encode_udp_ping(i as u64).unwrap().len());
+            assert!(len > 0);
+            if i >= ALLOC_WARM_UP_TICKS {
+                udp.add(n_udp);
+                tunnel.add(n_tunnel);
+                ping.add(n_ping);
+            }
+        }
+        assert_eq!((udp.total, tunnel.total, ping.total), (0, 0, 0), "encode_frame {udp:?}, encode_tunnel_frame {tunnel:?}, encode_udp_ping {ping:?}");
     }
 
     /// A `VoicePath` with no real `CryptSetup`/socket, for tests that only exercise `drain_capture`
@@ -2016,7 +2307,7 @@ mod tests {
             vad_gate: None,
             level_stats: Arc::new(LevelStats::default()),
             vad_mono_scratch: Vec::new(),
-            tunnel_scratch: BytesMut::new(),
+            packet_scratch: BytesMut::with_capacity(MAX_UDP_PACKET_SIZE),
             capture_scratch: Vec::new(),
             self_mute: false,
         }

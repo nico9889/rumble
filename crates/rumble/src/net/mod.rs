@@ -6,9 +6,9 @@
 //! own OS thread and exposes the connection lifecycle to the UI side as a plain async channel of
 //! [`NetEvent`]s, meant to be read from a `cx.spawn` task on the gpui executor.
 //!
-//! STEP 3 adds `client_cert_tls`: an alternate TLS connect path used when `ConnectParams::identity`
-//! is set, presenting a `crate::identity::Identity` as a TLS client-authentication certificate (see
-//! that module's doc for why this can't just be `mumble_client::tls::connect`).
+//! STEP 3 adds `client_cert_tls`: the TLS client config used when `ConnectParams::identity` is set,
+//! presenting a `crate::identity::Identity` as a TLS client-authentication certificate (since STEP 9.6
+//! a thin adapter to `mumble_client::tls::client_config_with_client_auth`).
 
 mod bridge;
 mod client_cert_tls;

@@ -39,6 +39,20 @@ fn max_gap_frames(config: &JitterConfig) -> u64 {
     (config.drop_samples / SAMPLES_PER_10MS) as u64
 }
 
+/// How many emptied PCM buffers [`JitterBuffer`] keeps for reuse (STEP 9.6). A steady stream needs
+/// about one per queued frame plus one being decoded; a buffer returned while this many are already
+/// kept is freed. Bounds the memory held after a burst (each buffer holds up to 120 ms of PCM, about
+/// 11 KB, when sized as `net::voice` sizes them).
+const MAX_SPARE_PCM_BUFFERS: usize = 64;
+
+/// Returns an emptied PCM buffer to `spare` for the next decode (see [`JitterBuffer::take_pcm_buffer`]).
+fn recycle(spare: &mut Vec<Vec<i16>>, mut pcm: Vec<i16>) {
+    if spare.len() < MAX_SPARE_PCM_BUFFERS && pcm.capacity() > 0 {
+        pcm.clear();
+        spare.push(pcm);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct JitterConfig {
     pub target_samples: usize,
@@ -117,7 +131,16 @@ impl SpeakerStream {
         }
     }
 
-    fn push(&mut self, frame_number: u64, pcm: Vec<i16>, is_terminator: bool, now: Instant, config: &JitterConfig) {
+    /// Queues one frame. Every PCM buffer this drops or replaces goes back to `spare`.
+    fn push(
+        &mut self,
+        frame_number: u64,
+        pcm: Vec<i16>,
+        is_terminator: bool,
+        now: Instant,
+        config: &JitterConfig,
+        spare: &mut Vec<Vec<i16>>,
+    ) {
         self.last_arrival = now;
 
         if let Some(next) = self.next_frame_number {
@@ -125,19 +148,28 @@ impl SpeakerStream {
                 if next - frame_number > RESTART_GAP_FRAMES {
                     // Upstream's frame-counter reset (see this module's doc): start over instead of
                     // counting a huge burst of "late" frames.
-                    self.queue.clear();
+                    while let Some((_, stale)) = self.queue.pop_first() {
+                        recycle(spare, stale);
+                    }
                     self.residual.clear();
                     self.queued_samples = 0;
                     self.next_frame_number = Some(frame_number);
                 } else {
                     self.late += 1;
+                    recycle(spare, pcm);
                     return;
                 }
             }
         }
 
         self.queued_samples += pcm.len();
-        self.queue.insert(frame_number, pcm);
+        // A second packet with the same `frame_number` (a duplicate, e.g. one copy over UDP and one
+        // through the tunnel around a transport switch) replaces the first; its samples must leave the
+        // count too, or `queued_samples` drifts up and triggers needless overflow drops.
+        if let Some(replaced) = self.queue.insert(frame_number, pcm) {
+            self.queued_samples -= replaced.len();
+            recycle(spare, replaced);
+        }
         if is_terminator {
             self.terminated = true;
         }
@@ -146,6 +178,7 @@ impl SpeakerStream {
             if let Some((_, oldest)) = self.queue.pop_first() {
                 self.queued_samples -= oldest.len();
                 self.dropped += 1;
+                recycle(spare, oldest);
             } else {
                 break;
             }
@@ -155,7 +188,7 @@ impl SpeakerStream {
     /// Fills exactly `out.len()` samples into `residual` (pulling from `queue`, inserting silence for
     /// gaps and — only when nothing at all is available and this speaker isn't finishing — padding as
     /// an underrun) so the caller can always drain a full block.
-    fn fill_residual(&mut self, n: usize, config: &mut JitterConfig) {
+    fn fill_residual(&mut self, n: usize, config: &mut JitterConfig, spare: &mut Vec<Vec<i16>>) {
         while self.residual.len() < n {
             // Seed the cursor from whichever `frame_number` is smallest once there's actually
             // something to consume — see this cursor's own doc for why this can't happen at push time.
@@ -172,7 +205,8 @@ impl SpeakerStream {
                     // right at `u64::MAX`: on overflow, drop the cursor and let the next packet reseed it
                     // instead of panicking (debug) or wrapping (release).
                     self.next_frame_number = next.checked_add(frames_10ms);
-                    self.residual.extend(pcm);
+                    self.residual.extend(pcm.iter().copied());
+                    recycle(spare, pcm);
                 }
                 (Some((&key, _)), Some(next)) => {
                     // A gap before the next queued packet: normally exactly `(key - next) * 10ms` of
@@ -212,15 +246,44 @@ pub struct JitterBuffer {
     speakers: HashMap<u32, SpeakerStream>,
     config: JitterConfig,
     talking_changes: Vec<(u32, bool)>,
+    /// Emptied PCM buffers of frames already rendered, dropped or replaced, handed out again by
+    /// [`Self::take_pcm_buffer`] so the receive path decodes into a reused buffer instead of a fresh
+    /// `Vec` per packet (STEP 9.6, CLAUDE.md hot-path rule). At most [`MAX_SPARE_PCM_BUFFERS`].
+    spare_pcm: Vec<Vec<i16>>,
 }
 
 impl JitterBuffer {
     pub fn new(config: JitterConfig) -> Self {
-        Self { speakers: HashMap::new(), config, talking_changes: Vec::new() }
+        Self {
+            speakers: HashMap::new(),
+            config,
+            talking_changes: Vec::new(),
+            spare_pcm: Vec::with_capacity(MAX_SPARE_PCM_BUFFERS),
+        }
+    }
+
+    /// An empty PCM buffer with room for at least `capacity` samples: one this buffer has finished
+    /// with, or a new one while none is spare. The caller decodes into it and hands it to
+    /// [`Self::push`], or back to [`Self::recycle_pcm_buffer`] when there was nothing to push.
+    pub fn take_pcm_buffer(&mut self, capacity: usize) -> Vec<i16> {
+        match self.spare_pcm.pop() {
+            Some(mut pcm) => {
+                pcm.clear();
+                pcm.reserve(capacity);
+                pcm
+            }
+            None => Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Takes back a buffer from [`Self::take_pcm_buffer`] that was not pushed.
+    pub fn recycle_pcm_buffer(&mut self, pcm: Vec<i16>) {
+        recycle(&mut self.spare_pcm, pcm);
     }
 
     /// Feeds one decoded `VoiceEvent::Audio` (already split into its scalar fields, so this module
-    /// never needs to depend on `mumble-client`'s types — see the crate's `audio::` module doc).
+    /// never needs to depend on `mumble-client`'s types — see the crate's `audio::` module doc). The
+    /// buffer is kept for reuse once its samples have been rendered (see [`Self::take_pcm_buffer`]).
     pub fn push(&mut self, sender_session: u32, frame_number: u64, pcm: Vec<i16>, is_terminator: bool, now: Instant) {
         let is_new = !self.speakers.contains_key(&sender_session);
         let config = self.config;
@@ -228,7 +291,7 @@ impl JitterBuffer {
         if is_new {
             self.talking_changes.push((sender_session, true));
         }
-        speaker.push(frame_number, pcm, is_terminator, now, &config);
+        speaker.push(frame_number, pcm, is_terminator, now, &config, &mut self.spare_pcm);
     }
 
     /// Accumulates every currently-playing speaker's next `out.len()` samples into `out` (added, not
@@ -259,7 +322,7 @@ impl JitterBuffer {
                 }
                 _ => {
                     speaker.state = SpeakerState::Playing;
-                    speaker.fill_residual(out.len(), &mut self.config);
+                    speaker.fill_residual(out.len(), &mut self.config, &mut self.spare_pcm);
 
                     let took = speaker.residual.len().min(out.len());
                     let is_muted = muted.contains(&session);
@@ -300,7 +363,10 @@ impl JitterBuffer {
     }
 
     pub fn remove_speaker(&mut self, session: u32) {
-        if self.speakers.remove(&session).is_some() {
+        if let Some(speaker) = self.speakers.remove(&session) {
+            for pcm in speaker.queue.into_values() {
+                recycle(&mut self.spare_pcm, pcm);
+            }
             self.talking_changes.push((session, false));
         }
     }
@@ -333,6 +399,57 @@ mod tests {
         let mut out = vec![0.0f32; n];
         buffer.render_into(&mut out, now, &HashSet::new(), &HashMap::new());
         out
+    }
+
+    /// STEP 9.6: a rendered frame's buffer comes back from `take_pcm_buffer`, emptied, with its
+    /// capacity, so the receive path decodes into it instead of allocating.
+    #[test]
+    fn rendered_frames_return_their_buffers_for_reuse() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        let mut pcm = buffer.take_pcm_buffer(4 * SAMPLES_PER_10MS);
+        let address = pcm.as_ptr();
+        pcm.extend(std::iter::repeat_n(7i16, 2 * SAMPLES_PER_10MS)); // reaches the 20 ms target
+        buffer.push(1, 0, pcm, false, t0);
+        render(&mut buffer, SAMPLES_PER_10MS, t0);
+        let reused = buffer.take_pcm_buffer(4 * SAMPLES_PER_10MS);
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= 4 * SAMPLES_PER_10MS);
+        assert_eq!(reused.as_ptr(), address, "the rendered frame's buffer, not a new one");
+    }
+
+    /// Late, dropped and removed frames return their buffers too; the spare list is bounded.
+    #[test]
+    fn dropped_frames_return_their_buffers_and_the_spare_list_is_bounded() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        buffer.push(1, 0, frame(2, 1), false, t0);
+        render(&mut buffer, SAMPLES_PER_10MS, t0); // plays frame 0 (20 ms); the cursor is now at 2
+        let before = buffer.spare_pcm.len();
+        buffer.push(1, 0, frame(2, 1), false, t0); // late
+        assert_eq!(buffer.spare_pcm.len(), before + 1);
+        buffer.push(1, 5, frame(1, 1), false, t0);
+        buffer.remove_speaker(1); // still queued
+        assert_eq!(buffer.spare_pcm.len(), before + 2);
+        for _ in 0..MAX_SPARE_PCM_BUFFERS + 10 {
+            buffer.recycle_pcm_buffer(frame(1, 0));
+        }
+        assert_eq!(buffer.spare_pcm.len(), MAX_SPARE_PCM_BUFFERS);
+    }
+
+    /// A duplicate `frame_number` replaces the queued frame without counting its samples twice, so a
+    /// stream of duplicates never fills the buffer up to the overflow drop.
+    #[test]
+    fn a_duplicate_frame_replaces_the_queued_one_without_inflating_the_count() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            buffer.push(1, 0, frame(1, 1), false, t0);
+        }
+        let speaker = buffer.speakers.get(&1).unwrap();
+        assert_eq!(speaker.queued_samples, SAMPLES_PER_10MS);
+        assert_eq!(speaker.queue.len(), 1);
+        assert_eq!(speaker.dropped, 0);
     }
 
     /// Code review finding: one packet with a hostile forward `frame_number` jump used to turn into a
