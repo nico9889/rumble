@@ -1016,7 +1016,30 @@ impl Render for ChatView {
             .iter()
             .enumerate()
             .map(|(ix, message)| {
-                render_message(ix, message, &base_style, colors, &channel_names, &user_names, roster_entity.clone(), view.clone(), &self.selection)
+                // F07 (STEP 9.8): one accessibility node per message, named "Alice, 12:03: text". The text
+                // itself is drawn by `SelectableTextRow`, which GPUI does not expose, so the name carries it.
+                // The log is a polite live region (below), so a new message is announced by this name; the
+                // user's own messages are excluded, they would only repeat what was just typed.
+                let name = message_accessible_name(message, &user_names, &channel_names);
+                let own = message.own;
+                div()
+                    .id(("chat-message", ix as u64))
+                    .w_full()
+                    .role(gpui::Role::ListItem)
+                    .aria_label(name)
+                    .when(own, |el| el.a11y_synthetic_children(|tree| tree.parent_node().set_live(gpui::accesskit::Live::Off)))
+                    .child(render_message(
+                        ix,
+                        message,
+                        &base_style,
+                        colors,
+                        &channel_names,
+                        &user_names,
+                        roster_entity.clone(),
+                        view.clone(),
+                        &self.selection,
+                    ))
+                    .into_any_element()
             })
             .collect();
 
@@ -1057,6 +1080,15 @@ impl Render for ChatView {
                             .track_focus(&self.focus_handle)
                             .on_action(cx.listener(Self::on_copy_selection))
                             .track_scroll(&self.scroll_handle)
+                            // F07 (STEP 9.8): the transcript is a `Log` (the role GPUI Kit's own
+                            // `MessageScroller` uses) and a polite live region, so a screen reader announces
+                            // each new message by its accessible name. GPUI has no API for the `live`
+                            // property, so it is written on this element's own AccessKit node the way GPUI
+                            // Kit's `LiveRegion` does, through the synthetic-children hook; the messages
+                            // inherit it (AccessKit's `live` is inherited from the parent).
+                            .role(gpui::Role::Log)
+                            .aria_label("Messages")
+                            .a11y_synthetic_children(|tree| tree.parent_node().set_live(gpui::accesskit::Live::Polite))
                             .size_full()
                             .overflow_y_scroll()
                             .p_2()
@@ -1224,6 +1256,21 @@ fn format_message_line(message: &ChatMessage, user_names: &BTreeMap<u32, String>
     let channel_suffix = message_channel_suffix(message, channel_names).unwrap_or_default();
     let timestamp = format_timestamp(message.timestamp);
     format!("[{timestamp}] {header}{channel_suffix}: {body}")
+}
+
+/// F07 (STEP 9.8): what a screen reader says for one message: "Alice, 12:03: text", "To Bob, 12:03: text",
+/// "Alice (to #Lobby), 12:03: text" for a message with a channel badge, and "12:03: text" for a notice
+/// (shown without a sender on screen, F13). The text is the plain-text form the clipboard copy uses.
+fn message_accessible_name(message: &ChatMessage, user_names: &BTreeMap<u32, String>, channel_names: &BTreeMap<u32, String>) -> String {
+    let time = format_timestamp(message.timestamp);
+    let body = message.document.to_plain_text();
+    let body = body.trim();
+    if message.is_system {
+        return format!("{time}: {body}");
+    }
+    let header = message_sender_header(message, user_names);
+    let channel_suffix = message_channel_suffix(message, channel_names).unwrap_or_default();
+    format!("{header}{channel_suffix}, {time}: {body}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2066,6 +2113,32 @@ mod tests {
             assert_eq!(chat.format_message_for_clipboard(0, cx), Some(format!("[{time}] Alice: ")));
             assert_eq!(chat.format_message_for_clipboard(1, cx), None, "index 1 names no message — must not panic");
         });
+    }
+
+    // -- message_accessible_name (F07, STEP 9.8) ---------------------------------------------------------
+
+    #[test]
+    fn a_message_is_named_by_sender_time_and_text() {
+        let time = format_timestamp(SystemTime::UNIX_EPOCH);
+        let users = BTreeMap::from([(2, "Bob".to_string())]);
+        let channels = BTreeMap::from([(7, "Lobby".to_string())]);
+
+        let mut message = test_message(MessageScope::Channel, false, Some("Alice"), Some(1), None, None);
+        message.document = crate::chat::sanitize::sanitize("hello <b>there</b>");
+        assert_eq!(message_accessible_name(&message, &users, &channels), format!("Alice, {time}: hello there"));
+
+        message.channel_id = Some(7);
+        assert_eq!(message_accessible_name(&message, &users, &channels), format!("Alice (to #Lobby), {time}: hello there"));
+
+        let mut private = test_message(MessageScope::Private, true, Some("me"), Some(1), Some(2), None);
+        private.document = crate::chat::sanitize::sanitize("hi");
+        assert_eq!(message_accessible_name(&private, &users, &channels), format!("To Bob, {time}: hi"));
+
+        // A notice has no sender on screen (F13), so none is spoken either.
+        let mut notice = test_message(MessageScope::Unscoped, false, None, None, None, None);
+        notice.is_system = true;
+        notice.document = crate::chat::sanitize::sanitize("Connected.");
+        assert_eq!(message_accessible_name(&notice, &users, &channels), format!("{time}: Connected."));
     }
 
     // -- message_sender_header / message_channel_suffix (bugfix: sender/recipient missing from copy) --
