@@ -1060,7 +1060,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     if path.udp.confirmed() {
                         match path.encode_frame(pcm, is_terminator) {
                             Ok(packet) => {
-                                let _ = socket.send(&packet).await;
+                                let _ = socket.send(packet).await;
                             }
                             Err(e) => {
                                 if refuse_outgoing_voice(&e, &mut outgoing_voice_refused, events).await {

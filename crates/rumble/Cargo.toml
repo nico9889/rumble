@@ -39,7 +39,7 @@ gpui-component = "=0.12.0"
 gpui-kit-assets = "=0.12.0"
 tokio = { version = "1.53", features = ["rt", "net", "time", "macros"] }
 async-channel = "2"
-# Bugfix (TCP-tunnel voice fallback): `net::voice::VoicePath::encode_frame`'s return type — already a
+# `net::voice::VoicePath`'s reused packet buffer for librumble's `_into` encoders — already a
 # transitive dependency via `mumble-client`, pinned here to the exact same version for one resolved copy.
 bytes = "1.12.1"
 rodio = "0.23"

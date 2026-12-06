@@ -11,6 +11,8 @@ use gpui_component::menu::AppMenuBar;
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{Root, Theme, ThemeRegistry, TitleBar, WindowExt, h_flex, v_flex};
 
+#[cfg(test)]
+mod alloc_count;
 mod app_identity;
 mod audio;
 mod chat;
