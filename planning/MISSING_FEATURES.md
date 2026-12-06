@@ -57,11 +57,13 @@ The owner asked to record all of them; none is scheduled in a STEP yet.
   not to save it. Favorites already allow a blank, unsaved password.
 - **Ctrl + mouse wheel adjusts a user's local volume** (upstream PR #6629), over a user in the roster and in the
   Talking UI. rumble has the per-user local volume only as a context-menu slider (STEP 8.1).
-- **Force TCP mode** (upstream setting, made consistent by PR #7302): send voice only through the TCP tunnel and
-  stop UDP pings. rumble falls back to the tunnel automatically (plaintext since STEP 9.3) but has no setting to
-  force it. **Now planned** in `WP-R02-rumble-tunnel-and-udp.md` part 2 (with librumble WP-L05).
+- ~~**Force TCP mode**~~ (upstream setting, made consistent by PR #7302): **done in STEP 9.7**
+  (`WP-R02-rumble-tunnel-and-udp.md` part 2, with librumble WP-L05): Settings › Network › Connection › "Force TCP
+  mode" sends voice only through the TCP tunnel and stops UDP pings, applied at once; the automatic fallback, the
+  return to UDP and the per-server "UDP did not work" memory follow the official client.
 - **QoS marking of voice packets** (upstream, fixed in PR #7345): `IP_TOS`/`IPV6_TCLASS` (0xe0 for voice, 0x80
-  otherwise) on the UDP socket, qWAVE on Windows. rumble sets no DSCP/TOS.
+  otherwise) on the UDP socket, qWAVE on Windows. rumble sets no DSCP/TOS. Its setting would go on the Network
+  settings page added in STEP 9.7.
 - **Client version in the log at startup** (upstream PR #7252). Trivial.
 - **Peer endpoint in connection log messages** (upstream PR #7342). Partly there: bridge warnings already carry
   `host:port`. Trivial.

@@ -5,8 +5,10 @@
 **Status:**
 - **Part 1 (plaintext tunnel voice): done** in STEP 9.3 (`f97c420`, `c24056c`; `STEP_9.3_dependency_refresh.md`
   "Tunnel voice"; `PLAN.md` STEP 9.3).
-- **Part 2 (transport policy, Force TCP, per-server memory, icon): planned, not started.** Draft rev. 1 (2026-12-06),
-  waiting for the owner's answers to §2.7 and for its two prerequisites (§2.1).
+- **Part 2 (transport policy, Force TCP, per-server memory, icon): done** in STEP 9.7 (`c62a02c`, `56e5752`,
+  `fdedfa1`; `STEP_9.7_transport_policy.md`; `PLAN.md` STEP 9.7). The owner accepted R-D1..R-D6 as recommended
+  (2026-12-06); both prerequisites (STEP 9.6, librumble WP-L05 at `c156822`) had merged. Deviations from §2.4-§2.6
+  are listed in the STEP log, §6.
 
 **Target repository:** `rumble`. Base: `origin/main` after STEP 9.6 has merged (today `32e10d7`, pinning librumble
 `188f1da`).
