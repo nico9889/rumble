@@ -82,7 +82,7 @@ impl ConnectionStatus {
             | NetEvent::TextMessage(_)
             | NetEvent::ServerConfig(_)
             | NetEvent::VoiceUnavailable { .. }
-            | NetEvent::UdpStateChanged { .. }
+            | NetEvent::VoiceTransportChanged { .. }
             | NetEvent::TalkingChanged { .. }
             | NetEvent::WelcomeText(_) => {}
         }
@@ -223,7 +223,7 @@ mod tests {
     fn an_untrusted_certificate_waits_for_the_user_and_a_retry_connects_again() {
         let mut status = ConnectionStatus::default();
         status.begin(target("Home"));
-        status.apply(&NetEvent::UdpStateChanged { confirmed: true });
+        status.apply(&NetEvent::WelcomeText("hi".into()));
         assert_eq!(status.phase, Phase::Connecting, "unrelated events change nothing");
         status.apply(&NetEvent::CertificateUntrusted {
             presented_cert_der: Vec::new(),
@@ -235,11 +235,32 @@ mod tests {
                 username: "u".into(),
                 password: None,
                 identity: None,
+                udp_known_broken: false,
             },
         });
         assert_eq!(status.phase, Phase::AwaitingTrust);
         status.begin(target("Home"));
         assert_eq!(status.phase, Phase::Connecting);
+    }
+
+    /// WP-R02 part 2: a voice transport change (fallback, return, Force TCP) never touches the
+    /// connection phase, whatever phase it arrives in.
+    #[test]
+    fn connection_status_ignores_transport_events() {
+        use crate::net::{FallbackReason, TransportTransition, VoiceTransportState};
+        let transport = NetEvent::VoiceTransportChanged {
+            server: "h:1".into(),
+            state: VoiceTransportState::Fallback(FallbackReason::CannotSendOrReceive),
+            transition: Some(TransportTransition::FellBack { remember: true }),
+        };
+        let mut status = ConnectionStatus::default();
+        status.begin(target("Home"));
+        status.apply(&transport);
+        assert_eq!(status.phase, Phase::Connecting);
+        status.apply(&NetEvent::ServerConnected { session: 1 });
+        let connected = status.phase.clone();
+        status.apply(&transport);
+        assert_eq!(status.phase, connected);
     }
 
     #[test]

@@ -5,9 +5,10 @@
 **Status:**
 - **Part 1 (plaintext tunnel voice): done** in STEP 9.3 (`f97c420`, `c24056c`; `STEP_9.3_dependency_refresh.md`
   "Tunnel voice"; `PLAN.md` STEP 9.3).
-- **Part 2 (transport policy, Force TCP, per-server memory, icon): planned, not started.** Draft rev. 2 (2026-12-06),
-  awaiting owner decisions (§2.7 here and WP-L05 §9). Rev. 2 answers the adversarial review
-  `librumble/porting/plans/WP-L05-udp-transport-policy.review.md` (findings R5-05..R5-12 concern this part; §2.9).
+- **Part 2 (transport policy, Force TCP, per-server memory, icon): done** in STEP 9.7 (`c62a02c`, `56e5752`,
+  `fdedfa1`; `STEP_9.7_transport_policy.md`; `PLAN.md` STEP 9.7). The owner accepted R-D1..R-D6 as recommended
+  (2026-12-06) on plan rev. 2; both prerequisites (STEP 9.6, librumble WP-L05 at `c156822`) had merged. Deviations from §2.4-§2.6
+  are listed in the STEP log, §6.
 
 **Target repository:** `rumble`. Base: `origin/main` `409895e` (STEP 9.6 merged, pinning librumble `6132f2e`).
 **Origin:** ADR-0014 D16 and D11, ADR-0015, `librumble/porting/plans/WP-L05-udp-transport-policy.md` (and ADR-0052

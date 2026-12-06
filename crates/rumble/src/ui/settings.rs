@@ -311,6 +311,7 @@ impl Render for SettingsWindow {
                         .page(audio_devices_page(self, entity.clone(), cx))
                         .page(voice_page(self, entity.clone(), cx))
                         .page(shortcuts_page(self, entity.clone(), cx))
+                        .page(network_page(self))
                         .page(appearance_page(self, entity, cx)),
                 ),
             )
@@ -1116,6 +1117,29 @@ fn shortcuts_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, _cx: &
 /// conventions of the icons already vendored in STEP 7.1.
 fn shortcuts_icon() -> Icon {
     Icon::empty().path("icons/rumble/keyboard.svg")
+}
+
+/// User-visible text of the Force TCP switch's description, upstream's tooltip in short.
+const FORCE_TCP_DESCRIPTION: &str =
+    "Use only TCP to talk to the server. More overhead, and a lost packet causes a noticeable pause; use it only if UDP does not work.";
+
+/// WP-R02 part 2 (R-D4): the Network page, as upstream's Network settings, with a "Connection" group
+/// holding Force TCP mode (upstream's "Force TCP mode", `bTCPCompat`). Also the later home of QoS
+/// (`MISSING_FEATURES.md`). A change is saved and applied at once to the running connection (R-D5):
+/// voice moves to the TCP tunnel and UDP pings stop, or the UDP probe restarts.
+fn network_page(this: &SettingsWindow) -> SettingPage {
+    let net_bridge = this.net_bridge.clone();
+    let connection_group = SettingGroup::new().title("Connection").item(
+        SettingItem::new(
+            "Force TCP mode",
+            SettingField::switch(|cx: &App| cx.global::<SettingsStore>().settings().force_tcp, move |enabled: bool, cx: &mut App| {
+                cx.global_mut::<SettingsStore>().set_force_tcp(enabled);
+                net_bridge.set_force_tcp(enabled);
+            }),
+        )
+        .description(FORCE_TCP_DESCRIPTION),
+    );
+    SettingPage::new("Network").icon(Icon::empty().path("icons/rumble/cable.svg")).group(connection_group)
 }
 
 /// STEP 9: reserved dropdown key for "keep following the OS light/dark appearance" — an actual

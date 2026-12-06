@@ -1762,6 +1762,18 @@ per packet and per pump tick in steady state (1 at the pin move, 2-4 before WP-L
 edges (recorded, with a proposal). Fixed on the way: a duplicate `frame_number` inflated the jitter buffer's sample
 count. STEP 9.2 §3 corrected (upstream's 30 s timer covers TCP and TLS). 563 → 574 tests.
 
+### STEP 9.7 — Voice transport policy, Force TCP, per-server UDP memory (WP-R02 part 2) — ✅ done (see `STEP_9.7_transport_policy.md`)
+`mumble-client` pin moved from `6132f2e` to librumble `c156822` (main, WP-L05). rumble's own `UdpPolicy` (tunnel
+until a UDP pong, 1 s UDP ping timer, 10 s loss) and `ResyncPolicy` (every 5th decrypt failure) are replaced by
+librumble's `transport::TransportPolicy` and `voice::ResyncRule` (ADR-0052): voice starts on UDP, the UDP ping goes
+with each 5 s TCP keep-alive ping (none on a pre-1.5 server), a fallback to the tunnel after more than 20 s and 4 pings
+without a counted datagram in one direction, a return after 4 each way, a tunnelled ping while on the tunnel, a resync
+request only after more than 5 s without a datagram that decrypts. Owner decisions R-D1..R-D6 all as recommended: an
+icon with tooltip on the own roster row (radio/UDP muted, cable/fallback warning, cable/Force TCP normal colour; the
+row's accessible name names it); "UDP did not work" remembered per `host:port` in `settings.toml`; a new Settings
+"Network" page with "Force TCP mode", applied at once; a chat line with upstream's sentences on every automatic
+fallback and return. 574 → 583 tests.
+
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.

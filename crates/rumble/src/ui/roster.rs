@@ -34,9 +34,10 @@ use gpui::{
 use gpui_component::menu::{ContextMenuExt, PopupMenu};
 use gpui_component::{avatar::Avatar, ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, Size, button::Button, h_flex, list::ListItem, v_flex};
 
-use crate::net::{NetworkBridge, TransmitMode};
+use crate::net::{FallbackReason, NetworkBridge, TransmitMode, TransportTransition, VoiceTransportState};
 use crate::sound::{SoundEngine, SoundEvent};
 use crate::state::{forget_channels, forget_session, KeyCombo, LocalUserPrefs, Roster, RowFilters, RowKind, SettingsStore, ShortcutAction};
+use crate::ui::colors::TransportIconTone;
 use crate::ui::ChatView;
 use crate::ui::roster_actions;
 
@@ -672,8 +673,9 @@ struct RowRenderState {
 }
 
 /// The accessible name of a user row (F06/F08): the name plus the states the row shows as icons or a
-/// ring, so a screen reader hears them too.
-pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool) -> String {
+/// ring, so a screen reader hears them too. The own row also names how voice is sent (WP-R02 part 2),
+/// as its transport icon shows; other rows never do.
+pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool, transport: Option<VoiceTransportState>) -> String {
     let mut label = user.name.clone();
     if is_self {
         label.push_str(" (you)");
@@ -686,7 +688,83 @@ pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool) -> String
     } else if user.mute || user.self_mute {
         label.push_str(", muted");
     }
+    if let (true, Some(state)) = (is_self, transport) {
+        label.push_str(", ");
+        label.push_str(transport_spoken(state));
+    }
     label
+}
+
+/// The voice transport icon on the own user row (WP-R02 part 2, R-D1/R-D2): shown whenever voice is
+/// available, `radio` for UDP and `cable` for the TCP tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TransportIcon {
+    pub path: &'static str,
+    pub tone: TransportIconTone,
+    pub tooltip: &'static str,
+}
+
+pub(crate) fn transport_icon(state: VoiceTransportState) -> TransportIcon {
+    let (path, tone) = match state {
+        VoiceTransportState::Udp { .. } => ("icons/rumble/radio.svg", TransportIconTone::Muted),
+        VoiceTransportState::Fallback(_) => ("icons/rumble/cable.svg", TransportIconTone::Warning),
+        VoiceTransportState::Forced => ("icons/rumble/cable.svg", TransportIconTone::Normal),
+    };
+    TransportIcon { path, tone, tooltip: transport_tooltip(state) }
+}
+
+/// The icon's tooltip: how voice is sent and why.
+pub(crate) fn transport_tooltip(state: VoiceTransportState) -> &'static str {
+    match state {
+        VoiceTransportState::Udp { confirmed: true } => "Voice over UDP.",
+        VoiceTransportState::Udp { confirmed: false } => "Voice over UDP (checking the connection).",
+        VoiceTransportState::Fallback(FallbackReason::RememberedBroken) => {
+            "Voice through TCP: UDP did not work with this server last time. Checking UDP again in the background."
+        }
+        VoiceTransportState::Fallback(FallbackReason::CannotSend) => {
+            "Voice through TCP: UDP packets cannot be sent to the server. Checking UDP again in the background."
+        }
+        VoiceTransportState::Fallback(FallbackReason::CannotReceive) => {
+            "Voice through TCP: UDP packets cannot be received from the server. Checking UDP again in the background."
+        }
+        VoiceTransportState::Fallback(FallbackReason::CannotSendOrReceive) => {
+            "Voice through TCP: UDP packets cannot be sent to or received from the server. Checking UDP again in the background."
+        }
+        VoiceTransportState::Fallback(FallbackReason::Other) => {
+            "Voice through TCP: UDP does not work with this server. Checking UDP again in the background."
+        }
+        VoiceTransportState::Forced => "Voice through TCP: Force TCP mode is on (Settings › Network).",
+    }
+}
+
+/// The chat line for an automatic transport transition (WP-R02 part 2, R-D6), upstream's sentences
+/// (`ServerHandler.cpp`, shown there as a message box). `None` for anything that is not an automatic
+/// fallback or return: the start of a connection (also on the tunnel for a remembered server) and every
+/// Force TCP change pass without a line.
+pub(crate) fn transport_chat_line(state: VoiceTransportState, transition: Option<TransportTransition>) -> Option<&'static str> {
+    match (transition?, state) {
+        (TransportTransition::Recovered, _) => {
+            Some("UDP packets can be sent to and received from the server. Switching back to UDP mode.")
+        }
+        (TransportTransition::FellBack { .. }, VoiceTransportState::Fallback(reason)) => Some(match reason {
+            FallbackReason::CannotSend => "UDP packets cannot be sent to the server. Switching to TCP mode.",
+            FallbackReason::CannotReceive => "UDP packets cannot be received from the server. Switching to TCP mode.",
+            FallbackReason::CannotSendOrReceive => {
+                "UDP packets cannot be sent to or received from the server. Switching to TCP mode."
+            }
+            FallbackReason::RememberedBroken | FallbackReason::Other => "UDP does not work with the server. Switching to TCP mode.",
+        }),
+        (TransportTransition::FellBack { .. }, VoiceTransportState::Udp { .. } | VoiceTransportState::Forced) => None,
+    }
+}
+
+/// The transport in the own row's accessible name: shorter than the tooltip, read on every focus.
+fn transport_spoken(state: VoiceTransportState) -> &'static str {
+    match state {
+        VoiceTransportState::Udp { .. } => "voice over UDP",
+        VoiceTransportState::Fallback(_) => "voice over TCP (fallback)",
+        VoiceTransportState::Forced => "voice over TCP (Force TCP)",
+    }
 }
 
 fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<RosterView>, net: Rc<NetworkBridge>, cx: &mut App) -> AnyElement {
@@ -787,11 +865,12 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             let name = user.map(|u| u.name.clone()).unwrap_or_default();
             let talking = user.is_some_and(|u| u.talking);
             let status_icon = user.and_then(super::user_status_icon_path);
-            let row_label = user.map(|u| user_row_label(u, roster.my_session == Some(session))).unwrap_or_default();
+            let row_label = user.map(|u| user_row_label(u, roster.my_session == Some(session), roster.voice_transport)).unwrap_or_default();
             let avatar = user.and_then(|u| u.texture.as_deref()).and_then(super::decode_avatar);
             // STEP 8.1: everything the user context menu needs about this row (`cert_hash` is read
             // fresh from `view` at menu-open time instead, see the menu closure's own note below).
             let is_self = roster.my_session == Some(session);
+            let transport = roster.voice_transport.filter(|_| is_self).map(transport_icon);
             let priority_speaker = user.is_some_and(|u| u.priority_speaker);
             let user_channel_id = user.map(|u| u.channel_id).unwrap_or(0);
             let my_channel_id = roster.my_channel_id();
@@ -836,7 +915,17 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                         .child(div().when(talking, |el| el.font_weight(FontWeight::BOLD)).child(name.clone()))
                         // Mute/deafen status as an icon (STEP 5.2) instead of a text label — reuses the
                         // same vendored mic/volume icons as the self mute/deafen toolbar buttons.
-                        .children(status_icon.map(|path| Icon::empty().path(path).text_color(cx.theme().muted_foreground))),
+                        .children(status_icon.map(|path| Icon::empty().path(path).text_color(cx.theme().muted_foreground)))
+                        // WP-R02 part 2 (R-D1/R-D2): how this client's voice is sent, on the own row only,
+                        // after the name and the mute/deafen icon; the tooltip says why.
+                        .when_some(transport, |row, icon| {
+                            row.child(
+                                div()
+                                    .id("roster-voice-transport")
+                                    .child(Icon::empty().path(icon.path).text_color(crate::ui::colors::transport_icon(icon.tone, cx)))
+                                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.tooltip).build(window, cx)),
+                            )
+                        }),
                 );
             // STEP 8.1: right-click context menu — see the channel branch's own comment just above for
             // why this wraps in a `div()` rather than chaining `.context_menu(...)` on the `ListItem`
@@ -983,12 +1072,93 @@ mod tests {
     fn a_user_rows_accessible_name_includes_its_states() {
         let roster = roster();
         let mut me = roster.users[&1].clone();
-        assert_eq!(user_row_label(&me, true), "me (you)");
+        assert_eq!(user_row_label(&me, true, None), "me (you)");
         me.talking = true;
         me.self_mute = true;
-        assert_eq!(user_row_label(&me, true), "me (you), talking, muted");
+        assert_eq!(user_row_label(&me, true, None), "me (you), talking, muted");
         me.self_deaf = true;
-        assert_eq!(user_row_label(&me, false), "me, talking, deafened");
+        assert_eq!(user_row_label(&me, false, None), "me, talking, deafened");
+    }
+
+    /// WP-R02 part 2: the own row's accessible name says how voice is sent; other rows never do.
+    #[test]
+    fn user_row_label_names_the_transport() {
+        let roster = roster();
+        let me = roster.users[&1].clone();
+        let bob = roster.users[&2].clone();
+        let fallback = Some(VoiceTransportState::Fallback(FallbackReason::CannotSend));
+        assert_eq!(user_row_label(&me, true, Some(VoiceTransportState::Udp { confirmed: true })), "me (you), voice over UDP");
+        assert_eq!(user_row_label(&me, true, fallback), "me (you), voice over TCP (fallback)");
+        assert_eq!(user_row_label(&me, true, Some(VoiceTransportState::Forced)), "me (you), voice over TCP (Force TCP)");
+        assert_eq!(user_row_label(&bob, false, fallback), "bob");
+    }
+
+    /// WP-R02 part 2 (R-D6): a chat line on every automatic fallback and return, upstream's sentences;
+    /// none at the start of a connection or for a Force TCP change.
+    #[test]
+    fn transport_chat_lines_follow_the_transitions_only() {
+        let fell_back = Some(TransportTransition::FellBack { remember: true });
+        let fallback = |reason| VoiceTransportState::Fallback(reason);
+        assert_eq!(
+            transport_chat_line(fallback(FallbackReason::CannotSend), fell_back),
+            Some("UDP packets cannot be sent to the server. Switching to TCP mode.")
+        );
+        assert_eq!(
+            transport_chat_line(fallback(FallbackReason::CannotReceive), Some(TransportTransition::FellBack { remember: false })),
+            Some("UDP packets cannot be received from the server. Switching to TCP mode.")
+        );
+        assert_eq!(
+            transport_chat_line(fallback(FallbackReason::CannotSendOrReceive), fell_back),
+            Some("UDP packets cannot be sent to or received from the server. Switching to TCP mode.")
+        );
+        assert_eq!(
+            transport_chat_line(VoiceTransportState::Udp { confirmed: true }, Some(TransportTransition::Recovered)),
+            Some("UDP packets can be sent to and received from the server. Switching back to UDP mode.")
+        );
+        // The start of a connection on the tunnel for a remembered server, and Force TCP on or off.
+        assert_eq!(transport_chat_line(fallback(FallbackReason::RememberedBroken), None), None);
+        assert_eq!(transport_chat_line(VoiceTransportState::Forced, None), None);
+        assert_eq!(transport_chat_line(VoiceTransportState::Udp { confirmed: false }, None), None);
+    }
+
+    /// WP-R02 part 2: every state and fallback cause has its own tooltip, and the icon follows R-D2
+    /// (radio in the muted colour for UDP, cable in the warning colour for the fallback, cable in the
+    /// normal colour for Force TCP).
+    #[test]
+    fn transport_tooltip_texts() {
+        let fallback = |reason| VoiceTransportState::Fallback(reason);
+        let cases = [
+            (VoiceTransportState::Udp { confirmed: true }, "Voice over UDP."),
+            (VoiceTransportState::Udp { confirmed: false }, "Voice over UDP (checking the connection)."),
+            (
+                fallback(FallbackReason::RememberedBroken),
+                "Voice through TCP: UDP did not work with this server last time. Checking UDP again in the background.",
+            ),
+            (
+                fallback(FallbackReason::CannotSend),
+                "Voice through TCP: UDP packets cannot be sent to the server. Checking UDP again in the background.",
+            ),
+            (
+                fallback(FallbackReason::CannotReceive),
+                "Voice through TCP: UDP packets cannot be received from the server. Checking UDP again in the background.",
+            ),
+            (
+                fallback(FallbackReason::CannotSendOrReceive),
+                "Voice through TCP: UDP packets cannot be sent to or received from the server. Checking UDP again in the background.",
+            ),
+            (fallback(FallbackReason::Other), "Voice through TCP: UDP does not work with this server. Checking UDP again in the background."),
+            (VoiceTransportState::Forced, "Voice through TCP: Force TCP mode is on (Settings › Network)."),
+        ];
+        for (state, text) in cases {
+            assert_eq!(transport_tooltip(state), text);
+            assert_eq!(transport_icon(state).tooltip, text);
+        }
+        assert_eq!(transport_icon(VoiceTransportState::Udp { confirmed: false }).path, "icons/rumble/radio.svg");
+        assert_eq!(transport_icon(VoiceTransportState::Udp { confirmed: true }).tone, TransportIconTone::Muted);
+        assert_eq!(transport_icon(fallback(FallbackReason::RememberedBroken)).path, "icons/rumble/cable.svg");
+        assert_eq!(transport_icon(fallback(FallbackReason::CannotReceive)).tone, TransportIconTone::Warning);
+        assert_eq!(transport_icon(VoiceTransportState::Forced).path, "icons/rumble/cable.svg");
+        assert_eq!(transport_icon(VoiceTransportState::Forced).tone, TransportIconTone::Normal);
     }
 
     #[test]

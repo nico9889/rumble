@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use mumble_client::mumble_proto::tcp::{ChannelState, UserRemove, UserState};
 
+use crate::net::VoiceTransportState;
 use crate::sound::SoundEvent;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +140,10 @@ pub struct Roster {
     pub my_session: Option<u32>,
     pub channels: BTreeMap<u32, Channel>,
     pub users: BTreeMap<u32, User>,
+    /// WP-R02 part 2: how this connection's voice is sent (the latest `NetEvent::VoiceTransportChanged`),
+    /// shown as an icon on the own user row. `None` before the voice path starts and when it is
+    /// unavailable; cleared with the rest of the roster on (re)connect and disconnect.
+    pub voice_transport: Option<VoiceTransportState>,
 }
 
 impl Roster {

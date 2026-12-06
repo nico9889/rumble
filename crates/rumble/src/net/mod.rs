@@ -15,4 +15,7 @@ mod client_cert_tls;
 pub mod trust_store;
 mod voice;
 
-pub use bridge::{ConnectParams, NetEvent, NetworkBridge, QualityPreset, SelfAudioState, TransmitMode, VoiceOptions};
+pub use bridge::{
+    server_key, ConnectParams, FallbackReason, NetEvent, NetworkBridge, QualityPreset, SelfAudioState, TransmitMode, TransportTransition,
+    VoiceOptions, VoiceTransportState,
+};
