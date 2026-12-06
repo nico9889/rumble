@@ -26,7 +26,8 @@ use gpui_component::{h_flex, ActiveTheme, Sizable};
 
 use crate::state::KeyCombo;
 
-/// Callback fired once, with the newly captured combo, the instant a non-Escape key lands. Takes
+/// Callback fired once, with the newly captured combo, the instant a non-Escape key lands, or with an empty
+/// combo (`KeyCombo::default()`) when the user selects Clear (F27, STEP 9.8). Takes
 /// `&mut Window` too (STEP 9) — the Shortcuts page's conflict-reassignment flow needs it to open an
 /// `AlertDialog` confirmation from inside this callback.
 type OnChange = Rc<dyn Fn(KeyCombo, &mut Window, &mut App)>;
@@ -119,6 +120,17 @@ impl KeystrokeCapture {
         cx.notify();
     }
 
+    /// F27 (STEP 9.8): the Clear button. Unsets the binding ("Not set") and reports the empty combo through
+    /// `on_change`, which the Shortcuts page reads as "unbind this action".
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_recording() || self.value.key.is_empty() {
+            return;
+        }
+        self.value = KeyCombo::default();
+        (self.on_change)(KeyCombo::default(), window, cx);
+        cx.notify();
+    }
+
     /// STEP 9: lets an external caller override the displayed value without going through a real
     /// capture — used by the Shortcuts page to revert a row after the user cancels a conflict
     /// reassignment (nothing was persisted, so this just redraws the pre-capture value) and to refresh
@@ -175,6 +187,13 @@ impl Render for KeystrokeCapture {
                 Button::new("keystroke-capture-record").small().label("Record").on_click(cx.listener(|this, _, window, cx| {
                     this.start_recording(window, cx);
                 }))
+            })
+            // F27 (STEP 9.8, review: "Not set" could not be restored): only while a key is set and nothing is
+            // being recorded.
+            .when(!recording && !self.value.key.is_empty(), |row| {
+                row.child(Button::new("keystroke-capture-clear").small().ghost().label("Clear").on_click(cx.listener(|this, _, window, cx| {
+                    this.clear(window, cx);
+                })))
             })
     }
 }
@@ -241,6 +260,32 @@ fn capitalize_key(key: &str) -> String {
 mod tests {
     use super::*;
     use gpui::Modifiers;
+
+    /// F27 (STEP 9.8): Clear unsets the binding and reports an empty combo once; on an unset row it does nothing.
+    #[gpui::test]
+    async fn clear_unsets_the_binding_and_reports_an_empty_combo(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let reported: Rc<std::cell::RefCell<Vec<KeyCombo>>> = Rc::default();
+        let holder: Rc<std::cell::RefCell<Option<gpui::Entity<KeystrokeCapture>>>> = Rc::default();
+        let (_root, cx) = {
+            let reported = reported.clone();
+            let holder = holder.clone();
+            cx.add_window_view(move |window, cx| {
+                let reported = reported.clone();
+                let capture =
+                    cx.new(|cx| KeystrokeCapture::new(KeyCombo::bare("f9"), move |combo, _, _| reported.borrow_mut().push(combo), window, cx));
+                *holder.borrow_mut() = Some(capture.clone());
+                gpui_component::Root::new(capture, window, cx)
+            })
+        };
+        let capture = holder.borrow_mut().take().unwrap();
+        capture.update_in(cx, |capture, window, cx| capture.clear(window, cx));
+        capture.update(cx, |capture, _| assert_eq!(capture.value, KeyCombo::default()));
+        assert_eq!(*reported.borrow(), vec![KeyCombo::default()]);
+
+        capture.update_in(cx, |capture, window, cx| capture.clear(window, cx));
+        assert_eq!(reported.borrow().len(), 1, "clearing an unset row reports nothing");
+    }
 
     #[test]
     fn an_unset_combo_reads_as_not_set() {

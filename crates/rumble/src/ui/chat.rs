@@ -945,8 +945,8 @@ impl ChatView {
 
     /// STEP 8.1: the log context menu's "Clear" — see `state::ChatLog::clear`'s doc for why this needs
     /// no confirmation. Also resets any in-progress/select-all selection, which would otherwise still
-    /// reference now-deleted rows.
-    fn clear_log(&mut self, cx: &mut Context<Self>) {
+    /// reference now-deleted rows. `pub(crate)` since STEP 9.8: also the `ClearLog` shortcut (`main.rs`).
+    pub(crate) fn clear_log(&mut self, cx: &mut Context<Self>) {
         self.log.clear();
         self.selection.clear();
         cx.notify();

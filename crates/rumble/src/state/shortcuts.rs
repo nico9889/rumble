@@ -34,11 +34,14 @@ pub enum ShortcutAction {
     ServerDisconnect,
     OpenSettings,
     CycleTransmitMode,
+    /// STEP 9.8: the chat log's "Clear" (its context menu item, STEP 8.1) as a bindable action. Unbound by
+    /// default, like every action but push-to-talk. Declared last so existing settings keep their order.
+    ClearLog,
 }
 
 impl ShortcutAction {
     /// Every action, in the order they should list on the Shortcuts settings page.
-    pub const ALL: [ShortcutAction; 7] = [
+    pub const ALL: [ShortcutAction; 8] = [
         ShortcutAction::PushToTalk,
         ShortcutAction::MuteSelf,
         ShortcutAction::DeafenSelf,
@@ -46,6 +49,7 @@ impl ShortcutAction {
         ShortcutAction::ServerDisconnect,
         ShortcutAction::OpenSettings,
         ShortcutAction::CycleTransmitMode,
+        ShortcutAction::ClearLog,
     ];
 
     pub fn trigger_kind(self) -> TriggerKind {
@@ -56,7 +60,8 @@ impl ShortcutAction {
             | ShortcutAction::ToggleTalkingUi
             | ShortcutAction::ServerDisconnect
             | ShortcutAction::OpenSettings
-            | ShortcutAction::CycleTransmitMode => TriggerKind::Press,
+            | ShortcutAction::CycleTransmitMode
+            | ShortcutAction::ClearLog => TriggerKind::Press,
         }
     }
 
@@ -70,6 +75,7 @@ impl ShortcutAction {
             ShortcutAction::ServerDisconnect => "Disconnect",
             ShortcutAction::OpenSettings => "Open Settings",
             ShortcutAction::CycleTransmitMode => "Cycle transmit mode",
+            ShortcutAction::ClearLog => "Clear chat log",
         }
     }
 }
@@ -97,6 +103,7 @@ mod tests {
         use std::collections::BTreeMap;
         let mut map = BTreeMap::new();
         map.insert(ShortcutAction::MuteSelf, crate::state::KeyCombo::bare("m"));
+        map.insert(ShortcutAction::ClearLog, crate::state::KeyCombo::bare("f12"));
         let toml = toml::to_string(&map).unwrap();
         let parsed: BTreeMap<ShortcutAction, crate::state::KeyCombo> = toml::from_str(&toml).unwrap();
         assert_eq!(parsed, map);

@@ -263,6 +263,11 @@ impl SettingsWindow {
 /// ever persisted in that path). No conflict — the common case — just binds immediately.
 fn make_shortcut_on_change(action: ShortcutAction, entity: Entity<SettingsWindow>) -> impl Fn(KeyCombo, &mut Window, &mut App) + 'static {
     move |combo, window, cx| {
+        // F27 (STEP 9.8): an empty combo is the row's Clear button.
+        if combo.key.is_empty() {
+            cx.global_mut::<SettingsStore>().unbind_shortcut(action);
+            return;
+        }
         let shortcuts = cx.global::<SettingsStore>().settings().shortcuts.clone();
         let conflict = shortcuts.iter().find(|(&other, existing)| other != action && **existing == combo).map(|(&other, _)| other);
 
@@ -1095,14 +1100,14 @@ fn voice_icon() -> Icon {
 /// on their own "Shortcuts" config page — `MainWindow.cpp`/`GlobalShortcut.cpp` — the "Audio" page there
 /// has no key-binding field). One row per [`ShortcutAction`], in [`ShortcutAction::ALL`] order — a flat
 /// list, no sub-grouping, since every row shares the exact same "click Record, press a combo" shape and
-/// the action set is still small (see PLAN.md's STEP 9 entry for why it's scoped to these seven).
+/// the action set is still small (see PLAN.md's STEP 9 entry for why it was scoped to seven actions; STEP 9.8 added "Clear chat log").
 /// Capturing a combo already bound to a different action doesn't happen inline here — see
 /// `make_shortcut_on_change`'s doc for the confirm-and-reassign flow.
 fn shortcuts_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, _cx: &App) -> SettingPage {
     // UX-04 (STEP 9.5, review F04d/F27): the instructions are said once for the group instead of on every
     // row, together with the window-focus limit (no global shortcuts yet, PLAN.md STEP 12).
     let mut group = SettingGroup::new().title("Key bindings").description(
-        "Select Record, then press the key combination. Esc cancels and keeps the previous binding. Shortcuts work only while the rumble window is in front. Function keys (such as F8) also work while you type a message; other shortcuts don't.",
+        "Select Record, then press the key combination. Esc cancels and keeps the previous binding; Clear removes it. Shortcuts work only while the rumble window is in front. Function keys (such as F8) also work while you type a message; other shortcuts don't.",
     );
     for action in ShortcutAction::ALL {
         let capture = this.shortcut_captures.get(&action).expect("every ShortcutAction has a capture entity, built in SettingsWindow::new").clone();
