@@ -1751,6 +1751,17 @@ distinct); a show-password toggle on password fields (owner request); "Server:" 
 notices; favorite form validation. Not done: screen-reader roles for chat log and VU meters (F07), shortcut Clear
 (F27), roster empty state (F34). 534 → 563 tests after the merge with STEP 9.4.
 
+### STEP 9.6 — Alignment to librumble WP-L03 and WP-L04 — ✅ done (see `STEP_9.6_librumble_alignment.md`)
+`mumble-client` pin moved from `188f1da` to librumble `6132f2e` (main: WP-L03 connection timeouts and keep-alive,
+WP-L04 allocation-free voice). Connecting now uses librumble's `connect_host` and `Connection::establish` under
+`Timeouts::default().with_deadline(now + 30 s)` (STEP 9.2's 30 s promise kept, stage still named; the Mumble handshake
+is bounded to 25 s after TLS); the keep-alive is `ping::KeepAlive` in a `biased;` `select!` (missed ticks delayed, not
+burst); `client_cert_tls` is an adapter over `tls::client_config_with_client_auth`. Voice is encoded into a reused
+buffer and decoded into PCM buffers the jitter buffer recycles: measured with a counting allocator, 0 allocations
+per packet and per pump tick in steady state (1 at the pin move, 2-4 before WP-L04); 5 per talk spurt remain at its
+edges (recorded, with a proposal). Fixed on the way: a duplicate `frame_number` inflated the jitter buffer's sample
+count. STEP 9.2 §3 corrected (upstream's 30 s timer covers TCP and TLS). 563 → 574 tests.
+
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.

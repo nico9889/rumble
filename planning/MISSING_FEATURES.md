@@ -59,7 +59,7 @@ The owner asked to record all of them; none is scheduled in a STEP yet.
   Talking UI. rumble has the per-user local volume only as a context-menu slider (STEP 8.1).
 - **Force TCP mode** (upstream setting, made consistent by PR #7302): send voice only through the TCP tunnel and
   stop UDP pings. rumble falls back to the tunnel automatically (plaintext since STEP 9.3) but has no setting to
-  force it. Related to the open UDP-policy item of `WP-R02-rumble-tunnel-and-udp.md`.
+  force it. **Now planned** in `WP-R02-rumble-tunnel-and-udp.md` part 2 (with librumble WP-L05).
 - **QoS marking of voice packets** (upstream, fixed in PR #7345): `IP_TOS`/`IPV6_TCLASS` (0xe0 for voice, 0x80
   otherwise) on the UDP socket, qWAVE on Windows. rumble sets no DSCP/TOS.
 - **Client version in the log at startup** (upstream PR #7252). Trivial.
@@ -69,3 +69,25 @@ The owner asked to record all of them; none is scheduled in a STEP yet.
   bundle (STEP 10): macOS 15+ blocks connections to local-network servers without
   `NSLocalNetworkUsageDescription`. Best-effort template in `packaging/macos/Info.plist` (untested, no macOS
   hardware); ad-hoc code signing of the bundle (upstream PR #7458) is also part of STEP 10.
+
+## Owner's parity note (2026-12-06)
+
+The owner noted that rumble is still far from parity with the original client, and that the original plan did not
+list everything. Known gaps, beyond the sections above (several show as disabled entries in the roster context
+menus, `ui/roster_actions.rs`):
+
+- **User details view** (original: "User Information" — version, OS, certificate, connection and packet statistics).
+- **Viewing and editing comments/descriptions**: viewing another user's comment ("View Comment"), and setting
+  one's own comment.
+- **Changing one's own avatar** (and the admin "Reset Avatar" on another user).
+- **Channel administration**: the channel edit window (name, description, position, password, max users),
+  "Add Channel", "Remove Channel", and the **ACL and groups editor** ("ACL...").
+- **Channel links**: "Link", "Unlink", "Unlink All".
+- **User registration and friends**: "Register", "Add/Update/Remove Friend".
+- Other administrative features of the original not yet inventoried (e.g. ban list, registered-users list,
+  server-side user moderation beyond what STEP 8.x covers): to be listed when a parity pass is planned.
+
+**Out of scope:**
+
+- **C++ plugins for in-game integration** (positional audio plugins and the plugin framework): excluded by design.
+- **In-game overlay**: excluded for its complexity, especially across platforms; a nice addition, not planned.

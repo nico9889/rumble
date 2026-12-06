@@ -12,7 +12,7 @@ name = "rumble"
 path = "src/main.rs"
 
 [dependencies]
-mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "188f1dac7ff4d94b6f07539e93ec3375d0d5b29a" }
+mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "6132f2ea06733456066b8ff39e8aeac30ff2b6c2" }
 # GPUI stack. STEP 5.9 had moved it off crates.io onto bare, un-pinned `git` dependencies (zed's `gpui`/
 # `gpui_platform`, longbridge's `gpui-component`/`gpui-component-assets`), pinned only through the
 # committed `Cargo.lock`: `gpui-component` named `gpui` as a bare git dependency and `gpui-component-
@@ -39,13 +39,11 @@ gpui-component = "=0.12.0"
 gpui-kit-assets = "=0.12.0"
 tokio = { version = "1.53", features = ["rt", "net", "time", "macros"] }
 async-channel = "2"
-# Bugfix (TCP-tunnel voice fallback): `net::voice::VoicePath::encode_frame`'s return type — already a
+# `net::voice::VoicePath`'s reused packet buffer for librumble's `_into` encoders — already a
 # transitive dependency via `mumble-client`, pinned here to the exact same version for one resolved copy.
 bytes = "1.12.1"
 rodio = "0.23"
-rustls-pki-types = "1.15"
 rustls = "0.23.42"
-tokio-rustls = "0.26.4"
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }
 p12-keystore = "0.4.2"
 # Bugfix (identity import showed a meaningless file-stem label instead of the certificate's own name):
@@ -160,4 +158,6 @@ subtle = "2.6.1"
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["io-util", "test-util"] }
+# The TLS acceptor of `net::client_cert_tls`'s test server (already in the graph via `mumble-client`).
+tokio-rustls = "0.26.4"
 gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }

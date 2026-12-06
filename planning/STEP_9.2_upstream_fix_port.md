@@ -55,9 +55,15 @@ not responding to TCP pings." once 4 are in flight (`iMaxInFlightTCPPings`, chec
 `ServerHandler::sendPingInternal`, reset on every received `Ping`). Related upstream change: PR #7417
 (the server now drops clients that don't authenticate within 10 s).
 
-Deviation from the original: upstream's 30 s timer covers the TCP connect only (TLS has its own
-handling); `rumble` covers connect + TLS + handshake with one deadline, since librumble has no timeout of
+Deviation from the original: upstream's 30 s timer covers the TCP connect and the TLS handshake (it is
+started with the connect and stopped on `encrypted`; the Mumble handshake is then bounded by the ping rule,
+20-25 s); `rumble` covers connect + TLS + handshake with one deadline, since librumble had no timeout of
 its own anywhere in that path.
+
+*Corrected in STEP 9.6:* this paragraph first said that upstream's timer covers "the TCP connect only".
+That was wrong; it covers TCP and TLS (librumble `porting/plans/WP-L03-connection-timeouts.md` §2.1, §2.4).
+Since STEP 9.6 these rules live in librumble (WP-L03) and rumble keeps the 30 s overall deadline on top of
+them; see `STEP_9.6_librumble_alignment.md`.
 
 ## 4. X1 — voice over IPv6
 
