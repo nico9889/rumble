@@ -229,6 +229,8 @@ New tests, by item:
 - F27's Clear button for shortcuts.
 - F34 (roster empty state) and the rest of the review's sections 5-7.
 
+F07, F27 and F34 were done in STEP 9.8 (`STEP_9.8_remaining_ux.md`); the live screen-reader pass is still open.
+
 
 ## Needs a live check (not possible here, no display)
 
