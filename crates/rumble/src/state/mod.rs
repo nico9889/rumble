@@ -48,7 +48,7 @@ impl ConnectionState {
             | NetEvent::TextMessage(_)
             | NetEvent::ServerConfig(_)
             | NetEvent::VoiceUnavailable { .. }
-            | NetEvent::UdpStateChanged { .. }
+            | NetEvent::VoiceTransportChanged { .. }
             | NetEvent::TalkingChanged { .. }
             | NetEvent::WelcomeText(_)
             | NetEvent::CertificateUntrusted { .. } => {}

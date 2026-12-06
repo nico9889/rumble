@@ -142,10 +142,39 @@ pub fn status_icon(token: Hsla, cx: &App) -> Hsla {
 /// every surface the avatar sits on (the roster sidebar, a selected or hovered row, the Talking UI's
 /// background). It is not the only cue: the name is bold and the row's accessible name says "talking".
 pub fn talking_ring(cx: &App) -> Hsla {
+    readable_on_all(cx.theme().success, &roster_row_surfaces(cx), NON_TEXT)
+}
+
+/// Every surface a roster row's content sits on: the sidebar, a selected or hovered row, and the window
+/// background (the Talking UI).
+fn roster_row_surfaces(cx: &App) -> [Hsla; 5] {
     let theme = cx.theme();
     let sidebar = over(theme.sidebar, theme.background);
-    let surfaces = [sidebar, over(theme.list_active, sidebar), over(theme.accent, sidebar), over(theme.list_hover, sidebar), theme.background];
-    readable_on_all(theme.success, &surfaces, NON_TEXT)
+    [sidebar, over(theme.list_active, sidebar), over(theme.accent, sidebar), over(theme.list_hover, sidebar), theme.background]
+}
+
+/// How strongly the voice transport icon on the own roster row stands out (WP-R02 part 2, R-D2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportIconTone {
+    /// Voice over UDP, the normal case: the theme's `muted_foreground`.
+    Muted,
+    /// Voice on the TCP fallback because UDP does not work: the theme's `warning`.
+    Warning,
+    /// Voice through TCP because the user chose Force TCP: the theme's `foreground`.
+    Normal,
+}
+
+/// The voice transport icon's colour: the tone's theme token at least [`NON_TEXT`] against every roster
+/// row surface (a graphical object, WCAG 1.4.11). The tooltip and the row's accessible name carry the
+/// same information in words.
+pub fn transport_icon(tone: TransportIconTone, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    let token = match tone {
+        TransportIconTone::Muted => theme.muted_foreground,
+        TransportIconTone::Warning => theme.warning,
+        TransportIconTone::Normal => theme.foreground,
+    };
+    readable_on_all(token, &roster_row_surfaces(cx), NON_TEXT)
 }
 
 #[cfg(test)]
@@ -257,6 +286,12 @@ mod tests {
                 }
                 let ring = talking_ring(cx);
                 assert!(contrast_ratio(ring, over(theme.sidebar, background)) >= NON_TEXT, "{name}: talking ring");
+                for tone in [TransportIconTone::Muted, TransportIconTone::Warning, TransportIconTone::Normal] {
+                    let icon = transport_icon(tone, cx);
+                    for surface in roster_row_surfaces(cx) {
+                        assert!(contrast_ratio(icon, surface) >= NON_TEXT, "{name}: transport icon {tone:?}");
+                    }
+                }
             }
         });
     }

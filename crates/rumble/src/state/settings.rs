@@ -7,7 +7,7 @@
 //! `data_dir()`), one level below the original client's own storage (`QSettings`, an INI file on
 //! Linux, the registry on Windows, a plist on macOS) — genuinely new territory here too, not a port.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use gpui::Global;
@@ -127,6 +127,14 @@ pub struct Settings {
     /// `rumble` doesn't have — see `MISSING_FEATURES.md`). Defaults to `true`, matching the original's
     /// own default of asking when connected.
     pub confirm_quit_while_connected: bool,
+    /// WP-R02 part 2: upstream's "Force TCP mode" (`bTCPCompat`): voice only through the TCP tunnel and
+    /// no UDP pings. Set on the Settings "Network" page, applied at once to the running connection.
+    pub force_tcp: bool,
+    /// WP-R02 part 2: servers on which UDP did not work (a direction never counted a datagram before the
+    /// fallback), keyed by `host:port` as typed (`net::server_key`, R-D3). A connection to one starts its
+    /// voice on the TCP tunnel and probes UDP in the background; a return to UDP removes the entry.
+    /// Unbounded, like upstream's table: one short entry per server that ever failed.
+    pub udp_broken_servers: BTreeSet<String>,
 }
 
 /// One remote user's client-side-only preferences (STEP 8.1) — none of this is sent to the server or
@@ -193,6 +201,8 @@ impl Default for Settings {
             theme_name: None,
             window_geometry: None,
             confirm_quit_while_connected: true,
+            force_tcp: false,
+            udp_broken_servers: BTreeSet::new(),
         }
     }
 }
@@ -413,6 +423,30 @@ impl SettingsStore {
         self.save();
     }
 
+    /// WP-R02 part 2: persists the Network page's "Force TCP mode" switch. The caller also applies it to
+    /// the network bridge (`NetworkBridge::set_force_tcp`).
+    pub fn set_force_tcp(&mut self, force_tcp: bool) {
+        self.settings.force_tcp = force_tcp;
+        self.save();
+    }
+
+    /// Whether the server `host:port` is remembered as having no working UDP (see
+    /// `Settings::udp_broken_servers`).
+    pub fn udp_known_broken(&self, host: &str, port: u16) -> bool {
+        self.settings.udp_broken_servers.contains(&crate::net::server_key(host, port))
+    }
+
+    /// Applies one transport memory update for `server` (`net::TransportTransition::memory_update`):
+    /// `Some(true)` marks it, `Some(false)` clears the mark, `None` leaves it. Saves only when the set
+    /// actually changed; returns whether it did.
+    pub fn apply_udp_memory(&mut self, server: &str, update: Option<bool>) -> bool {
+        let changed = apply_udp_memory_update(&mut self.settings.udp_broken_servers, server, update);
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
     /// Best-effort save — a failure (e.g. a read-only filesystem) is logged, never surfaced to the
     /// caller: the setting still works for the rest of this session even if persisting it fails.
     fn save(&self) {
@@ -421,6 +455,15 @@ impl SettingsStore {
 }
 
 impl Global for SettingsStore {}
+
+/// The pure part of [`SettingsStore::apply_udp_memory`]: returns whether `servers` changed.
+fn apply_udp_memory_update(servers: &mut BTreeSet<String>, server: &str, update: Option<bool>) -> bool {
+    match update {
+        Some(true) => servers.insert(server.to_owned()),
+        Some(false) => servers.remove(server),
+        None => false,
+    }
+}
 
 fn default_path() -> Option<PathBuf> {
     crate::config_file::default_path("settings.toml")
@@ -873,6 +916,44 @@ mod tests {
         assert!(store.settings().show_talking_ui);
         assert_eq!(store.settings().shortcuts.get(&ShortcutAction::PushToTalk), Some(&KeyCombo::bare(DEFAULT_PTT_KEY)));
         assert_eq!(store.settings().active_identity_path, None);
+    }
+
+    /// WP-R02 part 2: a file written before `force_tcp`/`udp_broken_servers` existed loads with Force TCP
+    /// off and no remembered server; both fields then round-trip through a fresh store.
+    #[test]
+    fn settings_default_without_the_new_fields() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("settings.toml");
+        std::fs::write(&path, "show_talking_ui = true\nself_mute = true\n").unwrap();
+
+        let mut store = SettingsStore::at(path.clone());
+        assert!(store.settings().self_mute, "the old fields still load");
+        assert!(!store.settings().force_tcp);
+        assert!(store.settings().udp_broken_servers.is_empty());
+
+        store.set_force_tcp(true);
+        assert!(store.apply_udp_memory("voice.example.org:64738", Some(true)));
+        let reopened = SettingsStore::at(path);
+        assert!(reopened.settings().force_tcp);
+        assert!(reopened.udp_known_broken("voice.example.org", 64738));
+        assert!(!reopened.udp_known_broken("voice.example.org", 64739), "the key includes the port");
+    }
+
+    /// WP-R02 part 2: `Some(true)` marks the server, `Some(false)` clears the mark, `None` changes
+    /// nothing, and only a real change is reported (and saved).
+    #[test]
+    fn remember_marks_and_unmarks_the_server() {
+        let mut servers = BTreeSet::new();
+        assert!(!apply_udp_memory_update(&mut servers, "h:1", None));
+        assert!(servers.is_empty());
+        assert!(apply_udp_memory_update(&mut servers, "h:1", Some(true)));
+        assert!(!apply_udp_memory_update(&mut servers, "h:1", Some(true)), "already marked");
+        assert!(!apply_udp_memory_update(&mut servers, "h:1", None));
+        assert!(servers.contains("h:1"));
+        assert!(apply_udp_memory_update(&mut servers, "h:1", Some(false)));
+        assert!(servers.is_empty());
+        assert!(!apply_udp_memory_update(&mut servers, "h:1", Some(false)), "nothing to clear");
     }
 
     /// STEP 9: a modifier combo (not just a bare key) must persist and reload exactly through the

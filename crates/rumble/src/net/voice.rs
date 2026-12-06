@@ -1,7 +1,7 @@
 //! The voice transport glue (STEP 6b): owns the `tokio::net::UdpSocket` and `mumble_client::voice::
-//! VoiceSession`, plus the two caller-owned policies `librumble/porting/STEP_9.md` explicitly leaves
-//! to us (`UdpPolicy`'s `udp_confirmed`, `ResyncPolicy`'s failure/cooldown), and the outgoing
-//! `frame_number` sequence. Driven entirely from `bridge::drive_connection`'s `select!` loop — this
+//! VoiceSession`, plus librumble's sans-IO transport policy and resync rule (`transport::
+//! TransportPolicy`, `voice::ResyncRule`; WP-L05, WP-R02 part 2), and the outgoing `frame_number`
+//! sequence. Driven entirely from `bridge::drive_connection`'s `select!` loop — this
 //! module has no event loop of its own, mirroring `bridge.rs`'s own precedent of keeping policy at the
 //! call site rather than inside the library type.
 //!
@@ -22,9 +22,15 @@ use bytes::BytesMut;
 use mumble_client::codec::{Bitrate, Encoder, OpusError, Preset};
 use mumble_client::handshake::HandshakeOutcome;
 use mumble_client::mumble_proto::tcp::CryptSetup;
-use mumble_client::voice::{self, CryptSetupUpdate, DecodedVoice, VoiceSession, VoiceSessionError};
+use mumble_client::mumble_proto::tcp::Ping as TcpPing;
+use mumble_client::transport::{FallbackCause, PingPlan, TransportChange, TransportMode, TransportPolicy, TransportState, VoiceRoute};
+use mumble_client::voice::{self, CryptSetupUpdate, DecodedVoice, ResyncRule, VoiceSession, VoiceSessionError, WireFormat};
+use mumble_client::voice_crypto::DecryptError;
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
+// The clock of the transport policy and the resync rule: tokio's, so the bridge tests run them on the
+// paused clock (WP-L05 D-4). The audio side (capture, jitter buffer) keeps `std::time::Instant`.
+use tokio::time::Instant as ClockInstant;
 
 use crate::audio::capture::CaptureDrain;
 use crate::audio::convert;
@@ -334,121 +340,101 @@ impl std::fmt::Display for VoiceStartError {
 
 impl std::error::Error for VoiceStartError {}
 
-/// Which transport delivered a decoded [`VoiceEvent`] — needed by [`UdpPolicy`], which can only be
-/// confirmed by traffic that actually proves a working UDP path (STEP_9.md's "Notes": `VoiceSession`
-/// itself can't tell transports apart, that's left to the caller).
+/// Which transport delivered an incoming voice packet. Only a datagram from the real UDP socket is
+/// decrypted, and only its decryption result feeds the resync rule ([`ResyncRule`]); the tunnel carries
+/// plaintext.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Udp,
     /// The TCP `UDPTunnel` fallback (`Message::UdpTunnel`). Its payload is the *plaintext* voice packet
-    /// (the TLS stream already protects it; the server neither expects nor sends OCB2 inside it), and a
-    /// `Ping` arriving this way proves nothing about UDP reachability.
+    /// (the TLS stream already protects it; the server neither expects nor sends OCB2 inside it).
     Tunnel,
 }
 
-const UDP_PING_INTERVAL_UNCONFIRMED: Duration = Duration::from_secs(1);
-const UDP_PING_INTERVAL_CONFIRMED: Duration = Duration::from_secs(5);
-/// How long without a UDP-delivered `Ping` before an already-confirmed path is considered lost again.
-const UDP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// §5.1's `udp_confirmed` flag, deliberately left to the caller by `VoiceSession`/STEP_9.md. Confirmed
-/// only by a [`VoiceEvent::Ping`] delivered over the real socket — audio packets aren't used as the
-/// signal, since a UDP ping is the deliberate, unambiguous probe for this.
-#[derive(Debug, Default)]
-pub struct UdpPolicy {
-    confirmed: bool,
-    last_udp_ping: Option<Instant>,
+/// How this connection's voice is sent, as rumble shows it (WP-R02 part 2): librumble's
+/// `transport::TransportState` plus its `udp_confirmed` hint, converted here at the `net` boundary so
+/// the UI never names a librumble type (CLAUDE.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceTransportState {
+    /// Voice goes over UDP; `confirmed` once both directions counted a datagram since the start, the
+    /// last return to UDP or the last Force TCP change.
+    Udp { confirmed: bool },
+    /// Voice goes through the TCP tunnel because UDP does not work (or did not, last time); UDP is still
+    /// probed and voice returns to it on its own.
+    Fallback(FallbackReason),
+    /// Voice goes through the TCP tunnel because Force TCP mode is on.
+    Forced,
 }
 
-impl UdpPolicy {
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// Why voice fell back to the tunnel. `Other` stands for a cause a later librumble adds
+/// (`FallbackCause` is `#[non_exhaustive]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackReason {
+    RememberedBroken,
+    CannotSend,
+    CannotReceive,
+    CannotSendOrReceive,
+    Other,
+}
 
-    /// Steady-state read of the current confirmation state. Bugfix: now the UDP-vs-TCP-tunnel routing
-    /// decision for outgoing voice (`drive_connection`'s pump tick — see `Connection::send_udp_tunnel`'s
-    /// doc), not just a future diagnostics display as originally intended — every *other* consumer of a
-    /// confirmation *change* still reacts to the `Option<bool>` `on_ping`/`on_tick` return at the
-    /// transition itself (`NetEvent::UdpStateChanged`), which needs no separate read of this.
-    pub fn confirmed(&self) -> bool {
-        self.confirmed
-    }
-
-    /// How often to send our own UDP ping: fast while unconfirmed (establish the path quickly), slow
-    /// once it's known good.
-    pub fn ping_interval(&self) -> Duration {
-        if self.confirmed { UDP_PING_INTERVAL_CONFIRMED } else { UDP_PING_INTERVAL_UNCONFIRMED }
-    }
-
-    /// Call for every `VoiceEvent::Ping` successfully decoded, tagged with which transport delivered
-    /// it. Returns `Some(new_state)` only when `confirmed` actually changes.
-    pub fn on_ping(&mut self, transport: Transport, now: Instant) -> Option<bool> {
-        if transport != Transport::Udp {
-            return None;
+impl VoiceTransportState {
+    fn from_policy(state: TransportState, confirmed: bool) -> Self {
+        match state {
+            TransportState::Udp => Self::Udp { confirmed },
+            TransportState::Forced => Self::Forced,
+            TransportState::Fallback { cause } => Self::Fallback(match cause {
+                FallbackCause::RememberedBroken => FallbackReason::RememberedBroken,
+                FallbackCause::CannotSend => FallbackReason::CannotSend,
+                FallbackCause::CannotReceive => FallbackReason::CannotReceive,
+                FallbackCause::CannotSendOrReceive => FallbackReason::CannotSendOrReceive,
+                _ => FallbackReason::Other,
+            }),
         }
-        self.last_udp_ping = Some(now);
-        if !self.confirmed {
-            self.confirmed = true;
-            return Some(true);
-        }
-        None
-    }
-
-    /// Call once per pump tick: un-confirms after [`UDP_CONFIRM_TIMEOUT`] of silence over the real
-    /// socket. Returns `Some(false)` only on the transition.
-    pub fn on_tick(&mut self, now: Instant) -> Option<bool> {
-        if self.confirmed && self.last_udp_ping.is_none_or(|last| now.duration_since(last) > UDP_CONFIRM_TIMEOUT) {
-            self.confirmed = false;
-            return Some(false);
-        }
-        None
     }
 }
 
-/// 5 failed decrypts within 5s of the last resync request → ask the server to resend its key material
-/// (upstream's real policy, `librumble/porting/STEP_9.md`; `voice::build_resync_request`'s own doc).
-const RESYNC_FAILURE_THRESHOLD: u32 = 5;
-const RESYNC_COOLDOWN: Duration = Duration::from_secs(5);
-
-/// §6.1 point 4's resync-request cooldown, deliberately left to the caller by `VoiceSession`/
-/// STEP_9.md (`DecryptError` collapses every rejection reason into one `Rejected` — see its doc — so
-/// this counts failures only, it can't distinguish *why* a packet was rejected).
-#[derive(Debug, Default)]
-pub struct ResyncPolicy {
-    failures: u32,
-    last_request: Option<Instant>,
+/// An automatic move between UDP and the tunnel (librumble's `TransportChange`, converted at the
+/// boundary). Entering or leaving Force TCP and the start of a connection are not transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportTransition {
+    /// Voice moved to the tunnel; `remember`: mark the server as having no working UDP (a direction never
+    /// worked in this connection, upstream's condition).
+    FellBack { remember: bool },
+    /// Voice moved back to UDP; the mark is cleared.
+    Recovered,
 }
 
-impl ResyncPolicy {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Call on every `decode_packet` failure. Returns `true` exactly when the caller should send
-    /// `voice::build_resync_request()` now. The failure count resets every time it reaches the
-    /// threshold, whether or not the cooldown actually let a request go out — otherwise a request
-    /// throttled by the cooldown would leave failures accumulating unbounded and fire on every single
-    /// later failure once the cooldown finally elapsed, instead of waiting for a fresh run of 5.
-    pub fn on_decrypt_failure(&mut self, now: Instant) -> bool {
-        self.failures += 1;
-        if self.failures < RESYNC_FAILURE_THRESHOLD {
-            return false;
-        }
-        self.failures = 0;
-        let cooldown_elapsed = self.last_request.is_none_or(|t| now.duration_since(t) >= RESYNC_COOLDOWN);
-        if cooldown_elapsed {
-            self.last_request = Some(now);
-            true
-        } else {
-            false
+impl TransportTransition {
+    fn from_change(change: TransportChange) -> Self {
+        match change {
+            TransportChange::FellBack { remember, .. } => Self::FellBack { remember },
+            TransportChange::Recovered => Self::Recovered,
         }
     }
 
-    /// The server itself proved the key material is fine (`CryptSetupUpdate::ServerInitiatedDecryptIvResync`
-    /// applied, or a fresh `InitialKeyExchange`) — the failure count no longer reflects reality.
-    pub fn reset(&mut self) {
-        self.failures = 0;
+    /// What to store for the server: `Some(true)` mark it, `Some(false)` clear the mark, `None` leave it
+    /// (librumble's `TransportChange::memory_update`).
+    pub fn memory_update(self) -> Option<bool> {
+        match self {
+            Self::FellBack { remember: true } => Some(true),
+            Self::FellBack { remember: false } => None,
+            Self::Recovered => Some(false),
+        }
     }
+}
+
+/// What a connection starts its voice transport with: the user's Force TCP choice and this server's
+/// remembered "UDP did not work" mark (`state::Settings::udp_broken_servers`), plus the server's memory
+/// key (`host:port` as typed, R-D3), carried back in every `NetEvent::VoiceTransportChanged`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransportStart {
+    pub server: String,
+    pub force_tcp: bool,
+    pub udp_known_broken: bool,
+}
+
+fn transport_mode(force_tcp: bool) -> TransportMode {
+    if force_tcp { TransportMode::ForceTcp } else { TransportMode::Auto }
 }
 
 /// One received voice event, classified enough for `drive_connection` to log/act on without reaching
@@ -456,14 +442,17 @@ impl ResyncPolicy {
 /// `handle_incoming` already fed it to the jitter buffer, so this is just enough to log.
 pub enum IncomingOutcome {
     Audio { sender_session: u32, frame_number: u64, samples: usize, is_terminator: bool },
-    /// Whatever `UdpPolicy` transition this ping caused (`None` if none).
-    Ping { timestamp: u64, udp_confirmed_changed: Option<bool> },
+    Ping { timestamp: u64 },
     UnsupportedLegacyCodec { sender_session: u32, codec: mumble_client::udp::legacy::LegacyVoiceCodec },
-    /// Decryption failed; `resend_resync_request` is `true` exactly when `ResyncPolicy` says to send
+    /// A UDP datagram the decryption rejected (or one too short to hold a header);
+    /// `resend_resync_request` is `true` exactly when [`ResyncRule`] says to send
     /// `voice::build_resync_request()` on the TCP control channel now.
     DecryptFailed { resend_resync_request: bool },
-    /// A plaintext `UDPTunnel` payload that does not parse as a voice packet. Never counts towards
-    /// `ResyncPolicy`: no crypto is involved, so a resync cannot help.
+    /// A UDP datagram that decrypted but did not parse as a voice packet. Counts as decrypted for the
+    /// resync rule (the keys are fine).
+    MalformedUdpPacket,
+    /// A plaintext `UDPTunnel` payload that does not parse as a voice packet. Never touches the resync
+    /// rule: no crypto is involved, so a resync cannot help.
     MalformedTunnelPacket,
 }
 
@@ -501,14 +490,19 @@ impl OutgoingFrames {
     }
 }
 
-/// The per-connection voice pipeline: one `VoiceSession`, the two policies above, and outgoing
-/// `frame_number` sequencing. Does not own the `UdpSocket` — `drive_connection` does, exactly like it
+/// The per-connection voice pipeline: one `VoiceSession`, librumble's transport policy and resync rule
+/// (WP-L05, ADR-0052), and outgoing `frame_number` sequencing. Does not own the `UdpSocket` — `drive_connection` does, exactly like it
 /// already owns the TCP `Connection` — so this stays a plain value `drive_connection`'s `select!` can
 /// borrow disjointly from the socket.
 pub struct VoicePath {
     session: VoiceSession,
-    pub resync: ResyncPolicy,
-    pub udp: UdpPolicy,
+    /// When a UDP datagram that does not decrypt asks for a crypt resync (upstream's rule: more than
+    /// 5 s without one that decrypts, at most every 5 s). Fed by UDP datagrams only, never the tunnel.
+    resync: ResyncRule,
+    /// Which transport outgoing voice uses and which pings each keep-alive tick sends (WP-R02 part 2):
+    /// start on UDP, fall back to the tunnel when a direction counted nothing for 20 s, return when both
+    /// counted 4; Force TCP and the per-server memory as inputs.
+    transport: TransportPolicy,
     frame_number: u64,
     /// STEP 7.3: this connection's `Audio.frame_number` step — `packet_samples`'s duration in 10ms
     /// units, replacing the fixed `audio::FRAME_NUMBER_STEP` now that a packet isn't always 20ms (see
@@ -594,6 +588,7 @@ impl VoicePath {
         options: VoiceOptions,
         level_stats: Arc<LevelStats>,
         capture_channels: usize,
+        transport: &TransportStart,
     ) -> Result<(UdpSocket, Self), VoiceStartError> {
         let crypt_setup: &CryptSetup = outcome.crypt_setup.as_ref().ok_or(VoiceStartError::NoCryptSetup)?;
         // STEP 7.5: the ring only ever carries 1 (mono) or 2 (stereo) raw interleaved channels (see
@@ -610,6 +605,8 @@ impl VoicePath {
         let session =
             VoiceSession::new(crypt_setup, outcome.server_version.as_ref(), encoder).map_err(VoiceStartError::Session)?;
 
+        // Bound under Force TCP too, as upstream does: switching Force TCP off during the connection then
+        // works at once, and voice the server still sends over UDP is read.
         let socket = UdpSocket::bind(udp_bind_addr_for(setup.peer)).await.map_err(VoiceStartError::Io)?;
         socket.connect(setup.peer).await.map_err(VoiceStartError::Io)?;
 
@@ -629,8 +626,8 @@ impl VoicePath {
             socket,
             Self {
                 session,
-                resync: ResyncPolicy::new(),
-                udp: UdpPolicy::new(),
+                resync: ResyncRule::new(ClockInstant::now()),
+                transport: TransportPolicy::new(transport_mode(transport.force_tcp), transport.udp_known_broken, ClockInstant::now()),
                 frame_number: 0,
                 frame_number_step: frame_duration_ms / 10,
                 // STEP 7.2: `jitter_buffer_margin_ms` only seeds the *starting* target — see
@@ -947,7 +944,7 @@ impl VoicePath {
     /// fallback (`Connection::send_udp_tunnel`) has existed since §5.1 for exactly this case — nothing
     /// ever routed through it. Pure encoding + no I/O now, so `drive_connection` (the only place that
     /// holds both the `UdpSocket` and the TCP `Connection`) can decide which transport to use per
-    /// [`Self::udp`]'s confirmed state and send the result itself. The returned slice borrows a
+    /// [`Self::route`] and send the result itself. The returned slice borrows a
     /// scratch buffer that the next encode overwrites (STEP 9.6: no allocation per packet).
     pub fn encode_frame(&mut self, pcm: &[i16], is_terminator: bool) -> Result<&[u8], VoiceSessionError> {
         self.packet_scratch.clear();
@@ -957,7 +954,7 @@ impl VoicePath {
     }
 
     /// Encodes one outgoing frame as a plaintext `UDPTunnel` payload (WP-R02): the TCP fallback used
-    /// while UDP is unconfirmed. Shares [`Self::encode_frame`]'s `frame_number` sequence, so a switch
+    /// while [`Self::route`] says so. Shares [`Self::encode_frame`]'s `frame_number` sequence, so a switch
     /// between transports mid-burst keeps the numbering continuous. The returned slice borrows a
     /// scratch buffer that the next call overwrites. The OCB2 state is not touched.
     pub fn encode_tunnel_frame(&mut self, pcm: &[i16], is_terminator: bool) -> Result<&[u8], VoiceSessionError> {
@@ -967,11 +964,17 @@ impl VoicePath {
         Ok(&self.packet_scratch)
     }
 
-    /// Sends a UDP keepalive ping (§6.1 point 6 — alongside, not instead of, the TCP `Ping`
-    /// `drive_connection` already sends).
-    pub async fn send_udp_ping(&mut self, udp: &UdpSocket, timestamp: u64) -> Result<(), VoiceSessionError> {
+    /// Sends the UDP ping of a keep-alive tick (just before the TCP `Ping`, so the server's reply
+    /// usually counts it) and tells the transport policy it was attempted, whatever the send result.
+    /// Sends nothing on a legacy (pre-1.5) session: such a server does not read the protobuf ping, so the
+    /// policy must never count one there and never falls back (librumble WP-L05 "Deviations").
+    pub async fn send_udp_ping(&mut self, udp: &UdpSocket, timestamp: u64, now: ClockInstant) -> Result<(), VoiceSessionError> {
+        if self.session.format() != WireFormat::Protobuf {
+            return Ok(());
+        }
         let packet = self.encode_udp_ping(timestamp)?;
         let _ = udp.send(packet).await;
+        self.transport.on_udp_ping_sent(now);
         Ok(())
     }
 
@@ -982,31 +985,79 @@ impl VoicePath {
         Ok(&self.packet_scratch)
     }
 
+    /// Encodes one plaintext ping for the TCP tunnel into the same scratch buffer: sent while voice is on
+    /// the tunnel, so that Murmur moves this client's incoming voice to TCP as well (ADR-0052 D-10).
+    /// Refused on a legacy session (`LegacySendingNotSupported`).
+    pub fn encode_tunnel_ping(&mut self, timestamp: u64) -> Result<&[u8], VoiceSessionError> {
+        self.packet_scratch.clear();
+        self.session.encode_tunnel_ping_into(timestamp, &mut self.packet_scratch)?;
+        Ok(&self.packet_scratch)
+    }
+
+    /// Where the next outgoing voice frame goes ([`Self::encode_frame`] for UDP,
+    /// [`Self::encode_tunnel_frame`] for the tunnel).
+    pub fn route(&self) -> VoiceRoute {
+        self.transport.route()
+    }
+
+    /// Which pings the keep-alive tick sends besides the TCP `Ping`.
+    pub fn ping_plan(&self) -> PingPlan {
+        self.transport.ping_plan()
+    }
+
+    /// The transport state to show (roster icon, tooltip).
+    pub fn transport_state(&self) -> VoiceTransportState {
+        VoiceTransportState::from_policy(self.transport.state(), self.transport.udp_confirmed())
+    }
+
+    /// A TCP `Ping` reply arrived: feeds the server's count of our datagrams (`good`) and ours of its
+    /// datagrams to the transport policy. `Some` on an automatic fallback or return; on a fallback the
+    /// caller sends one tunnelled ping at once ([`Self::ping_plan`]'s `tunnel` is then set).
+    pub fn on_tcp_pong(&mut self, ping: &TcpPing, now: ClockInstant) -> Option<TransportTransition> {
+        let local_good = self.session.crypt_state().good();
+        self.transport.on_tcp_pong(ping.good.unwrap_or(0), local_good, now).map(TransportTransition::from_change)
+    }
+
+    /// Force TCP switched during the connection (R-D5): applied at once. Returns the pings to send now
+    /// (one tunnelled ping on entering Force TCP).
+    pub fn set_force_tcp(&mut self, force_tcp: bool, now: ClockInstant) -> PingPlan {
+        self.transport.set_mode(transport_mode(force_tcp), now)
+    }
+
     /// Decodes and dispatches one incoming packet — a real UDP datagram (decrypted first), or an
     /// unwrapped `Message::UdpTunnel` payload (plaintext, never decrypted). `Audio` events feed the
-    /// jitter buffer directly here (see [`Self::jitter_mut`]); `Ping` events feed `UdpPolicy`.
+    /// jitter buffer directly here (see [`Self::jitter_mut`]); a UDP datagram's decryption result feeds
+    /// the resync rule: only a rejected (or too short) datagram counts as a failure, and only a rejected
+    /// one can ask for a resync. `now` is the tokio clock (the resync rule's); the jitter buffer gets its
+    /// `std` equivalent.
     ///
     /// STEP 9.6: decodes with librumble's `_into` decoders into a PCM buffer the jitter buffer hands out
     /// and takes back once the frame is rendered, so a steady stream allocates nothing per packet.
-    pub fn handle_incoming(&mut self, packet: &[u8], transport: Transport, now: Instant) -> IncomingOutcome {
+    pub fn handle_incoming(&mut self, packet: &[u8], transport: Transport, now: ClockInstant) -> IncomingOutcome {
         let mut pcm = self.jitter.take_pcm_buffer(DECODED_PCM_CAPACITY);
         let decoded = match transport {
             Transport::Udp => self.session.decode_packet_into(packet, &mut pcm),
             Transport::Tunnel => self.session.decode_tunnel_packet_into(packet, &mut pcm),
         };
+        match (&decoded, transport) {
+            (Err(VoiceSessionError::Decrypt(_)), _) | (_, Transport::Tunnel) => {}
+            (_, Transport::Udp) => self.resync.on_decrypted(now),
+        }
         let outcome = match decoded {
             Ok(DecodedVoice::Audio { sender_session, frame_number, pcm_len, is_terminator, .. }) => {
-                self.jitter.push(sender_session, frame_number, pcm, is_terminator, now);
+                self.jitter.push(sender_session, frame_number, pcm, is_terminator, now.into_std());
                 return IncomingOutcome::Audio { sender_session, frame_number, samples: pcm_len, is_terminator };
             }
-            Ok(DecodedVoice::Ping { timestamp }) => {
-                IncomingOutcome::Ping { timestamp, udp_confirmed_changed: self.udp.on_ping(transport, now) }
-            }
+            Ok(DecodedVoice::Ping { timestamp }) => IncomingOutcome::Ping { timestamp },
             Ok(DecodedVoice::UnsupportedLegacyCodec { sender_session, codec, .. }) => {
                 IncomingOutcome::UnsupportedLegacyCodec { sender_session, codec }
             }
             Err(_) if transport == Transport::Tunnel => IncomingOutcome::MalformedTunnelPacket,
-            Err(_) => IncomingOutcome::DecryptFailed { resend_resync_request: self.resync.on_decrypt_failure(now) },
+            Err(VoiceSessionError::Decrypt(DecryptError::Rejected)) => {
+                IncomingOutcome::DecryptFailed { resend_resync_request: self.resync.on_decrypt_failure(now) }
+            }
+            Err(VoiceSessionError::Decrypt(_)) => IncomingOutcome::DecryptFailed { resend_resync_request: false },
+            Err(_) => IncomingOutcome::MalformedUdpPacket,
         };
         // Nothing was decoded into the buffer: it goes straight back.
         self.jitter.recycle_pcm_buffer(pcm);
@@ -1017,14 +1068,9 @@ impl VoicePath {
     /// 2/3). Returns the classified shape so `drive_connection` can react to `UnexpectedShape` by
     /// sending `voice::build_decrypt_iv_reply` back over TCP.
     pub fn apply_crypt_setup_update(&mut self, msg: &CryptSetup) -> Result<CryptSetupUpdate, VoiceSessionError> {
-        let update = self.session.apply_crypt_setup_update(msg)?;
-        match &update {
-            CryptSetupUpdate::InitialKeyExchange { .. } | CryptSetupUpdate::ServerInitiatedDecryptIvResync { .. } => {
-                self.resync.reset();
-            }
-            CryptSetupUpdate::UnexpectedShape => {}
-        }
-        Ok(update)
+        // No reset of the resync rule here: it follows time since the last datagram that decrypted, which
+        // the next good datagram after the new key material updates by itself (upstream's rule).
+        self.session.apply_crypt_setup_update(msg)
     }
 
     pub fn build_decrypt_iv_reply(&self) -> CryptSetup {
@@ -1047,85 +1093,40 @@ mod tests {
     use crate::audio::FRAME_NUMBER_STEP;
     use mumble_client::voice::VoiceEvent;
 
+    /// WP-R02 part 2: upstream's resync rule (librumble `ResyncRule`) on the UDP receive path. Datagrams
+    /// that do not decrypt ask for a resync only after more than 5 s without one that decrypts, and then
+    /// at most every 5 s; a tunnel payload never touches the rule.
     #[test]
-    fn udp_policy_confirms_on_a_udp_ping_but_not_a_tunnel_ping() {
-        let mut policy = UdpPolicy::new();
-        let now = Instant::now();
-        assert!(!policy.confirmed());
-
-        assert_eq!(policy.on_ping(Transport::Tunnel, now), None);
-        assert!(!policy.confirmed());
-
-        assert_eq!(policy.on_ping(Transport::Udp, now), Some(true));
-        assert!(policy.confirmed());
-
-        // Already confirmed: a further UDP ping reports no change.
-        assert_eq!(policy.on_ping(Transport::Udp, now), None);
-    }
-
-    #[test]
-    fn udp_policy_unconfirms_after_a_timeout_with_no_udp_ping() {
-        let mut policy = UdpPolicy::new();
-        let t0 = Instant::now();
-        policy.on_ping(Transport::Udp, t0);
-        assert!(policy.confirmed());
-
-        assert_eq!(policy.on_tick(t0 + Duration::from_secs(1)), None);
-        assert!(policy.confirmed());
-
-        assert_eq!(policy.on_tick(t0 + UDP_CONFIRM_TIMEOUT + Duration::from_millis(1)), Some(false));
-        assert!(!policy.confirmed());
-    }
-
-    #[test]
-    fn udp_policy_ping_interval_is_fast_unconfirmed_slow_confirmed() {
-        let mut policy = UdpPolicy::new();
-        assert_eq!(policy.ping_interval(), UDP_PING_INTERVAL_UNCONFIRMED);
-        policy.on_ping(Transport::Udp, Instant::now());
-        assert_eq!(policy.ping_interval(), UDP_PING_INTERVAL_CONFIRMED);
-    }
-
-    #[test]
-    fn resync_policy_fires_on_the_fifth_failure() {
-        let mut policy = ResyncPolicy::new();
-        let now = Instant::now();
-        for _ in 0..4 {
-            assert!(!policy.on_decrypt_failure(now));
+    fn udp_decrypt_failures_ask_for_resync_only_after_five_quiet_seconds() {
+        let (mut path, mut server) = relay_rig();
+        let t0 = ClockInstant::now();
+        let ping = mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Ping(mumble_client::mumble_proto::udp::Ping {
+            timestamp: 1,
+            ..Default::default()
+        }));
+        let good = server.encrypt(&ping).unwrap();
+        assert!(matches!(path.handle_incoming(&good, Transport::Udp, t0), IncomingOutcome::Ping { timestamp: 1 }));
+        let mut corrupt = server.encrypt(&ping).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        let resync_at = |path: &mut VoicePath, at: ClockInstant| match path.handle_incoming(&corrupt, Transport::Udp, at) {
+            IncomingOutcome::DecryptFailed { resend_resync_request } => resend_resync_request,
+            _ => panic!("a corrupt datagram must fail to decrypt"),
+        };
+        for ms in (0..=4_000).step_by(200) {
+            assert!(!resync_at(&mut path, t0 + Duration::from_millis(ms)), "no resync {ms} ms after a good datagram");
         }
-        assert!(policy.on_decrypt_failure(now));
-    }
-
-    #[test]
-    fn resync_policy_is_suppressed_by_the_cooldown_after_firing() {
-        let mut policy = ResyncPolicy::new();
-        let t0 = Instant::now();
-        for _ in 0..5 {
-            policy.on_decrypt_failure(t0);
-        }
-
-        // A new burst of 5 failures within the cooldown window doesn't fire again.
-        for _ in 0..5 {
-            assert!(!policy.on_decrypt_failure(t0 + Duration::from_secs(1)));
-        }
-
-        // Past the cooldown, the next threshold-reaching failure fires again.
-        let t1 = t0 + RESYNC_COOLDOWN + Duration::from_millis(1);
-        for _ in 0..4 {
-            assert!(!policy.on_decrypt_failure(t1));
-        }
-        assert!(policy.on_decrypt_failure(t1));
-    }
-
-    #[test]
-    fn resync_policy_reset_clears_accumulated_failures() {
-        let mut policy = ResyncPolicy::new();
-        let now = Instant::now();
-        for _ in 0..4 {
-            policy.on_decrypt_failure(now);
-        }
-        policy.reset();
-        // Would have fired on the 5th failure without the reset.
-        assert!(!policy.on_decrypt_failure(now));
+        // A datagram that is too short for the header is a failure that never asks for anything.
+        assert!(matches!(
+            path.handle_incoming(&[0u8; 2], Transport::Udp, t0 + Duration::from_secs(6)),
+            IncomingOutcome::DecryptFailed { resend_resync_request: false }
+        ));
+        // A tunnel payload, even an encrypted one, never touches the rule.
+        assert!(matches!(path.handle_incoming(&corrupt, Transport::Tunnel, t0 + Duration::from_secs(6)), IncomingOutcome::MalformedTunnelPacket));
+        assert!(resync_at(&mut path, t0 + Duration::from_millis(5_100)), "one resync request after more than 5 quiet seconds");
+        assert!(!resync_at(&mut path, t0 + Duration::from_millis(5_200)), "the next one waits 5 s");
+        assert!(!resync_at(&mut path, t0 + Duration::from_millis(10_000)));
+        assert!(resync_at(&mut path, t0 + Duration::from_millis(10_200)));
     }
 
     #[test]
@@ -1156,7 +1157,7 @@ mod tests {
         let setup = VoiceSetup { peer: server_socket.local_addr().unwrap() };
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
         let (client_socket, mut client_path) =
-            VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1).await.unwrap();
+            VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
         client_socket.send(client_path.encode_frame(&[1i16; crate::audio::FRAME_SAMPLES], false).unwrap()).await.unwrap();
 
         let mut buf = [0u8; 2048];
@@ -1217,7 +1218,7 @@ mod tests {
         // stand in for "the server" and connect the two to each other, mirroring `VoiceSession`'s own
         // `real_udp_socket_round_trip` test.
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
-        let (client_socket, mut client_path) = VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1).await.unwrap();
+        let (client_socket, mut client_path) = VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
         let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
         server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();
@@ -1283,7 +1284,7 @@ mod tests {
         // Starts `Balanced` (this app's default), same as every other connection — the point of this
         // test is the mid-session *switch*, not the starting preset.
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
-        let (client_socket, mut client_path) = VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1).await.unwrap();
+        let (client_socket, mut client_path) = VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
         let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
         server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();
@@ -1363,7 +1364,7 @@ mod tests {
         let mut payload = BytesMut::new();
         peer.encode_tunnel_audio_frame_into(&pcm, 0, 0, false, &mut payload).unwrap();
 
-        let now = Instant::now();
+        let now = ClockInstant::now();
         match path.handle_incoming(&payload, Transport::Tunnel, now) {
             IncomingOutcome::Audio { frame_number, samples, is_terminator, .. } => {
                 assert_eq!(frame_number, 0);
@@ -1376,7 +1377,7 @@ mod tests {
         assert_eq!((crypt.good, crypt.late, crypt.lost, crypt.resync), (0, 0, 0, 0), "the tunnel must not touch the OCB2 state");
 
         // An encrypted datagram (what a peer would send over UDP) arriving through the tunnel, many times
-        // over, well past `ResyncPolicy`'s threshold.
+        // over, well past the resync rule's 5 s.
         let datagram = peer.encode_audio_frame(&pcm, 0, 1, false).unwrap();
         for i in 0..64u64 {
             let outcome = path.handle_incoming(&datagram, Transport::Tunnel, now + Duration::from_secs(i));
@@ -1993,7 +1994,7 @@ mod tests {
         let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
         let (client_socket, mut client_path) =
-            VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 2).await.unwrap();
+            VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 2, &TransportStart::default()).await.unwrap();
         let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
         server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();
@@ -2140,7 +2141,7 @@ mod tests {
                         Transport::Udp => server.encrypt(&plaintext).unwrap(),
                         Transport::Tunnel => plaintext,
                     };
-                    let (n, outcome) = crate::alloc_count::count(|| path.handle_incoming(&packet, transport, now));
+                    let (n, outcome) = crate::alloc_count::count(|| path.handle_incoming(&packet, transport, ClockInstant::from_std(now)));
                     match outcome {
                         IncomingOutcome::Audio { samples, .. } => {
                             assert_eq!(samples, crate::audio::FRAME_SAMPLES);
@@ -2210,7 +2211,7 @@ mod tests {
                 let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * tick);
                 tick += 1;
                 let (n, changes) = crate::alloc_count::count(|| {
-                    path.handle_incoming(&packet, Transport::Udp, now);
+                    path.handle_incoming(&packet, Transport::Udp, ClockInstant::from_std(now));
                     mixer.render(path.jitter_mut(), now, &mut block, &muted, &volumes);
                     path.jitter_mut().take_talking_changes()
                 });
@@ -2244,13 +2245,15 @@ mod tests {
         assert_eq!(inside.total, 0, "{inside:?}");
     }
 
-    /// The send path of `drive_connection`'s pump: UDP datagram, tunnel payload and UDP ping are encoded
-    /// into the path's scratch buffer, so a steady stream allocates nothing.
+    /// The send path of `drive_connection`'s pump and keep-alive tick: UDP datagram, tunnel payload, UDP
+    /// ping and tunnelled ping are encoded into the path's scratch buffer, so a steady stream allocates
+    /// nothing.
     #[test]
     fn the_send_path_allocates_nothing_per_packet() {
         let (mut path, _server) = relay_rig();
         let pcm = alloc_sine(0.05);
         let (mut udp, mut tunnel, mut ping) = (AllocTally::default(), AllocTally::default(), AllocTally::default());
+        let mut tunnel_ping = AllocTally::default();
         for i in 0..ALLOC_WARM_UP_TICKS + ALLOC_MEASURED_TICKS {
             let is_terminator = i % 50 == 49;
             let (n_udp, len) = crate::alloc_count::count(|| path.encode_frame(&pcm, is_terminator).unwrap().len());
@@ -2259,17 +2262,24 @@ mod tests {
             assert!(len > 0);
             let (n_ping, len) = crate::alloc_count::count(|| path.encode_udp_ping(i as u64).unwrap().len());
             assert!(len > 0);
+            let (n_tunnel_ping, len) = crate::alloc_count::count(|| path.encode_tunnel_ping(i as u64).unwrap().len());
+            assert!(len > 0);
             if i >= ALLOC_WARM_UP_TICKS {
                 udp.add(n_udp);
                 tunnel.add(n_tunnel);
                 ping.add(n_ping);
+                tunnel_ping.add(n_tunnel_ping);
             }
         }
-        assert_eq!((udp.total, tunnel.total, ping.total), (0, 0, 0), "encode_frame {udp:?}, encode_tunnel_frame {tunnel:?}, encode_udp_ping {ping:?}");
+        assert_eq!(
+            (udp.total, tunnel.total, ping.total, tunnel_ping.total),
+            (0, 0, 0, 0),
+            "encode_frame {udp:?}, encode_tunnel_frame {tunnel:?}, encode_udp_ping {ping:?}, encode_tunnel_ping {tunnel_ping:?}"
+        );
     }
 
     /// A `VoicePath` with no real `CryptSetup`/socket, for tests that only exercise `drain_capture`
-    /// (pure PCM bookkeeping, never touches `session`/`resync`/`udp`/`jitter`).
+    /// (pure PCM bookkeeping, never touches `session`/`resync`/`transport`/`jitter`).
     fn test_voice_path() -> VoicePath {
         // `Balanced`'s own values (20ms packets, one `FRAME_SAMPLES` chunk per packet) — matches this
         // app's pre-STEP-7.3 fixed behavior exactly, so every pre-existing test above (written before
@@ -2289,8 +2299,8 @@ mod tests {
                 Encoder::new(channels as u8, SAMPLE_RATE, Preset::Voip).unwrap(),
             )
             .unwrap(),
-            resync: ResyncPolicy::new(),
-            udp: UdpPolicy::new(),
+            resync: ResyncRule::new(ClockInstant::now()),
+            transport: TransportPolicy::new(TransportMode::Auto, false, ClockInstant::now()),
             frame_number: 0,
             frame_number_step,
             jitter: JitterBuffer::new(JitterConfig::default()),
