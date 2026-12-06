@@ -22,7 +22,7 @@ use bytes::BytesMut;
 use mumble_client::codec::{Bitrate, Encoder, OpusError, Preset};
 use mumble_client::handshake::HandshakeOutcome;
 use mumble_client::mumble_proto::tcp::CryptSetup;
-use mumble_client::voice::{self, CryptSetupUpdate, VoiceEvent, VoiceSession, VoiceSessionError};
+use mumble_client::voice::{self, CryptSetupUpdate, DecodedVoice, VoiceSession, VoiceSessionError};
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 
@@ -44,6 +44,11 @@ pub use mumble_client::voice::{build_resync_request, MAX_UDP_PACKET_SIZE};
 /// device-loss notification itself; cpal has no such notification, so a gap ten capture frames long
 /// stands in for it (normal capture delivers a frame every 20 ms).
 const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Capacity of a received frame's PCM buffer: the largest Opus frame (120 ms) at rumble's decode
+/// layout, mono (librumble's `DecodeChannels` default, which rumble never changes: the jitter buffer
+/// and the mixer are mono). With it, `decode_packet_into` never grows the buffer.
+const DECODED_PCM_CAPACITY: usize = voice::MAX_FRAME_SAMPLES_PER_CHANNEL;
 
 /// Where to point the voice UDP socket: the exact address the TCP control connection reached (the
 /// address `connect::connect_host` returns), not a fresh resolution of the hostname. A second lookup
@@ -973,26 +978,32 @@ impl VoicePath {
     /// Decodes and dispatches one incoming packet — a real UDP datagram (decrypted first), or an
     /// unwrapped `Message::UdpTunnel` payload (plaintext, never decrypted). `Audio` events feed the
     /// jitter buffer directly here (see [`Self::jitter_mut`]); `Ping` events feed `UdpPolicy`.
+    ///
+    /// STEP 9.6: decodes with librumble's `_into` decoders into a PCM buffer the jitter buffer hands out
+    /// and takes back once the frame is rendered, so a steady stream allocates nothing per packet.
     pub fn handle_incoming(&mut self, packet: &[u8], transport: Transport, now: Instant) -> IncomingOutcome {
+        let mut pcm = self.jitter.take_pcm_buffer(DECODED_PCM_CAPACITY);
         let decoded = match transport {
-            Transport::Udp => self.session.decode_packet(packet),
-            Transport::Tunnel => self.session.decode_tunnel_packet(packet),
+            Transport::Udp => self.session.decode_packet_into(packet, &mut pcm),
+            Transport::Tunnel => self.session.decode_tunnel_packet_into(packet, &mut pcm),
         };
-        match decoded {
-            Ok(VoiceEvent::Audio { sender_session, frame_number, pcm, is_terminator, .. }) => {
-                let samples = pcm.len();
+        let outcome = match decoded {
+            Ok(DecodedVoice::Audio { sender_session, frame_number, pcm_len, is_terminator, .. }) => {
                 self.jitter.push(sender_session, frame_number, pcm, is_terminator, now);
-                IncomingOutcome::Audio { sender_session, frame_number, samples, is_terminator }
+                return IncomingOutcome::Audio { sender_session, frame_number, samples: pcm_len, is_terminator };
             }
-            Ok(VoiceEvent::Ping { timestamp }) => {
+            Ok(DecodedVoice::Ping { timestamp }) => {
                 IncomingOutcome::Ping { timestamp, udp_confirmed_changed: self.udp.on_ping(transport, now) }
             }
-            Ok(VoiceEvent::UnsupportedLegacyCodec { sender_session, codec, .. }) => {
+            Ok(DecodedVoice::UnsupportedLegacyCodec { sender_session, codec, .. }) => {
                 IncomingOutcome::UnsupportedLegacyCodec { sender_session, codec }
             }
             Err(_) if transport == Transport::Tunnel => IncomingOutcome::MalformedTunnelPacket,
             Err(_) => IncomingOutcome::DecryptFailed { resend_resync_request: self.resync.on_decrypt_failure(now) },
-        }
+        };
+        // Nothing was decoded into the buffer: it goes straight back.
+        self.jitter.recycle_pcm_buffer(pcm);
+        outcome
     }
 
     /// Routes a `Message::CryptSetup` arriving over the *ongoing* connection (§6.1 point 4 shapes
@@ -1027,6 +1038,7 @@ mod tests {
     // Only used by tests since STEP 7.3 (see the constant's own now-`#[cfg(test)]` doc in
     // `audio::mod`) — a live connection reads `VoicePath::frame_number_step` instead.
     use crate::audio::FRAME_NUMBER_STEP;
+    use mumble_client::voice::VoiceEvent;
 
     #[test]
     fn udp_policy_confirms_on_a_udp_ping_but_not_a_tunnel_ping() {
@@ -2023,9 +2035,59 @@ mod tests {
         (path, server)
     }
 
+    /// The plaintext of an `Audio` packet as the server relays it.
+    fn relayed_audio(sender_session: u32, frame_number: u64, opus: &[u8]) -> Vec<u8> {
+        let audio = mumble_client::mumble_proto::udp::Audio {
+            header: Some(mumble_client::mumble_proto::udp::audio::Header::Context(0)),
+            sender_session,
+            frame_number,
+            opus_data: opus.to_vec(),
+            ..Default::default()
+        };
+        mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Audio(audio)).to_vec()
+    }
+
     /// 20 ms of a sine, a different pitch per speaker.
     fn alloc_sine(step: f32) -> Vec<i16> {
         (0..crate::audio::FRAME_SAMPLES).map(|i| ((i as f32 * step).sin() * 8000.0) as i16).collect()
+    }
+
+    /// One tick of three continuous speakers, as plaintext packets in arrival order: every speaker
+    /// sends one 20 ms frame per tick; every 10th tick two speakers' frames swap places and the
+    /// previous tick's frame of speaker 12 arrives late after its successor; every 25th tick
+    /// speaker 13's frame is lost; every 7th tick the server's UDP ping comes along.
+    fn speaker_tick(tick: usize, encoders: &mut [(u32, Encoder, Vec<i16>)], held: &mut Option<Vec<u8>>) -> Vec<Vec<u8>> {
+        let frame_number = tick as u64 * FRAME_NUMBER_STEP;
+        let mut packets = Vec::new();
+        for (session, encoder, pcm) in encoders.iter_mut() {
+            let mut opus = vec![0u8; 960];
+            let len = encoder.encode_i16(pcm, &mut opus).unwrap();
+            opus.truncate(len);
+            let plaintext = relayed_audio(*session, frame_number, &opus);
+            if *session == 13 && tick % 25 == 24 {
+                continue; // lost
+            }
+            if *session == 12 && tick % 10 == 4 {
+                *held = Some(plaintext); // arrives after the next one
+                continue;
+            }
+            packets.push(plaintext);
+            if *session == 12 {
+                if let Some(late) = held.take() {
+                    packets.push(late);
+                }
+            }
+        }
+        if tick % 10 == 9 {
+            packets.swap(0, 1);
+        }
+        if tick % 7 == 6 {
+            packets.push(mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Ping(
+                mumble_client::mumble_proto::udp::Ping { timestamp: tick as u64, ..Default::default() },
+            ))
+            .to_vec());
+        }
+        packets
     }
 
     /// Per-call allocation counts of one measured run: (calls, total allocations, worst call).
@@ -2042,6 +2104,137 @@ mod tests {
             self.total += n;
             self.worst = self.worst.max(n);
         }
+    }
+
+    /// Network to jitter buffer to mixer, the way `drive_connection` runs it: every received packet
+    /// goes through `handle_incoming` (UDP decrypts, the tunnel does not), and every 20 ms pump tick
+    /// renders one block from the jitter buffer and collects the talking changes. Three continuous
+    /// speakers, reordering, loss, pings. After the warm-up, nothing may allocate.
+    #[test]
+    fn the_receive_path_allocates_nothing_per_packet_or_tick() {
+        for transport in [Transport::Udp, Transport::Tunnel] {
+            let (mut path, mut server) = relay_rig();
+            let mut encoders: Vec<(u32, Encoder, Vec<i16>)> = [(11u32, 0.05f32), (12, 0.07), (13, 0.11)]
+                .into_iter()
+                .map(|(session, step)| (session, Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap(), alloc_sine(step)))
+                .collect();
+            let mut held = None;
+            let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
+            let mut block = Vec::new();
+            let (muted, volumes) = (std::collections::HashSet::new(), std::collections::HashMap::new());
+            let (mut incoming, mut render, mut changes) = (AllocTally::default(), AllocTally::default(), AllocTally::default());
+            let (mut audio, mut pings) = (0, 0);
+            let t0 = Instant::now();
+            for tick in 0..ALLOC_WARM_UP_TICKS + ALLOC_MEASURED_TICKS {
+                let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * tick as u64);
+                let measured = tick >= ALLOC_WARM_UP_TICKS;
+                for plaintext in speaker_tick(tick, &mut encoders, &mut held) {
+                    let packet = match transport {
+                        Transport::Udp => server.encrypt(&plaintext).unwrap(),
+                        Transport::Tunnel => plaintext,
+                    };
+                    let (n, outcome) = crate::alloc_count::count(|| path.handle_incoming(&packet, transport, now));
+                    match outcome {
+                        IncomingOutcome::Audio { samples, .. } => {
+                            assert_eq!(samples, crate::audio::FRAME_SAMPLES);
+                            audio += 1;
+                        }
+                        IncomingOutcome::Ping { .. } => pings += 1,
+                        _ => panic!("unexpected outcome on {transport:?} at tick {tick}"),
+                    }
+                    if measured {
+                        incoming.add(n);
+                    }
+                }
+                let (n, contributors) =
+                    crate::alloc_count::count(|| mixer.render(path.jitter_mut(), now, &mut block, &muted, &volumes));
+                if measured {
+                    render.add(n);
+                    assert_eq!(contributors, 3, "tick {tick}: all three speakers must be playing");
+                }
+                let (n, talking) = crate::alloc_count::count(|| path.jitter_mut().take_talking_changes().len());
+                if measured {
+                    changes.add(n);
+                    assert_eq!(talking, 0, "tick {tick}: continuous speech has no talk-spurt edges");
+                }
+            }
+            assert!(audio > 1_500 && pings > 70, "audio {audio}, pings {pings}");
+            assert_eq!(
+                (incoming.total, render.total, changes.total),
+                (0, 0, 0),
+                "{transport:?}: handle_incoming {incoming:?}, render {render:?}, take_talking_changes {changes:?}"
+            );
+        }
+    }
+
+    /// Talk-spurt edges are where the receive path may still allocate (STEP 9.6 residual): a speaker's
+    /// first packet creates their jitter stream and a talking change, the end of the spurt removes it.
+    /// Measured per spurt after a first spurt has warmed the buffers up; the frames inside a spurt
+    /// allocate nothing.
+    #[test]
+    fn a_talk_spurt_allocates_only_at_its_edges() {
+        let (mut path, mut server) = relay_rig();
+        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let pcm = alloc_sine(0.05);
+        let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
+        let mut block = Vec::new();
+        let (muted, volumes) = (std::collections::HashSet::new(), std::collections::HashMap::new());
+        let t0 = Instant::now();
+        let mut tick = 0u64;
+        let mut per_spurt = Vec::new();
+        let mut inside = AllocTally::default();
+        for spurt in 0..6u64 {
+            let mut edges = 0;
+            let mut talking = Vec::new();
+            for frame in 0..50u64 {
+                let mut opus = vec![0u8; 960];
+                let len = encoder.encode_i16(&pcm, &mut opus).unwrap();
+                opus.truncate(len);
+                let is_last = frame == 49;
+                let audio = mumble_client::mumble_proto::udp::Audio {
+                    header: Some(mumble_client::mumble_proto::udp::audio::Header::Context(0)),
+                    sender_session: 11,
+                    frame_number: (spurt * 50 + frame) * FRAME_NUMBER_STEP,
+                    opus_data: opus,
+                    is_terminator: is_last,
+                    ..Default::default()
+                };
+                let packet = server.encrypt(&mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Audio(audio))).unwrap();
+                let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * tick);
+                tick += 1;
+                let (n, changes) = crate::alloc_count::count(|| {
+                    path.handle_incoming(&packet, Transport::Udp, now);
+                    mixer.render(path.jitter_mut(), now, &mut block, &muted, &volumes);
+                    path.jitter_mut().take_talking_changes()
+                });
+                talking.extend(changes);
+                // Frame 0 creates the stream, frame 1 reaches the 40 ms target and starts playback.
+                if frame <= 1 || frame >= 48 {
+                    edges += n;
+                } else if spurt > 0 {
+                    inside.add(n);
+                }
+            }
+            // Drain what the jitter target still holds, until the speaker is removed.
+            for _ in 0..10 {
+                let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * tick);
+                tick += 1;
+                let (n, changes) = crate::alloc_count::count(|| {
+                    mixer.render(path.jitter_mut(), now, &mut block, &muted, &volumes);
+                    path.jitter_mut().take_talking_changes()
+                });
+                edges += n;
+                talking.extend(changes);
+            }
+            assert_eq!(talking, vec![(11, true), (11, false)], "spurt {spurt}");
+            per_spurt.push(edges);
+        }
+        // Measured on 2026-12-06: 10 for the first spurt (the PCM buffers and the maps warm up), then
+        // 5 per spurt: the talking change and the stream's queue node at the
+        // start, its residual buffer when playback starts, the finished list and the talking change at
+        // the end (STEP 9.6 §4).
+        assert!(per_spurt[1..].iter().all(|&n| n <= 5), "{per_spurt:?}");
+        assert_eq!(inside.total, 0, "{inside:?}");
     }
 
     /// The send path of `drive_connection`'s pump: UDP datagram, tunnel payload and UDP ping are encoded
