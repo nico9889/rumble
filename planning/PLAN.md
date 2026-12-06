@@ -1772,7 +1772,20 @@ request only after more than 5 s without a datagram that decrypts. Owner decisio
 icon with tooltip on the own roster row (radio/UDP muted, cable/fallback warning, cable/Force TCP normal colour; the
 row's accessible name names it); "UDP did not work" remembered per `host:port` in `settings.toml`; a new Settings
 "Network" page with "Force TCP mode", applied at once; a chat line with upstream's sentences on every automatic
-fallback and return. 574 → 583 tests.
+fallback and return. 574 → 583 tests. **R-D2 amended by the owner on 2026-12-06** (STEP 9.8): the icon is shown only
+while voice goes through TCP (fallback or Force TCP), never over UDP nor on a pre-1.5 server; the accessible name
+follows.
+
+### STEP 9.8 — Remaining UX items: transport icon, screen-reader roles, shortcut Clear, roster empty state — ✅ done (see `STEP_9.8_remaining_ux.md`)
+The owner's R-D2 amendment (WP-R02): the transport icon on the own roster row appears only while voice goes through
+TCP (cable, warning colour on the automatic fallback, normal colour under Force TCP, tooltips unchanged); nothing over
+UDP, and a pre-1.5 server reports no transport (the STEP 9.7 residual). The rest of the UI/UX review left by STEP
+9.5: F07, the chat log is a `Log` and polite live region whose messages are `ListItem`s named "Alice, 12:03: text"
+(own messages are not announced), and the VU bars are named ProgressIndicators ("Mic level", "Voice activity,
+threshold 60%"); F27, a Clear button on every Shortcuts row and a new bindable action "Clear chat log" (unbound by
+default); F34, the empty roster says "Not connected" with a "Connect…" button, or names the attempt while connecting.
+GPUI has no `live` API, so it is written on the node through the synthetic-children hook as GPUI Kit's `LiveRegion`
+does; the VU bars stay `ProgressIndicator` (the kit fixes the role). 583 → 590 tests.
 
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
@@ -1809,6 +1822,7 @@ Talking UI, already in v1 — STEP 7).
 | Workspace | Separate `rumble/`, `librumble` as a path dependency |
 | GUI | `gpui` + `gpui-component` (crates.io, exact pinned versions — see STEP 1; back on crates.io as GPUI Kit 0.12 / `gpui-pre` in STEP 9.3, after STEP 5.9's `git` period) |
 | Toolchain | Rust 1.100 for rumble (`rust-toolchain.toml`, STEP 9.3), required by GPUI Kit 0.12 |
+| Voice transport icon | Shown on the own roster row only while voice goes through TCP (automatic fallback or Force TCP), never over UDP or on a pre-1.5 server (owner decision 2026-12-06, amending WP-R02 R-D2; STEP 9.8) |
 | Legacy servers | Servers older than Mumble 1.5 (legacy voice format) are **not supported** for outgoing voice, by design in librumble (`LegacySendingNotSupported`); rumble shows a one-time notice and keeps the TCP channel (chat, roster) working (owner decision, 2026-12-05) |
 | System Keychain default | The system Keychain stays **opt-in** (off by default) for identity keys and server passwords, as decided in STEP 7.7; re-confirmed after the 2026-12 review (AR-06a), since STEP 9.4 already makes the file storage owner-only (0600/0700) (owner decision, 2026-12-05) |
 | Log/rich-text | Custom-sanitized HTML subset, no WebView, no JS |

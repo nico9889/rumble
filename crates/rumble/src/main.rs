@@ -168,6 +168,9 @@ impl RumbleWindow {
                 let net_bridge = self.net_bridge.clone();
                 ui::settings::update_voice_options(&net_bridge, cx, |o| o.transmit_mode = next_transmit_mode(o.transmit_mode));
             }
+            ShortcutAction::ClearLog => {
+                self.chat.update(cx, |view, cx| view.clear_log(cx));
+            }
         }
     }
 
@@ -186,7 +189,8 @@ impl RumbleWindow {
             | ShortcutAction::ToggleTalkingUi
             | ShortcutAction::ServerDisconnect
             | ShortcutAction::OpenSettings
-            | ShortcutAction::CycleTransmitMode => {
+            | ShortcutAction::CycleTransmitMode
+            | ShortcutAction::ClearLog => {
                 debug_assert!(false, "{action:?} is not a Hold action, release_shortcut should never be called for it");
             }
         }
@@ -1174,6 +1178,50 @@ mod tests {
         roster.update(cx, |roster, _cx| {
             assert!(roster.self_mute(), "F9 must reach the shortcut dispatch even while composing");
         });
+    }
+
+    /// STEP 9.8: the chat log's Clear is a bindable shortcut (`ClearLog`); on a function key it also fires while
+    /// the compose box has focus.
+    #[gpui::test]
+    async fn the_clear_log_shortcut_clears_the_chat_log(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings_dir = TestSettingsDir::new();
+        cx.update(|cx| {
+            let mut store = state::SettingsStore::at(settings_dir.path.join("settings.toml"));
+            store.bind_shortcut(ShortcutAction::ClearLog, state::KeyCombo::bare("f12"));
+            cx.set_global(store);
+        });
+
+        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+        let net_bridge = Rc::new(net_bridge);
+
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            let net_bridge = net_bridge.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
+                let app_menu_bar = AppMenuBar::new(cx);
+                let rumble_window =
+                    cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                *holder.borrow_mut() = Some(rumble_window.clone());
+                Root::new(rumble_window, window, cx)
+            })
+        };
+
+        let rumble_window = holder.borrow_mut().take().unwrap();
+        let chat = cx.update(|_window, cx| rumble_window.read(cx).chat.clone());
+        chat.update(cx, |chat, cx| {
+            chat.push_system_message("one".to_string());
+            chat.push_system_message("two".to_string());
+            cx.notify();
+        });
+
+        let bounds = cx.debug_bounds("chat-input").expect("chat-input element should have rendered bounds");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.simulate_keystrokes("f12");
+
+        chat.update(cx, |chat, _cx| assert!(chat.log().messages.is_empty(), "F12 (Clear chat log) empties the log"));
     }
 
     /// UX-03 (STEP 9.5): while an attempt runs, the title bar says so and offers Cancel; the OS title follows.

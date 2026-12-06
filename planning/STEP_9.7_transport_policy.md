@@ -100,6 +100,10 @@ to the running connection (R-D5).
 
 ## 5. Roster icon, accessible name, chat lines (task R5)
 
+> **Superseded in part by STEP 9.8** (owner decision of 2026-12-06 amending R-D2): no icon and no accessible-name
+> suffix while voice goes over UDP, and none on a pre-1.5 server; the `radio` icon and the UDP rows of the table
+> below are gone. The TCP rows are unchanged. See `STEP_9.8_remaining_ux.md` §1.
+
 - Two Lucide icons vendored as the others (`assets/icons/rumble/radio.svg`, `cable.svg`) and registered in
   `ui::assets` (constant, `load` arm, `list` entry).
 - Own user row only, after the name and the mute/deafen icon: `radio` for UDP, `cable` for the tunnel, coloured by
@@ -199,7 +203,8 @@ ring under `TransmitMode::Continuous`.
 
 - **Pre-1.5 servers:** no UDP ping is sent, so the icon stays "Voice over UDP (checking the connection)." for the
   whole connection, although outgoing voice is refused there (AR-03a notice) and the server tunnels its voice to us.
-  Cosmetic; a later change could hide the icon when outgoing voice is refused.
+  Cosmetic; a later change could hide the icon when outgoing voice is refused. **Fixed in STEP 9.8:** a legacy
+  session reports no transport, so no icon is shown.
 - **Non-Murmur servers** may treat the tunnelled ping differently (ADR-0052 R-1); unverified.
 - A server that never reports `good` falls back after 20 s and is remembered (ADR-0052 R-2, as upstream).
 - The memory is unbounded (one short entry per server that ever failed, as upstream's table) and has no UI to clear

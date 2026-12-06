@@ -9,6 +9,7 @@
   `fdedfa1`; `STEP_9.7_transport_policy.md`; `PLAN.md` STEP 9.7). The owner accepted R-D1..R-D6 as recommended
   (2026-12-06) on plan rev. 2; both prerequisites (STEP 9.6, librumble WP-L05 at `c156822`) had merged. Deviations from §2.4-§2.6
   are listed in the STEP log, §6.
+- **R-D2 amended on 2026-12-06 (owner decision), implemented in STEP 9.8:** option (B) replaces (A). See R-D2 in §2.7.
 
 **Target repository:** `rumble`. Base: `origin/main` `409895e` (STEP 9.6 merged, pinning librumble `6132f2e`).
 **Origin:** ADR-0014 D16 and D11, ADR-0015, `librumble/porting/plans/WP-L05-udp-transport-policy.md` (and ADR-0052
@@ -138,7 +139,8 @@ TCP.
   the setting and calls `NetworkBridge::set_force_tcp` (R-D5).
 - `state::Roster` (or the connection status) keeps the latest `VoiceTransportState`, cleared on disconnect.
 - Roster icon (R-D1, R-D2) with a tooltip; the own user row's accessible name (`user_row_label`, F06/F08) gains the
-  state in words, e.g. ", voice over TCP (fallback)".
+  state in words, e.g. ", voice over TCP (fallback)". (Since the R-D2 amendment of 2026-12-06, STEP 9.8: only while
+  voice goes through TCP.)
 - Chat log (R-D6) on `FellBack`/`Recovered`, upstream's sentences: "UDP packets cannot be sent to the server.
   Switching to TCP mode." / "… cannot be received from the server …" / "… cannot be sent to or received from the
   server …" / "UDP packets can be sent to and received from the server. Switching back to UDP mode." No line for
@@ -215,6 +217,14 @@ Gate for every task: `cargo fmt --check`, `cargo clippy --all-targets -- -D warn
 - (A) **Recommended:** always while voice is available, in a muted colour for UDP, a warning colour for the fallback,
   the normal colour for Force TCP; the tooltip always answers "how is my voice sent?".
 - (B) Only when voice is on TCP (fallback or forced): less clutter, but "no icon" is not discoverable as "UDP".
+
+> **Amended on 2026-12-06 (owner decision, after STEP 9.7 shipped (A)): (B) is taken.** The icon is an extra and
+> UDP is the normal case, so nothing is shown while voice goes over UDP. The cable icon appears only while voice goes
+> through TCP: the automatic fallback (warning colour) and Force TCP (normal colour), with the tooltips of STEP 9.7.
+> The own row's accessible name follows the icon: no ", voice over UDP" suffix, ", voice over TCP (fallback)" or
+> ", voice over TCP (Force TCP)" as before. A pre-1.5 (legacy) server reports no transport at all, so it shows no icon
+> either (before, it stayed on "Voice over UDP (checking the connection)."). Implemented in STEP 9.8
+> (`STEP_9.8_remaining_ux.md` §1); the `radio` icon and the muted tone were removed.
 
 **R-D3 — Key of the per-server memory** (O-3)
 - (A) **Recommended:** `"host:port"` as typed, the key of rumble's TLS pin store (`net/trust_store.rs:12-17`) and of

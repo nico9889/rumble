@@ -320,7 +320,7 @@ impl SettingsStore {
     }
 
     /// Removes any binding for `action` — used when the Shortcuts page reassigns a combo away from its
-    /// previous owner.
+    /// previous owner, and by a row's Clear button (F27, STEP 9.8).
     pub fn unbind_shortcut(&mut self, action: ShortcutAction) {
         self.settings.shortcuts.remove(&action);
         self.save();

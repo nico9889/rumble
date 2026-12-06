@@ -153,11 +153,10 @@ fn roster_row_surfaces(cx: &App) -> [Hsla; 5] {
     [sidebar, over(theme.list_active, sidebar), over(theme.accent, sidebar), over(theme.list_hover, sidebar), theme.background]
 }
 
-/// How strongly the voice transport icon on the own roster row stands out (WP-R02 part 2, R-D2).
+/// How strongly the voice transport icon on the own roster row stands out (WP-R02 part 2, R-D2 as amended
+/// on 2026-12-06: the icon is shown only while voice goes through TCP, so there is no tone for UDP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportIconTone {
-    /// Voice over UDP, the normal case: the theme's `muted_foreground`.
-    Muted,
     /// Voice on the TCP fallback because UDP does not work: the theme's `warning`.
     Warning,
     /// Voice through TCP because the user chose Force TCP: the theme's `foreground`.
@@ -170,7 +169,6 @@ pub enum TransportIconTone {
 pub fn transport_icon(tone: TransportIconTone, cx: &App) -> Hsla {
     let theme = cx.theme();
     let token = match tone {
-        TransportIconTone::Muted => theme.muted_foreground,
         TransportIconTone::Warning => theme.warning,
         TransportIconTone::Normal => theme.foreground,
     };
@@ -286,7 +284,7 @@ mod tests {
                 }
                 let ring = talking_ring(cx);
                 assert!(contrast_ratio(ring, over(theme.sidebar, background)) >= NON_TEXT, "{name}: talking ring");
-                for tone in [TransportIconTone::Muted, TransportIconTone::Warning, TransportIconTone::Normal] {
+                for tone in [TransportIconTone::Warning, TransportIconTone::Normal] {
                     let icon = transport_icon(tone, cx);
                     for surface in roster_row_surfaces(cx) {
                         assert!(contrast_ratio(icon, surface) >= NON_TEXT, "{name}: transport icon {tone:?}");

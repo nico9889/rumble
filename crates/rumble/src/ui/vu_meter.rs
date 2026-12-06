@@ -184,7 +184,7 @@ impl Render for VuMeter {
 
         v_flex()
             .gap_2()
-            .child(labeled_bar("Mic level", mic_level, bar_track("vu-mic", mic_level, mic_color, Some(mic_hold), cx.theme().foreground)))
+            .child(labeled_bar("Mic level", mic_level, bar_track("vu-mic", "Mic level".into(), mic_level, mic_color, Some(mic_hold), cx.theme().foreground)))
             .child(match (vad, vad_threshold) {
                 (Some(probability), Some(threshold)) => {
                     let color = match vad_band(probability, threshold) {
@@ -192,7 +192,8 @@ impl Render for VuMeter {
                         Band::Mid => cx.theme().yellow,
                         Band::High => cx.theme().green,
                     };
-                    labeled_bar("Voice activity", probability, bar_track("vu-vad", probability, color, Some(threshold), cx.theme().foreground))
+                    let name = vad_accessible_name(threshold);
+                    labeled_bar("Voice activity", probability, bar_track("vu-vad", name, probability, color, Some(threshold), cx.theme().foreground))
                         .into_any_element()
                 }
                 _ => div()
@@ -216,14 +217,30 @@ fn labeled_bar(label: &'static str, live: f32, bar: impl IntoElement) -> impl In
         .child(bar)
 }
 
+/// F07 (STEP 9.8): the VAD bar's accessible name also says where the threshold marker is, which is
+/// otherwise only drawn.
+pub(crate) fn vad_accessible_name(threshold: f32) -> SharedString {
+    format!("Voice activity, threshold {:.0}%", (threshold.clamp(0.0, 1.0) * 100.0).round()).into()
+}
+
 /// The shared visual shell both bars use: a `Progress` fill colored for the current band, plus an
 /// optional thin marker line (peak-hold for the mic bar, live threshold for the VAD bar) at
 /// `marker_fraction` (`[0.0, 1.0]`, same scale as `fill_fraction`).
-fn bar_track(id: &'static str, fill_fraction: f32, fill_color: Hsla, marker_fraction: Option<f32>, marker_color: Hsla) -> impl IntoElement {
+///
+/// F07 (STEP 9.8): GPUI Kit's `Progress` is a `ProgressIndicator` node with the value as a number from 0
+/// to 100; `name` makes it say which bar it is. The kit fixes the role, so it is not `Meter`.
+fn bar_track(
+    id: &'static str,
+    name: SharedString,
+    fill_fraction: f32,
+    fill_color: Hsla,
+    marker_fraction: Option<f32>,
+    marker_color: Hsla,
+) -> impl IntoElement {
     div()
         .relative()
         .w_full()
-        .child(Progress::new(id).value(fill_fraction.clamp(0.0, 1.0) * 100.0).color(fill_color))
+        .child(Progress::new(id).value(fill_fraction.clamp(0.0, 1.0) * 100.0).color(fill_color).accessibility_label(name))
         .when_some(marker_fraction, |el, fraction| {
             el.child(div().absolute().top(px(-2.0)).bottom(px(-2.0)).left(relative(fraction.clamp(0.0, 1.0))).w(px(2.0)).bg(marker_color))
         })
@@ -232,6 +249,12 @@ fn bar_track(id: &'static str, fill_fraction: f32, fill_color: Hsla, marker_frac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vad_bar_names_its_threshold() {
+        assert_eq!(vad_accessible_name(0.6), "Voice activity, threshold 60%");
+        assert_eq!(vad_accessible_name(1.5), "Voice activity, threshold 100%");
+    }
 
     #[test]
     fn mic_band_classifies_the_three_fixed_zones() {
