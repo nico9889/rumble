@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     actions, prelude::FluentBuilder, AnyElement, App, ClickEvent, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div, px,
+    KeyBinding, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, px,
     uniform_list,
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenu};
@@ -174,6 +174,8 @@ pub struct RosterView {
     row_focus: FocusHandle,
     /// F06: keeps the keyboard-selected row scrolled into view.
     scroll_handle: UniformListScrollHandle,
+    /// F34 (STEP 9.8): re-renders the empty state when the connection status changes.
+    _status_subscription: Subscription,
 }
 
 impl RosterView {
@@ -198,6 +200,7 @@ impl RosterView {
             list_focus: cx.focus_handle(),
             row_focus: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
+            _status_subscription: crate::ui::connection_status::observe(cx),
         }
     }
 
@@ -503,7 +506,10 @@ impl Render for RosterView {
                     .child(disconnect_button(self.roster.my_session.is_some(), self.net.clone())),
             )
             .child(transmit_indicator_row(self, cx))
-            .child({
+            // F34 (STEP 9.8): no channel yet (not connected, connecting, or joining) shows what is going on
+            // instead of a blank sidebar.
+            .when(self.roster.channels.is_empty(), |el| el.child(empty_state_element(&crate::ui::connection_status::current(cx), cx)))
+            .when(!self.roster.channels.is_empty(), |el| el.child({
                 let net = self.net.clone();
                 // F06 (STEP 9.5): the list is keyboard-operable — see `init`'s bindings and `roster_nav`.
                 div()
@@ -543,8 +549,59 @@ impl Render for RosterView {
                 // `.bg(secondary)` background, STEP 5.2, visibly stopped short of both edges). Fixed at
                 // the source in `render_row` (`.w_full()` on each `ListItem`), not by padding here.
                     )
-            })
+            }))
     }
+}
+
+/// What the roster says while it has no channel to show (F34, STEP 9.8, review: "When disconnected the
+/// sidebar is blank").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RosterEmptyState {
+    pub title: String,
+    pub detail: &'static str,
+    /// Whether to offer "Connect…" (opens the Server List, like Server › Connect...).
+    pub offer_connect: bool,
+}
+
+pub(crate) fn roster_empty_state(status: &crate::ui::connection_status::ConnectionStatus) -> RosterEmptyState {
+    use crate::ui::connection_status::Phase;
+    let waiting = |title: String, detail| RosterEmptyState { title, detail, offer_connect: false };
+    match &status.phase {
+        // A failure keeps its reason in the title bar; here it is simply "not connected".
+        Phase::Idle | Phase::ConnectFailed { .. } | Phase::ConnectionLost { .. } => RosterEmptyState {
+            title: "Not connected".to_string(),
+            detail: "Connect to a server to see its channels and users.",
+            offer_connect: true,
+        },
+        Phase::Connecting | Phase::AwaitingTrust => {
+            waiting(status.status_line(None).unwrap_or_default(), "Channels and users appear here once you're connected.")
+        }
+        // `ServerConnected` comes before the channel list.
+        Phase::Connected => waiting("Joining the server…".to_string(), "Channels and users appear here in a moment."),
+    }
+}
+
+fn empty_state_element(status: &crate::ui::connection_status::ConnectionStatus, cx: &App) -> impl IntoElement {
+    let state = roster_empty_state(status);
+    v_flex()
+        .id("roster-empty")
+        .debug_selector(|| "roster-empty".to_string())
+        // Plain strings are not in GPUI's accessibility tree: the group carries the same words.
+        .role(gpui::Role::Group)
+        .aria_label(state.title.clone())
+        .aria_description(state.detail)
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .p_4()
+        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(cx.theme().foreground).text_center().child(state.title))
+        .child(div().text_sm().text_color(crate::ui::colors::status_text_on(cx.theme().muted_foreground, cx.theme().sidebar, cx)).text_center().child(state.detail))
+        .when(state.offer_connect, |el| {
+            el.child(Button::new("roster-empty-connect").small().label("Connect…").on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(crate::ui::app_menu::OpenServerList), cx);
+            }))
+        })
 }
 
 /// What the transmit indicator under the roster toolbar says (UX-04, STEP 9.5, review F04): push-to-talk is
@@ -1165,6 +1222,73 @@ mod tests {
         }
         assert_eq!(transport_icon(fallback(FallbackReason::CannotReceive)).map(|i| i.tone), Some(TransportIconTone::Warning));
         assert_eq!(transport_icon(VoiceTransportState::Forced).map(|i| i.tone), Some(TransportIconTone::Normal));
+    }
+
+    /// F34 (STEP 9.8): the empty roster says why it is empty and offers "Connect…" only when not connected.
+    #[test]
+    fn the_empty_roster_says_what_is_going_on() {
+        use crate::ui::connection_status::{ConnectTarget, ConnectionStatus, Phase};
+        let not_connected = RosterEmptyState {
+            title: "Not connected".to_string(),
+            detail: "Connect to a server to see its channels and users.",
+            offer_connect: true,
+        };
+        let mut status = ConnectionStatus::default();
+        assert_eq!(roster_empty_state(&status), not_connected);
+
+        status.begin(ConnectTarget { label: "Home".to_string(), favorite_id: None });
+        assert_eq!(
+            roster_empty_state(&status),
+            RosterEmptyState {
+                title: "Connecting to Home…".to_string(),
+                detail: "Channels and users appear here once you're connected.",
+                offer_connect: false,
+            }
+        );
+        status.phase = Phase::AwaitingTrust;
+        assert_eq!(roster_empty_state(&status).title, "Waiting for you to trust the certificate of Home");
+        assert!(!roster_empty_state(&status).offer_connect);
+
+        status.phase = Phase::Connected;
+        assert_eq!(roster_empty_state(&status).title, "Joining the server…");
+        assert!(!roster_empty_state(&status).offer_connect);
+
+        status.phase = Phase::ConnectFailed { reason: "Wrong password.".to_string() };
+        assert_eq!(roster_empty_state(&status), not_connected);
+        status.phase = Phase::ConnectionLost { reason: "Kicked.".to_string() };
+        assert_eq!(roster_empty_state(&status), not_connected);
+    }
+
+    /// F34: the empty state replaces the list until the first channel arrives.
+    #[gpui::test]
+    async fn the_empty_state_shows_until_a_channel_arrives(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(crate::ui::init);
+        let dir = std::env::temp_dir().join(format!("rumble-roster-empty-test-{}", std::process::id()));
+        cx.update(|cx| cx.set_global(SettingsStore::at(dir.join("settings.toml"))));
+
+        let holder: Rc<RefCell<Option<Entity<RosterView>>>> = Rc::new(RefCell::new(None));
+        let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
+        let (_root, cx) = {
+            let holder = holder.clone();
+            cx.add_window_view(move |window, cx| {
+                let view = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
+                *holder.borrow_mut() = Some(view.clone());
+                Root::new(view, window, cx)
+            })
+        };
+        let view = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("roster-empty").is_some(), "no channel: the empty state is shown");
+        assert!(cx.debug_bounds("roster-list").is_none());
+
+        view.update(cx, |view, cx| {
+            view.roster = roster();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("roster-empty").is_none(), "the list replaces the empty state");
+        assert!(cx.debug_bounds("roster-list").is_some());
     }
 
     #[test]
