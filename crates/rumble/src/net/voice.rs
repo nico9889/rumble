@@ -757,6 +757,13 @@ impl VoicePath {
         &mut self.jitter
     }
 
+    /// A user left: drop their jitter stream and their Opus decoder. The server hands the session id to the
+    /// next user who connects, who must start from a fresh decoder (upstream PR #7402).
+    pub fn forget_sender(&mut self, session: u32) {
+        self.jitter.remove_speaker(session);
+        self.session.forget_sender(session);
+    }
+
     /// Drains whatever the capture ring gives us this tick into raw PCM frames, ready to be
     /// encoded+sent by [`Self::encode_frame`] — deliberately synchronous (no socket I/O here) so the
     /// caller can run this while holding the `VoiceEndpoints` mutex guard and only await afterward,

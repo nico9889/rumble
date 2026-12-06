@@ -1148,8 +1148,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         // A departed user's `session` is exactly the `sender_session` their voice
                         // packets carried — drop their jitter buffer now instead of waiting out
                         // `SPURT_TIMEOUT` on a stream that will never receive its terminator.
+                        // The Opus decoder goes too: a recycled session id must not inherit its state.
                         if let Some(path) = voice_path.as_mut() {
-                            path.jitter_mut().remove_speaker(user_remove.session);
+                            path.forget_sender(user_remove.session);
                         }
                         // The server hands this session id to the next user who connects — Local
                         // Mute/Volume must not carry over to them.
