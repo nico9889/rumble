@@ -19,6 +19,9 @@
 //!
 //! STEP 8 adds `log-out.svg` (`ui::roster`'s toolbar disconnect button) — no `IconName` variant covers
 //! it (checked against the full enum, same as every prior addition here).
+//!
+//! WP-R02 part 2 adds `radio.svg` and `cable.svg` (Lucide, as the others): the voice transport icon on
+//! the own roster row, `radio` for voice over UDP and `cable` for voice through the TCP tunnel.
 
 use std::borrow::Cow;
 
@@ -32,6 +35,8 @@ const USERS: &[u8] = include_bytes!("../../assets/icons/rumble/users.svg");
 const DOWNLOAD: &[u8] = include_bytes!("../../assets/icons/rumble/download.svg");
 const KEYBOARD: &[u8] = include_bytes!("../../assets/icons/rumble/keyboard.svg");
 const LOG_OUT: &[u8] = include_bytes!("../../assets/icons/rumble/log-out.svg");
+const RADIO: &[u8] = include_bytes!("../../assets/icons/rumble/radio.svg");
+const CABLE: &[u8] = include_bytes!("../../assets/icons/rumble/cable.svg");
 
 pub struct Assets;
 
@@ -46,6 +51,8 @@ impl AssetSource for Assets {
             "icons/rumble/download.svg" => Some(DOWNLOAD),
             "icons/rumble/keyboard.svg" => Some(KEYBOARD),
             "icons/rumble/log-out.svg" => Some(LOG_OUT),
+            "icons/rumble/radio.svg" => Some(RADIO),
+            "icons/rumble/cable.svg" => Some(CABLE),
             _ => None,
         };
         if let Some(bytes) = rumble_icon {
@@ -65,6 +72,8 @@ impl AssetSource for Assets {
             "icons/rumble/download.svg",
             "icons/rumble/keyboard.svg",
             "icons/rumble/log-out.svg",
+            "icons/rumble/radio.svg",
+            "icons/rumble/cable.svg",
         ];
         items.extend(RUMBLE_ICONS.iter().filter(|p| p.starts_with(path)).map(|p| SharedString::from(*p)));
         Ok(items)

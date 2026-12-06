@@ -20,6 +20,7 @@ pub mod vu_meter;
 
 pub use chat::ChatView;
 pub use roster::RosterView;
+pub(crate) use roster::transport_chat_line;
 
 use std::sync::Arc;
 

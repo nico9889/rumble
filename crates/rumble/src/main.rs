@@ -423,6 +423,7 @@ fn main() {
 
         let (net_bridge, net_events) = NetworkBridge::spawn(voice_endpoints, settings_snapshot.voice_options, level_stats);
         net_bridge.seed_self_audio(net::SelfAudioState { mute: settings_snapshot.self_mute, deaf: settings_snapshot.self_deaf });
+        net_bridge.seed_force_tcp(settings_snapshot.force_tcp);
         let net_bridge = Rc::new(net_bridge);
         // Best-effort: a missing/unavailable audio output device must not prevent the app from
         // starting, only silence notification sounds. `Rc`-wrapped so both this event loop and
@@ -772,20 +773,27 @@ fn main() {
                             cx.notify();
                         });
                     }
-                    // Only the transition to *unconfirmed* is worth a chat line. Bugfix: voice sending
-                    // now falls back to the TCP UDPTunnel automatically while unconfirmed (`net::bridge`'s
-                    // pump tick, `Connection::send_udp_tunnel`) — still worth a notice (tunnel latency is
-                    // worse than real UDP), just no longer "may be unavailable". The first-time
-                    // confirmation is the expected, silent common case.
-                    NetEvent::UdpStateChanged { confirmed: false } => {
-                        chat.update(cx, |view, cx| {
-                            view.push_system_message(
-                                "No confirmed UDP path to the server — voice is using a slower TCP fallback.".to_string(),
-                            );
+                    // WP-R02 part 2: how voice is sent. The per-server memory follows the automatic
+                    // transitions (marked on a fallback where UDP never worked, cleared on a return), the
+                    // own roster row shows the state, and an automatic fallback or return gets a chat line
+                    // with upstream's wording (R-D6).
+                    NetEvent::VoiceTransportChanged { server, state, transition } => {
+                        let (state, transition) = (*state, *transition);
+                        if let Some(update) = transition.and_then(net::TransportTransition::memory_update) {
+                            let server = server.clone();
+                            cx.update(|cx| cx.global_mut::<state::SettingsStore>().apply_udp_memory(&server, Some(update)));
+                        }
+                        roster.update(cx, |view, cx| {
+                            view.roster_mut().voice_transport = Some(state);
                             cx.notify();
                         });
+                        if let Some(line) = ui::transport_chat_line(state, transition) {
+                            chat.update(cx, |view, cx| {
+                                view.push_system_message(line.to_string());
+                                cx.notify();
+                            });
+                        }
                     }
-                    NetEvent::UdpStateChanged { confirmed: true } => {}
                     NetEvent::WelcomeText(welcome_text) => {
                         let welcome_text = welcome_text.clone();
                         chat.update(cx, |view, cx| {

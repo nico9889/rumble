@@ -140,7 +140,16 @@ impl ServerListWindow {
             None => None,
         };
 
-        self.net_bridge.connect(ConnectParams { host: favorite.host.clone(), port: favorite.port, username: favorite.username.clone(), password, identity });
+        // WP-R02 part 2: a server remembered as having no working UDP starts its voice on the TCP tunnel.
+        let udp_known_broken = cx.global::<SettingsStore>().udp_known_broken(&favorite.host, favorite.port);
+        self.net_bridge.connect(ConnectParams {
+            host: favorite.host.clone(),
+            port: favorite.port,
+            username: favorite.username.clone(),
+            password,
+            identity,
+            udp_known_broken,
+        });
         // UX-03: the row shows "Connecting…" with a Cancel button until the attempt ends; a failure is
         // shown at the top of this window (where Connect was clicked), not only in the main chat log.
         connection_status::begin_connecting(ConnectTarget { label: favorite.name.clone(), favorite_id: Some(favorite.id.clone()) }, cx);

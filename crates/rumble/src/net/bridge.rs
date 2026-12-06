@@ -11,17 +11,19 @@ use mumble_client::mumble_proto::tcp::reject::RejectType;
 use mumble_client::mumble_proto::tcp::{permission_denied, ChannelRemove, ChannelState, PermissionDenied, ServerConfig, TextMessage, UserRemove, UserState};
 use mumble_client::ping;
 use mumble_client::tcp::MessageType;
+use mumble_client::transport::VoiceRoute;
 use mumble_client::voice::CryptSetupUpdate;
 use mumble_client::{handshake, tls};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UdpSocket;
+use tokio::time::Instant as ClockInstant;
 
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
 use crate::net::client_cert_tls;
 use crate::net::trust_store::{self, TrustStore};
-use crate::net::voice::{self, Transport, VoicePath, VoiceSetup};
-pub use crate::net::voice::{QualityPreset, TransmitMode, VoiceOptions};
+use crate::net::voice::{self, Transport, TransportStart, VoicePath, VoiceSetup};
+pub use crate::net::voice::{FallbackReason, QualityPreset, TransmitMode, TransportTransition, VoiceOptions, VoiceTransportState};
 
 /// Parameters needed to open a connection — `ui::server_list` builds this from a `servers::Favorite`
 /// (STEP 8) plus its resolved password/identity, same shape needed since STEP 2.
@@ -39,6 +41,23 @@ pub struct ConnectParams {
     /// Presented as a TLS client-authentication certificate when set (STEP 3) — see
     /// `client_cert_tls`'s module doc. `None` connects anonymously, same as STEP 2.
     pub identity: Option<ClientCertificate>,
+    /// WP-R02 part 2: this server is remembered as having no working UDP (`state::Settings::
+    /// udp_broken_servers`, keyed by [`Self::server_key`]), so voice starts on the TCP tunnel and UDP is
+    /// probed in the background. Decided by the UI thread when it builds the params.
+    pub udp_known_broken: bool,
+}
+
+/// The key of the per-server "UDP did not work" memory (R-D3): `host:port` as typed, the same key the
+/// TLS pin store uses (`net::trust_store`).
+pub fn server_key(host: &str, port: u16) -> String {
+    format!("{host}:{port}")
+}
+
+impl ConnectParams {
+    /// This server's key in the per-server memories, see [`server_key`].
+    pub fn server_key(&self) -> String {
+        server_key(&self.host, self.port)
+    }
 }
 
 impl std::fmt::Debug for ConnectParams {
@@ -49,6 +68,7 @@ impl std::fmt::Debug for ConnectParams {
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("identity", &self.identity)
+            .field("udp_known_broken", &self.udp_known_broken)
             .finish()
     }
 }
@@ -64,19 +84,23 @@ pub struct SelfAudioState {
     pub deaf: bool,
 }
 
-/// What the local user chose for a connection's voice: the voice/DSP options and the starting
-/// self-mute/deafen state. Grouped only to keep `drive_connection`'s argument list short.
-#[derive(Debug, Clone, Copy)]
+/// What the local user chose for a connection's voice: the voice/DSP options, the starting
+/// self-mute/deafen state and the voice transport's start (Force TCP, the server's remembered UDP mark
+/// and its memory key). Grouped only to keep the connection functions' argument lists short.
+#[derive(Debug, Clone)]
 struct LocalVoice {
     options: VoiceOptions,
     self_audio: SelfAudioState,
+    transport: TransportStart,
 }
 
 /// Commands the UI side sends into the network thread, addressed to the bridge itself (as opposed to
 /// [`ConnectionCommand`], addressed to whichever connection is currently active).
 #[derive(Debug, Clone)]
 pub enum NetCommand {
-    Connect { params: ConnectParams, self_audio: SelfAudioState },
+    /// `force_tcp`: the Force TCP setting at the moment of the connect, stamped by `NetworkBridge` like
+    /// `self_audio` (WP-R02 part 2).
+    Connect { params: ConnectParams, self_audio: SelfAudioState, force_tcp: bool },
     Disconnect,
     /// STEP 7.1: updates the `VoiceOptions` `command_loop` hands to *future* connections — the
     /// "settings survive a reconnect" half of hot-apply. The "already-connected" half is
@@ -98,7 +122,7 @@ pub enum NetCommand {
     /// exactly like `Connect`. A separate variant rather than reusing `Connect` after a side-channel
     /// persist call: keeps `net::trust_store::TrustStore` reachable only from this thread (see that
     /// module's doc), with no direct UI-thread access to it at all.
-    AcceptCertificateAndConnect { digest: [u8; trust_store::DIGEST_LEN], params: ConnectParams, self_audio: SelfAudioState },
+    AcceptCertificateAndConnect { digest: [u8; trust_store::DIGEST_LEN], params: ConnectParams, self_audio: SelfAudioState, force_tcp: bool },
 }
 
 /// Commands the UI side sends to the *currently active* connection (STEP 4): moving the local user to
@@ -190,6 +214,10 @@ pub enum ConnectionCommand {
     /// category as `SetLocalMute` (no wire message, `drive_connection`-owned state). `volume`'s meaningful
     /// default is `1.0`, not `0.0` — see `state::settings::LocalUserPrefs::local_volume`'s doc.
     SetLocalVolume { session: u32, volume: f32 },
+    /// WP-R02 part 2 (R-D5): Force TCP mode switched in Settings, applied at once to the running
+    /// connection's voice transport (librumble `TransportPolicy::set_mode`): on, voice moves to the tunnel
+    /// and UDP pings stop; off, the UDP probe restarts. A no-op without a voice path.
+    SetForceTcp(bool),
 }
 
 /// Events the network thread reports back to the UI side, meant to be read from a `cx.spawn` task on
@@ -235,14 +263,12 @@ pub enum NetEvent {
     /// unaffected; surfaced as a chat system message the same way `ServerDisconnected`'s `reason` and
     /// `PermissionDenied` already are.
     VoiceUnavailable { reason: String },
-    /// STEP 6b: whether a real UDP path to the server has been confirmed — flips `true` on the first
-    /// `VoiceEvent::Ping` received over the actual socket (§5.1's `udp_confirmed`, whose policy
-    /// `librumble/porting/STEP_9.md` explicitly leaves to this caller; a ping arriving through the TCP
-    /// `UDPTunnel` fallback proves nothing about UDP reachability and is deliberately not counted).
-    /// Bugfix: used to also mean "voice can't be sent at all" while unconfirmed — no longer true,
-    /// `drive_connection`'s pump tick now falls back to `Connection::send_udp_tunnel` while unconfirmed
-    /// (see that method's doc), just at worse latency than real UDP.
-    UdpStateChanged { confirmed: bool },
+    /// WP-R02 part 2: how this connection's voice is sent changed (librumble's transport policy, in
+    /// rumble's own types). Sent when the voice path starts, on every automatic fallback and return
+    /// (`transition: Some`), on every Force TCP change, and when UDP is first confirmed both ways (for the
+    /// tooltip). `server` is the per-server memory key ([`server_key`]); the UI applies
+    /// `transition`'s [`TransportTransition::memory_update`] to it.
+    VoiceTransportChanged { server: String, state: VoiceTransportState, transition: Option<TransportTransition> },
     /// Who is currently transmitting — folded into `state::Roster::apply_talking` so the roster can
     /// highlight speakers (and the basis for STEP 7's Talking UI). For the local user, fired from
     /// `VoicePath::is_transmitting`'s own edge (STEP 6c: previously fired straight from the raw PTT
@@ -291,6 +317,8 @@ pub struct NetworkBridge {
     /// The last self-mute/deafen state the UI set (see [`SelfAudioState`]). A `Cell`: the bridge is
     /// owned through an `Rc` on the gpui thread only.
     self_audio: std::cell::Cell<SelfAudioState>,
+    /// The Force TCP setting (WP-R02 part 2), stamped into every connect like `self_audio`.
+    force_tcp: std::cell::Cell<bool>,
 }
 
 /// Bundles the two live audio-thread handles every connection-level function below needs — both always
@@ -349,19 +377,22 @@ impl NetworkBridge {
                 connection_commands: connection_command_tx,
                 thread: Some(thread),
                 self_audio: std::cell::Cell::new(SelfAudioState::default()),
+                force_tcp: std::cell::Cell::new(false),
             },
             event_rx,
         )
     }
 
     pub fn connect(&self, params: ConnectParams) {
-        let _ = self.commands.try_send(NetCommand::Connect { params, self_audio: self.self_audio.get() });
+        let _ = self.commands.try_send(NetCommand::Connect { params, self_audio: self.self_audio.get(), force_tcp: self.force_tcp.get() });
     }
 
     /// STEP 8.3: called from `ui::cert_trust`'s Accept button — see `NetCommand::
     /// AcceptCertificateAndConnect`'s doc.
     pub fn accept_certificate_and_connect(&self, digest: [u8; trust_store::DIGEST_LEN], params: ConnectParams) {
-        let _ = self.commands.try_send(NetCommand::AcceptCertificateAndConnect { digest, params, self_audio: self.self_audio.get() });
+        let _ = self
+            .commands
+            .try_send(NetCommand::AcceptCertificateAndConnect { digest, params, self_audio: self.self_audio.get(), force_tcp: self.force_tcp.get() });
     }
 
     /// STEP 8: called from `ui::server_list`'s Disconnect action and `ui::roster`'s toolbar button —
@@ -394,6 +425,18 @@ impl NetworkBridge {
     /// sending anything, so the very first connect already starts in it.
     pub fn seed_self_audio(&self, state: SelfAudioState) {
         self.self_audio.set(state);
+    }
+
+    /// WP-R02 part 2: the Force TCP setting changed (R-D4/R-D5). Remembered for the next connect and
+    /// applied at once to the running connection, if any.
+    pub fn set_force_tcp(&self, force_tcp: bool) {
+        self.force_tcp.set(force_tcp);
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetForceTcp(force_tcp));
+    }
+
+    /// Seeds the Force TCP setting (the persisted one, at startup) without sending anything.
+    pub fn seed_force_tcp(&self, force_tcp: bool) {
+        self.force_tcp.set(force_tcp);
     }
 
     /// Asks the active connection to send a chat message to `channel_id`. `html` is already-composed
@@ -551,10 +594,11 @@ async fn command_loop(
             command = commands.recv() => {
                 let Ok(command) = command else { break };
                 match command {
-                    NetCommand::Connect { params, self_audio } => {
-                        active = Some(spawn_connection(params, self_audio, active.take(), &connection_commands, events.clone(), voice_options, audio.clone()));
+                    NetCommand::Connect { params, self_audio, force_tcp } => {
+                        let local = local_voice(&params, voice_options, self_audio, force_tcp);
+                        active = Some(spawn_connection(params, local, active.take(), &connection_commands, events.clone(), audio.clone()));
                     }
-                    NetCommand::AcceptCertificateAndConnect { digest, params, self_audio } => {
+                    NetCommand::AcceptCertificateAndConnect { digest, params, self_audio, force_tcp } => {
                         // Persisted before connecting, not after: `run_connection`'s own digest check
                         // re-reads the store fresh (see its doc), so the retry must already see this
                         // accepted digest as trusted, or it would just fail the exact same check again.
@@ -566,7 +610,8 @@ async fn command_loop(
                             let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
                             continue;
                         }
-                        active = Some(spawn_connection(params, self_audio, active.take(), &connection_commands, events.clone(), voice_options, audio.clone()));
+                        let local = local_voice(&params, voice_options, self_audio, force_tcp);
+                        active = Some(spawn_connection(params, local, active.take(), &connection_commands, events.clone(), audio.clone()));
                     }
                     NetCommand::Disconnect => {
                         if let Some(handle) = active.take() {
@@ -608,16 +653,22 @@ async fn command_loop(
     }
 }
 
+/// The local voice choices of one connect: the current voice options, the stamped self-mute/deafen
+/// state and Force TCP, and the server's remembered UDP mark with its memory key.
+fn local_voice(params: &ConnectParams, options: VoiceOptions, self_audio: SelfAudioState, force_tcp: bool) -> LocalVoice {
+    let transport = TransportStart { server: params.server_key(), force_tcp, udp_known_broken: params.udp_known_broken };
+    LocalVoice { options, self_audio, transport }
+}
+
 /// Aborts whichever connection task `previous` names (if any) and its stale `ConnectionCommand`
 /// backlog, then spawns a fresh one — the shared shape `NetCommand::Connect` and
 /// `AcceptCertificateAndConnect` both need, factored out since it's identical either way.
 fn spawn_connection(
     params: ConnectParams,
-    self_audio: SelfAudioState,
+    local: LocalVoice,
     previous: Option<tokio::task::JoinHandle<()>>,
     connection_commands: &async_channel::Receiver<ConnectionCommand>,
     events: async_channel::Sender<NetEvent>,
-    voice_options: VoiceOptions,
     audio: AudioHandles,
 ) -> tokio::task::JoinHandle<()> {
     if let Some(handle) = previous {
@@ -628,7 +679,7 @@ fn spawn_connection(
     // server it targets and, once TCP connects, the peer address actually reached (`run_connection`
     // records it). A `warn` span so the fields are there under the default `warn` filter too.
     let span = tracing::warn_span!("connection", server = %format!("{}:{}", params.host, params.port), peer = tracing::field::Empty);
-    tokio::task::spawn(run_connection(params, self_audio, events, connection_commands.clone(), voice_options, audio).instrument(span))
+    tokio::task::spawn(run_connection(params, local, events, connection_commands.clone(), audio).instrument(span))
 }
 
 /// The disconnect reason shown when a stage of establishing the connection runs out of time, naming
@@ -665,16 +716,14 @@ fn describe_connect_error(host: &str, port: u16, error: &ConnectError, overall: 
 /// `drive_connection`'s tests for the rest). Mirrors `mumble-client`'s own `live_compat` example.
 async fn run_connection(
     params: ConnectParams,
-    self_audio: SelfAudioState,
+    local: LocalVoice,
     events: async_channel::Sender<NetEvent>,
     connection_commands: async_channel::Receiver<ConnectionCommand>,
-    voice_options: VoiceOptions,
     audio: AudioHandles,
 ) {
     // 30 s, the original client's `Settings::iConnectionTimeoutDurationMsec` default, used here as one
     // overall deadline (STEP 9.2's promise), see `run_connection_with_deadline`.
-    run_connection_with_deadline(params, self_audio, events, connection_commands, voice_options, audio, connect::CONNECT_TIMEOUT)
-        .await;
+    run_connection_with_deadline(params, local, events, connection_commands, audio, connect::CONNECT_TIMEOUT).await;
 }
 
 /// [`run_connection`] with the overall connect deadline as a parameter, so a test can use a short one.
@@ -687,10 +736,9 @@ async fn run_connection(
 /// start, whatever the number of addresses, with the stage that was running named in the message.
 async fn run_connection_with_deadline(
     params: ConnectParams,
-    self_audio: SelfAudioState,
+    local: LocalVoice,
     events: async_channel::Sender<NetEvent>,
     connection_commands: async_channel::Receiver<ConnectionCommand>,
-    voice_options: VoiceOptions,
     audio: AudioHandles,
     overall: std::time::Duration,
 ) {
@@ -788,7 +836,7 @@ async fn run_connection_with_deadline(
     tracing::debug!("handshake complete, session {}", outcome.session);
 
     let voice_setup = VoiceSetup { peer };
-    drive_connection(connection, outcome, &events, connection_commands, Some(voice_setup), LocalVoice { options: voice_options, self_audio }, audio).await;
+    drive_connection(connection, outcome, &events, connection_commands, Some(voice_setup), local, audio).await;
 }
 
 /// Curates a handshake failure into a message fit for the chat log — mirrors `MainWindow::msgReject`'s
@@ -840,7 +888,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     local: LocalVoice,
     audio: AudioHandles,
 ) {
-    let LocalVoice { options: voice_options, self_audio } = local;
+    let LocalVoice { options: voice_options, self_audio, transport: transport_start } = local;
     let my_session = outcome.session;
     let _ = events.send(NetEvent::ServerConnected { session: my_session }).await;
     // Bugfix: `HandshakeOutcome::welcome_text` was already decoded by `librumble` (`ServerSync.
@@ -866,7 +914,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
         .map(|endpoints| endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).capture_channels)
         .unwrap_or(1);
     let (udp_socket, mut voice_path): (Option<UdpSocket>, Option<VoicePath>) = match voice_setup {
-        Some(setup) => match VoicePath::start(&setup, &outcome, voice_options, audio.level_stats.clone(), capture_channels).await {
+        Some(setup) => match VoicePath::start(&setup, &outcome, voice_options, audio.level_stats.clone(), capture_channels, &transport_start).await {
             Ok((socket, path)) => (Some(socket), Some(path)),
             Err(e) => {
                 let reason = e.to_string();
@@ -887,6 +935,13 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
             let dropped = crate::audio::capture::discard_buffered(&mut guard.capture, capture_channels);
             tracing::debug!(dropped, "stale capture samples dropped at voice start");
         }
+    }
+    // WP-R02 part 2: the voice transport the connection starts with (UDP, the tunnel for a server
+    // remembered as UDP-broken, or Force TCP), reported once now and then on every change.
+    let server = transport_start.server;
+    let mut reported_transport: Option<VoiceTransportState> = None;
+    if let Some(path) = voice_path.as_ref() {
+        report_transport(path.transport_state(), &mut reported_transport, None, &server, events).await;
     }
     let mut udp_recv_buf = [0u8; 2048];
     // Servers older than Mumble 1.5 only accept the legacy voice format, which librumble does not send by
@@ -951,6 +1006,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // connection. Catches a peer that vanished without closing the socket, which the OS would otherwise
     // only notice after its own (minutes-long) TCP retransmission timeout. A late tick (stalled process)
     // is delayed, not burst, so a stall cannot count several pings at once and drop a healthy server.
+    // WP-R02 part 2: the same tick also sends the voice pings the transport policy asks for (a UDP ping
+    // unless Force TCP is on, a tunnelled one while voice is on the tunnel), replacing rumble's own 1 s
+    // UDP ping timer; every TCP pong feeds the policy.
     let mut keepalive = ping::KeepAlive::new(&Timeouts::default());
     let mut timestamp: u64 = 0;
 
@@ -959,14 +1017,6 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // it does anything).
     let mut voice_pump_timer = tokio::time::interval(std::time::Duration::from_millis(crate::audio::FRAME_MS));
     voice_pump_timer.tick().await;
-    // STEP 6b: drives both `UdpPolicy::on_tick` (unconfirm-on-timeout) and, once the interval it
-    // reports has elapsed, an outgoing UDP keepalive `Ping` (§6.1 point 6) — ticks at the fastest rate
-    // `UdpPolicy::ping_interval` can ever report (1s unconfirmed) and the arm itself decides whether
-    // enough time has actually passed for the slower confirmed rate.
-    let mut udp_ping_timer = tokio::time::interval(std::time::Duration::from_secs(1));
-    udp_ping_timer.tick().await;
-    let mut last_udp_ping_sent: Option<Instant> = None;
-    let mut udp_ping_timestamp: u64 = 0;
 
     let reason = 'connection: loop {
         // `biased;`: the arms are polled in the order written, not at random. The two periodic voice
@@ -995,12 +1045,12 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 outgoing.clear();
                 if let (false, Some(endpoints)) = (loopback_active, audio.endpoints.as_ref()) {
                     let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    path.drain_capture(&mut guard.capture, ptt_down, Instant::now(), &mut outgoing);
+                    path.drain_capture(&mut guard.capture, ptt_down, ClockInstant::now().into_std(), &mut outgoing);
 
                     if let Some(mixer) = mixer.as_mut() {
                         let block_len = guard.playback_channels * crate::audio::FRAME_SAMPLES;
                         if guard.playback.slots() >= block_len {
-                            mixer.render(path.jitter_mut(), Instant::now(), &mut playback_block, &local_audio.muted, &local_audio.volumes);
+                            mixer.render(path.jitter_mut(), ClockInstant::now().into_std(), &mut playback_block, &local_audio.muted, &local_audio.volumes);
                             // Deafened: still render (so the jitter buffer keeps draining normally
                             // and remote speakers still correctly report talking/not-talking) but
                             // discard the mixed audio instead of pushing it to the device -- silence,
@@ -1048,16 +1098,16 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // was lost (e.g. a restrictive NAT/firewall) — even though the TCP `UDPTunnel`
                     // fallback (`Connection::send_udp_tunnel`) has existed since STEP 6b for exactly
                     // this case, nothing ever routed through it.
-                    // `path.udp`'s own ping loop (the `udp_ping_timer` arm below) keeps probing UDP
-                    // regardless of which transport is currently carrying audio, so this reverts to
-                    // UDP automatically the moment it's confirmed again. A dropped UDP datagram stays
+                    // WP-R02 part 2: librumble's transport policy decides per frame (`path.route()`);
+                    // the keep-alive tick keeps probing UDP while voice is on the tunnel, so voice
+                    // returns to UDP on its own once UDP works again. A dropped UDP datagram stays
                     // best-effort (never fatal, matching real-world UDP semantics); a failed tunnel
                     // write is a broken TCP stream — same fatal treatment as every other `connection.*`
                     // call in this loop, since a partial write corrupts the frame boundary for
                     // everything sent after it.
                     // WP-R02: the tunnel carries the plaintext packet, so the frame is encoded for the
                     // transport chosen here rather than once for both.
-                    if path.udp.confirmed() {
+                    if path.route() == VoiceRoute::Udp {
                         match path.encode_frame(pcm, is_terminator) {
                             Ok(packet) => {
                                 let _ = socket.send(packet).await;
@@ -1117,20 +1167,6 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 // this drains every tick regardless of the `voice_endpoints`/`mixer` branch above.
                 for (session, talking) in path.jitter_mut().take_talking_changes() {
                     let _ = events.send(NetEvent::TalkingChanged { session, talking }).await;
-                }
-            }
-            _ = udp_ping_timer.tick(), if voice_path.is_some() => {
-                let (socket, path) = (udp_socket.as_ref().unwrap(), voice_path.as_mut().unwrap());
-                let now = Instant::now();
-                if let Some(confirmed) = path.udp.on_tick(now) {
-                    let _ = events.send(NetEvent::UdpStateChanged { confirmed }).await;
-                }
-                if last_udp_ping_sent.is_none_or(|sent| now.duration_since(sent) >= path.udp.ping_interval()) {
-                    udp_ping_timestamp += 1;
-                    if let Err(e) = path.send_udp_ping(socket, udp_ping_timestamp).await {
-                        tracing::warn!("voice ping failed: {e}");
-                    }
-                    last_udp_ping_sent = Some(now);
                 }
             }
             event = connection.next_event() => match event {
@@ -1195,7 +1231,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // decryption by `VoicePath::handle_incoming`, so it never triggers a resync request.
                     Message::UdpTunnel(payload) => {
                         if let Some(path) = voice_path.as_mut() {
-                            let resend_resync = handle_voice_incoming(path, &payload, Transport::Tunnel, events).await;
+                            let resend_resync = handle_voice_incoming(path, &payload, Transport::Tunnel);
                             if resend_resync {
                                 let reply = voice::build_resync_request();
                                 if let Err(e) = connection.send_raw(MessageType::CryptSetup, &reply).await {
@@ -1205,8 +1241,22 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                     // A Ping reply proves the server is still there (`ServerHandler::message`
-                    // resets `iInFlightTCPPings` the same way).
-                    Message::Ping(_) => keepalive.on_pong(),
+                    // resets `iInFlightTCPPings` the same way). WP-R02 part 2: its `good` count (the
+                    // server's count of our UDP datagrams) and ours feed the transport policy; a
+                    // fallback sends one tunnelled ping at once, so that the server moves our incoming
+                    // voice to TCP too (ADR-0052 D-10).
+                    Message::Ping(ping) => {
+                        keepalive.on_pong();
+                        if let Some(path) = voice_path.as_mut() {
+                            let transition = path.on_tcp_pong(&ping, ClockInstant::now());
+                            if matches!(transition, Some(TransportTransition::FellBack { .. })) && path.ping_plan().tunnel {
+                                if let Err(e) = send_tunnel_ping(&mut connection, path, timestamp).await {
+                                    break Some(e.to_string());
+                                }
+                            }
+                            report_transport(path.transport_state(), &mut reported_transport, transition, &server, events).await;
+                        }
+                    }
                     // Version/Authenticate/Reject/ServerSync only matter during the handshake
                     // (already consumed by `Connection::from_stream`). Everything else here is now
                     // decoded by `librumble` (STEP 5.7's dependency — see `mumble_client::message`'s
@@ -1239,8 +1289,22 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
             },
             tick = keepalive.tick() => match tick {
                 ping::Tick::Ping => {
-                    let stats = voice_path.as_ref().map(VoicePath::ping_stats).unwrap_or_default();
                     timestamp += 1;
+                    // The voice pings go first, so the reply to this TCP ping usually counts them.
+                    if let (Some(path), Some(socket)) = (voice_path.as_mut(), udp_socket.as_ref()) {
+                        let plan = path.ping_plan();
+                        if plan.tunnel {
+                            if let Err(e) = send_tunnel_ping(&mut connection, path, timestamp).await {
+                                break Some(e.to_string());
+                            }
+                        }
+                        if plan.udp {
+                            if let Err(e) = path.send_udp_ping(socket, timestamp, ClockInstant::now()).await {
+                                tracing::warn!("voice ping failed: {e}");
+                            }
+                        }
+                    }
+                    let stats = voice_path.as_ref().map(VoicePath::ping_stats).unwrap_or_default();
                     if let Err(e) = connection.send_ping(timestamp, &stats).await {
                         break Some(e.to_string());
                     }
@@ -1254,7 +1318,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 match result {
                     Ok(n) => {
                         let path = voice_path.as_mut().unwrap();
-                        let resend_resync = handle_voice_incoming(path, &udp_recv_buf[..n], Transport::Udp, events).await;
+                        let resend_resync = handle_voice_incoming(path, &udp_recv_buf[..n], Transport::Udp);
                         if resend_resync {
                             let reply = voice::build_resync_request();
                             if let Err(e) = connection.send_raw(MessageType::CryptSetup, &reply).await {
@@ -1367,6 +1431,18 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         local_audio.set_volume(session, volume);
                         Ok(())
                     }
+                    ConnectionCommand::SetForceTcp(force_tcp) => match voice_path.as_mut() {
+                        Some(path) => {
+                            let plan = path.set_force_tcp(force_tcp, ClockInstant::now());
+                            report_transport(path.transport_state(), &mut reported_transport, None, &server, events).await;
+                            if plan.tunnel {
+                                send_tunnel_ping(&mut connection, path, timestamp).await
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        None => Ok(()),
+                    },
                 };
                 if let Err(e) = result {
                     if e.is_fatal() {
@@ -1427,28 +1503,66 @@ impl LocalAudioPrefs {
     }
 }
 
+/// Sends `NetEvent::VoiceTransportChanged` for an automatic transition, or when the shown state (the
+/// policy's state and its "UDP confirmed" hint, `VoicePath::transport_state`) differs from the last one
+/// reported.
+async fn report_transport(
+    state: VoiceTransportState,
+    reported: &mut Option<VoiceTransportState>,
+    transition: Option<TransportTransition>,
+    server: &str,
+    events: &async_channel::Sender<NetEvent>,
+) {
+    if transition.is_none() && *reported == Some(state) {
+        return;
+    }
+    *reported = Some(state);
+    match transition {
+        Some(transition) => tracing::info!(?transition, ?state, "voice transport changed"),
+        None => tracing::debug!(?state, "voice transport state"),
+    }
+    let _ = events.send(NetEvent::VoiceTransportChanged { server: server.to_owned(), state, transition }).await;
+}
+
+/// Sends one plaintext ping through the TCP tunnel (ADR-0052 D-10: Murmur drops it, but it moves this
+/// client's incoming voice to TCP). Nothing is sent on a legacy session, which cannot encode it; a
+/// locally refused send is logged and dropped. Only a fatal send error is returned.
+async fn send_tunnel_ping<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: &mut Connection<S>,
+    path: &mut VoicePath,
+    timestamp: u64,
+) -> Result<(), mumble_client::connection::SendError> {
+    let payload = match path.encode_tunnel_ping(timestamp) {
+        Ok(payload) => payload,
+        Err(e) => {
+            tracing::debug!("no tunnelled ping: {e}");
+            return Ok(());
+        }
+    };
+    match connection.send_udp_tunnel(payload).await {
+        Err(e) if e.is_fatal() => Err(e),
+        Err(e) => {
+            tracing::warn!("tunnelled ping refused locally: {e}");
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
 /// Decrypts and dispatches one incoming voice packet (a real UDP datagram, or an unwrapped
 /// `Message::UdpTunnel` payload). `path.handle_incoming` already fed any `Audio` event straight into
 /// its jitter buffer (rendered by the pump tick, see `drive_connection`'s `voice_pump_timer` arm) —
-/// this just logs and reports `UdpPolicy` confirmation changes as a `NetEvent`. Returns whether the
-/// caller should now send `voice::build_resync_request()` over the TCP control channel — left to the
-/// caller since only it holds the `Connection` to send on.
-async fn handle_voice_incoming(
-    path: &mut VoicePath,
-    packet: &[u8],
-    transport: Transport,
-    events: &async_channel::Sender<NetEvent>,
-) -> bool {
-    match path.handle_incoming(packet, transport, Instant::now()) {
+/// this just logs. Returns whether the caller should now send `voice::build_resync_request()` over the
+/// TCP control channel (librumble's `ResyncRule`, inside `handle_incoming`) — left to the caller since
+/// only it holds the `Connection` to send on.
+fn handle_voice_incoming(path: &mut VoicePath, packet: &[u8], transport: Transport) -> bool {
+    match path.handle_incoming(packet, transport, ClockInstant::now()) {
         voice::IncomingOutcome::Audio { sender_session, frame_number, samples, is_terminator } => {
             tracing::debug!(sender_session, frame_number, samples, is_terminator, "voice frame received");
             false
         }
-        voice::IncomingOutcome::Ping { timestamp, udp_confirmed_changed } => {
+        voice::IncomingOutcome::Ping { timestamp } => {
             tracing::debug!(timestamp, ?transport, "voice ping received");
-            if let Some(confirmed) = udp_confirmed_changed {
-                let _ = events.send(NetEvent::UdpStateChanged { confirmed }).await;
-            }
             false
         }
         // `mumble-client`'s `legacy-udp` feature is on by default and not disabled by `rumble`'s
@@ -1459,6 +1573,10 @@ async fn handle_voice_incoming(
         }
         voice::IncomingOutcome::MalformedTunnelPacket => {
             tracing::debug!("malformed tunnelled voice packet ignored");
+            false
+        }
+        voice::IncomingOutcome::MalformedUdpPacket => {
+            tracing::debug!("undecodable voice datagram ignored");
             false
         }
         voice::IncomingOutcome::DecryptFailed { resend_resync_request } => {
@@ -1610,6 +1728,10 @@ mod tests {
         async_channel::unbounded()
     }
 
+    fn test_local_voice() -> LocalVoice {
+        LocalVoice { options: VoiceOptions::default(), self_audio: SelfAudioState::default(), transport: TransportStart::default() }
+    }
+
     fn no_audio() -> AudioHandles {
         AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }
     }
@@ -1626,11 +1748,11 @@ mod tests {
             drop(socket);
         });
 
-        let params = ConnectParams { host: "127.0.0.1".into(), port, username: "u".into(), password: None, identity: None };
+        let params = ConnectParams { host: "127.0.0.1".into(), port, username: "u".into(), password: None, identity: None, udp_known_broken: false };
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
         let started = Instant::now();
-        run_connection_with_deadline(params, SelfAudioState::default(), events_tx, commands_rx, VoiceOptions::default(), no_audio(), std::time::Duration::from_millis(300))
+        run_connection_with_deadline(params, test_local_voice(), events_tx, commands_rx, no_audio(), std::time::Duration::from_millis(300))
             .await;
 
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "must give up at the deadline, not hang");
@@ -1652,10 +1774,10 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         }; // dropped: the port is closed again
-        let params = ConnectParams { host: "127.0.0.1".into(), port, username: "u".into(), password: None, identity: None };
+        let params = ConnectParams { host: "127.0.0.1".into(), port, username: "u".into(), password: None, identity: None, udp_known_broken: false };
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        run_connection_with_deadline(params, SelfAudioState::default(), events_tx, commands_rx, VoiceOptions::default(), no_audio(), std::time::Duration::from_secs(10))
+        run_connection_with_deadline(params, test_local_voice(), events_tx, commands_rx, no_audio(), std::time::Duration::from_secs(10))
             .await;
         match events_rx.recv().await.unwrap() {
             NetEvent::ServerDisconnected { reason: Some(reason) } => {
@@ -1737,7 +1859,7 @@ mod tests {
             Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, no_audio()).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, no_audio()).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
@@ -1787,7 +1909,7 @@ mod tests {
             Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, no_audio()).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, no_audio()).await;
 
         assert_eq!(server.await.unwrap(), 12);
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -1858,10 +1980,15 @@ mod tests {
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
         let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
-        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        // WP-R02 part 2: the voice path reports the transport it starts on.
+        assert_eq!(
+            events_rx.recv().await.unwrap(),
+            NetEvent::VoiceTransportChanged { server: String::new(), state: VoiceTransportState::Udp { confirmed: false }, transition: None }
+        );
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
     }
@@ -1889,7 +2016,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
@@ -1926,7 +2053,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::WelcomeText("<b>hi</b>".to_string()));
@@ -1959,7 +2086,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         // No WelcomeText in between — straight to InitialSyncComplete.
@@ -1998,7 +2125,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2039,7 +2166,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 0 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
@@ -2094,7 +2221,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         match events_rx.recv().await.unwrap() {
@@ -2160,7 +2287,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
@@ -2218,7 +2345,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::MoveToChannel(12)).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2258,7 +2385,7 @@ mod tests {
         let (events_tx, _events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = async_channel::unbounded();
         let self_audio = SelfAudioState { mute: false, deaf: true };
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio }, no_audio()).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio, transport: TransportStart::default() }, no_audio()).await;
         server.await.unwrap();
     }
 
@@ -2271,6 +2398,21 @@ mod tests {
         bridge.set_self_mute(false);
         bridge.set_self_deaf(false);
         assert_eq!(bridge.self_audio.get(), SelfAudioState::default());
+    }
+
+    /// WP-R02 part 2: Force TCP is stamped into every connect like the self-audio state, and the
+    /// server's memory key and mark come from the connect params.
+    #[test]
+    fn the_bridge_remembers_force_tcp_for_the_next_connect() {
+        let (bridge, _events) = NetworkBridge::spawn(None, VoiceOptions::default(), None);
+        bridge.seed_force_tcp(true);
+        assert!(bridge.force_tcp.get());
+        bridge.set_force_tcp(false);
+        assert!(!bridge.force_tcp.get());
+
+        let params = ConnectParams { host: "voice.example.org".into(), port: 64738, username: "u".into(), password: None, identity: None, udp_known_broken: true };
+        let local = local_voice(&params, VoiceOptions::default(), SelfAudioState::default(), true);
+        assert_eq!(local.transport, TransportStart { server: "voice.example.org:64738".into(), force_tcp: true, udp_known_broken: true });
     }
 
     #[tokio::test]
@@ -2306,7 +2448,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SendTextMessage { channel_id: 3, html: "<b>hi</b>".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2349,7 +2491,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::KickUser { session: 9, reason: "spamming".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2392,7 +2534,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::MoveUserToChannel { session: 9, channel_id: 0 }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2434,7 +2576,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::BanUser { session: 9, reason: "abuse".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2478,7 +2620,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SetUserMute { session: 9, muted: true }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2522,7 +2664,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::ToggleChannelListening { channel_id: 12, listening: true }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2566,7 +2708,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SendPrivateMessage { sessions: vec![9], html: "hi there".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2612,7 +2754,7 @@ mod tests {
             .await
             .unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2665,11 +2807,374 @@ mod tests {
             .unwrap();
 
         let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
-        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), LocalVoice { options: VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), LocalVoice { options: VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
+        // WP-R02 part 2: the voice path reports the transport it starts on.
+        assert_eq!(
+            events_rx.recv().await.unwrap(),
+            NetEvent::VoiceTransportChanged { server: String::new(), state: VoiceTransportState::Udp { confirmed: false }, transition: None }
+        );
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // WP-R02 part 2: the voice transport policy wired into `drive_connection` (paused clock)
+    // ---------------------------------------------------------------------------------------------
+
+    /// One scripted connection for the transport tests: a Murmur stand-in on a duplex TCP stream and a
+    /// loopback UDP socket, driven on tokio's paused clock (the 5 s keep-alive ticks take no real time).
+    struct TransportRig {
+        /// Whether the server counts and echoes our UDP datagrams at this time since the start (it always
+        /// reads them, to record what arrived).
+        udp_works: fn(std::time::Duration) -> bool,
+        /// When the server hangs up (and the test ends).
+        end: std::time::Duration,
+        force_tcp: bool,
+        udp_known_broken: bool,
+        /// A server older than 1.5 (legacy voice format).
+        legacy_server: bool,
+        /// When 100 ms of speech is captured (Continuous transmission).
+        speech_at: Vec<std::time::Duration>,
+        commands: Vec<(std::time::Duration, ConnectionCommand)>,
+    }
+
+    impl Default for TransportRig {
+        fn default() -> Self {
+            Self {
+                udp_works: |_| true,
+                end: std::time::Duration::from_secs(60),
+                force_tcp: false,
+                udp_known_broken: false,
+                legacy_server: false,
+                speech_at: Vec::new(),
+                commands: Vec::new(),
+            }
+        }
+    }
+
+    /// What the server saw and the client reported, in milliseconds since the start.
+    #[derive(Debug, Default)]
+    struct TransportSeen {
+        tcp_pings: Vec<u64>,
+        udp_datagrams: Vec<u64>,
+        udp_pings: Vec<u64>,
+        udp_audio: Vec<u64>,
+        tunnel_pings: Vec<u64>,
+        tunnel_audio: Vec<u64>,
+        transport_events: Vec<(u64, VoiceTransportState, Option<TransportTransition>)>,
+    }
+
+    impl TransportSeen {
+        fn count_between(times: &[u64], from_ms: u64, to_ms: u64) -> usize {
+            times.iter().filter(|&&t| (from_ms..to_ms).contains(&t)).count()
+        }
+    }
+
+    const RIG_KEY: [u8; 16] = [1; 16];
+    const RIG_CLIENT_NONCE: [u8; 16] = [2; 16];
+    const RIG_SERVER_NONCE: [u8; 16] = [3; 16];
+
+    async fn run_transport_rig(rig: TransportRig) -> TransportSeen {
+        use mumble_client::udp::{self as wire, UdpMessage};
+        let start = ClockInstant::now();
+        let ms = move || start.elapsed().as_millis() as u64;
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let (mut server_read, mut server_write) = tokio::io::split(server_io);
+
+        // The server's UDP side is a plain non-blocking std socket, drained on every server wake-up, so
+        // what arrived is read at the virtual instant it was sent.
+        let server_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server_udp.set_nonblocking(true).unwrap();
+        let server_addr = server_udp.local_addr().unwrap();
+        let legacy_server = rig.legacy_server;
+
+        let server = tokio::spawn(async move {
+            use mumble_client::tcp::MessageType;
+            mumble_client::tcp::read_frame(&mut server_read).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_read).await.unwrap(); // Authenticate
+            if legacy_server {
+                let version = mumble_client::mumble_proto::tcp::Version { version_v1: Some(0x0001_0400), ..Default::default() };
+                mumble_client::message::write_message(&mut server_write, MessageType::Version, &version).await.unwrap();
+            }
+            let crypt_setup = mumble_client::mumble_proto::tcp::CryptSetup {
+                key: Some(RIG_KEY.to_vec()),
+                client_nonce: Some(RIG_CLIENT_NONCE.to_vec()),
+                server_nonce: Some(RIG_SERVER_NONCE.to_vec()),
+            };
+            mumble_client::message::write_message(&mut server_write, MessageType::CryptSetup, &crypt_setup).await.unwrap();
+            let sync = mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() };
+            mumble_client::message::write_message(&mut server_write, MessageType::ServerSync, &sync).await.unwrap();
+
+            // Frames are read on their own task: `read_frame` is not cancel-safe inside `select!`.
+            let (frames_tx, frames_rx) = async_channel::unbounded();
+            tokio::spawn(async move {
+                while let Ok(frame) = mumble_client::tcp::read_frame(&mut server_read).await {
+                    if frames_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut crypt = mumble_client::voice_crypto::VoiceCryptState::new(&RIG_KEY, RIG_SERVER_NONCE, RIG_CLIENT_NONCE);
+            let mut good = 0u32;
+            let mut seen = TransportSeen::default();
+            let mut poll = tokio::time::interval(std::time::Duration::from_millis(10));
+            let mut datagram = [0u8; 2048];
+            loop {
+                let frame = tokio::select! {
+                    frame = frames_rx.recv() => frame.ok(),
+                    _ = poll.tick() => None,
+                };
+                let now = ms();
+                // UDP first: the client sends a tick's UDP ping just before its TCP ping.
+                while let Ok((len, client)) = server_udp.recv_from(&mut datagram) {
+                    seen.udp_datagrams.push(now);
+                    let Ok(plain) = crypt.decrypt(&datagram[..len]) else { continue };
+                    if !(rig.udp_works)(start.elapsed()) {
+                        continue;
+                    }
+                    good += 1;
+                    match wire::decode(&plain) {
+                        Ok(UdpMessage::Ping(_)) => {
+                            seen.udp_pings.push(now);
+                            let echo = crypt.encrypt(&plain).unwrap();
+                            let _ = server_udp.send_to(&echo, client);
+                        }
+                        Ok(UdpMessage::Audio(_)) => seen.udp_audio.push(now),
+                        Err(_) => {}
+                    }
+                }
+                if let Some(frame) = frame {
+                    if frame.type_id == MessageType::Ping as u16 {
+                        seen.tcp_pings.push(now);
+                        let pong = mumble_client::mumble_proto::tcp::Ping { good: Some(good), ..Default::default() };
+                        if mumble_client::message::write_message(&mut server_write, MessageType::Ping, &pong).await.is_err() {
+                            break;
+                        }
+                    } else if frame.type_id == MessageType::UdpTunnel as u16 {
+                        match wire::decode(&frame.payload) {
+                            Ok(UdpMessage::Ping(_)) => seen.tunnel_pings.push(now),
+                            Ok(UdpMessage::Audio(_)) => seen.tunnel_audio.push(now),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                if start.elapsed() >= rig.end {
+                    break;
+                }
+            }
+            drop(server_write);
+            seen
+        });
+
+        let (connection, outcome) = Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = test_connection_commands();
+        let (mut capture, capture_rx) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 64);
+        let (playback, _playback_rx) = rtrb::RingBuffer::<f32>::new(crate::audio::FRAME_SAMPLES * 8);
+        let endpoints = crate::audio::VoiceEndpoints { playback, playback_channels: 1, capture: capture_rx, capture_channels: 1 };
+        let audio = AudioHandles {
+            endpoints: Some(std::sync::Arc::new(std::sync::Mutex::new(endpoints))),
+            level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()),
+        };
+        let local = LocalVoice {
+            options: VoiceOptions { transmit_mode: TransmitMode::Continuous, aec_enabled: false, ..Default::default() },
+            self_audio: SelfAudioState::default(),
+            transport: TransportStart { server: "rig:64738".into(), force_tcp: rig.force_tcp, udp_known_broken: rig.udp_known_broken },
+        };
+
+        let collector = tokio::spawn(async move {
+            let mut events = Vec::new();
+            while let Ok(event) = events_rx.recv().await {
+                if let NetEvent::VoiceTransportChanged { server, state, transition } = event {
+                    assert_eq!(server, "rig:64738");
+                    events.push((ms(), state, transition));
+                }
+            }
+            events
+        });
+        // Speech and commands on their own timeline, next to the connection.
+        let mut script: Vec<(std::time::Duration, Option<ConnectionCommand>)> =
+            rig.speech_at.iter().map(|&at| (at, None)).chain(rig.commands.into_iter().map(|(at, c)| (at, Some(c)))).collect();
+        script.sort_by_key(|(at, _)| *at);
+        let driver = async move {
+            for (at, command) in script {
+                tokio::time::sleep_until(start + at).await;
+                match command {
+                    Some(command) => commands_tx.send(command).await.unwrap(),
+                    None => {
+                        for i in 0..crate::audio::FRAME_SAMPLES * 5 {
+                            let _ = capture.push(((i as f32 * 0.05).sin() * 8000.0) as i16);
+                        }
+                    }
+                }
+            }
+            // Keeps the command channel open until the connection ends.
+            std::future::pending::<()>().await;
+        };
+        let voice_setup = VoiceSetup { peer: server_addr };
+        tokio::select! {
+            () = drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), local, audio) => {}
+            () = driver => unreachable!(),
+        }
+        drop(events_tx);
+        let mut seen = server.await.unwrap();
+        seen.transport_events = collector.await.unwrap();
+        seen
+    }
+
+    /// The UDP ping goes with the TCP keep-alive ping: one right before each TCP ping, every 5 s, and
+    /// none in between (rumble's former 1 s UDP ping timer is gone). UDP works, so nothing falls back.
+    #[tokio::test(start_paused = true)]
+    async fn drive_connection_sends_a_udp_ping_with_every_tcp_ping() {
+        let seen = run_transport_rig(TransportRig { end: std::time::Duration::from_secs(61), ..Default::default() }).await;
+        assert_eq!(seen.tcp_pings.len(), 12, "{seen:?}");
+        assert_eq!(seen.udp_pings, seen.tcp_pings, "one UDP ping at each TCP ping, none in between: {seen:?}");
+        assert!(seen.tcp_pings.windows(2).all(|w| w[1] - w[0] == 5_000), "{:?}", seen.tcp_pings);
+        assert!(seen.tunnel_pings.is_empty());
+        let states: Vec<_> = seen.transport_events.iter().map(|(_, state, transition)| (*state, *transition)).collect();
+        assert_eq!(
+            states,
+            vec![(VoiceTransportState::Udp { confirmed: false }, None), (VoiceTransportState::Udp { confirmed: true }, None)],
+            "starts on UDP, then UDP is confirmed both ways"
+        );
+    }
+
+    /// Force TCP: captured voice goes through the tunnel, the UDP socket receives nothing at all, and a
+    /// tunnelled ping goes with every keep-alive tick.
+    #[tokio::test(start_paused = true)]
+    async fn drive_connection_force_tcp_sends_no_udp_ping_and_tunnels_voice() {
+        let rig = TransportRig {
+            force_tcp: true,
+            end: std::time::Duration::from_secs(31),
+            speech_at: vec![std::time::Duration::from_secs(2), std::time::Duration::from_secs(20)],
+            ..Default::default()
+        };
+        let seen = run_transport_rig(rig).await;
+        assert!(seen.udp_datagrams.is_empty(), "{seen:?}");
+        assert!(seen.tunnel_audio.len() >= 8, "{seen:?}");
+        assert_eq!(seen.tunnel_pings, seen.tcp_pings);
+        assert_eq!(seen.transport_events, vec![(0, VoiceTransportState::Forced, None)]);
+    }
+
+    /// The server never counts our datagrams and never answers over UDP: at the TCP pong of 25 s (more
+    /// than 20 s and 4 pings without a rise) voice falls back to the tunnel, the server is to be
+    /// remembered, one tunnelled ping goes out at once, voice then goes through the tunnel, and UDP pings
+    /// continue.
+    #[tokio::test(start_paused = true)]
+    async fn drive_connection_falls_back_when_the_server_counts_nothing() {
+        let rig = TransportRig {
+            udp_works: |_| false,
+            end: std::time::Duration::from_secs(46),
+            speech_at: vec![std::time::Duration::from_secs(2), std::time::Duration::from_secs(30)],
+            ..Default::default()
+        };
+        let seen = run_transport_rig(rig).await;
+        let fell_back: Vec<_> = seen.transport_events.iter().filter(|(_, _, transition)| transition.is_some()).collect();
+        assert_eq!(
+            fell_back,
+            vec![&(
+                25_000,
+                VoiceTransportState::Fallback(FallbackReason::CannotSendOrReceive),
+                Some(TransportTransition::FellBack { remember: true })
+            )],
+            "{seen:?}"
+        );
+        assert_eq!(fell_back[0].2.unwrap().memory_update(), Some(true));
+        // Voice before the fallback went over UDP (and was lost), after it through the tunnel.
+        assert!(TransportSeen::count_between(&seen.udp_datagrams, 2_000, 2_500) >= 4, "{seen:?}");
+        assert_eq!(TransportSeen::count_between(&seen.tunnel_audio, 0, 25_000), 0);
+        assert!(TransportSeen::count_between(&seen.tunnel_audio, 30_000, 31_000) >= 4, "{seen:?}");
+        assert_eq!(TransportSeen::count_between(&seen.udp_datagrams, 30_001, 31_000), 0, "no voice over UDP on the fallback (the 30 s datagram is the ping)");
+        // One tunnelled ping at the fallback, then one per tick; the UDP probe goes on.
+        assert_eq!(seen.tunnel_pings, vec![25_000, 30_000, 35_000, 40_000, 45_000]);
+        assert_eq!(TransportSeen::count_between(&seen.udp_datagrams, 26_000, 46_000), 4, "a UDP ping per tick on the fallback");
+    }
+
+    /// UDP is blocked for the first minute, then works: voice falls back at 25 s and returns once both
+    /// directions counted 4 datagrams since the fallback; the return clears the server's mark, and voice
+    /// goes over UDP again.
+    #[tokio::test(start_paused = true)]
+    async fn drive_connection_returns_to_udp() {
+        let rig = TransportRig {
+            udp_works: |elapsed| elapsed >= std::time::Duration::from_secs(60),
+            end: std::time::Duration::from_secs(101),
+            speech_at: vec![std::time::Duration::from_secs(95)],
+            ..Default::default()
+        };
+        let seen = run_transport_rig(rig).await;
+        let transitions: Vec<_> = seen.transport_events.iter().filter_map(|(at, _, transition)| transition.map(|t| (*at, t))).collect();
+        assert_eq!(transitions.len(), 2, "{seen:?}");
+        assert_eq!(transitions[0], (25_000, TransportTransition::FellBack { remember: true }));
+        let (returned_at, recovered) = transitions[1];
+        assert_eq!(recovered, TransportTransition::Recovered);
+        assert_eq!(recovered.memory_update(), Some(false));
+        // Pings counted at 60, 65, 70, 75 s; our count of the echoes reaches 4 at the 75 s or 80 s pong.
+        assert!((75_000..=80_000).contains(&returned_at), "returned at {returned_at} ms");
+        assert!(TransportSeen::count_between(&seen.udp_audio, 95_000, 96_000) >= 4, "voice over UDP again: {seen:?}");
+        assert_eq!(TransportSeen::count_between(&seen.tunnel_audio, 95_000, 96_000), 0);
+        assert!(seen.tunnel_pings.iter().all(|&t| t <= returned_at), "no tunnelled ping after the return");
+    }
+
+    /// A server remembered as UDP-broken: voice starts on the tunnel (`Fallback(RememberedBroken)` at the
+    /// start, without a transition, so no chat line) and UDP is probed; it works here, so voice returns.
+    #[tokio::test(start_paused = true)]
+    async fn drive_connection_starts_on_the_tunnel_for_a_remembered_server() {
+        let rig = TransportRig {
+            udp_known_broken: true,
+            end: std::time::Duration::from_secs(31),
+            speech_at: vec![std::time::Duration::from_secs(1)],
+            ..Default::default()
+        };
+        let seen = run_transport_rig(rig).await;
+        assert_eq!(seen.transport_events[0], (0, VoiceTransportState::Fallback(FallbackReason::RememberedBroken), None));
+        assert!(TransportSeen::count_between(&seen.tunnel_audio, 1_000, 2_000) >= 4, "{seen:?}");
+        assert_eq!(TransportSeen::count_between(&seen.udp_audio, 0, 2_000), 0);
+        assert_eq!(seen.tunnel_pings.first(), Some(&5_000), "a tunnelled ping with each tick while on the tunnel");
+        assert!(!seen.udp_pings.is_empty(), "UDP is probed from the start");
+        assert!(
+            seen.transport_events.iter().any(|(_, _, transition)| *transition == Some(TransportTransition::Recovered)),
+            "UDP works, so voice returns and the mark is cleared: {seen:?}"
+        );
+    }
+
+    /// Force TCP switched during the connection applies at once: on, a tunnelled ping goes out right
+    /// away, UDP pings stop and voice moves to the tunnel; off, the UDP probe restarts and voice is back
+    /// on UDP. Neither change is a transition (no chat line, no memory update).
+    #[tokio::test(start_paused = true)]
+    async fn set_force_tcp_applies_to_the_running_connection() {
+        let rig = TransportRig {
+            end: std::time::Duration::from_secs(61),
+            speech_at: vec![std::time::Duration::from_secs(33), std::time::Duration::from_secs(53)],
+            commands: vec![
+                (std::time::Duration::from_millis(31_000), ConnectionCommand::SetForceTcp(true)),
+                (std::time::Duration::from_millis(41_000), ConnectionCommand::SetForceTcp(false)),
+            ],
+            ..Default::default()
+        };
+        let seen = run_transport_rig(rig).await;
+        assert!(seen.transport_events.iter().all(|(_, _, transition)| transition.is_none()), "{seen:?}");
+        assert!(seen.transport_events.contains(&(31_000, VoiceTransportState::Forced, None)), "{seen:?}");
+        assert!(seen.transport_events.contains(&(41_000, VoiceTransportState::Udp { confirmed: false }, None)), "{seen:?}");
+        assert_eq!(seen.tunnel_pings, vec![31_000, 35_000, 40_000]);
+        assert_eq!(TransportSeen::count_between(&seen.udp_pings, 31_000, 41_000), 0, "no UDP ping under Force TCP");
+        assert_eq!(TransportSeen::count_between(&seen.udp_pings, 41_000, 61_000), 4, "the probe restarts");
+        assert!(TransportSeen::count_between(&seen.tunnel_audio, 33_000, 34_000) >= 4, "{seen:?}");
+        assert!(TransportSeen::count_between(&seen.udp_audio, 53_000, 54_000) >= 4, "{seen:?}");
+    }
+
+    /// A pre-1.5 server does not read the protobuf UDP ping: none is sent, so the policy counts no ping
+    /// and never falls back or marks the server (librumble WP-L05 "Deviations").
+    #[tokio::test(start_paused = true)]
+    async fn drive_connection_sends_no_udp_ping_on_a_legacy_session() {
+        let rig = TransportRig { legacy_server: true, udp_works: |_| false, end: std::time::Duration::from_secs(61), ..Default::default() };
+        let seen = run_transport_rig(rig).await;
+        assert_eq!(seen.tcp_pings.len(), 12);
+        assert!(seen.udp_datagrams.is_empty(), "{seen:?}");
+        assert!(seen.tunnel_pings.is_empty());
+        assert_eq!(seen.transport_events, vec![(0, VoiceTransportState::Udp { confirmed: false }, None)]);
     }
 }
