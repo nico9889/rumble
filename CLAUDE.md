@@ -110,3 +110,30 @@ architectural/UX decisions from that same review live in `planning/PLAN.md`'s ST
   right at the `librumble` boundary — narrow in practice (nothing in `ui/` ever touches it directly today)
   but the kind of thing that's cheap to get right early and only gets more annoying to fix the more call
   sites accumulate downstream.
+
+## General Rust skills (BeautifulRust)
+
+The `beautiful-rust` plugin ([BeautifulRust](https://github.com/morganlinton/BeautifulRust), MIT) adds general Rust
+guidance, the same as in `near` (`near/CLAUDE.md`, "General Rust skills"):
+
+| Skill | When | Use |
+| --- | --- | --- |
+| `beautiful-rust:rust-best-practices` | planning or writing Rust | Idiomatic types, APIs, errors, ownership, async and tests. |
+| `beautiful-rust:rust-review` | reviewing Rust | A prioritized review where every finding cites its rule and gives a fix. |
+| `beautiful-rust:rust-port` | carrying behaviour over from another implementation | Behaviour-preserving checks of a port; the plans and work logs of this repository replace the `PORTING.md` the skill writes. |
+
+**Precedence.** This repository's rules win over the plugin's: this file, its plans and decisions (ADRs) and the rules
+it adopts from other files, in that order. Where the plugin advises otherwise (for example `expect` with a reason, a
+lint level, a new crate), follow this repository and name the conflict in the plan or the review. The plugin's clippy
+configuration (`lints/` in its repository) is not part of the gate, and a crate it suggests is a dependency like any
+other: the owner decides it.
+
+**Installation.** `.claude/settings.json` declares the plugin's marketplace, pinned to one commit of its repository,
+and enables the plugin. Claude Code applies it once the folder is trusted; install the plugin once per clone:
+
+```bash
+claude plugin install beautiful-rust@beautiful-rust --scope project
+```
+
+Cloud sessions on claude.ai take their plugins from the account, not from this file. Moving the pin is a reviewed
+change: read the plugin's diff between the two commits before committing the new `sha`.
