@@ -1808,9 +1808,11 @@ chain validates for the host name against the operating system's roots (`rustls-
 process, source and counts logged; empty store → every unpinned server asks); otherwise "Untrusted certificate" says
 why (unknown authority, expired, other name, …). A pinned server whose certificate validates loses its pin after the
 connection, so public servers stop asking on renewals; a pinned server presenting a new, publicly valid certificate
-still asks "Certificate changed", says so, and Accept removes the pin. The trust file keeps its format (64 hex digits,
+still asks "Certificate changed", says it appears to be valid, and Accept lets the next attempt connect with it. Accept
+itself writes nothing: the store changes only after that attempt's TLS handshake has proven the server's key, and
+only if the pin the prompt showed is still stored (review of STEP 9.10). The trust file keeps its format (64 hex digits,
 read in either case; `sha256:` is not read) and is read before the TCP connect. `sha2`/`subtle` left the manifest.
-598 → 623 tests, 11 of them through a real TLS listener with `rcgen` certificates.
+598 → 628 tests, 15 of them through a real TLS listener with `rcgen` certificates.
 
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
