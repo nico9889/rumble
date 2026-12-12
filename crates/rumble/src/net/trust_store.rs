@@ -86,29 +86,34 @@ impl std::fmt::Display for TrustStoreError {
 
 impl std::error::Error for TrustStoreError {}
 
-/// Where the bridge opens the store (WP-R03 §1.7.3, R3-03): the real per-user file, or a given path (tests),
+/// Where the bridge opens the store (WP-R03 §1.7.3, R3-03): the real per-user file, or a given path in tests,
 /// so that no test ever reads or moves the developer's own `trusted_certs.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TrustStoreLocation {
-    /// `trusted_certs.toml` in the per-user configuration directory.
-    PerUser,
-    /// A store at this path.
-    At(PathBuf),
+pub struct TrustStoreLocation {
+    /// `None` when there is no per-user configuration directory: an empty store that cannot be saved.
+    path: Option<PathBuf>,
 }
 
 impl TrustStoreLocation {
+    /// `trusted_certs.toml` in the per-user configuration directory.
+    pub fn per_user() -> Self {
+        Self { path: crate::config_file::default_path("trusted_certs.toml") }
+    }
+
+    /// A store at `path` (tests).
+    #[cfg(test)]
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
     /// Opens the store. A missing file (or no home directory) is an empty store; an unreadable or damaged
     /// file is an error (review M4), see [`TrustStoreError`].
     pub fn open(&self) -> Result<TrustStore, TrustStoreError> {
-        let path = match self {
-            TrustStoreLocation::PerUser => crate::config_file::default_path("trusted_certs.toml"),
-            TrustStoreLocation::At(path) => Some(path.clone()),
-        };
-        let entries = match path.as_deref() {
+        let entries = match self.path.as_deref() {
             Some(path) => read(path)?,
             None => BTreeMap::new(),
         };
-        Ok(TrustStore { path, entries })
+        Ok(TrustStore { path: self.path.clone(), entries })
     }
 }
 
@@ -208,7 +213,7 @@ fn pin_from_hex(hex: &str) -> Option<CertificatePin> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rustls::pki_types::CertificateDer;
 
     use super::*;
@@ -226,7 +231,7 @@ mod tests {
         }
 
         pub(crate) fn location(&self) -> TrustStoreLocation {
-            TrustStoreLocation::At(self.0.clone())
+            TrustStoreLocation::at(self.0.clone())
         }
     }
 

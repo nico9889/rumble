@@ -39,7 +39,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Root, TitleBar
 
 use mumble_client::tls::{CertificatePin, PinAlgorithm};
 
-use crate::net::{ConnectParams, NetworkBridge};
+use crate::net::{ConnectParams, NetworkBridge, TrustDecision, UntrustedReason};
 
 const WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(480.0), px(440.0));
 
@@ -47,14 +47,7 @@ const WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(480.0), px(440.0));
 /// never a reused singleton (unlike `ui::server_list`/`ui::settings`): `NetworkBridge` only ever has
 /// one connection attempt in flight at a time, so there is never a second, concurrent prompt to
 /// coalesce with.
-pub fn open(
-    net_bridge: Rc<NetworkBridge>,
-    presented_cert_der: Vec<u8>,
-    presented_pin: CertificatePin,
-    previous_pin: Option<CertificatePin>,
-    retry: ConnectParams,
-    cx: &mut App,
-) {
+pub fn open(net_bridge: Rc<NetworkBridge>, prompt: CertificatePrompt, cx: &mut App) {
     let bounds = Bounds::centered(None, WINDOW_SIZE, cx);
     let _ = cx.open_window(
         WindowOptions {
@@ -73,16 +66,28 @@ pub fn open(
         // `retry` would clone a `ConnectParams` that can embed `ClientCertificate::key_der`, an
         // unnecessary extra copy of private-key bytes sitting in memory).
         move |window, cx| {
-            let view = cx.new(|cx| CertTrustWindow::new(net_bridge, presented_cert_der, presented_pin, previous_pin, retry, cx));
+            let view = cx.new(|cx| CertTrustWindow::new(net_bridge, prompt, cx));
             cx.new(|cx| Root::new(view, window, cx))
         },
     );
+}
+
+/// The content of one `NetEvent::CertificateUntrusted` (see that variant for the fields).
+pub struct CertificatePrompt {
+    pub presented_cert_der: Vec<u8>,
+    pub presented_pin: CertificatePin,
+    pub previous_pin: Option<CertificatePin>,
+    pub reason: Option<UntrustedReason>,
+    pub presented_is_valid: bool,
+    pub retry: ConnectParams,
 }
 
 struct CertTrustWindow {
     net_bridge: Rc<NetworkBridge>,
     presented_pin: CertificatePin,
     previous_pin: Option<CertificatePin>,
+    reason: Option<UntrustedReason>,
+    presented_is_valid: bool,
     /// Also this prompt's `host`/`port` (`retry.host`/`retry.port`) — not repeated as separate fields.
     retry: ConnectParams,
     /// Parsed once at construction (the certificate itself never changes for the lifetime of this
@@ -95,14 +100,8 @@ struct CertTrustWindow {
 }
 
 impl CertTrustWindow {
-    fn new(
-        net_bridge: Rc<NetworkBridge>,
-        presented_cert_der: Vec<u8>,
-        presented_pin: CertificatePin,
-        previous_pin: Option<CertificatePin>,
-        retry: ConnectParams,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn new(net_bridge: Rc<NetworkBridge>, prompt: CertificatePrompt, cx: &mut Context<Self>) -> Self {
+        let CertificatePrompt { presented_cert_der, presented_pin, previous_pin, reason, presented_is_valid, retry } = prompt;
         let release = cx.on_release(|_, cx| {
             if crate::ui::connection_status::current(cx).phase == crate::ui::connection_status::Phase::AwaitingTrust {
                 crate::ui::connection_status::cancel(cx);
@@ -112,6 +111,8 @@ impl CertTrustWindow {
             net_bridge,
             presented_pin,
             previous_pin,
+            reason,
+            presented_is_valid,
             retry,
             details: describe_certificate(&presented_cert_der),
             details_open: false,
@@ -120,7 +121,9 @@ impl CertTrustWindow {
     }
 
     fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.net_bridge.accept_certificate_and_connect(self.presented_pin.clone(), self.retry.clone());
+        // WP-R03 §1.7.3: a pinned server's new certificate that is publicly valid needs no pin.
+        let decision = if self.presented_is_valid { TrustDecision::RemovePin } else { TrustDecision::StorePin(self.presented_pin.clone()) };
+        self.net_bridge.accept_certificate_and_connect(decision, self.retry.clone());
         // UX-03 (STEP 9.5): the retry is a new attempt for the same target (its label was recorded when
         // Connect was clicked; `host:port` if this attempt somehow had none).
         let target = crate::ui::connection_status::current(cx).target.unwrap_or_else(|| crate::ui::connection_status::ConnectTarget {

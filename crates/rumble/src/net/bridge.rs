@@ -13,8 +13,13 @@ use mumble_client::ping;
 use mumble_client::tcp::MessageType;
 use mumble_client::transport::VoiceRoute;
 use mumble_client::voice::CryptSetupUpdate;
-use mumble_client::tls::{CertificatePin, PinAlgorithm};
+use mumble_client::tls::{CertificatePin, CertificatePinMismatch, PinAlgorithm};
 use mumble_client::{handshake, tls};
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::RootCertStore;
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UdpSocket;
 use tokio::time::Instant as ClockInstant;
@@ -23,7 +28,8 @@ use zeroize::Zeroizing;
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
 use crate::net::client_cert_tls;
-use crate::net::trust_store::TrustStoreLocation;
+use crate::net::root_store;
+use crate::net::trust_store::{TrustStoreError, TrustStoreLocation};
 use crate::net::voice::{self, Transport, TransportStart, VoicePath, VoiceSetup};
 pub use crate::net::voice::{FallbackReason, QualityPreset, TransmitMode, TransportTransition, VoiceOptions, VoiceTransportState};
 
@@ -119,12 +125,12 @@ pub enum NetCommand {
     /// while loopback owns both rings — see that variant's doc.
     SetLoopbackOptions(LoopbackOptions),
     /// STEP 8.3: the user accepted an unknown/changed server certificate shown in response to
-    /// `NetEvent::CertificateUntrusted` — persists `pin` as trusted for `params.host`/`params.port`
-    /// (so this exact certificate matches silently from now on) and then connects with `params`,
-    /// exactly like `Connect`. A separate variant rather than reusing `Connect` after a side-channel
+    /// `NetEvent::CertificateUntrusted` — applies `decision` for `params.host`/`params.port` (stores the
+    /// pin, so this exact certificate matches silently from now on, or removes the pin of a server whose new
+    /// certificate is publicly valid, STEP 9.10) and then connects with `params`, exactly like `Connect`. A separate variant rather than reusing `Connect` after a side-channel
     /// persist call: keeps `net::trust_store::TrustStore` reachable only from this thread (see that
     /// module's doc), with no direct UI-thread access to it at all.
-    AcceptCertificateAndConnect { pin: CertificatePin, params: ConnectParams, self_audio: SelfAudioState, force_tcp: bool },
+    AcceptCertificateAndConnect { decision: TrustDecision, params: ConnectParams, self_audio: SelfAudioState, force_tcp: bool },
 }
 
 /// Commands the UI side sends to the *currently active* connection (STEP 4): moving the local user to
@@ -287,9 +293,9 @@ pub enum NetEvent {
     /// value first. Admins often put rich HTML in this field, so `main.rs` sanitizes it the same way an
     /// incoming chat message is, rather than showing raw tags.
     WelcomeText(String),
-    /// STEP 8.3: the server presented a certificate that doesn't match what's pinned for this
-    /// `host:port` (`net::trust_store::TrustStore`) — either never seen before (`previous_pin:
-    /// None`) or changed since (`Some`). Mirrors the original client's own reaction, verified against
+    /// STEP 8.3, rule of STEP 9.10 (`net::trust_store`'s module doc): the TLS verifier refused the
+    /// server's certificate — a server without a pin (`previous_pin: None`) whose certificate does not
+    /// validate for its name, or a pinned server that presented another certificate (`Some`). Mirrors the original client's own reaction, verified against
     /// source (`ServerHandler::setSslErrors`/`MainWindow::serverDisconnected`,
     /// `ServerHandler.cpp:550-593`/`MainWindow.cpp:3709-3761`): the connection attempt has *already*
     /// failed by the time this fires (no handshake proceeds past this check) — this is a fail-fast +
@@ -304,10 +310,98 @@ pub enum NetEvent {
         /// can parse and show Subject/Issuer/validity/SAN details (`ui::cert_trust`'s "Certificate
         /// details" section), mirroring the original's own `ViewCert`.
         presented_cert_der: Vec<u8>,
+        /// The SHA-256 pin of the presented leaf, the one Accept stores.
         presented_pin: CertificatePin,
+        /// The pin read from the store before connecting, `None` for a server without one.
         previous_pin: Option<CertificatePin>,
+        /// Why the certificate did not validate; `None` for a pinned server (only the pin was checked:
+        /// "Certificate changed" says it).
+        reason: Option<UntrustedReason>,
+        /// For a pinned server: the new leaf validates for the host name on its own (WP-R03 §1.7.3). The
+        /// prompt then says so, and Accept removes the pin instead of storing a new one.
+        presented_is_valid: bool,
         retry: ConnectParams,
     },
+}
+
+/// Why a certificate failed verification (WP-R03 §1.7.3, review R3-05), mapped from rustls's
+/// `CertificateError` with the variants rustls 0.23 produces; `ui::cert_trust` turns it into a sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UntrustedReason {
+    /// Not signed by a trusted authority (`UnknownIssuer`), e.g. self-signed.
+    UnknownIssuer,
+    /// `Expired`, `ExpiredContext`.
+    Expired,
+    /// `NotValidYet`, `NotValidYetContext`.
+    NotValidYet,
+    /// `NotValidForName`, `NotValidForNameContext`: `name` is the name checked (the host as typed).
+    NotValidForName { name: String },
+    /// `InvalidPurpose`, `InvalidPurposeContext`: not a server certificate.
+    NotForServers,
+    /// `Revoked`.
+    Revoked,
+    /// No root certificates at all (`net::root_store`), so nothing could be verified.
+    NoTrustedAuthorities,
+    /// Any other error; `detail` is rustls's technical text, shown only in the details.
+    Unverifiable { detail: String },
+}
+
+/// The reason of a refusal: from the PKIX error when there was one (a server without a pin); the
+/// no-roots case when the sentinel config ran; `None` for a pinned server (only the pin was checked).
+fn untrusted_reason(pkix: Option<&rustls::Error>, pinned: bool, have_roots: bool, host: &str) -> Option<UntrustedReason> {
+    use rustls::CertificateError as E;
+    let Some(error) = pkix else {
+        return (!pinned && !have_roots).then_some(UntrustedReason::NoTrustedAuthorities);
+    };
+    let rustls::Error::InvalidCertificate(certificate_error) = error else {
+        return Some(UntrustedReason::Unverifiable { detail: error.to_string() });
+    };
+    Some(match certificate_error {
+        E::UnknownIssuer => UntrustedReason::UnknownIssuer,
+        E::Expired | E::ExpiredContext { .. } => UntrustedReason::Expired,
+        E::NotValidYet | E::NotValidYetContext { .. } => UntrustedReason::NotValidYet,
+        E::NotValidForNameContext { expected, .. } => UntrustedReason::NotValidForName { name: expected.to_str().into_owned() },
+        E::NotValidForName => UntrustedReason::NotValidForName { name: host.to_string() },
+        E::InvalidPurpose | E::InvalidPurposeContext { .. } => UntrustedReason::NotForServers,
+        E::Revoked => UntrustedReason::Revoked,
+        other => UntrustedReason::Unverifiable { detail: rustls::Error::InvalidCertificate(other.clone()).to_string() },
+    })
+}
+
+/// Whether `chain` (leaf first) validates against `roots` for `host`, now, with rustls's own verifier: the
+/// classification of a pinned server after a successful connection, and `presented_is_valid` on a refusal
+/// (WP-R03 §1.7.3 step 4). `false` for an empty chain, a host that is no server name, or a builder error.
+fn chain_validates(roots: &Arc<RootCertStore>, chain: &[CertificateDer<'static>], host: &str) -> bool {
+    let Some((leaf, intermediates)) = chain.split_first() else { return false };
+    let Ok(server_name) = ServerName::try_from(host.to_string()) else { return false };
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let Ok(verifier) = WebPkiServerVerifier::builder_with_provider(Arc::clone(roots), provider).build() else { return false };
+    verifier.verify_server_cert(leaf, intermediates, &server_name, &[], UnixTime::now()).is_ok()
+}
+
+/// What Accept in the certificate prompt does (WP-R03 §1.7.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustDecision {
+    /// Trust exactly this certificate for the server from now on.
+    StorePin(CertificatePin),
+    /// The presented certificate is publicly valid: the server needs no pin any more.
+    RemovePin,
+}
+
+/// Applies the user's [`TrustDecision`] for `host:port` to the store at `store`.
+fn apply_trust_decision(store: &TrustStoreLocation, host: &str, port: u16, decision: &TrustDecision) -> Result<(), TrustStoreError> {
+    let mut store = store.open()?;
+    match decision {
+        TrustDecision::StorePin(pin) => store.accept(host, port, pin),
+        TrustDecision::RemovePin => store.remove(host, port),
+    }
+}
+
+/// Where a connection attempt reads its pins and its roots (WP-R03 §1.7.3, review R3-03): `run_connection`
+/// passes the per-user store and the process's roots; tests pass a temporary store and a test CA.
+struct TrustInputs {
+    store: TrustStoreLocation,
+    roots: Option<Arc<RootCertStore>>,
 }
 
 /// Owns the dedicated Tokio runtime thread (PLAN.md's "Async runtime" constraint) and the command
@@ -391,10 +485,10 @@ impl NetworkBridge {
 
     /// STEP 8.3: called from `ui::cert_trust`'s Accept button — see `NetCommand::
     /// AcceptCertificateAndConnect`'s doc.
-    pub fn accept_certificate_and_connect(&self, pin: CertificatePin, params: ConnectParams) {
+    pub fn accept_certificate_and_connect(&self, decision: TrustDecision, params: ConnectParams) {
         let _ = self
             .commands
-            .try_send(NetCommand::AcceptCertificateAndConnect { pin, params, self_audio: self.self_audio.get(), force_tcp: self.force_tcp.get() });
+            .try_send(NetCommand::AcceptCertificateAndConnect { decision, params, self_audio: self.self_audio.get(), force_tcp: self.force_tcp.get() });
     }
 
     /// STEP 8: called from `ui::server_list`'s Disconnect action and `ui::roster`'s toolbar button —
@@ -600,14 +694,14 @@ async fn command_loop(
                         let local = local_voice(&params, voice_options, self_audio, force_tcp);
                         active = Some(spawn_connection(params, local, active.take(), &connection_commands, events.clone(), audio.clone()));
                     }
-                    NetCommand::AcceptCertificateAndConnect { pin, params, self_audio, force_tcp } => {
-                        // Persisted before connecting, not after: `run_connection`'s own digest check
-                        // re-reads the store fresh (see its doc), so the retry must already see this
-                        // accepted digest as trusted, or it would just fail the exact same check again.
+                    NetCommand::AcceptCertificateAndConnect { decision, params, self_audio, force_tcp } => {
+                        // Persisted before connecting, not after: `run_connection` reads the pins
+                        // afresh before it connects, so the retry must already see this decision, or
+                        // it would just fail the exact same check again.
                         // Review M4: a store that cannot be read or saved ends the attempt with an
                         // explicit reason instead of connecting (a failed save would otherwise ask again
                         // on every reconnect, forever).
-                        if let Err(e) = TrustStoreLocation::PerUser.open().and_then(|mut store| store.accept(&params.host, params.port, &pin)) {
+                        if let Err(e) = apply_trust_decision(&TrustStoreLocation::per_user(), &params.host, params.port, &decision) {
                             tracing::warn!(server = %format!("{}:{}", params.host, params.port), "{e}");
                             let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
                             continue;
@@ -725,7 +819,9 @@ async fn run_connection(
 ) {
     // 30 s, the original client's `Settings::iConnectionTimeoutDurationMsec` default, used here as one
     // overall deadline (STEP 9.2's promise), see `run_connection_with_deadline`.
-    run_connection_with_deadline(params, local, events, connection_commands, audio, connect::CONNECT_TIMEOUT).await;
+    // STEP 9.10: the real per-user pin store and the operating system's roots (loaded once per process).
+    let trust = TrustInputs { store: TrustStoreLocation::per_user(), roots: root_store::process_roots().await };
+    run_connection_with_deadline(params, local, trust, events, connection_commands, audio, connect::CONNECT_TIMEOUT).await;
 }
 
 /// [`run_connection`] with the overall connect deadline as a parameter, so a test can use a short one.
@@ -736,9 +832,15 @@ async fn run_connection(
 /// in which upstream's ping rule gives up on a server that never completes it). On top of those,
 /// `Timeouts::deadline` keeps rumble's user-visible promise: connected or failed within `overall` of the
 /// start, whatever the number of addresses, with the stage that was running named in the message.
+///
+/// The server certificate (STEP 9.10, WP-R03 §1.7.3) is checked inside the TLS handshake by the verifier
+/// [`client_cert_tls::server_trust_config`] installs from the pins of `trust.store` and `trust.roots`: a
+/// refusal becomes `NetEvent::CertificateUntrusted` before any Mumble message (no password sent) and before
+/// the client certificate is presented.
 async fn run_connection_with_deadline(
     params: ConnectParams,
     local: LocalVoice,
+    trust: TrustInputs,
     events: async_channel::Sender<NetEvent>,
     connection_commands: async_channel::Receiver<ConnectionCommand>,
     audio: AudioHandles,
@@ -760,63 +862,57 @@ async fn run_connection_with_deadline(
         if params.identity.is_some() { " with a client certificate" } else { " anonymously" }
     );
 
-    // Presenting an identity is a TLS client certificate (STEP 3). The config is built before any
-    // connection, so an unusable key fails without costing one of the server's connection attempts.
-    let tls_config = match &params.identity {
-        Some(identity) => match client_cert_tls::config_for(identity) {
-            Ok(config) => config,
-            Err(e) => {
-                let reason = format!("TLS handshake failed: the identity's certificate cannot be used: {e}");
-                tracing::warn!("{reason}");
-                let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
-                return;
-            }
-        },
-        None => std::sync::Arc::new(tls::client_config()),
-    };
-
-    // `peer` is the exact address the TCP connection reached — the voice UDP socket must use this one,
-    // not a fresh resolution of `params.host` (see `VoiceSetup`'s doc).
-    let (stream, peer) = match connect::connect_host(&params.host, params.port, tls_config, &timeouts).await {
-        Ok(connected) => connected,
-        Err(e) => {
-            let _ = events.send(failed(e)).await;
-            return;
-        }
-    };
-    tracing::Span::current().record("peer", tracing::field::display(peer));
-    tracing::debug!("TLS established, checking the server certificate against the trust store");
-
-    // STEP 8.3: TLS certificate pinning (`net::trust_store`'s own doc has the full design).
-    // `mumble_client::tls::peer_certificates` reads the presented chain whichever config ran the
-    // handshake. Time spent here counts against the same overall deadline. A missing/empty chain is treated as a mismatch (fail
-    // closed): `rustls` cannot complete a client-side TLS handshake with zero server certificates, so
-    // this is unreachable in practice, not a real case to special-case around.
-    let leaf = tls::peer_certificates(&stream).and_then(|chain| chain.first()).cloned().unwrap_or_else(|| rustls::pki_types::CertificateDer::from(Vec::new()));
-    let presented_pin = CertificatePin::of(&leaf, PinAlgorithm::Sha256);
-    // Review M4: fail closed. A store that cannot be read is never treated as empty, which would show a
-    // changed certificate as "first time seen".
-    let trust_store = match TrustStoreLocation::PerUser.open() {
-        Ok(store) => store,
+    // Step 1 (WP-R03 §1.7.3): the pins, before any connection. Review M4: fail closed; a store that cannot
+    // be read is never treated as empty, which would show a changed certificate as "first time seen".
+    let pins = match trust.store.open() {
+        Ok(store) => store.pins_for(&params.host, params.port),
         Err(e) => {
             tracing::warn!("{e}");
             let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
             return;
         }
     };
-    let previous_pin = trust_store.pins_for(&params.host, params.port).into_iter().next();
-    if previous_pin.as_ref() != Some(&presented_pin) {
-        tracing::warn!(
-            host = %params.host, port = params.port,
-            "server certificate not trusted ({})",
-            if previous_pin.is_some() { "changed since last connection" } else { "first time seen" }
-        );
-        let _ = events
-            .send(NetEvent::CertificateUntrusted { presented_cert_der: leaf.to_vec(), presented_pin, previous_pin, retry: params })
-            .await;
-        return;
+
+    // Step 2: exactly one verifier (pins; "publicly valid"; or refuse all when there are no roots), and the
+    // identity as a TLS client certificate (STEP 3). Built before any connection, so an unusable key or root
+    // store fails without costing one of the server's connection attempts.
+    let tls_config = match client_cert_tls::server_trust_config(params.identity.as_ref(), pins.clone(), trust.roots.clone()) {
+        Ok(config) => Arc::new(config),
+        Err(e) => {
+            let reason = e.to_string();
+            tracing::warn!("{reason}");
+            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(reason) }).await;
+            return;
+        }
+    };
+
+    // Step 3. `peer` is the exact address the TCP connection reached — the voice UDP socket must use this
+    // one, not a fresh resolution of `params.host` (see `VoiceSetup`'s doc).
+    let (stream, peer) = match connect::connect_host(&params.host, params.port, tls_config, &timeouts).await {
+        Ok(connected) => connected,
+        Err(e) => {
+            let event = match e.pin_mismatch() {
+                Some(mismatch) => untrusted_event(mismatch, pins, trust.roots.as_ref(), params),
+                None => failed(e),
+            };
+            let _ = events.send(event).await;
+            return;
+        }
+    };
+    tracing::Span::current().record("peer", tracing::field::display(peer));
+
+    // Step 4: a pinned server whose certificate now validates needs no pin any more (D-2 (E)). A failure to
+    // save the removal keeps the pin (strict is the safe side).
+    if let (false, Some(roots)) = (pins.is_empty(), trust.roots.as_ref()) {
+        let chain = tls::peer_certificates(&stream).unwrap_or_default();
+        if chain_validates(roots, chain, &params.host) {
+            match trust.store.open().and_then(|mut store| store.remove(&params.host, params.port)) {
+                Ok(()) => tracing::info!("the certificate of {}:{} now validates; its pin was removed", params.host, params.port),
+                Err(e) => tracing::warn!("the certificate of {}:{} now validates, but its pin could not be removed: {e}", params.host, params.port),
+            }
+        }
     }
-    tracing::debug!("certificate trusted, starting Mumble handshake");
+    tracing::debug!("TLS established with a trusted certificate, starting Mumble handshake");
 
     let client_info = handshake::ClientInfo {
         release: format!("rumble/{}", env!("CARGO_PKG_VERSION")),
@@ -839,6 +935,31 @@ async fn run_connection_with_deadline(
 
     let voice_setup = VoiceSetup { peer };
     drive_connection(connection, outcome, &events, connection_commands, Some(voice_setup), local, audio).await;
+}
+
+/// The prompt event of a refusal inside the TLS handshake (WP-R03 §1.7.3 step 3). `pins` are the ones read
+/// before connecting (never `mismatch.expected()`, which holds the sentinel when there are no roots).
+fn untrusted_event(mismatch: &CertificatePinMismatch, pins: Vec<CertificatePin>, roots: Option<&Arc<RootCertStore>>, retry: ConnectParams) -> NetEvent {
+    let pinned = !pins.is_empty();
+    let reason = untrusted_reason(mismatch.pkix_error(), pinned, roots.is_some(), &retry.host);
+    let presented = mismatch.presented_certificate();
+    // The refusal carries only the leaf: true only for a leaf issued directly under a root. A public leaf
+    // with intermediates gets `false`; its pin is then stored and removed by step 4 at the next connection.
+    let presented_is_valid = pinned && roots.is_some_and(|roots| chain_validates(roots, std::slice::from_ref(presented), &retry.host));
+    tracing::warn!(
+        host = %retry.host, port = retry.port,
+        "server certificate refused ({}{})",
+        if pinned { "different from the pinned one" } else { "does not validate" },
+        if presented_is_valid { ", the new one is publicly valid" } else { "" }
+    );
+    NetEvent::CertificateUntrusted {
+        presented_cert_der: presented.to_vec(),
+        presented_pin: mismatch.presented_pin(PinAlgorithm::Sha256),
+        previous_pin: pins.into_iter().next(),
+        reason,
+        presented_is_valid,
+        retry,
+    }
 }
 
 /// Curates a handshake failure into a message fit for the chat log — mirrors `MainWindow::msgReject`'s
@@ -1784,6 +1905,23 @@ mod tests {
         AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }
     }
 
+    /// A temporary pin store (review R3-03): no test reads or moves the developer's own trust file.
+    struct TempTrust(crate::net::trust_store::tests::TestPath);
+
+    impl TempTrust {
+        fn new() -> Self {
+            Self(crate::net::trust_store::tests::TestPath::new())
+        }
+
+        fn location(&self) -> TrustStoreLocation {
+            self.0.location()
+        }
+
+        fn inputs(&self, roots: Option<Arc<RootCertStore>>) -> TrustInputs {
+            TrustInputs { store: self.location(), roots }
+        }
+    }
+
     /// X3: a server that accepts TCP but never speaks TLS used to leave the client "connecting"
     /// forever. The connect deadline must turn that into an ordinary disconnect with a reason.
     #[tokio::test]
@@ -1797,10 +1935,11 @@ mod tests {
         });
 
         let params = ConnectParams { host: "127.0.0.1".into(), port, username: "u".into(), password: None, identity: None, udp_known_broken: false };
+        let temp_trust = TempTrust::new();
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
         let started = Instant::now();
-        run_connection_with_deadline(params, test_local_voice(), events_tx, commands_rx, no_audio(), std::time::Duration::from_millis(300))
+        run_connection_with_deadline(params, test_local_voice(), temp_trust.inputs(None), events_tx, commands_rx, no_audio(), std::time::Duration::from_millis(300))
             .await;
 
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "must give up at the deadline, not hang");
@@ -1823,9 +1962,10 @@ mod tests {
             listener.local_addr().unwrap().port()
         }; // dropped: the port is closed again
         let params = ConnectParams { host: "127.0.0.1".into(), port, username: "u".into(), password: None, identity: None, udp_known_broken: false };
+        let temp_trust = TempTrust::new();
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        run_connection_with_deadline(params, test_local_voice(), events_tx, commands_rx, no_audio(), std::time::Duration::from_secs(10))
+        run_connection_with_deadline(params, test_local_voice(), temp_trust.inputs(None), events_tx, commands_rx, no_audio(), std::time::Duration::from_secs(10))
             .await;
         match events_rx.recv().await.unwrap() {
             NetEvent::ServerDisconnected { reason: Some(reason) } => {

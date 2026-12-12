@@ -1,29 +1,83 @@
-//! The TLS client configuration that presents `identity::ClientCertificate` as a TLS
-//! client-authentication certificate — how real Mumble servers recognize registered users.
+//! The TLS client configuration of a connection: the server-certificate verifier (STEP 9.10) and, when the user
+//! connects with an identity, the TLS client certificate that real Mumble servers recognize registered users by.
 //!
 //! Until STEP 9.6 this module built its own `rustls::ClientConfig` with a copy of librumble's private
-//! "accept any server certificate" verifier, because `mumble_client::tls` only offered a config without
-//! client authentication. librumble now has `tls::client_config_with_client_auth` (same verifier, same
-//! aws-lc-rs provider), so this is a thin adapter from rumble's identity type to it. The config goes to
-//! `mumble_client::connect::connect_host` (see `bridge.rs::run_connection`); connections with no
-//! identity use `mumble_client::tls::client_config()`.
+//! "accept any server certificate" verifier. Since STEP 9.10 that verifier is never used: [`server_trust_config`]
+//! starts from librumble's `tls::client_config`/`client_config_with_client_auth` and always replaces the verifier
+//! with a pinned or a "pinned or publicly valid" one (WP-R03 §1.7.3). The config goes to
+//! `mumble_client::connect::connect_host` (see `bridge.rs::run_connection_with_deadline`).
 
 use std::sync::Arc;
 
-use rustls::ClientConfig;
+use mumble_client::tls::{self, CertificatePin, PinAlgorithm};
+use rustls::client::VerifierBuilderError;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ClientConfig, RootCertStore};
 
 use crate::identity::ClientCertificate;
 
 /// A TLS client config that presents `identity`. Built before the TCP connect, so a key rustls cannot
-/// use fails here, without spending one of the server's connection attempts.
+/// use fails here, without spending one of the server's connection attempts. Its server verifier is
+/// librumble's accept-any one: [`server_trust_config`] replaces it, and nothing else uses this config.
 ///
 /// The key DER is copied into rustls, which drops its copy without zeroing it (a residual documented
 /// on `tls::client_config_with_client_auth`); `identity` itself stays zeroized on drop.
-pub fn config_for(identity: &ClientCertificate) -> Result<Arc<ClientConfig>, rustls::Error> {
+pub fn config_for(identity: &ClientCertificate) -> Result<ClientConfig, rustls::Error> {
     let cert_chain = vec![CertificateDer::from(identity.cert_der.clone())];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
-    mumble_client::tls::client_config_with_client_auth(cert_chain, key).map(Arc::new)
+    tls::client_config_with_client_auth(cert_chain, key)
+}
+
+/// Why [`server_trust_config`] could not build a config.
+#[derive(Debug)]
+pub enum TlsConfigError {
+    /// The identity's certificate or key cannot be used.
+    Identity(rustls::Error),
+    /// The root store could not be turned into a verifier.
+    Verifier(VerifierBuilderError),
+}
+
+impl std::fmt::Display for TlsConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TlsConfigError::Identity(e) => write!(f, "TLS handshake failed: the identity's certificate cannot be used: {e}"),
+            TlsConfigError::Verifier(e) => write!(f, "Certificate verification could not be set up: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for TlsConfigError {}
+
+/// A digest no certificate has (32 zero bytes): the only pin of the config used when there are neither pins
+/// nor roots, so that every server is refused inside the handshake with the presented certificate in the
+/// refusal (WP-R03 §1.7.3 step 2, review R3-06). A verifier that refuses everything would make it unneeded
+/// (a librumble follow-up).
+pub fn no_roots_sentinel() -> CertificatePin {
+    CertificatePin::from_digest(PinAlgorithm::Sha256, &[0; 32]).expect("32 bytes is the SHA-256 digest length")
+}
+
+/// The client config of one connection attempt, with exactly one server verifier, never accept-any
+/// (WP-R03 §1.7.3 step 2):
+/// - `pins` not empty: only a certificate with one of the pins (`tls::pin_server_certificate`);
+/// - no pins, `roots`: only a chain that validates for the server name (`tls::pin_or_pkix_server_certificate`);
+/// - no pins, no roots: the [`no_roots_sentinel`] pin, so every server is refused.
+///
+/// A refusal ends the handshake before the client certificate is presented and before any Mumble message.
+pub fn server_trust_config(
+    identity: Option<&ClientCertificate>,
+    pins: Vec<CertificatePin>,
+    roots: Option<Arc<RootCertStore>>,
+) -> Result<ClientConfig, TlsConfigError> {
+    let mut config = match identity {
+        Some(identity) => config_for(identity).map_err(TlsConfigError::Identity)?,
+        None => tls::client_config(),
+    };
+    match (pins.is_empty(), roots) {
+        (false, _) => tls::pin_server_certificate(&mut config, pins).expect("`pins` is not empty"),
+        (true, Some(roots)) => tls::pin_or_pkix_server_certificate(&mut config, Vec::new(), roots).map_err(TlsConfigError::Verifier)?,
+        (true, None) => tls::pin_server_certificate(&mut config, vec![no_roots_sentinel()]).expect("one pin is given"),
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -124,7 +178,7 @@ mod tests {
         let client_identity = generate_identity("test-client", CertificateSubject::default()).unwrap();
         let server_name = ServerName::try_from("rumble-test.invalid").unwrap();
         let config = config_for(&client_identity.client_certificate()).unwrap();
-        let client_tls = mumble_client::tls::connect_with_config(client_io, server_name, config).await.unwrap();
+        let client_tls = mumble_client::tls::connect_with_config(client_io, server_name, Arc::new(config)).await.unwrap();
 
         let server_tls = server.await.unwrap();
         let presented = server_tls.get_ref().1.peer_certificates().expect("client must have presented a certificate");

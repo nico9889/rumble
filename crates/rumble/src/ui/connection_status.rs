@@ -229,6 +229,8 @@ mod tests {
             presented_cert_der: Vec::new(),
             presented_pin: mumble_client::tls::CertificatePin::from_digest(mumble_client::tls::PinAlgorithm::Sha256, &[0; 32]).unwrap(),
             previous_pin: None,
+            reason: Some(crate::net::UntrustedReason::UnknownIssuer),
+            presented_is_valid: false,
             retry: crate::net::ConnectParams {
                 host: "h".into(),
                 port: 1,
