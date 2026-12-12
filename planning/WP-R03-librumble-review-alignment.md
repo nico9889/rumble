@@ -4,7 +4,8 @@
 - **Part 1 (wave 1: pin move, the additive fixes, certificate verification through WP-L06): Accepted** (owner,
   2026-12-12), rev. 2 with the owner's changes to D-3 and D-4 (§1.11, "Owner decisions"). Rev. 1 (`6e03ee0`) was
   reviewed adversarially (`planning/reviews/WP-R03-part1.review.md`, `44789fa`); every finding is answered in §1.12.
-  Delivered in two steps (D-9): STEP 9.9, then STEP 9.10.
+  Delivered in two steps (D-9): **STEP 9.9 implemented** (2026-12-12, `STEP_9.9_librumble_wave1.md`: pin, L1 test,
+  L11, D-7, D-5, D-4); **STEP 9.10 (certificate verification, §1.7) pending**.
 - **Part 2 (wave 2, API changes): stub**, waits for librumble's breaking release.
 - **A1 (common server-state model): stub**, separate plan.
 
