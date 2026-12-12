@@ -125,3 +125,17 @@ Asked by the owner whether the emoji limitation above still holds. Findings, fro
   glyphs to a dedicated renderer, zed-industries/zed#66365, not in `gpui-pre` 0.3.15). The probe above passed because
   Ubuntu's Noto Color Emoji is the CBDT build. Users' workaround upstream: install the CBDT build of
   `NotoColorEmoji.ttf` in the user font directory, or a fontconfig rule that rejects the COLRv1 file.
+
+### Bundled emoji font: studied, not adopted (owner, 2026-12-12)
+
+A probe (branch `wip/emoji-probe`, since deleted) checked whether rumble can bundle a vector emoji font for Linux:
+
+- swash 0.2.10 draws COLRv0 and CBDT colour glyphs; a COLRv1 font gives empty bounds (Fedora's failure, reproduced).
+- With stock `gpui-pre` 0.3.15 a bundled font is not used as is: the system Noto Color Emoji wins on family name
+  and load order, user fallbacks go through the Latin 'm' check and are dropped, and colour drawing needs the
+  PostScript name `NotoColorEmoji`. A COLRv0 font (OpenMoji 17, Twemoji Mozilla) draws only after renaming it and
+  mapping 'm' to a blank glyph, or with a patched `gpui-pre-wgpu`.
+
+The owner chose neither a patched `gpui-pre` nor a renamed font: rumble waits for upstream COLRv1 rendering
+(zed-industries/zed#66365) to reach a `gpui-pre` release. Until then emoji stay invisible on Linux systems whose
+emoji font is COLRv1 only (Fedora 43 and later); re-check on each `gpui-pre` bump.

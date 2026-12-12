@@ -505,7 +505,7 @@ dependency bump). Confirmed instead **still absent**: `write_to_clipboard` still
 on Linux (STEP 5.8 remains necessary), and the emoji workaround in `text_system.rs` does not appear
 resolved (note already reported by the user, not re-verified here). Re-checked on 2026-12-12 against `gpui-pre` 0.3.15: emoji shape to Noto Color Emoji;
 the earlier cause was most likely `gpui` 0.2.2 removing fonts without Latin glyphs from the font database (see the
-update at the end of `STEP_5.6b_image_and_emoji_root_cause.md`). Windows/macOS cross-platform
+update at the end of `STEP_5.6b_image_and_emoji_root_cause.md`); on Fedora 43+ the COLRv1 Noto is still not drawn, and the owner chose to wait for upstream zed-industries/zed#66365 rather than bundle a font or patch `gpui-pre`, re-check on each `gpui-pre` bump). Windows/macOS cross-platform
 verification: source reading only (`gpui_windows`/`gpui_macos` both exist as complete backends
 at the chosen commit), no automatic build/compile-check — not testable in this environment,
 honestly stated. 214 tests total (unchanged, no new logic), clippy clean (apart from the
