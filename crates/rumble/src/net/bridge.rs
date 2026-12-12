@@ -17,6 +17,7 @@ use mumble_client::{handshake, tls};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UdpSocket;
 use tokio::time::Instant as ClockInstant;
+use zeroize::Zeroizing;
 
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
@@ -881,7 +882,7 @@ fn describe_handshake_error(error: &HandshakeError) -> String {
 /// `run_connection`'s TCP+TLS setup.
 async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut connection: Connection<S>,
-    outcome: HandshakeOutcome,
+    mut outcome: HandshakeOutcome,
     events: &async_channel::Sender<NetEvent>,
     connection_commands: async_channel::Receiver<ConnectionCommand>,
     voice_setup: Option<VoiceSetup>,
@@ -913,17 +914,33 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
         .as_ref()
         .map(|endpoints| endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).capture_channels)
         .unwrap_or(1);
-    let (udp_socket, mut voice_path): (Option<UdpSocket>, Option<VoicePath>) = match voice_setup {
-        Some(setup) => match VoicePath::start(&setup, &outcome, voice_options, audio.level_stats.clone(), capture_channels, &transport_start).await {
-            Ok((socket, path)) => (Some(socket), Some(path)),
-            Err(e) => {
-                let reason = e.to_string();
-                tracing::warn!("voice path unavailable: {reason}");
-                let _ = events.send(NetEvent::VoiceUnavailable { reason }).await;
-                (None, None)
-            }
-        },
-        None => (None, None),
+    // STEP 9.9 (WP-R03 D-7): the handshake's `CryptSetup` carries the voice key and nonces. It is taken
+    // out of `outcome` into a wiping guard that lends it to `VoicePath::start` and is dropped (and the
+    // copy zeroed) at the end of this block, on every path: started, failed, or no voice at all.
+    let (udp_socket, mut voice_path): (Option<UdpSocket>, Option<VoicePath>) = {
+        let crypt_setup = Zeroizing::new(outcome.crypt_setup.take());
+        match voice_setup {
+            Some(setup) => match VoicePath::start(
+                &setup,
+                crypt_setup.as_ref(),
+                outcome.server_version.as_ref(),
+                voice_options,
+                audio.level_stats.clone(),
+                capture_channels,
+                &transport_start,
+            )
+            .await
+            {
+                Ok((socket, path)) => (Some(socket), Some(path)),
+                Err(e) => {
+                    let reason = e.to_string();
+                    tracing::warn!("voice path unavailable: {reason}");
+                    let _ = events.send(NetEvent::VoiceUnavailable { reason }).await;
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        }
     };
     // Review M9: the voice path starts in the user's self-mute state (deafened implies muted, as in the
     // official client) before its first pump tick, and capture audio buffered while disconnected is
@@ -994,6 +1011,16 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     for channel_state in outcome.channel_states {
         let _ = events.send(NetEvent::ChannelState(channel_state)).await;
+    }
+    // STEP 9.9 (WP-R03 D-5): the users the handshake announced are the sessions whose voice plays.
+    if let Some(path) = voice_path.as_mut() {
+        for session in outcome
+            .user_states
+            .iter()
+            .filter_map(|user_state| user_state.session)
+        {
+            path.add_known_session(session);
+        }
     }
     for user_state in outcome.user_states {
         let _ = events.send(NetEvent::UserState(user_state)).await;
@@ -1178,6 +1205,11 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         let _ = events.send(NetEvent::ChannelRemove(channel_remove)).await;
                     }
                     Message::UserState(user_state) => {
+                        // STEP 9.9 (WP-R03 D-5): a user the server announces (new or updated) is a
+                        // session whose voice plays; `UserRemove` below forgets it again.
+                        if let (Some(path), Some(session)) = (voice_path.as_mut(), user_state.session) {
+                            path.add_known_session(session);
+                        }
                         let _ = events.send(NetEvent::UserState(user_state)).await;
                     }
                     Message::UserRemove(user_remove) => {
@@ -1185,6 +1217,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         // packets carried — drop their jitter buffer now instead of waiting out
                         // `SPURT_TIMEOUT` on a stream that will never receive its terminator.
                         // The Opus decoder goes too: a recycled session id must not inherit its state.
+                        // STEP 9.9: and the session is no longer announced, so its voice stops playing.
                         if let Some(path) = voice_path.as_mut() {
                             path.forget_sender(user_remove.session);
                         }
@@ -1214,6 +1247,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // 3 (`UnexpectedShape`) requires a reply carrying our own current encrypt IV
                     // (`Messages.cpp:1096-1098`).
                     Message::CryptSetup(crypt_setup) => {
+                        // STEP 9.9 (WP-R03 D-7): this copy of the key material is wiped when the arm
+                        // ends, also without a voice path and on the `break` below.
+                        let crypt_setup = Zeroizing::new(crypt_setup);
                         if let Some(path) = voice_path.as_mut() {
                             match path.apply_crypt_setup_update(&crypt_setup) {
                                 Ok(CryptSetupUpdate::UnexpectedShape) => {
@@ -1576,6 +1612,14 @@ fn handle_voice_incoming(path: &mut VoicePath, packet: &[u8], transport: Transpo
         }
         voice::IncomingOutcome::MalformedTunnelPacket => {
             tracing::debug!("malformed tunnelled voice packet ignored");
+            false
+        }
+        voice::IncomingOutcome::UnknownSender { sender_session } => {
+            tracing::debug!(
+                sender_session,
+                ?transport,
+                "voice from a session the server has not announced ignored"
+            );
             false
         }
         voice::IncomingOutcome::MalformedUdpPacket => {
@@ -1994,6 +2038,150 @@ mod tests {
         );
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// STEP 9.9 (WP-R03 D-5), end to end through `drive_connection`: voice plays only from sessions the
+    /// server announced. Session 5 comes with the handshake, session 10 with a later `UserState`; session
+    /// 9 is never announced; after `UserRemove` of 5, its voice no longer plays. Only announced sessions
+    /// produce `TalkingChanged`.
+    #[tokio::test]
+    async fn drive_connection_plays_voice_only_from_announced_sessions() {
+        use mumble_client::codec::{Encoder, Preset};
+        use mumble_client::message::write_message;
+        use mumble_client::mumble_proto::tcp::{CryptSetup, ServerSync, UserRemove, UserState};
+        use mumble_client::mumble_proto::udp::{audio::Header, Audio};
+        use mumble_client::tcp::MessageType;
+        use tokio::io::DuplexStream;
+
+        async fn announce(io: &mut DuplexStream, session: u32) {
+            let user = UserState {
+                session: Some(session),
+                name: Some(format!("u{session}")),
+                ..Default::default()
+            };
+            write_message(io, MessageType::UserState, &user)
+                .await
+                .unwrap();
+        }
+        async fn voice(
+            io: &mut DuplexStream,
+            encoder: &mut Encoder,
+            sender_session: u32,
+            frame: u64,
+        ) {
+            let pcm = vec![1000i16; crate::audio::FRAME_SAMPLES];
+            let mut opus = vec![0u8; 960];
+            let len = encoder.encode_i16(&pcm, &mut opus).unwrap();
+            opus.truncate(len);
+            let frame_number = frame * crate::audio::FRAME_NUMBER_STEP;
+            let header = Some(Header::Context(0));
+            let audio = Audio {
+                header,
+                sender_session,
+                frame_number,
+                opus_data: opus,
+                ..Default::default()
+            };
+            let payload = mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Audio(audio));
+            mumble_client::tcp::write_frame(io, MessageType::UdpTunnel as u16, &payload)
+                .await
+                .unwrap();
+        }
+
+        let (client_io, mut io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut io).await.unwrap(); // Authenticate
+            let key = |byte: u8| Some(vec![byte; 16]);
+            let crypt = CryptSetup {
+                key: key(1),
+                client_nonce: key(2),
+                server_nonce: key(3),
+            };
+            write_message(&mut io, MessageType::CryptSetup, &crypt)
+                .await
+                .unwrap();
+            announce(&mut io, 5).await;
+            announce(&mut io, 7).await;
+            let sync = ServerSync {
+                session: Some(7),
+                ..Default::default()
+            };
+            write_message(&mut io, MessageType::ServerSync, &sync)
+                .await
+                .unwrap();
+
+            let mut encoder = Encoder::new(1, crate::audio::SAMPLE_RATE, Preset::Voip).unwrap();
+            voice(&mut io, &mut encoder, 9, 0).await;
+            voice(&mut io, &mut encoder, 5, 0).await;
+            announce(&mut io, 10).await;
+            voice(&mut io, &mut encoder, 10, 0).await;
+            let remove = UserRemove {
+                session: 5,
+                ..Default::default()
+            };
+            write_message(&mut io, MessageType::UserRemove, &remove)
+                .await
+                .unwrap();
+            voice(&mut io, &mut encoder, 5, 1).await;
+            voice(&mut io, &mut encoder, 9, 1).await;
+            // Several 20 ms pump ticks, so the talking changes are drained before the connection ends.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(io);
+        });
+
+        let (connection, outcome) =
+            Connection::from_stream(client_io, &test_client_info(), &test_credentials())
+                .await
+                .unwrap();
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        let voice_setup = VoiceSetup {
+            peer: "127.0.0.1:9".parse().unwrap(),
+        };
+        let mut local = test_local_voice();
+        local.options.aec_enabled = false;
+        local.transport.force_tcp = true;
+        drive_connection(
+            connection,
+            outcome,
+            &events_tx,
+            commands_rx,
+            Some(voice_setup),
+            local,
+            no_audio(),
+        )
+        .await;
+        server.await.unwrap();
+
+        let mut talking = Vec::new();
+        while let Ok(event) = events_rx.try_recv() {
+            if let NetEvent::TalkingChanged {
+                session,
+                talking: now_talking,
+            } = event
+            {
+                talking.push((session, now_talking));
+            }
+        }
+        let of = |wanted: u32| {
+            talking
+                .iter()
+                .filter(|(session, _)| *session == wanted)
+                .map(|(_, t)| *t)
+                .collect::<Vec<_>>()
+        };
+        assert!(of(9).is_empty(), "never announced: {talking:?}");
+        assert_eq!(
+            of(5),
+            vec![true, false],
+            "plays, stops at its UserRemove, and stays silent after it"
+        );
+        assert_eq!(
+            of(10).first(),
+            Some(&true),
+            "announced by a later UserState: {talking:?}"
+        );
     }
 
     #[tokio::test]

@@ -1787,6 +1787,19 @@ default); F34, the empty roster says "Not connected" with a "Connect…" button,
 GPUI has no `live` API, so it is written on the node through the synthetic-children hook as GPUI Kit's `LiveRegion`
 does; the VU bars stay `ProgressIndicator` (the kit fixes the role). 583 → 590 tests.
 
+### STEP 9.9 — librumble wave 1: pin move, L1 test, ping statistics, key wiping, announced senders, 64 decoders (WP-R03 part 1) — ✅ done (see `STEP_9.9_librumble_wave1.md`)
+`mumble-client` pin moved from `c156822` to librumble `27e057e` (main, WP-L06 review fixes wave 1, additive); the lock
+diff is exactly the one of WP-R03 §1.1 and rumble compiled unchanged. The crash fix comes with the pin: a regression
+test sends a 1.4 session the tunnelled payload `0x80` plus 100 000 `0xF8` on a 2 MiB stack and expects a refusal (it
+aborts the process at `c156822`). `ping_stats` uses librumble's `PingStats::from`, so `late`/`lost` no longer show
+4 294 967 295 to other users. rumble's two copies of the voice key (the handshake's `CryptSetup`, each `CryptSetup`
+message) are held in `Zeroizing` guards (D-7); `VoicePath::start` now takes the crypt setup and version instead of the
+whole outcome. D-5 (C): voice plays only from sessions the server announced (handshake users, later `UserState`,
+removed on `UserRemove`); other senders are decoded but dropped as `IncomingOutcome::UnknownSender`, with no stream and
+no talking event, and the jitter buffer caps its streams at the session's decoder cap, evicting the least recently heard
+speaker with a `false` talking change. D-4 (C, owner): `VOICE_MAX_DECODERS` = 64 on every `VoiceSession`. 590 → 598
+tests. Certificate verification (WP-R03 §1.7) is STEP 9.10.
+
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.
