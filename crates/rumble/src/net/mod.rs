@@ -12,10 +12,11 @@
 
 mod bridge;
 mod client_cert_tls;
+mod root_store;
 pub mod trust_store;
 mod voice;
 
 pub use bridge::{
     server_key, ConnectParams, FallbackReason, NetEvent, NetworkBridge, QualityPreset, SelfAudioState, TransmitMode, TransportTransition,
-    VoiceOptions, VoiceTransportState,
+    TrustDecision, UntrustedReason, VoiceOptions, VoiceTransportState,
 };

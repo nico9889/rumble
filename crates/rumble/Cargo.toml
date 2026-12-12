@@ -44,6 +44,10 @@ async-channel = "2"
 bytes = "1.12.1"
 rodio = "0.23"
 rustls = "0.23.42"
+# STEP 9.10 (WP-R03 D-1 (A)): the operating system's root certificates for the "publicly valid" half of
+# the server-certificate rule (`net::root_store`). In the lock already (0.8.5, through a wasm-only
+# `reqwest`); newly compiled on desktop targets, no package added.
+rustls-native-certs = "0.8.5"
 rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs"] }
 p12-keystore = "0.4.2"
 # Bugfix (identity import showed a meaningless file-stem label instead of the certificate's own name):
@@ -149,12 +153,6 @@ uuid = { version = "1", features = ["v4"] }
 # Identity`/`ClientCertificate` can zeroize their private-key bytes on drop instead of relying on plain
 # `Drop`. Already resolves transitively at this exact version, so no new crate in the build graph.
 zeroize = { version = "1.9.0", features = ["derive"] }
-# STEP 8.3: TLS certificate pinning (`net::trust_store`) — SHA-256 digest of the presented leaf
-# certificate, compared via `subtle::ConstantTimeEq`. Both already resolve transitively (`sha2` via
-# several deps, `subtle` via `mumble-crypto`/`aws-lc-rs`), so this is a manifest-only promotion, not a
-# new crate in the build graph.
-sha2 = "0.11.0"
-subtle = "2.6.1"
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["io-util", "test-util"] }

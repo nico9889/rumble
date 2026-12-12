@@ -5,7 +5,8 @@
   2026-12-12), rev. 2 with the owner's changes to D-3 and D-4 (§1.11, "Owner decisions"). Rev. 1 (`6e03ee0`) was
   reviewed adversarially (`planning/reviews/WP-R03-part1.review.md`, `44789fa`); every finding is answered in §1.12.
   Delivered in two steps (D-9): **STEP 9.9 implemented** (2026-12-12, `STEP_9.9_librumble_wave1.md`: pin, L1 test,
-  L11, D-7, D-5, D-4); **STEP 9.10 (certificate verification, §1.7) pending**.
+  L11, D-7, D-5, D-4); **STEP 9.10 implemented** (2026-12-12, `STEP_9.10_certificate_verification.md`: §1.7,
+  tasks 6-13). **Part 1 done.**
 - **Part 2 (wave 2, API changes): stub**, waits for librumble's breaking release.
 - **A1 (common server-state model): stub**, separate plan.
 
@@ -315,6 +316,14 @@ expected the change." and Accept sends `RemovePin` (the server no longer needs a
 `false` and the new certificate is in fact public (intermediates missing from the leaf-only check), Accept stores its
 pin, and step 4 removes it at the next connection: the outcome is the same one connection later.
 
+**Amended by STEP 9.10's review (2026-12-12, `STEP_9.10_certificate_verification.md` §10).** The refused leaf is
+**unproven**: rustls verifies the certificate before the handshake signature, so the refusal comes before the server
+has shown that it holds the key, and anyone on the path can present a copy of a public certificate for the name. So
+the dialog says the new certificate *appears* to be publicly valid and is checked when connecting, and Accept writes
+nothing: the decision (`StorePin { pin, previous }` or `RemovePin { previous }`) is applied in memory to the next
+attempt (`RemovePin`: the old pin or a validating chain), and the store changes only after that attempt's TLS
+handshake has completed, by compare-and-set against the pin the prompt showed. A failed attempt leaves the old pin.
+
 **The dialog (`ui/cert_trust.rs`).** Same window, same Accept/Reject posture (Escape and close are Reject), same
 details accordion. Changes:
 - the fingerprint rows format `pin.digest()` with `format_digest` (uppercase, colon-separated, moved from
@@ -488,9 +497,12 @@ STEP 9.10 (certificates):
   the name's DNS, or a TLS-inspection CA in the OS store passes silently. Same as upstream and browsers. Under D-2 (E)
   this does not apply to servers whose trusted certificate is self-signed (they stay strictly pinned); under D-2 (A) it
   applies to every server, including those rumble protects today.
-- **The "publicly valid" hint can encourage a wrong Accept.** Someone who took over a self-signed server's name can
-  present a public certificate, and the prompt then says it is publicly valid. The text says that this is also what an
-  attacker would present; the headline stays "Certificate changed".
+- **The "publicly valid" hint can encourage a wrong Accept.** Anyone on the path can present a copy of a public
+  certificate for a self-signed server's name (from its web site or the CT logs) without holding its key, and the
+  prompt then says it appears to be publicly valid; someone who took over the name's DNS can also get a real one. The
+  text says that this is also what an attacker would present, and the headline stays "Certificate changed". Accepting a
+  copy changes nothing (the next handshake fails and the pin stays, STEP 9.10 §10); accepting a real certificate of
+  someone who took over the name trusts that party, as with any Accept.
 - **Windows' root store is filled on demand**: a public server whose root Windows has not fetched yet fails PKIX and
   reaches the prompt (today's behaviour, not worse); if accepted, step 4 removes the pin once the root is present.
   Upstream re-validates with the OS verifier; the same here is D-1 (D).

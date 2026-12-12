@@ -1,47 +1,45 @@
-//! TLS certificate pinning store (PLAN.md STEP 8.3): persists the SHA-256 digest of the leaf
-//! certificate accepted for each `host:port` ever connected to, so `bridge::run_connection` can
-//! detect an unknown or changed server certificate and ask before proceeding — mirroring the original
-//! client's own `Database::getDigest`/`setDigest` (`ServerHandler.cpp:550-593`, verified against
-//! source) exactly in behavior, deliberately deviating only in:
-//! - **Digest algorithm**: SHA-256 here, SHA-1 there. This digest never leaves the local machine or
-//!   talks to the original client's own SQLite file, so there's no wire/file compatibility cost to a
-//!   stronger hash.
-//! - **Comparison**: `subtle::ConstantTimeEq`, matching the constant-time discipline `mumble-crypto`
-//!   already applies to its own tag comparison.
+//! The store of pinned server certificates (PLAN.md STEP 8.3, rule of STEP 9.10): for each `host:port` whose
+//! certificate the user accepted, the SHA-256 pin of that leaf certificate, as a
+//! [`mumble_client::tls::CertificatePin`].
 //!
-//! Keyed by the literal, unnormalized `"host:port"` string — no case-folding. Doing less to a string
-//! that can originate from outside input (a shared `mumble://` link) is doing less that can go wrong,
-//! and it matches the original's own un-normalized host key.
+//! **The rule (WP-R03 §1.7.3, owner decision D-2 (E)).** `net::bridge::run_connection` reads the pins of the
+//! server before the TCP connect and installs them in the TLS verifier:
+//! - a server **with** a stored pin is accepted only when its leaf matches the pin; any other certificate,
+//!   publicly valid or not, stops the handshake and asks ("Certificate changed");
+//! - a server **without** a pin is accepted when its chain validates against the operating system's roots for
+//!   the host name typed; otherwise the handshake stops and asks ("Untrusted certificate"), and Accept stores
+//!   the pin;
+//! - a pin whose certificate turns out to validate (after a successful connection) is removed, so a server
+//!   that moved to a public certificate, or that was pinned before STEP 9.10, stops being pinned.
 //!
-//! A dedicated store (not a field on `servers::Favorite`): an anonymous, never-saved connection must
-//! still get TOFU pinning, and the original's own `Database::getDigest` is keyed purely by host:port,
-//! independent of any per-favorite/account concept.
+//! Every pin written since STEP 9.10 therefore names a certificate that did not validate, which is why a
+//! stored pin can be strict without costing public servers anything. The comparison happens inside
+//! librumble's verifier; a pin is the digest of public data, so it is not constant-time (as
+//! `CertificatePin::matches` documents).
 //!
-//! Not a `gpui::Global`: this is read/written only from `net::bridge`'s dedicated network thread
-//! (`run_connection`'s digest check, `command_loop`'s accept-and-reconnect handling), never from the
-//! UI thread directly — a fresh [`TrustStore::open`] per connection attempt is cheap enough (plain
-//! local file I/O, at most once per manual connect) that there's no need to hold one open across
-//! calls or share it, avoiding any cross-thread synchronization for what STEP 8.3's own architecture
-//! decision settled as a fail-fast-then-reconnect flow (see `NetEvent::CertificateUntrusted`'s doc).
+//! **Format (owner decision D-3).** Unchanged since STEP 8.3: a TOML table from the literal `"host:port"` to
+//! exactly 64 ASCII hex digits (SHA-256 of the leaf DER). Written in lower case, read in either case; anything
+//! else (including librumble's `sha256:` text form, which rumble does not use) marks the file damaged and moves
+//! it aside (fail closed, review M4). An older rumble therefore reads the file as it is, and a downgrade keeps
+//! every pin.
+//!
+//! Keyed by the literal, unnormalized `"host:port"` string — no case-folding. Doing less to a string that can
+//! originate from outside input (a shared `mumble://` link) is doing less that can go wrong, and it matches the
+//! original client's own un-normalized host key. A dedicated store (not a field on `servers::Favorite`): an
+//! anonymous, never-saved connection is pinned too, as upstream's `Database::getDigest` is keyed by host and
+//! port only.
+//!
+//! Not a `gpui::Global`: read and written only from `net::bridge`'s network thread, opened afresh per
+//! connection attempt through a [`TrustStoreLocation`] (plain local file I/O, at most once per manual connect).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use subtle::ConstantTimeEq;
+use mumble_client::tls::{CertificatePin, PinAlgorithm};
 
-pub const DIGEST_LEN: usize = 32; // SHA-256
-
-/// SHA-256 digest of a DER-encoded certificate's raw bytes.
-pub fn digest_of(cert_der: &[u8]) -> [u8; DIGEST_LEN] {
-    use sha2::Digest;
-    sha2::Sha256::digest(cert_der).into()
-}
-
-/// Uppercase, colon-separated hex — matches the original client's own `ViewCert::prettifyDigest`
-/// formatting exactly (`ViewCert.cpp:89-97`), just applied to a 32-byte digest instead of 20.
-pub fn format_digest(digest: &[u8; DIGEST_LEN]) -> String {
-    digest.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
-}
+/// The one algorithm rumble stores, and the length of its hex text.
+const STORED_ALGORITHM: PinAlgorithm = PinAlgorithm::Sha256;
+const STORED_HEX_LEN: usize = 64;
 
 /// Why the pin store cannot be used (review M4). Every variant is shown to the user as a connection
 /// failure: a store that cannot be read must never be treated as empty, or a changed certificate would
@@ -54,8 +52,8 @@ pub enum TrustStoreError {
     /// see `secure_fs::back_up_unreadable`), so the next attempt starts from an empty store; `backup` is
     /// `None` if even that move failed, in which case the file is still in place and every attempt fails.
     Corrupt { path: PathBuf, backup: Option<PathBuf>, detail: String },
-    /// An accepted certificate could not be saved. Connecting anyway would ask again on every
-    /// reconnect, forever, so the connection is not retried.
+    /// An accepted certificate (or the removal of a pin) could not be saved. Connecting anyway would ask
+    /// again on every reconnect, forever, so the connection is not retried.
     SaveFailed { path: Option<PathBuf>, error: std::io::Error },
 }
 
@@ -88,56 +86,112 @@ impl std::fmt::Display for TrustStoreError {
 
 impl std::error::Error for TrustStoreError {}
 
-/// Persists accepted server-certificate digests across restarts. See the module doc.
+/// Where the bridge opens the store (WP-R03 §1.7.3, R3-03): the real per-user file, or a given path in tests,
+/// so that no test ever reads or moves the developer's own `trusted_certs.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustStoreLocation {
+    /// `None` when there is no per-user configuration directory: an empty store that cannot be saved.
+    path: Option<PathBuf>,
+}
+
+impl TrustStoreLocation {
+    /// `trusted_certs.toml` in the per-user configuration directory.
+    pub fn per_user() -> Self {
+        Self {
+            path: crate::config_file::default_path("trusted_certs.toml"),
+        }
+    }
+
+    /// A store at `path` (tests).
+    #[cfg(test)]
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// Opens the store. A missing file (or no home directory) is an empty store; an unreadable or damaged
+    /// file is an error (review M4), see [`TrustStoreError`].
+    pub fn open(&self) -> Result<TrustStore, TrustStoreError> {
+        let entries = match self.path.as_deref() {
+            Some(path) => read(path)?,
+            None => BTreeMap::new(),
+        };
+        Ok(TrustStore {
+            path: self.path.clone(),
+            entries,
+        })
+    }
+}
+
+/// The pinned certificates, in memory, with the path they are saved to. See the module doc.
 pub struct TrustStore {
     path: Option<PathBuf>,
+    /// `"host:port"` → 64 hex digits, as read (either case) or written (lower case).
     entries: BTreeMap<String, String>,
 }
 
 impl TrustStore {
-    /// Opens the real per-user trust file. A missing file (or no home directory) is an empty store; an
-    /// unreadable or damaged file is an error (review M4), see [`TrustStoreError`].
-    pub fn open() -> Result<Self, TrustStoreError> {
-        let path = default_path();
-        let entries = match path.as_deref() {
-            Some(path) => read(path)?,
-            None => BTreeMap::new(),
-        };
-        Ok(Self { path, entries })
+    /// The pins accepted for `host:port`: none or one (a `Vec` because the verifier takes several).
+    pub fn pins_for(&self, host: &str, port: u16) -> Vec<CertificatePin> {
+        self.entries
+            .get(&key(host, port))
+            .and_then(|hex| pin_from_hex(hex))
+            .into_iter()
+            .collect()
     }
 
-    /// For tests: a store rooted at an arbitrary path, so tests never touch the real per-user config
-    /// directory `open()` resolves to — same rationale as `IdentityStore::at`/`SettingsStore::at`.
-    #[cfg(test)]
-    pub(crate) fn at(path: PathBuf) -> Result<Self, TrustStoreError> {
-        let entries = read(&path)?;
-        Ok(Self { path: Some(path), entries })
+    /// Stores `pin` as the accepted certificate for `host:port`, replacing any previous pin: from now on only
+    /// this certificate is accepted for it. The write is atomic and owner-only (`secure_fs`); a failure is
+    /// returned, not just logged (see [`TrustStoreError::SaveFailed`]). Only SHA-256 pins are stored (D-3).
+    pub fn accept(
+        &mut self,
+        host: &str,
+        port: u16,
+        pin: &CertificatePin,
+    ) -> Result<(), TrustStoreError> {
+        if pin.algorithm() != STORED_ALGORITHM || pin.digest().len() * 2 != STORED_HEX_LEN {
+            return Err(TrustStoreError::SaveFailed {
+                path: self.path.clone(),
+                error: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("only SHA-256 pins are stored, not {pin:?}"),
+                ),
+            });
+        }
+        self.entries
+            .insert(key(host, port), encode_hex(pin.digest()));
+        self.save()
     }
 
-    /// The digest previously accepted for `host:port`, if any.
-    pub fn digest_for(&self, host: &str, port: u16) -> Option<[u8; DIGEST_LEN]> {
-        decode_hex(self.entries.get(&key(host, port))?)
+    /// Removes the pin of `host:port`, if there is one (WP-R03 §1.7.3: the server's certificate validates, so
+    /// it needs no pin). Nothing is written when there was none.
+    pub fn remove(&mut self, host: &str, port: u16) -> Result<(), TrustStoreError> {
+        if self.entries.remove(&key(host, port)).is_none() {
+            return Ok(());
+        }
+        self.save()
     }
 
-    /// Whether `digest` matches whatever was previously accepted for `host:port` (constant-time, see
-    /// the module doc — `false` for a first-ever connection, nothing stored, same as the original
-    /// treating "no stored digest" as unconditionally untrusted), alongside the previous digest itself
-    /// (if any) in the same lookup — a caller on the mismatch path (`bridge::run_connection`) needs
-    /// both the verdict and the previous value to report, without querying the store twice for the
-    /// same `host:port`.
-    pub fn check(&self, host: &str, port: u16, digest: &[u8; DIGEST_LEN]) -> (bool, Option<[u8; DIGEST_LEN]>) {
-        let previous = self.digest_for(host, port);
-        let trusted = previous.is_some_and(|stored| stored.ct_eq(digest).into());
-        (trusted, previous)
+    /// Compare-and-set (review of STEP 9.10, finding 2): sets the pin of `host:port` to `new` (`None` removes it)
+    /// only if the stored pin is still `expected` (`None`: no pin stored). `Ok(false)`, and nothing written, when
+    /// it is not: the store changed since the prompt that led here was shown.
+    pub fn set_pin_if(
+        &mut self,
+        host: &str,
+        port: u16,
+        expected: Option<&CertificatePin>,
+        new: Option<&CertificatePin>,
+    ) -> Result<bool, TrustStoreError> {
+        if self.pins_for(host, port).first() != expected {
+            return Ok(false);
+        }
+        match new {
+            Some(pin) => self.accept(host, port, pin)?,
+            None => self.remove(host, port)?,
+        }
+        Ok(true)
     }
 
-    /// Persists `digest` as the accepted certificate for `host:port` — called once the user accepts
-    /// an unknown/changed certificate; every future connection to this exact `host:port` then matches
-    /// silently, mirroring the original's "won't ask again" behavior. The write is atomic and
-    /// owner-only (`secure_fs`); a failure is returned, not just logged (see
-    /// [`TrustStoreError::SaveFailed`]).
-    pub fn accept(&mut self, host: &str, port: u16, digest: [u8; DIGEST_LEN]) -> Result<(), TrustStoreError> {
-        self.entries.insert(key(host, port), encode_hex(&digest));
+    fn save(&self) -> Result<(), TrustStoreError> {
         let Some(path) = self.path.as_deref() else {
             return Err(TrustStoreError::SaveFailed {
                 path: None,
@@ -153,12 +207,8 @@ fn key(host: &str, port: u16) -> String {
     format!("{host}:{port}")
 }
 
-fn default_path() -> Option<PathBuf> {
-    crate::config_file::default_path("trusted_certs.toml")
-}
-
 /// Loads the store at `path`: a missing file is empty, an unreadable one an error (left in place), and
-/// one that does not parse or holds a malformed digest is moved aside and reported as
+/// one that does not parse or holds a malformed pin is moved aside and reported as
 /// [`TrustStoreError::Corrupt`]. A truncated value must not silently drop one pin either, so a single
 /// bad entry marks the whole file as damaged.
 fn read(path: &Path) -> Result<BTreeMap<String, String>, TrustStoreError> {
@@ -168,7 +218,7 @@ fn read(path: &Path) -> Result<BTreeMap<String, String>, TrustStoreError> {
         Err(error) => return Err(TrustStoreError::Unreadable { path: path.to_path_buf(), error }),
     };
     let detail = match toml::from_str::<BTreeMap<String, String>>(&contents) {
-        Ok(entries) => match entries.iter().find(|(_, hex)| decode_hex(hex).is_none()) {
+        Ok(entries) => match entries.iter().find(|(_, hex)| pin_from_hex(hex).is_none()) {
             None => return Ok(entries),
             Some((key, _)) => format!("the entry for {key} is not a valid SHA-256 digest"),
         },
@@ -185,95 +235,279 @@ fn read(path: &Path) -> Result<BTreeMap<String, String>, TrustStoreError> {
     Err(TrustStoreError::Corrupt { path: path.to_path_buf(), backup, detail })
 }
 
-fn encode_hex(bytes: &[u8; DIGEST_LEN]) -> String {
+fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn decode_hex(hex: &str) -> Option<[u8; DIGEST_LEN]> {
-    if hex.len() != DIGEST_LEN * 2 {
+/// The reading rule of D-3 (owner, 2026-12-12; review R3-13): exactly 64 ASCII hex digits, either case, and
+/// nothing else (no sign, no prefix, no separator).
+fn pin_from_hex(hex: &str) -> Option<CertificatePin> {
+    if hex.len() != STORED_HEX_LEN || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let mut out = [0u8; DIGEST_LEN];
-    for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        out[i] = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
-    }
-    Some(out)
+    // Every byte is an ASCII hex digit (checked above), so `to_digit` cannot fail.
+    let nibble = |b: u8| char::from(b).to_digit(16).unwrap_or(0) as u8;
+    let digest: Vec<u8> = hex
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[high, low]| nibble(*high) << 4 | nibble(*low))
+        .collect();
+    CertificatePin::from_digest(STORED_ALGORITHM, &digest).ok()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use rustls::pki_types::CertificateDer;
+
     use super::*;
 
     /// A unique temp file path, removed on drop — same rationale as `state::settings::tests::TestDir`
     /// (not reused directly: that one is private to the `state::settings` module).
-    struct TestPath(PathBuf);
+    pub(crate) struct TestPath(pub(crate) PathBuf);
 
     impl TestPath {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            Self(std::env::temp_dir().join(format!("rumble-trust-test-{nanos}.toml")))
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Self(std::env::temp_dir().join(format!(
+                "rumble-trust-test-{}-{nanos}-{n}.toml",
+                std::process::id()
+            )))
+        }
+
+        pub(crate) fn location(&self) -> TrustStoreLocation {
+            TrustStoreLocation::at(self.0.clone())
         }
     }
 
     impl Drop for TestPath {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            remove_backups(&self.0);
         }
-    }
-
-    fn digest(seed: u8) -> [u8; DIGEST_LEN] {
-        let mut d = [0u8; DIGEST_LEN];
-        d[0] = seed;
-        d
-    }
-
-    #[test]
-    fn digest_of_is_deterministic_and_sensitive_to_input() {
-        assert_eq!(digest_of(b"hello"), digest_of(b"hello"));
-        assert_ne!(digest_of(b"hello"), digest_of(b"world"));
-    }
-
-    #[test]
-    fn unknown_host_port_matches_nothing() {
-        let store = TrustStore::at(TestPath::new().0.clone()).unwrap();
-        assert!(!store.check("example.org", 64738, &digest(1)).0);
-        assert_eq!(store.digest_for("example.org", 64738), None);
-    }
-
-    #[test]
-    fn accept_then_matches_the_same_digest() {
-        let mut store = TrustStore::at(TestPath::new().0.clone()).unwrap();
-        store.accept("example.org", 64738, digest(1)).unwrap();
-        assert!(store.check("example.org", 64738, &digest(1)).0);
-        assert!(!store.check("example.org", 64738, &digest(2)).0, "a different digest must not match");
-    }
-
-    #[test]
-    fn host_port_key_is_literal_and_case_sensitive() {
-        let mut store = TrustStore::at(TestPath::new().0.clone()).unwrap();
-        store.accept("Example.org", 64738, digest(1)).unwrap();
-        assert!(!store.check("example.org", 64738, &digest(1)).0, "no case-folding of the host key");
-        assert!(!store.check("Example.org", 64739, &digest(1)).0, "port is part of the key");
-    }
-
-    #[test]
-    fn persists_across_reopening_the_same_path() {
-        let path = TestPath::new();
-        let mut store = TrustStore::at(path.0.clone()).unwrap();
-        store.accept("example.org", 64738, digest(7)).unwrap();
-
-        let reopened = TrustStore::at(path.0.clone()).unwrap();
-        assert!(reopened.check("example.org", 64738, &digest(7)).0);
     }
 
     /// Removes `<path>.bck*` backups a test created.
     fn remove_backups(path: &Path) {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        for entry in std::fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&format!("{name}.bck")) {
+        let Ok(entries) = std::fs::read_dir(path.parent().unwrap()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{name}.bck"))
+            {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+
+    fn pin(seed: u8) -> CertificatePin {
+        let mut d = [0u8; 32];
+        d[0] = seed;
+        CertificatePin::from_digest(PinAlgorithm::Sha256, &d).unwrap()
+    }
+
+    /// Any bytes stand for a certificate DER here: a pin is the SHA-256 of the DER, whatever it encodes.
+    const FIXTURE_DER: &[u8] = b"rumble-trust-store-legacy-fixture";
+    /// `printf 'rumble-trust-store-legacy-fixture' | sha256sum`, as STEP 8.3 stored it.
+    const FIXTURE_SHA256_HEX: &str =
+        "c92ca6ebf6b7918bc81104f08478c510a1841aa24b92d721a3774cf7c2f09c82";
+
+    #[test]
+    fn unknown_host_port_has_no_pin() {
+        let path = TestPath::new();
+        let store = path.location().open().unwrap();
+        assert!(store.pins_for("example.org", 64738).is_empty());
+    }
+
+    #[test]
+    fn accept_then_pins_exactly_that_certificate() {
+        let path = TestPath::new();
+        let mut store = path.location().open().unwrap();
+        store.accept("example.org", 64738, &pin(1)).unwrap();
+        assert_eq!(store.pins_for("example.org", 64738), vec![pin(1)]);
+        store.accept("example.org", 64738, &pin(2)).unwrap();
+        assert_eq!(
+            store.pins_for("example.org", 64738),
+            vec![pin(2)],
+            "a new accept replaces the old pin"
+        );
+    }
+
+    #[test]
+    fn host_port_key_is_literal_and_case_sensitive() {
+        let path = TestPath::new();
+        let mut store = path.location().open().unwrap();
+        store.accept("Example.org", 64738, &pin(1)).unwrap();
+        assert!(
+            store.pins_for("example.org", 64738).is_empty(),
+            "no case-folding of the host key"
+        );
+        assert!(
+            store.pins_for("Example.org", 64739).is_empty(),
+            "port is part of the key"
+        );
+    }
+
+    #[test]
+    fn persists_across_reopening_the_same_path() {
+        let path = TestPath::new();
+        path.location()
+            .open()
+            .unwrap()
+            .accept("example.org", 64738, &pin(7))
+            .unwrap();
+        assert_eq!(
+            path.location()
+                .open()
+                .unwrap()
+                .pins_for("example.org", 64738),
+            vec![pin(7)]
+        );
+    }
+
+    /// D-3: the file format does not change. STEP 8.3's file (64 lower-case hex digits of the SHA-256 of the
+    /// leaf DER) is read, every pin matches the certificate it was made from, and `accept` writes the same form.
+    #[test]
+    fn a_legacy_file_is_read_and_its_pins_match_their_certificates() {
+        let path = TestPath::new();
+        std::fs::write(
+            &path.0,
+            format!("\"example.org:64738\" = \"{FIXTURE_SHA256_HEX}\"\n"),
+        )
+        .unwrap();
+        let pins = path
+            .location()
+            .open()
+            .unwrap()
+            .pins_for("example.org", 64738);
+        assert_eq!(pins.len(), 1);
+        assert!(pins[0].matches(&CertificateDer::from(FIXTURE_DER)));
+        assert_eq!(
+            pins[0],
+            CertificatePin::of(&CertificateDer::from(FIXTURE_DER), PinAlgorithm::Sha256)
+        );
+    }
+
+    #[test]
+    fn accept_writes_sixty_four_lower_case_hex_digits_without_a_prefix() {
+        let path = TestPath::new();
+        let fixture = CertificatePin::of(&CertificateDer::from(FIXTURE_DER), PinAlgorithm::Sha256);
+        path.location()
+            .open()
+            .unwrap()
+            .accept("example.org", 64738, &fixture)
+            .unwrap();
+        let written: BTreeMap<String, String> =
+            toml::from_str(&std::fs::read_to_string(&path.0).unwrap()).unwrap();
+        assert_eq!(
+            written.get("example.org:64738").map(String::as_str),
+            Some(FIXTURE_SHA256_HEX)
+        );
+    }
+
+    #[test]
+    fn upper_case_hex_is_read() {
+        let path = TestPath::new();
+        std::fs::write(
+            &path.0,
+            format!(
+                "\"example.org:64738\" = \"{}\"\n",
+                FIXTURE_SHA256_HEX.to_uppercase()
+            ),
+        )
+        .unwrap();
+        let pins = path
+            .location()
+            .open()
+            .unwrap()
+            .pins_for("example.org", 64738);
+        assert!(pins[0].matches(&CertificateDer::from(FIXTURE_DER)));
+    }
+
+    /// R3-13 and D-3: only exactly 64 ASCII hex digits are a pin. A sign that `from_str_radix` would accept,
+    /// a short value, librumble's `sha256:` text form and another algorithm all mark the file damaged.
+    #[test]
+    fn anything_but_sixty_four_hex_digits_marks_the_store_as_corrupt() {
+        let plus = format!("+f{}", &FIXTURE_SHA256_HEX[2..]);
+        let short = FIXTURE_SHA256_HEX[1..].to_string();
+        let prefixed = format!("sha256:{FIXTURE_SHA256_HEX}");
+        let md5 = "md5:0123456789abcdef0123456789abcdef".to_string();
+        for value in [plus, short, prefixed, md5] {
+            let path = TestPath::new();
+            let contents =
+                format!("\"a.org:1\" = \"{FIXTURE_SHA256_HEX}\"\n\"b.org:2\" = \"{value}\"\n");
+            std::fs::write(&path.0, &contents).unwrap();
+            let Err(TrustStoreError::Corrupt {
+                backup: Some(backup),
+                ..
+            }) = path.location().open()
+            else {
+                panic!("{value:?} must mark the store as corrupt, with a backup");
+            };
+            assert_eq!(
+                std::fs::read_to_string(&backup).unwrap(),
+                contents,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remove_persists_and_leaves_other_pins() {
+        let path = TestPath::new();
+        let mut store = path.location().open().unwrap();
+        store.accept("a.org", 1, &pin(1)).unwrap();
+        store.accept("b.org", 2, &pin(2)).unwrap();
+        store.remove("a.org", 1).unwrap();
+        let reopened = path.location().open().unwrap();
+        assert!(reopened.pins_for("a.org", 1).is_empty());
+        assert_eq!(reopened.pins_for("b.org", 2), vec![pin(2)]);
+    }
+
+    #[test]
+    fn set_pin_if_changes_the_store_only_when_the_expected_pin_is_still_stored() {
+        let path = TestPath::new();
+        let mut store = path.location().open().unwrap();
+        assert!(
+            store.set_pin_if("a.org", 1, None, Some(&pin(1))).unwrap(),
+            "first use: nothing stored, as expected"
+        );
+        assert!(
+            !store.set_pin_if("a.org", 1, None, Some(&pin(2))).unwrap(),
+            "a pin is stored now"
+        );
+        assert!(
+            !store.set_pin_if("a.org", 1, Some(&pin(9)), None).unwrap(),
+            "another pin than the one shown"
+        );
+        assert_eq!(
+            path.location().open().unwrap().pins_for("a.org", 1),
+            vec![pin(1)]
+        );
+        assert!(store
+            .set_pin_if("a.org", 1, Some(&pin(1)), Some(&pin(3)))
+            .unwrap());
+        assert!(store.set_pin_if("a.org", 1, Some(&pin(3)), None).unwrap());
+        assert!(path
+            .location()
+            .open()
+            .unwrap()
+            .pins_for("a.org", 1)
+            .is_empty());
+    }
+
+    #[test]
+    fn removing_an_absent_pin_writes_nothing() {
+        let path = TestPath::new();
+        path.location().open().unwrap().remove("a.org", 1).unwrap();
+        assert!(!path.0.exists());
     }
 
     /// Review M4: a damaged store must be an error, never an empty store (which would turn a changed
@@ -283,30 +517,30 @@ mod tests {
         let path = TestPath::new();
         std::fs::write(&path.0, "\"example.org:64738\" = \"00").unwrap();
 
-        let Err(TrustStoreError::Corrupt { backup: Some(backup), .. }) = TrustStore::at(path.0.clone()) else {
+        let Err(TrustStoreError::Corrupt {
+            backup: Some(backup),
+            ..
+        }) = path.location().open()
+        else {
             panic!("a corrupt store must be reported as Corrupt with a backup");
         };
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "\"example.org:64738\" = \"00");
         assert!(!path.0.exists(), "the damaged file is moved aside, so the next save cannot overwrite it");
 
-        let reopened = TrustStore::at(path.0.clone()).unwrap();
-        assert_eq!(reopened.digest_for("example.org", 64738), None);
-        remove_backups(&path.0);
-    }
-
-    #[test]
-    fn a_malformed_digest_marks_the_store_as_corrupt() {
-        let path = TestPath::new();
-        let valid = encode_hex(&digest(1));
-        std::fs::write(&path.0, format!("\"a.org:1\" = \"{valid}\"\n\"b.org:2\" = \"abc\"\n")).unwrap();
-        assert!(matches!(TrustStore::at(path.0.clone()), Err(TrustStoreError::Corrupt { .. })));
-        remove_backups(&path.0);
+        let reopened = path.location().open().unwrap();
+        assert!(reopened.pins_for("example.org", 64738).is_empty());
     }
 
     #[test]
     fn accept_without_a_config_directory_is_an_error_not_a_silent_no_op() {
-        let mut store = TrustStore { path: None, entries: BTreeMap::new() };
-        assert!(matches!(store.accept("example.org", 64738, digest(1)), Err(TrustStoreError::SaveFailed { .. })));
+        let mut store = TrustStore {
+            path: None,
+            entries: BTreeMap::new(),
+        };
+        assert!(matches!(
+            store.accept("example.org", 64738, &pin(1)),
+            Err(TrustStoreError::SaveFailed { .. })
+        ));
     }
 
     #[cfg(unix)]
@@ -314,7 +548,14 @@ mod tests {
     fn the_store_is_written_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let path = TestPath::new();
-        TrustStore::at(path.0.clone()).unwrap().accept("example.org", 64738, digest(1)).unwrap();
-        assert_eq!(std::fs::metadata(&path.0).unwrap().permissions().mode() & 0o777, 0o600);
+        path.location()
+            .open()
+            .unwrap()
+            .accept("example.org", 64738, &pin(1))
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path.0).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

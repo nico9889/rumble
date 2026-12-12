@@ -820,13 +820,17 @@ fn main() {
                             cx.notify();
                         });
                     }
-                    NetEvent::CertificateUntrusted { presented_cert_der, presented_digest, previous_digest, retry } => {
-                        let (presented_cert_der, presented_digest, previous_digest, retry) =
-                            (presented_cert_der.clone(), *presented_digest, *previous_digest, retry.clone());
+                    NetEvent::CertificateUntrusted { presented_cert_der, presented_pin, previous_pin, reason, presented_is_valid, retry } => {
+                        let prompt = ui::cert_trust::CertificatePrompt {
+                            presented_cert_der: presented_cert_der.clone(),
+                            presented_pin: presented_pin.clone(),
+                            previous_pin: previous_pin.clone(),
+                            reason: reason.clone(),
+                            presented_is_valid: *presented_is_valid,
+                            retry: retry.clone(),
+                        };
                         let net_bridge = net_bridge.clone();
-                        cx.update(|cx| {
-                            ui::cert_trust::open(net_bridge, presented_cert_der, presented_digest, previous_digest, retry, cx);
-                        });
+                        cx.update(|cx| ui::cert_trust::open(net_bridge, prompt, cx));
                     }
                     NetEvent::TextMessage(text_message) => {
                         let text_message = text_message.clone();
