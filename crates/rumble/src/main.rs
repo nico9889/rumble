@@ -265,7 +265,21 @@ impl Render for RumbleWindow {
                 }
             }))
             .child(
-                TitleBar::new().child(
+                TitleBar::new()
+                    // The title bar's own close button (client-side decorations, e.g. GNOME on Wayland)
+                    // calls `window.remove_window()` by default, which skips `on_window_should_close`: route
+                    // it through the same check, so the "Disconnect and quit?" prompt and the window
+                    // geometry save happen whichever close button the user clicks.
+                    .on_close_window({
+                        let root = cx.entity();
+                        let net_bridge = self.net_bridge.clone();
+                        move |_, window, cx| {
+                            if close_requested(&root, &net_bridge, window, cx) {
+                                window.remove_window();
+                            }
+                        }
+                    })
+                    .child(
                     // A single child, not two: `TitleBar`'s own layout (`title_bar.rs`) wraps
                     // `self.children` in a `justify_between` row — with exactly one child here it sits
                     // at the start (label, then the menu, then whatever space is left before the native
@@ -529,31 +543,7 @@ fn main() {
             let root = root.clone();
             let net_bridge = net_bridge.clone();
             let _ = window_handle.update(cx, |_, window, cx| {
-                window.on_window_should_close(cx, move |window, cx| {
-                    let bounds = window.window_bounds().get_bounds();
-                    cx.global_mut::<state::SettingsStore>().set_window_geometry(state::WindowGeometry::from_bounds(bounds));
-
-                    let connected = root.read(cx).connection == ConnectionState::Connected;
-                    let confirm_first = cx.global::<state::SettingsStore>().settings().confirm_quit_while_connected;
-                    if !connected || !confirm_first {
-                        return true;
-                    }
-
-                    let net_bridge = net_bridge.clone();
-                    window.open_alert_dialog(cx, move |alert, _window, _cx| {
-                        let net_bridge = net_bridge.clone();
-                        alert
-                            .confirm()
-                            .title("Disconnect and quit?")
-                            .description("You're still connected to a server. Quitting will disconnect you.")
-                            .on_ok(move |_, window, _cx| {
-                                net_bridge.disconnect();
-                                window.remove_window();
-                                true
-                            })
-                    });
-                    false
-                });
+                window.on_window_should_close(cx, move |window, cx| close_requested(&root, &net_bridge, window, cx));
             });
         }
 
@@ -890,6 +880,37 @@ fn main() {
     });
 }
 
+/// Handles a request to close the main window, from the system's close button (`on_window_should_close`) or
+/// from the title bar's own (`TitleBar::on_close_window`): saves the window geometry and, while connected and
+/// `Settings::confirm_quit_while_connected` is on, opens the "Disconnect and quit?" prompt and refuses this
+/// close. Returns whether the window may close now. `gpui`'s close hook is synchronous, so the prompt's OK
+/// closes the window itself (`remove_window`, an unconditional close) after disconnecting.
+fn close_requested(root: &Entity<RumbleWindow>, net_bridge: &Rc<NetworkBridge>, window: &mut Window, cx: &mut App) -> bool {
+    let bounds = window.window_bounds().get_bounds();
+    cx.global_mut::<state::SettingsStore>().set_window_geometry(state::WindowGeometry::from_bounds(bounds));
+
+    let connected = root.read(cx).connection == ConnectionState::Connected;
+    let confirm_first = cx.global::<state::SettingsStore>().settings().confirm_quit_while_connected;
+    if !connected || !confirm_first {
+        return true;
+    }
+
+    let net_bridge = net_bridge.clone();
+    window.open_alert_dialog(cx, move |alert, _window, _cx| {
+        let net_bridge = net_bridge.clone();
+        alert
+            .confirm()
+            .title("Disconnect and quit?")
+            .description("You're still connected to a server. Quitting will disconnect you.")
+            .on_ok(move |_, window, _cx| {
+                net_bridge.disconnect();
+                window.remove_window();
+                true
+            })
+    });
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1139,6 +1160,45 @@ mod tests {
         roster.update(cx, |roster, _cx| {
             assert!(!roster.self_mute(), "the 'h' in \"hello\" must not have engaged self-mute while composing");
         });
+    }
+
+    /// Closing the main window while connected asks first, whichever close button is used: the title bar's
+    /// own (client-side decorations) and the system's both go through `close_requested`. Not connected, or
+    /// with the setting off, the window closes at once.
+    #[gpui::test]
+    async fn closing_while_connected_asks_first(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings_dir = TestSettingsDir::new();
+        cx.update(|cx| cx.set_global(state::SettingsStore::at(settings_dir.path.join("settings.toml"))));
+
+        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+        let net_bridge = Rc::new(net_bridge);
+
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            let net_bridge = net_bridge.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
+                let app_menu_bar = AppMenuBar::new(cx);
+                let rumble_window =
+                    cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                *holder.borrow_mut() = Some(rumble_window.clone());
+                Root::new(rumble_window, window, cx)
+            })
+        };
+        let rumble_window = holder.borrow_mut().take().unwrap();
+
+        let may_close = cx.update(|window, cx| close_requested(&rumble_window, &net_bridge, window, cx));
+        assert!(may_close, "not connected: the window closes at once");
+
+        rumble_window.update(cx, |this, _cx| this.connection = ConnectionState::Connected);
+        let may_close = cx.update(|window, cx| close_requested(&rumble_window, &net_bridge, window, cx));
+        assert!(!may_close, "connected: the close is held for the \"Disconnect and quit?\" prompt");
+
+        cx.update(|_window, cx| cx.global_mut::<state::SettingsStore>().set_confirm_quit_while_connected(false));
+        let may_close = cx.update(|window, cx| close_requested(&rumble_window, &net_bridge, window, cx));
+        assert!(may_close, "connected with the prompt turned off: the window closes at once");
     }
 
     /// UX-04 (STEP 9.5) regression test: a shortcut on a function key (push-to-talk's default, F8, is one) must
