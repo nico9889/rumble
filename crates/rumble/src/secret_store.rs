@@ -90,26 +90,54 @@ pub(crate) struct MockSecretStore {
     /// can simulate one item (out of several in the same `migrate_all` batch) failing to migrate while
     /// its siblings would otherwise succeed, to verify the whole batch stays atomic.
     fail_for: std::collections::HashSet<String>,
+    /// Counts every operation (set, get, delete), failed ones included, so a test can prove that a code
+    /// path never asked the Keychain anything — see [`Self::counting`].
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(test)]
 impl MockSecretStore {
     pub(crate) fn new() -> Self {
-        Self { secrets: std::sync::Mutex::new(std::collections::HashMap::new()), fail: false, fail_for: std::collections::HashSet::new() }
+        Self {
+            secrets: std::sync::Mutex::new(std::collections::HashMap::new()),
+            fail: false,
+            fail_for: std::collections::HashSet::new(),
+            calls: std::sync::Arc::default(),
+        }
     }
 
     pub(crate) fn poisoned() -> Self {
-        Self { secrets: std::sync::Mutex::new(std::collections::HashMap::new()), fail: true, fail_for: std::collections::HashSet::new() }
+        Self {
+            fail: true,
+            ..Self::new()
+        }
     }
 
     pub(crate) fn failing_for(ids: impl IntoIterator<Item = String>) -> Self {
-        Self { secrets: std::sync::Mutex::new(std::collections::HashMap::new()), fail: false, fail_for: ids.into_iter().collect() }
+        Self {
+            fail_for: ids.into_iter().collect(),
+            ..Self::new()
+        }
+    }
+
+    /// A working mock plus a handle on its operation counter, which stays readable after the mock
+    /// itself has been boxed into an owner (e.g. `identity::IdentityStore`).
+    pub(crate) fn counting() -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let mock = Self::new();
+        let calls = std::sync::Arc::clone(&mock.calls);
+        (mock, calls)
+    }
+
+    fn count_call(&self) {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 #[cfg(test)]
 impl SecretStore for MockSecretStore {
     fn set_secret(&self, id: &str, secret: &[u8]) -> Result<(), SecretStoreError> {
+        self.count_call();
         if self.fail || self.fail_for.contains(id) {
             return Err(SecretStoreError("simulated Keychain failure".to_string()));
         }
@@ -118,6 +146,7 @@ impl SecretStore for MockSecretStore {
     }
 
     fn get_secret(&self, id: &str) -> Result<Vec<u8>, SecretStoreError> {
+        self.count_call();
         if self.fail || self.fail_for.contains(id) {
             return Err(SecretStoreError("simulated Keychain failure".to_string()));
         }
@@ -125,6 +154,7 @@ impl SecretStore for MockSecretStore {
     }
 
     fn delete_secret(&self, id: &str) -> Result<(), SecretStoreError> {
+        self.count_call();
         if self.fail {
             return Err(SecretStoreError("simulated Keychain failure".to_string()));
         }

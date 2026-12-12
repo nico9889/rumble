@@ -1814,6 +1814,18 @@ only if the pin the prompt showed is still stored (review of STEP 9.10). The tru
 read in either case; `sha256:` is not read) and is read before the TCP connect. `sha2`/`subtle` left the manifest.
 598 → 628 tests, 15 of them through a real TLS listener with `rcgen` certificates.
 
+### STEP 9.11 — Readable saved identities: certificate name, email, date and fingerprint (UX-36) — ✅ done (see `STEP_9.11_identity_labels.md`)
+UX-36 (owner, 2026-12-12): Settings › Identity › "Saved identities" showed each identity by its file stem, so an
+auto-generated identity and one imported from a Mumble backup looked alike. Each row now shows the certificate's
+subject CN (file stem without one) with "(active)", then "email · Added YYYY-MM-DD HH:MM · SHA-256 BA:4B:1F:9C", then
+the file stem, muted; the text column shrinks and wraps. The date is the file-name timestamp (when the identity was
+generated or imported), not notBefore, which is 1975-01-01 for every certificate rumble generates. `IdentityStore::list`
+reads each certificate once, never the Keychain (`.cert` file, or the password-less `.p12`); an unreadable file or a
+`.p12` with a password falls back to the stem without a prompt; names are cut to 64 characters. The delete
+confirmation and the favourite form's identity picker show "Name (BA:4B:1F:9C)". `StoredIdentity::label` became
+`file_stem`. No new dependency (fingerprint via `mumble_client`'s `CertificatePin`). 628 → 639 tests.
+Open: on 2026-12-12 the owner found `~/.config/rumble/` missing on their computer (settings and trusted_certs.toml gone, no `.bck`), and an imported identity missing from `~/.local/share/rumble/identities/`; no code path in rumble deletes them; cause unknown, to investigate if it recurs.
+
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.
