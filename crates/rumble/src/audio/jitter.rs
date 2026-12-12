@@ -407,6 +407,12 @@ impl JitterBuffer {
         std::mem::take(&mut self.talking_changes)
     }
 
+    /// The stream cap set by [`Self::set_max_speakers`] (tests of the voice path's caps).
+    #[cfg(test)]
+    pub(crate) fn max_speakers(&self) -> Option<NonZeroUsize> {
+        self.max_speakers
+    }
+
     /// How many speakers have a stream (tests of the voice path's sender rules).
     #[cfg(test)]
     pub(crate) fn speaker_count(&self) -> usize {

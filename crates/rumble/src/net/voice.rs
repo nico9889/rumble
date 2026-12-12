@@ -16,6 +16,7 @@
 //! `.await`.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,17 @@ const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 /// layout, mono (librumble's `DecodeChannels` default, which rumble never changes: the jitter buffer
 /// and the mixer are mono). With it, `decode_packet_into` never grows the buffer.
 const DECODED_PCM_CAPACITY: usize = voice::MAX_FRAME_SAMPLES_PER_CHANNEL;
+
+/// How many per-sender Opus decoders (and jitter streams) a connection keeps: 64, below librumble's
+/// `DEFAULT_MAX_DECODERS` of 256. Owner decision D-4 (C) of `planning/WP-R03-librumble-review-
+/// alignment.md` (2026-12-12): less memory held against a server that invents senders (about 18 KB per
+/// mono decoder, so about 1.2 MB instead of 5-7 MB).
+///
+/// The churn concern was checked (WP-R03 §1.4): a decoder is dropped only when a new sender arrives
+/// while 64 are held, so alternating speakers never rebuild one; churn needs more than 64 distinct
+/// speakers taking turns, and a rebuilt decoder costs what upstream pays on every talk spurt (upstream
+/// destroys a speaker's `AudioOutputSpeech`, and its decoder, when the speaker's buffer runs dry).
+const VOICE_MAX_DECODERS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 /// Where to point the voice UDP socket: the exact address the TCP control connection reached (the
 /// address `connect::connect_host` returns), not a fresh resolution of the hostname. A second lookup
@@ -618,8 +630,10 @@ impl VoicePath {
         let (bitrate_bps, frame_duration_ms) = options.effective_bitrate_and_frame_ms();
         let mut encoder = Encoder::new(channels as u8, SAMPLE_RATE, options.resolved_preset()).map_err(VoiceStartError::Opus)?;
         encoder.set_bitrate(Bitrate::Bits(bitrate_bps)).map_err(VoiceStartError::Opus)?;
-        let session =
+        let mut session =
             VoiceSession::new(crypt_setup, server_version, encoder).map_err(VoiceStartError::Session)?;
+        // STEP 9.9 (WP-R03 D-4): rumble's own decoder cap, set once per connection (it reserves room).
+        session.set_max_decoders(VOICE_MAX_DECODERS);
 
         // Bound under Force TCP too, as upstream does: switching Force TCP off during the connection then
         // works at once, and voice the server still sends over UDP is read.
@@ -1240,6 +1254,21 @@ mod tests {
         let mut buf = [0u8; 2048];
         let received = tokio::time::timeout(std::time::Duration::from_secs(5), server_socket.recv_from(&mut buf)).await;
         Some(matches!(received, Ok(Ok((n, from))) if n > 0 && from == client_socket.local_addr().unwrap()))
+    }
+
+    /// STEP 9.9 (WP-R03 D-4, owner): every started voice session keeps at most 64 decoders, and the
+    /// jitter buffer as many streams.
+    #[tokio::test]
+    async fn a_started_voice_path_keeps_sixty_four_decoders_and_streams() {
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let crypt_setup = CryptSetup { key: Some(vec![7u8; 16]), client_nonce: Some(vec![1u8; 16]), server_nonce: Some(vec![2u8; 16]) };
+        let setup = VoiceSetup { peer: server_socket.local_addr().unwrap() };
+        let options = VoiceOptions { aec_enabled: false, ..Default::default() };
+        let (_socket, path) =
+            VoicePath::start(&setup, Some(&crypt_setup), None, options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
+        assert_eq!(VOICE_MAX_DECODERS.get(), 64);
+        assert_eq!(path.session.max_decoders(), VOICE_MAX_DECODERS);
+        assert_eq!(path.jitter.max_speakers(), Some(VOICE_MAX_DECODERS));
     }
 
     #[tokio::test]
@@ -2123,7 +2152,7 @@ mod tests {
     }
 
     /// Sets the session's decoder cap and the jitter buffer's stream cap from it, as `VoicePath::start`
-    /// does from the session.
+    /// does with [`VOICE_MAX_DECODERS`].
     fn cap_decoders(path: &mut VoicePath, max: usize) {
         path.session.set_max_decoders(std::num::NonZeroUsize::new(max).unwrap());
         path.jitter.set_max_speakers(path.session.max_decoders());
