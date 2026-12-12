@@ -84,3 +84,31 @@ for the minimal scope that this diagnosis needed; the remaining `ServerConfig` f
 - If the problem persists, consider whether to report it upstream to the `gpui` project.
 - `ServerConfig` fields beyond `allow_html` (message_length, image_message_length, max_users,
   recording_allowed, max_bandwidth) not yet modeled/used.
+
+## Update (2026-12-12): the emoji diagnosis re-checked against `gpui-pre` 0.3.15
+
+Asked by the owner whether the emoji limitation above still holds. Findings, from source and from a probe:
+
+- **The likely real cause in `gpui` 0.2.2 was a different line.** `gpui-0.2.2/src/platform/linux/text_system.rs:239-243`
+  removed from the font database every face that has no glyph for `'m'`
+  (`self.font_system.db_mut().remove_face(font.id())`). Noto Color Emoji has no Latin glyphs, so once its family was
+  loaded it was deleted, and cosmic-text's fallback could no longer find any emoji font: this matches the log above (a
+  few failed fallback attempts for 👋, then silence) better than the `glyph_id == 3` hack, which only drops one glyph
+  id and was an inference, not an observation.
+- **`gpui-pre-wgpu` 0.3.15 (what rumble builds on since STEP 9.3) no longer removes the face**
+  (`cosmic_text_system.rs:420-432`: "Don't remove the face from the font database. Arabic, Devanagari and emoji fonts
+  often have no Latin glyphs, and they are exactly what cosmic-text falls back to"), and it adds per-codepoint fallback
+  spans that keep ZWJ sequences together (`compute_run_spans`). The `glyph_id == 3` hack is still there
+  (`cosmic_text_system.rs:811-813`).
+- **Probe** (a temporary test, not committed): `CosmicTextSystem::new("IBM Plex Sans")` on Ubuntu 24.04 with
+  `fonts-noto-color-emoji`, laid out with DejaVu Sans and Inter as the primary font:
+  - "hi 👋 ok": 👋 shapes to Noto Color Emoji glyph 567, `is_emoji = true`;
+  - 👨‍👩‍👧 (ZWJ sequence): one Noto Color Emoji glyph (2112), `is_emoji = true`;
+  - 🎵: Noto Color Emoji glyph 420, `is_emoji = true`;
+  - 😀 and ❤️ came from DejaVu Sans, which has its own monochrome glyphs for them: they show, but in black and
+    white, and U+FE0F (emoji presentation) does not move ❤ to the colour font.
+  No glyph was dropped. Rasterization was not checked (no GPU here): colour glyphs go through swash's
+  `ColorOutline`/`ColorBitmap` sources when `is_emoji` is set (`cosmic_text_system.rs:532-536`).
+- **Conclusion:** the limitation recorded above no longer applies to the current dependency, as far as shaping goes;
+  the owner's live check of a chat message with emoji confirms it or not. Remaining known gap: characters that the
+  primary or an earlier fallback font covers in monochrome (😀, ❤️ with DejaVu) are not shown in colour.
