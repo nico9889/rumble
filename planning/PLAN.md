@@ -1826,6 +1826,19 @@ confirmation and the favourite form's identity picker show "Name (BA:4B:1F:9C)".
 `file_stem`. No new dependency (fingerprint via `mumble_client`'s `CertificatePin`). 628 → 639 tests.
 Open: on 2026-12-12 the owner found `~/.config/rumble/` missing on their computer (settings and trusted_certs.toml gone, no `.bck`), and an imported identity missing from `~/.local/share/rumble/identities/`; no code path in rumble deletes them; cause unknown, to investigate if it recurs.
 
+### STEP 9.12 — librumble wave 2: pin move to WP-L07, credentials builder, self-wiping CryptSetup, typed Reject, Channels (WP-R03 part 2) — ✅ done (see `STEP_9.12_librumble_wave2.md`)
+`mumble-client` pin moved from `27e057e` to librumble `2f2587a` (WP-L07, the breaking review-fixes release); the lock
+changes only the three librumble `source` lines. Migration per librumble's `MIGRATION-L07.md` §2.2 and its diff:
+`Credentials::new(..).with_password(..)`, `RejectKind` in `describe_handshake_error` (texts unchanged), `SecretCryptSetup`
+in `VoicePath::start`/`apply_crypt_setup_update` (STEP 9.9's `Zeroizing` guards removed, the type wipes itself; the
+handshake copy is still dropped once the voice path is built), `codec::Channels` through `opus_channels`,
+`send_udp_ping` without `now`, `HandshakeOutcome::default()` in tests, `ServerSync` with a session in the stream-error
+test. `ConnectParams::password` is now `Option<Zeroizing<String>>`; UDP results go through librumble's
+`ResyncRule::observe_datagram` (same values). No change visible to users from rumble's code; from the pin, a server
+past the handshake limits or with a session-less `ServerSync` is refused with the library's text, oversize datagrams
+are dropped undecrypted. F-R1-4/4b/4c closed by the pin; F-R1-10g still open, the no-roots sentinel stays. 639 → 640
+tests.
+
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.
