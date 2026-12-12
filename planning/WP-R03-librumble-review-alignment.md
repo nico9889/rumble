@@ -505,7 +505,7 @@ STEP 9.10 (certificates):
 
 ### 1.11 Decisions for the owner
 
-**Owner decisions (2026-12-12).** D-1 (A), D-2 (E), D-5 (C), D-6 (A), D-7 (A), D-8 (A), D-9 (A) as recommended.
+**Owner decisions (2026-12-12).** D-1 (A), D-2 (E), D-5 (C), D-6 (A), D-7 (A), D-8 (A), D-9 (B) as recommended.
 D-3: today's format only, as (A), without reading librumble's `sha256:` form. The storage medium (file, SQL or other)
 is each client's: rumble keeps its file, near its database. librumble's text form of a pin stays (owner, 2026-12-12:
 the concern was the storage medium, not the text form). D-4: (C) 64;
