@@ -1085,9 +1085,12 @@ impl VoicePath {
 
     /// Wire-visible connection-quality telemetry, fed into the TCP keepalive `Ping` in place of the
     /// all-zero `PingStats::default()` used before this STEP.
+    ///
+    /// STEP 9.9: built by librumble's `From<&VoiceCryptState>` (WP-L06 T8), the conversion every
+    /// consumer shares, so the counters follow upstream's update rule (`late`/`lost` no longer wrap
+    /// to `u32::MAX`).
     pub fn ping_stats(&self) -> mumble_client::ping::PingStats {
-        let crypt = self.session.crypt_state();
-        mumble_client::ping::PingStats { good: crypt.good(), late: crypt.late(), lost: crypt.lost(), resync: crypt.resync() }
+        mumble_client::ping::PingStats::from(self.session.crypt_state())
     }
 }
 
