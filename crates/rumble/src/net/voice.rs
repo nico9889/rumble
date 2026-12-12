@@ -27,7 +27,6 @@ use mumble_client::mumble_proto::tcp::{CryptSetup, Version};
 use mumble_client::mumble_proto::tcp::Ping as TcpPing;
 use mumble_client::transport::{FallbackCause, PingPlan, TransportChange, TransportMode, TransportPolicy, TransportState, VoiceRoute};
 use mumble_client::voice::{self, CryptSetupUpdate, DecodedVoice, ResyncRule, VoiceSession, VoiceSessionError, WireFormat};
-use mumble_client::voice_crypto::DecryptError;
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 // The clock of the transport policy and the resync rule: tokio's, so the bridge tests run them on the
@@ -1113,10 +1112,14 @@ impl VoicePath {
             Transport::Udp => self.session.decode_packet_into(packet, &mut pcm),
             Transport::Tunnel => self.session.decode_tunnel_packet_into(packet, &mut pcm),
         };
-        match (&decoded, transport) {
-            (Err(VoiceSessionError::Decrypt(_)), _) | (_, Transport::Tunnel) => {}
-            (_, Transport::Udp) => self.resync.on_decrypted(now),
-        }
+        // STEP 9.12: librumble's `ResyncRule::observe_datagram` (WP-L07) classifies a UDP result the way
+        // this code did by hand before: decrypted (decoded or not) is good, `Decrypt(Rejected)` is a
+        // failure, a datagram dropped before decryption (`TooShort`, `TooLong`) is neither. A tunnelled
+        // packet is never decrypted and never counts.
+        let resend_resync_request = match transport {
+            Transport::Udp => self.resync.observe_datagram(&decoded, now),
+            Transport::Tunnel => false,
+        };
         let outcome = match decoded {
             // STEP 9.9 (WP-R03 D-5): decoded (librumble's decoder table is capped), but not queued.
             Ok(DecodedVoice::Audio { sender_session, .. })
@@ -1133,10 +1136,11 @@ impl VoicePath {
                 IncomingOutcome::UnsupportedLegacyCodec { sender_session, codec }
             }
             Err(_) if transport == Transport::Tunnel => IncomingOutcome::MalformedTunnelPacket,
-            Err(VoiceSessionError::Decrypt(DecryptError::Rejected)) => {
-                IncomingOutcome::DecryptFailed { resend_resync_request: self.resync.on_decrypt_failure(now) }
-            }
-            Err(VoiceSessionError::Decrypt(_)) => IncomingOutcome::DecryptFailed { resend_resync_request: false },
+            // `resend_resync_request` can be true only for `Decrypt(Rejected)`; every other `Decrypt` error
+            // (`TooShort`, `TooLong`, a future variant) is a datagram dropped undecrypted.
+            Err(VoiceSessionError::Decrypt(_)) => IncomingOutcome::DecryptFailed {
+                resend_resync_request,
+            },
             Err(_) => IncomingOutcome::MalformedUdpPacket,
         };
         // Nothing was decoded into the buffer: it goes straight back.
