@@ -503,7 +503,9 @@ Wayland and scale tracking on X11 in `gpui_linux`, plus the `magnifyWithEvent:` 
 in a future STEP if the use case requires it (not done here, out of scope for a pure
 dependency bump). Confirmed instead **still absent**: `write_to_clipboard` still does not offer a real image mime
 on Linux (STEP 5.8 remains necessary), and the emoji workaround in `text_system.rs` does not appear
-resolved (note already reported by the user, not re-verified here). Windows/macOS cross-platform
+resolved (note already reported by the user, not re-verified here). Re-checked on 2026-12-12 against `gpui-pre` 0.3.15: emoji shape to Noto Color Emoji;
+the earlier cause was most likely `gpui` 0.2.2 removing fonts without Latin glyphs from the font database (see the
+update at the end of `STEP_5.6b_image_and_emoji_root_cause.md`). Windows/macOS cross-platform
 verification: source reading only (`gpui_windows`/`gpui_macos` both exist as complete backends
 at the chosen commit), no automatic build/compile-check — not testable in this environment,
 honestly stated. 214 tests total (unchanged, no new logic), clippy clean (apart from the
