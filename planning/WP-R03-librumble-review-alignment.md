@@ -272,6 +272,9 @@ reads or moves the developer's real `trusted_certs.toml`.
      refused inside the handshake with a `CertificatePinMismatch` carrying the presented leaf: one code path, refusal
      before the client certificate, no post-handshake check. Follow-up for librumble (register row to add there): a
      verifier that refuses everything and reports the presented certificate, so rumble needs no sentinel.
+     *Note 2026-12-12 (STEP 9.13):* done; librumble F-R1-10g added `tls::refuse_server_certificate` (`498caa9`), which
+     this branch now calls; `no_roots_sentinel` is removed. The refusal has an empty `expected()` and no PKIX error,
+     so the reason ("no trusted certificate authorities") and `previous_pin` (`None`) are unchanged.
    - a builder error with roots present (`VerifierBuilderError`) is a connection failure with the text "Certificate
      verification could not be set up: …", never a fallback to accept-any.
 3. `connect_host` (`net/bridge.rs:778`). On `Err(e)`: `if let Some(mismatch) = e.pin_mismatch()` → send
@@ -686,7 +689,8 @@ three `source` lines change. `cargo metadata --locked` and every gate below ran 
 
 - **Closed by WP-L07 and taken with the pin:** F-R1-4, F-R1-4b, F-R1-4c (the residuals of §1.6).
 - **Left as is: F-R1-10g** (a refuse-all verifier replacing `client_cert_tls::no_roots_sentinel`) is still open in
-  librumble's register at `2f2587a`; the sentinel stays.
+  librumble's register at `2f2587a`; the sentinel stays. *Note 2026-12-12:* closed in librumble `498caa9`; STEP 9.13
+  moved the pin there and removed the sentinel (`tls::refuse_server_certificate`).
 - Still outside rumble's reach: F-L07-2 (copies of key material librumble cannot wipe, rustls's buffers), F-L07-1
   (decoded `Authenticate` keeps plain strings; rumble never decodes its own `Authenticate`).
 

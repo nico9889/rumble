@@ -1841,6 +1841,12 @@ past the handshake limits or with a session-less `ServerSync` is refused with th
 are dropped undecrypted. F-R1-4/4b/4c closed by the pin; F-R1-10g still open, the no-roots sentinel stays. 639 → 640
 tests.
 
+### STEP 9.13 — librumble F-R1-10g: refuse-all verifier replaces the no-roots sentinel — ✅ done
+`mumble-client` pin moved from `2f2587a` to librumble `498caa9` (PR Mello-Bot/librumble#17, additive); the lock changes
+only the three librumble `source` lines. With no pin and no roots, `client_cert_tls::server_trust_config` now calls
+`tls::refuse_server_certificate` instead of pinning 32 zero bytes, and `no_roots_sentinel` is removed. The prompt is
+unchanged (reason "no trusted certificate authorities configured", no previous pin). 641 tests, unchanged.
+
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.
