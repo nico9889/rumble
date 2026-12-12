@@ -21,7 +21,7 @@ One row per identity, the buttons ("Use this identity", "Delete…") unchanged o
 
 ```
 (icon)  Alice  (active)
-        alice@example.com · Added 2026-12-12 14:19 · SHA-256 BA:4B:1F:9C
+        (mail) alice@example.com   (calendar) Added 2026-12-12 14:19   (fingerprint) SHA-256 BA:4B:1F:9C
         identity-1797081588360110581
 ```
 
@@ -30,8 +30,9 @@ One row per identity, the buttons ("Use this identity", "Delete…") unchanged o
   read) the file stem is the name.
 - **Line 2, small and muted:** what is known among the email (`subjectAltName` rfc822Name, else the subject's legacy
   `emailAddress`), "Added YYYY-MM-DD HH:MM" in the computer's time zone, and "SHA-256 " + the first 4 bytes of the
-  certificate DER's SHA-256 digest, upper-case hex with colons; joined by " · ". The line is left out when none is
-  known.
+  certificate DER's SHA-256 digest, upper-case hex with colons. Each is its own item with a Lucide icon (mail,
+  calendar, fingerprint), separated by spacing and wrapping as a group; no text separator (owner, 2026-12-12: no
+  characters such as "·" used as separators). The line is left out when none is known.
 - **Line 3, small and muted:** the file stem, so the file on disk can still be found.
 - **Layout:** the text column is `flex_1` + `min_w_0` (and its parent too), the button group `flex_none`, so a long
   name or email wraps inside the row instead of pushing the buttons out (same fix as `ui/cert_trust.rs`).
