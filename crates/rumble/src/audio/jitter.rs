@@ -362,6 +362,12 @@ impl JitterBuffer {
         std::mem::take(&mut self.talking_changes)
     }
 
+    /// How many speakers have a stream (tests of the voice path's sender rules).
+    #[cfg(test)]
+    pub(crate) fn speaker_count(&self) -> usize {
+        self.speakers.len()
+    }
+
     pub fn remove_speaker(&mut self, session: u32) {
         if let Some(speaker) = self.speakers.remove(&session) {
             for pcm in speaker.queue.into_values() {

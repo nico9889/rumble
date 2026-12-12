@@ -440,6 +440,7 @@ fn transport_mode(force_tcp: bool) -> TransportMode {
 /// One received voice event, classified enough for `drive_connection` to log/act on without reaching
 /// back into `VoiceSession`/`JitterBuffer` itself. `Audio`'s `pcm` is deliberately not carried here —
 /// `handle_incoming` already fed it to the jitter buffer, so this is just enough to log.
+#[derive(Debug)]
 pub enum IncomingOutcome {
     Audio { sender_session: u32, frame_number: u64, samples: usize, is_terminator: bool },
     Ping { timestamp: u64 },
@@ -1132,6 +1133,42 @@ mod tests {
         assert!(!resync_at(&mut path, t0 + Duration::from_millis(5_200)), "the next one waits 5 s");
         assert!(!resync_at(&mut path, t0 + Duration::from_millis(10_000)));
         assert!(resync_at(&mut path, t0 + Duration::from_millis(10_200)));
+    }
+
+    /// WP-R03 §1.3 (librumble review L1): a crafted legacy tunnel payload must be refused, not crash
+    /// the client. On a pre-1.5 session the payload `0x80` (a legacy Opus header) followed by 100 000
+    /// `0xF8` varint markers made librumble's reader recurse once per marker and overflowed a 2 MiB
+    /// stack (librumble `c156822`). Since `27e057e` a tunnelled payload above 1024 bytes is refused
+    /// before parsing (WP-L06 T2) and the markers are read in a loop (T1). The body runs on a thread
+    /// with a 2 MiB stack so the failure before the fix is deterministic (the process aborts).
+    #[test]
+    fn a_legacy_tunnel_payload_of_nested_varint_markers_is_refused_without_crashing() {
+        let worker = std::thread::Builder::new()
+            .name("l1-regression".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut path = test_voice_path();
+                let setup = CryptSetup {
+                    key: Some(ALLOC_KEY.to_vec()),
+                    client_nonce: Some(alloc_nonce(1).to_vec()),
+                    server_nonce: Some(alloc_nonce(2).to_vec()),
+                };
+                let version = mumble_client::mumble_proto::tcp::Version {
+                    version_v2: Some(mumble_client::handshake::pack_version_v2(1, 4, 0)),
+                    ..Default::default()
+                };
+                path.session = VoiceSession::new(&setup, Some(&version), Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap()).unwrap();
+                assert_eq!(path.session.format(), WireFormat::Legacy, "a 1.4 server speaks the legacy format");
+
+                let mut payload = vec![0x80u8];
+                payload.resize(1 + 100_000, 0xF8);
+                let outcome = path.handle_incoming(&payload, Transport::Tunnel, ClockInstant::now());
+                assert!(matches!(outcome, IncomingOutcome::MalformedTunnelPacket), "refused, got {outcome:?}");
+                assert_eq!(path.jitter.speaker_count(), 0, "no speaker stream");
+                assert!(path.jitter.take_talking_changes().is_empty(), "no talking change");
+            })
+            .unwrap();
+        worker.join().expect("the legacy payload must not crash the voice path");
     }
 
     #[test]
