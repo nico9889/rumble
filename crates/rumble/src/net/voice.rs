@@ -20,8 +20,7 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use mumble_client::codec::{Bitrate, Encoder, OpusError, Preset};
-use mumble_client::handshake::HandshakeOutcome;
-use mumble_client::mumble_proto::tcp::CryptSetup;
+use mumble_client::mumble_proto::tcp::{CryptSetup, Version};
 use mumble_client::mumble_proto::tcp::Ping as TcpPing;
 use mumble_client::transport::{FallbackCause, PingPlan, TransportChange, TransportMode, TransportPolicy, TransportState, VoiceRoute};
 use mumble_client::voice::{self, CryptSetupUpdate, DecodedVoice, ResyncRule, VoiceSession, VoiceSessionError, WireFormat};
@@ -579,19 +578,24 @@ pub struct VoicePath {
 }
 
 impl VoicePath {
-    /// Builds the session from the handshake's initial `CryptSetup` and the server's negotiated
-    /// version (decides `WireFormat` — see `voice::wire_format_for`'s doc). Binds an ephemeral local
-    /// UDP port in `setup.peer`'s address family and `connect()`s it to `setup.peer`, so the rest of
-    /// the code can use `send`/`recv` instead of `send_to`/`recv_from`.
+    /// Builds the session from the handshake's initial `CryptSetup` (`HandshakeOutcome::crypt_setup`)
+    /// and the server's negotiated version (`HandshakeOutcome::server_version`, decides `WireFormat` —
+    /// see `voice::wire_format_for`'s doc). Binds an ephemeral local UDP port in `setup.peer`'s address
+    /// family and `connect()`s it to `setup.peer`, so the rest of the code can use `send`/`recv` instead
+    /// of `send_to`/`recv_from`.
+    ///
+    /// STEP 9.9: takes the two fields rather than the whole `HandshakeOutcome`, so the caller can hold
+    /// the key material in a wiping guard (`Zeroizing`, WP-R03 D-7) and lend it from there.
     pub async fn start(
         setup: &VoiceSetup,
-        outcome: &HandshakeOutcome,
+        crypt_setup: Option<&CryptSetup>,
+        server_version: Option<&Version>,
         options: VoiceOptions,
         level_stats: Arc<LevelStats>,
         capture_channels: usize,
         transport: &TransportStart,
     ) -> Result<(UdpSocket, Self), VoiceStartError> {
-        let crypt_setup: &CryptSetup = outcome.crypt_setup.as_ref().ok_or(VoiceStartError::NoCryptSetup)?;
+        let crypt_setup: &CryptSetup = crypt_setup.ok_or(VoiceStartError::NoCryptSetup)?;
         // STEP 7.5: the ring only ever carries 1 (mono) or 2 (stereo) raw interleaved channels (see
         // `audio::capture::CaptureChannels::count`) — clamp defensively rather than trust the caller's
         // arithmetic blindly, same spirit as `capture::CaptureDrain::new`'s own clamp.
@@ -604,7 +608,7 @@ impl VoicePath {
         let mut encoder = Encoder::new(channels as u8, SAMPLE_RATE, options.resolved_preset()).map_err(VoiceStartError::Opus)?;
         encoder.set_bitrate(Bitrate::Bits(bitrate_bps)).map_err(VoiceStartError::Opus)?;
         let session =
-            VoiceSession::new(crypt_setup, outcome.server_version.as_ref(), encoder).map_err(VoiceStartError::Session)?;
+            VoiceSession::new(crypt_setup, server_version, encoder).map_err(VoiceStartError::Session)?;
 
         // Bound under Force TCP too, as upstream does: switching Force TCP off during the connection then
         // works at once, and voice the server still sends over UDP is read.
@@ -1100,6 +1104,7 @@ mod tests {
     // Only used by tests since STEP 7.3 (see the constant's own now-`#[cfg(test)]` doc in
     // `audio::mod`) — a live connection reads `VoicePath::frame_number_step` instead.
     use crate::audio::FRAME_NUMBER_STEP;
+    use mumble_client::handshake::HandshakeOutcome;
     use mumble_client::voice::VoiceEvent;
 
     /// WP-R02 part 2: upstream's resync rule (librumble `ResyncRule`) on the UDP receive path. Datagrams
@@ -1202,7 +1207,7 @@ mod tests {
         let setup = VoiceSetup { peer: server_socket.local_addr().unwrap() };
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
         let (client_socket, mut client_path) =
-            VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
+            VoicePath::start(&setup, outcome.crypt_setup.as_ref(), outcome.server_version.as_ref(), options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
         client_socket.send(client_path.encode_frame(&[1i16; crate::audio::FRAME_SAMPLES], false).unwrap()).await.unwrap();
 
         let mut buf = [0u8; 2048];
@@ -1263,7 +1268,7 @@ mod tests {
         // stand in for "the server" and connect the two to each other, mirroring `VoiceSession`'s own
         // `real_udp_socket_round_trip` test.
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
-        let (client_socket, mut client_path) = VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
+        let (client_socket, mut client_path) = VoicePath::start(&setup, outcome.crypt_setup.as_ref(), outcome.server_version.as_ref(), options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
         let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
         server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();
@@ -1329,7 +1334,7 @@ mod tests {
         // Starts `Balanced` (this app's default), same as every other connection — the point of this
         // test is the mid-session *switch*, not the starting preset.
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
-        let (client_socket, mut client_path) = VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
+        let (client_socket, mut client_path) = VoicePath::start(&setup, outcome.crypt_setup.as_ref(), outcome.server_version.as_ref(), options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
         let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
         server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();
@@ -2039,7 +2044,7 @@ mod tests {
         let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
         let (client_socket, mut client_path) =
-            VoicePath::start(&setup, &outcome, options, Arc::new(LevelStats::default()), 2, &TransportStart::default()).await.unwrap();
+            VoicePath::start(&setup, outcome.crypt_setup.as_ref(), outcome.server_version.as_ref(), options, Arc::new(LevelStats::default()), 2, &TransportStart::default()).await.unwrap();
         let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
         server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();

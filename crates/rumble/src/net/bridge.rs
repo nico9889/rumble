@@ -17,6 +17,7 @@ use mumble_client::{handshake, tls};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UdpSocket;
 use tokio::time::Instant as ClockInstant;
+use zeroize::Zeroizing;
 
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
@@ -881,7 +882,7 @@ fn describe_handshake_error(error: &HandshakeError) -> String {
 /// `run_connection`'s TCP+TLS setup.
 async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut connection: Connection<S>,
-    outcome: HandshakeOutcome,
+    mut outcome: HandshakeOutcome,
     events: &async_channel::Sender<NetEvent>,
     connection_commands: async_channel::Receiver<ConnectionCommand>,
     voice_setup: Option<VoiceSetup>,
@@ -913,17 +914,33 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
         .as_ref()
         .map(|endpoints| endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).capture_channels)
         .unwrap_or(1);
-    let (udp_socket, mut voice_path): (Option<UdpSocket>, Option<VoicePath>) = match voice_setup {
-        Some(setup) => match VoicePath::start(&setup, &outcome, voice_options, audio.level_stats.clone(), capture_channels, &transport_start).await {
-            Ok((socket, path)) => (Some(socket), Some(path)),
-            Err(e) => {
-                let reason = e.to_string();
-                tracing::warn!("voice path unavailable: {reason}");
-                let _ = events.send(NetEvent::VoiceUnavailable { reason }).await;
-                (None, None)
-            }
-        },
-        None => (None, None),
+    // STEP 9.9 (WP-R03 D-7): the handshake's `CryptSetup` carries the voice key and nonces. It is taken
+    // out of `outcome` into a wiping guard that lends it to `VoicePath::start` and is dropped (and the
+    // copy zeroed) at the end of this block, on every path: started, failed, or no voice at all.
+    let (udp_socket, mut voice_path): (Option<UdpSocket>, Option<VoicePath>) = {
+        let crypt_setup = Zeroizing::new(outcome.crypt_setup.take());
+        match voice_setup {
+            Some(setup) => match VoicePath::start(
+                &setup,
+                crypt_setup.as_ref(),
+                outcome.server_version.as_ref(),
+                voice_options,
+                audio.level_stats.clone(),
+                capture_channels,
+                &transport_start,
+            )
+            .await
+            {
+                Ok((socket, path)) => (Some(socket), Some(path)),
+                Err(e) => {
+                    let reason = e.to_string();
+                    tracing::warn!("voice path unavailable: {reason}");
+                    let _ = events.send(NetEvent::VoiceUnavailable { reason }).await;
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        }
     };
     // Review M9: the voice path starts in the user's self-mute state (deafened implies muted, as in the
     // official client) before its first pump tick, and capture audio buffered while disconnected is
@@ -1214,6 +1231,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // 3 (`UnexpectedShape`) requires a reply carrying our own current encrypt IV
                     // (`Messages.cpp:1096-1098`).
                     Message::CryptSetup(crypt_setup) => {
+                        // STEP 9.9 (WP-R03 D-7): this copy of the key material is wiped when the arm
+                        // ends, also without a voice path and on the `break` below.
+                        let crypt_setup = Zeroizing::new(crypt_setup);
                         if let Some(path) = voice_path.as_mut() {
                             match path.apply_crypt_setup_update(&crypt_setup) {
                                 Ok(CryptSetupUpdate::UnexpectedShape) => {
