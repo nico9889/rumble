@@ -37,14 +37,16 @@ pub use crate::net::voice::{FallbackReason, QualityPreset, TransmitMode, Transpo
 ///
 /// `Debug` is hand-implemented (not derived) to avoid ever printing `password` in plaintext — same
 /// reasoning as `identity::ClientCertificate`'s own hand-written `Debug`, which this struct's
-/// `identity` field already gets for free. `PartialEq` so `NetEvent::CertificateUntrusted` can carry
-/// one of these as plain retry data.
+/// `identity` field already gets for free. The password sits in a wiping buffer (`Zeroizing`, STEP
+/// 9.12), the type librumble's `Credentials::with_password` keeps it in, so it moves there without
+/// a plain copy. `PartialEq` so `NetEvent::CertificateUntrusted` can carry one of these as plain retry
+/// data.
 #[derive(Clone, PartialEq)]
 pub struct ConnectParams {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub password: Option<String>,
+    pub password: Option<Zeroizing<String>>,
     /// Presented as a TLS client-authentication certificate when set (STEP 3) — see
     /// `client_cert_tls`'s module doc. `None` connects anonymously, same as STEP 2.
     pub identity: Option<ClientCertificate>,
@@ -1062,7 +1064,7 @@ async fn run_connection_with_deadline(
     };
     let mut credentials = handshake::Credentials::new(params.username);
     if let Some(password) = params.password {
-        credentials = credentials.with_password(Zeroizing::new(password));
+        credentials = credentials.with_password(password);
     }
 
     let established = Connection::establish(stream, &client_info, &credentials, ConnectionOptions::default(), &timeouts).await;
@@ -4064,7 +4066,7 @@ mod tests {
                 host: host.into(),
                 port,
                 username: "u".into(),
-                password: Some("secret".into()),
+                password: Some(Zeroizing::new("secret".into())),
                 identity: None,
                 udp_known_broken: false,
             }

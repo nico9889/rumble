@@ -146,7 +146,7 @@ impl ServerListWindow {
             host: favorite.host.clone(),
             port: favorite.port,
             username: favorite.username.clone(),
-            password,
+            password: password.map(zeroize::Zeroizing::new),
             identity,
             udp_known_broken,
         });
