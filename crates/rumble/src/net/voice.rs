@@ -21,7 +21,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use mumble_client::codec::{Bitrate, Encoder, OpusError, Preset};
+use mumble_client::codec::{Bitrate, Channels, Encoder, OpusError, Preset};
+use mumble_client::message::SecretCryptSetup;
 use mumble_client::mumble_proto::tcp::{CryptSetup, Version};
 use mumble_client::mumble_proto::tcp::Ping as TcpPing;
 use mumble_client::transport::{FallbackCause, PingPlan, TransportChange, TransportMode, TransportPolicy, TransportState, VoiceRoute};
@@ -53,9 +54,21 @@ pub use mumble_client::voice::{build_resync_request, MAX_UDP_PACKET_SIZE};
 const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Capacity of a received frame's PCM buffer: the largest Opus frame (120 ms) at rumble's decode
-/// layout, mono (librumble's `DecodeChannels` default, which rumble never changes: the jitter buffer
-/// and the mixer are mono). With it, `decode_packet_into` never grows the buffer.
+/// layout, mono (librumble's `VoiceSession::decode_channels` default, `codec::Channels::Mono`, which
+/// rumble never changes: the jitter buffer and the mixer are mono). With it, `decode_packet_into` never
+/// grows the buffer.
 const DECODED_PCM_CAPACITY: usize = voice::MAX_FRAME_SAMPLES_PER_CHANNEL;
+
+/// The Opus layout of a capture ring with `count` interleaved channels: stereo for 2, mono otherwise
+/// (the ring carries only 1 or 2, `audio::capture::CaptureChannels::count`). STEP 9.12: librumble's
+/// `Encoder::new` takes `codec::Channels` instead of a count since WP-L07.
+fn opus_channels(count: usize) -> Channels {
+    if count == 2 {
+        Channels::Stereo
+    } else {
+        Channels::Mono
+    }
+}
 
 /// How many per-sender Opus decoders (and jitter streams) a connection keeps: 64, below librumble's
 /// `DEFAULT_MAX_DECODERS` of 256. Owner decision D-4 (C) of `planning/WP-R03-librumble-review-
@@ -609,18 +622,19 @@ impl VoicePath {
     /// family and `connect()`s it to `setup.peer`, so the rest of the code can use `send`/`recv` instead
     /// of `send_to`/`recv_from`.
     ///
-    /// STEP 9.9: takes the two fields rather than the whole `HandshakeOutcome`, so the caller can hold
-    /// the key material in a wiping guard (`Zeroizing`, WP-R03 D-7) and lend it from there.
+    /// STEP 9.9: takes the two fields rather than the whole `HandshakeOutcome`, so the caller can take
+    /// the key material out of the outcome and drop it (wiped) once the session is built (WP-R03 D-7);
+    /// since STEP 9.12 it is librumble's self-wiping `SecretCryptSetup` (WP-L07).
     pub async fn start(
         setup: &VoiceSetup,
-        crypt_setup: Option<&CryptSetup>,
+        crypt_setup: Option<&SecretCryptSetup>,
         server_version: Option<&Version>,
         options: VoiceOptions,
         level_stats: Arc<LevelStats>,
         capture_channels: usize,
         transport: &TransportStart,
     ) -> Result<(UdpSocket, Self), VoiceStartError> {
-        let crypt_setup: &CryptSetup = crypt_setup.ok_or(VoiceStartError::NoCryptSetup)?;
+        let crypt_setup: &SecretCryptSetup = crypt_setup.ok_or(VoiceStartError::NoCryptSetup)?;
         // STEP 7.5: the ring only ever carries 1 (mono) or 2 (stereo) raw interleaved channels (see
         // `audio::capture::CaptureChannels::count`) — clamp defensively rather than trust the caller's
         // arithmetic blindly, same spirit as `capture::CaptureDrain::new`'s own clamp.
@@ -630,10 +644,13 @@ impl VoicePath {
         // technically set them again right after construction instead, but setting them here first is
         // simpler and avoids a redundant Opus CTL call on every connect.
         let (bitrate_bps, frame_duration_ms) = options.effective_bitrate_and_frame_ms();
-        let mut encoder = Encoder::new(channels as u8, SAMPLE_RATE, options.resolved_preset()).map_err(VoiceStartError::Opus)?;
-        encoder.set_bitrate(Bitrate::Bits(bitrate_bps)).map_err(VoiceStartError::Opus)?;
-        let mut session =
-            VoiceSession::new(crypt_setup, server_version, encoder).map_err(VoiceStartError::Session)?;
+        let mut encoder = Encoder::new(opus_channels(channels), SAMPLE_RATE, options.resolved_preset())
+            .map_err(VoiceStartError::Opus)?;
+        encoder
+            .set_bitrate(Bitrate::Bits(bitrate_bps))
+            .map_err(VoiceStartError::Opus)?;
+        let mut session = VoiceSession::new(crypt_setup, server_version, encoder)
+            .map_err(VoiceStartError::Session)?;
         // STEP 9.9 (WP-R03 D-4): rumble's own decoder cap, set once per connection (it reserves room).
         session.set_max_decoders(VOICE_MAX_DECODERS);
 
@@ -1014,13 +1031,19 @@ impl VoicePath {
     /// usually counts it) and tells the transport policy it was attempted, whatever the send result.
     /// Sends nothing on a legacy (pre-1.5) session: such a server does not read the protobuf ping, so the
     /// policy must never count one there and never falls back (librumble WP-L05 "Deviations").
-    pub async fn send_udp_ping(&mut self, udp: &UdpSocket, timestamp: u64, now: ClockInstant) -> Result<(), VoiceSessionError> {
+    /// STEP 9.12: no `now` parameter any more; it only fed `on_udp_ping_sent`, which librumble WP-L07
+    /// no longer takes.
+    pub async fn send_udp_ping(
+        &mut self,
+        udp: &UdpSocket,
+        timestamp: u64,
+    ) -> Result<(), VoiceSessionError> {
         if self.session.format() != WireFormat::Protobuf {
             return Ok(());
         }
         let packet = self.encode_udp_ping(timestamp)?;
         let _ = udp.send(packet).await;
-        self.transport.on_udp_ping_sent(now);
+        self.transport.on_udp_ping_sent();
         Ok(())
     }
 
@@ -1124,7 +1147,10 @@ impl VoicePath {
     /// Routes a `Message::CryptSetup` arriving over the *ongoing* connection (§6.1 point 4 shapes
     /// 2/3). Returns the classified shape so `drive_connection` can react to `UnexpectedShape` by
     /// sending `voice::build_decrypt_iv_reply` back over TCP.
-    pub fn apply_crypt_setup_update(&mut self, msg: &CryptSetup) -> Result<CryptSetupUpdate, VoiceSessionError> {
+    pub fn apply_crypt_setup_update(
+        &mut self,
+        msg: &SecretCryptSetup,
+    ) -> Result<CryptSetupUpdate, VoiceSessionError> {
         // No reset of the resync rule here: it follows time since the last datagram that decrypted, which
         // the next good datagram after the new key material updates by itself (upstream's rule).
         self.session.apply_crypt_setup_update(msg)
@@ -1213,9 +1239,9 @@ mod tests {
                     ..Default::default()
                 };
                 path.session = VoiceSession::new(
-                    &setup,
+                    &SecretCryptSetup::from(setup),
                     Some(&version),
-                    Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap(),
+                    Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap(),
                 )
                 .unwrap();
                 assert_eq!(
@@ -1256,24 +1282,39 @@ mod tests {
     async fn voice_reaches_the_tcp_peer(server_bind: &str) -> Option<bool> {
         let server_socket = UdpSocket::bind(server_bind).await.ok()?;
         let crypt_setup = CryptSetup { key: Some(vec![7u8; 16]), client_nonce: Some(vec![1u8; 16]), server_nonce: Some(vec![2u8; 16]) };
-        let outcome = HandshakeOutcome {
-            session: 1,
-            max_bandwidth: None,
-            welcome_text: None,
-            permissions: None,
-            crypt_setup: Some(crypt_setup),
-            server_version: Some(mumble_client::mumble_proto::tcp::Version {
-                version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)),
-                ..Default::default()
-            }),
-            channel_states: vec![],
-            user_states: vec![],
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = 1;
+        outcome.crypt_setup = Some(SecretCryptSetup::from(crypt_setup));
+        outcome.server_version = Some(mumble_client::mumble_proto::tcp::Version {
+            version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)),
+            ..Default::default()
+        });
+        let setup = VoiceSetup {
+            peer: server_socket.local_addr().unwrap(),
         };
-        let setup = VoiceSetup { peer: server_socket.local_addr().unwrap() };
-        let options = VoiceOptions { aec_enabled: false, ..Default::default() };
-        let (client_socket, mut client_path) =
-            VoicePath::start(&setup, outcome.crypt_setup.as_ref(), outcome.server_version.as_ref(), options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
-        client_socket.send(client_path.encode_frame(&[1i16; crate::audio::FRAME_SAMPLES], false).unwrap()).await.unwrap();
+        let options = VoiceOptions {
+            aec_enabled: false,
+            ..Default::default()
+        };
+        let (client_socket, mut client_path) = VoicePath::start(
+            &setup,
+            outcome.crypt_setup.as_ref(),
+            outcome.server_version.as_ref(),
+            options,
+            Arc::new(LevelStats::default()),
+            1,
+            &TransportStart::default(),
+        )
+        .await
+        .unwrap();
+        client_socket
+            .send(
+                client_path
+                    .encode_frame(&[1i16; crate::audio::FRAME_SAMPLES], false)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
         let mut buf = [0u8; 2048];
         let received = tokio::time::timeout(std::time::Duration::from_secs(5), server_socket.recv_from(&mut buf)).await;
@@ -1299,7 +1340,7 @@ mod tests {
         };
         let (_socket, path) = VoicePath::start(
             &setup,
-            Some(&crypt_setup),
+            Some(&SecretCryptSetup::from(crypt_setup)),
             None,
             options,
             Arc::new(LevelStats::default()),
@@ -1350,16 +1391,10 @@ mod tests {
             CryptSetup { key: Some(key.clone()), client_nonce: Some(client_nonce.clone()), server_nonce: Some(server_nonce.clone()) };
         let server_crypt_setup = CryptSetup { key: Some(key), client_nonce: Some(server_nonce), server_nonce: Some(client_nonce) };
         let server_version = Version { version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)), ..Default::default() };
-        let outcome = HandshakeOutcome {
-            session: 1,
-            max_bandwidth: None,
-            welcome_text: None,
-            permissions: None,
-            crypt_setup: Some(client_crypt_setup),
-            server_version: Some(server_version.clone()),
-            channel_states: vec![],
-            user_states: vec![],
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = 1;
+        outcome.crypt_setup = Some(SecretCryptSetup::from(client_crypt_setup));
+        outcome.server_version = Some(server_version.clone());
 
         let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         // `start` binds its own socket to an ephemeral port; bind a second, independent socket to
@@ -1371,8 +1406,13 @@ mod tests {
         client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
         server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();
 
-        let server_encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
-        let mut server_session = VoiceSession::new(&server_crypt_setup, Some(&server_version), server_encoder).unwrap();
+        let server_encoder = Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap();
+        let mut server_session = VoiceSession::new(
+            &SecretCryptSetup::from(server_crypt_setup),
+            Some(&server_version),
+            server_encoder,
+        )
+        .unwrap();
 
         let pcm = vec![123i16; crate::audio::FRAME_SAMPLES];
         client_socket.send(client_path.encode_frame(&pcm, false).unwrap()).await.unwrap();
@@ -1417,16 +1457,10 @@ mod tests {
             CryptSetup { key: Some(key.clone()), client_nonce: Some(client_nonce.clone()), server_nonce: Some(server_nonce.clone()) };
         let server_crypt_setup = CryptSetup { key: Some(key), client_nonce: Some(server_nonce), server_nonce: Some(client_nonce) };
         let server_version = Version { version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)), ..Default::default() };
-        let outcome = HandshakeOutcome {
-            session: 1,
-            max_bandwidth: None,
-            welcome_text: None,
-            permissions: None,
-            crypt_setup: Some(client_crypt_setup),
-            server_version: Some(server_version.clone()),
-            channel_states: vec![],
-            user_states: vec![],
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = 1;
+        outcome.crypt_setup = Some(SecretCryptSetup::from(client_crypt_setup));
+        outcome.server_version = Some(server_version.clone());
 
         let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         // Starts `Balanced` (this app's default), same as every other connection — the point of this
@@ -1437,8 +1471,13 @@ mod tests {
         client_socket.connect(server_socket.local_addr().unwrap()).await.unwrap();
         server_socket.connect(client_socket.local_addr().unwrap()).await.unwrap();
 
-        let server_encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
-        let mut server_session = VoiceSession::new(&server_crypt_setup, Some(&server_version), server_encoder).unwrap();
+        let server_encoder = Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap();
+        let mut server_session = VoiceSession::new(
+            &SecretCryptSetup::from(server_crypt_setup),
+            Some(&server_version),
+            server_encoder,
+        )
+        .unwrap();
 
         // Switches quality preset (bitrate + application mode) mid-session, on an already-`start`ed
         // connection — exactly the case `update_options`'s doc describes as now hot-appliable.
@@ -1462,9 +1501,13 @@ mod tests {
     /// payload is plaintext.
     fn tunnel_peer_session() -> VoiceSession {
         VoiceSession::new(
-            &CryptSetup { key: Some(vec![5u8; 16]), client_nonce: Some(vec![6u8; 16]), server_nonce: Some(vec![7u8; 16]) },
+            &SecretCryptSetup::from(CryptSetup {
+                key: Some(vec![5u8; 16]),
+                client_nonce: Some(vec![6u8; 16]),
+                server_nonce: Some(vec![7u8; 16]),
+            }),
             None,
-            Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap(),
+            Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap(),
         )
         .unwrap()
     }
@@ -1926,10 +1969,11 @@ mod tests {
         for preset in [QualityPreset::Low, QualityPreset::Balanced, QualityPreset::Ultra] {
             let options = VoiceOptions { quality_preset: preset, ..Default::default() };
             let (bitrate_bps, _frame_ms) = options.effective_bitrate_and_frame_ms();
-            let mut encoder = Encoder::new(1, SAMPLE_RATE, options.resolved_preset()).unwrap();
+            let mut encoder =
+                Encoder::new(Channels::Mono, SAMPLE_RATE, options.resolved_preset()).unwrap();
             encoder.set_bitrate(Bitrate::Bits(bitrate_bps)).unwrap();
             assert_eq!(encoder.bitrate().unwrap(), Bitrate::Bits(bitrate_bps));
-            assert_eq!(encoder.preset().unwrap(), options.resolved_preset());
+            assert_eq!(encoder.preset(), options.resolved_preset());
         }
     }
 
@@ -2098,8 +2142,8 @@ mod tests {
     /// both purposes without needing a live accessor.
     #[test]
     fn a_two_channel_encoder_is_exactly_what_voicepath_start_would_build_for_stereo_capture() {
-        let encoder = Encoder::new(2, SAMPLE_RATE, Preset::Audio).unwrap();
-        assert_eq!(encoder.channels(), 2);
+        let encoder = Encoder::new(Channels::Stereo, SAMPLE_RATE, Preset::Audio).unwrap();
+        assert_eq!(encoder.channels(), Channels::Stereo);
     }
 
     /// STEP 7.5: a full send round trip over a real UDP socket with genuinely interleaved-stereo-shaped
@@ -2130,16 +2174,10 @@ mod tests {
         let client_crypt_setup =
             CryptSetup { key: Some(key.clone()), client_nonce: Some(client_nonce.clone()), server_nonce: Some(server_nonce.clone()) };
         let server_version = Version { version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)), ..Default::default() };
-        let outcome = HandshakeOutcome {
-            session: 1,
-            max_bandwidth: None,
-            welcome_text: None,
-            permissions: None,
-            crypt_setup: Some(client_crypt_setup),
-            server_version: Some(server_version),
-            channel_states: vec![],
-            user_states: vec![],
-        };
+        let mut outcome = HandshakeOutcome::default();
+        outcome.session = 1;
+        outcome.crypt_setup = Some(SecretCryptSetup::from(client_crypt_setup));
+        outcome.server_version = Some(server_version);
 
         let setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
         let options = VoiceOptions { aec_enabled: false, ..Default::default() };
@@ -2188,8 +2226,17 @@ mod tests {
             version_v2: Some(mumble_client::handshake::pack_version_v2(1, 5, 735)),
             ..Default::default()
         };
-        path.session = VoiceSession::new(&setup, Some(&version), Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap()).unwrap();
-        let server = mumble_client::voice_crypto::VoiceCryptState::new(&ALLOC_KEY, alloc_nonce(2), alloc_nonce(1));
+        path.session = VoiceSession::new(
+            &SecretCryptSetup::from(setup),
+            Some(&version),
+            Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap(),
+        )
+        .unwrap();
+        let server = mumble_client::voice_crypto::VoiceCryptState::new(
+            &ALLOC_KEY,
+            alloc_nonce(2),
+            alloc_nonce(1),
+        );
         (path, server)
     }
 
@@ -2214,7 +2261,7 @@ mod tests {
     #[test]
     fn voice_from_a_session_never_announced_is_not_played() {
         let (mut path, _server) = relay_rig();
-        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let mut encoder = Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap();
         let now = ClockInstant::now();
         for frame in 0..3u64 {
             let outcome = path.handle_incoming(
@@ -2244,7 +2291,7 @@ mod tests {
     #[test]
     fn an_announced_session_plays_until_the_server_removes_it() {
         let (mut path, _server) = relay_rig();
-        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let mut encoder = Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap();
         let now = ClockInstant::now();
         let mut frame = 0u64;
         let mut next = |path: &mut VoicePath, encoder: &mut Encoder| {
@@ -2294,7 +2341,7 @@ mod tests {
     fn announced_senders_beyond_the_decoder_cap_evict_the_least_recently_heard_stream() {
         let (mut path, _server) = relay_rig();
         cap_decoders(&mut path, 3);
-        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let mut encoder = Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap();
         let now = ClockInstant::now();
         for session in 1..=4 {
             path.add_known_session(session);
@@ -2406,10 +2453,17 @@ mod tests {
             for session in [11, 12, 13] {
                 path.add_known_session(session);
             }
-            let mut encoders: Vec<(u32, Encoder, Vec<i16>)> = [(11u32, 0.05f32), (12, 0.07), (13, 0.11)]
-                .into_iter()
-                .map(|(session, step)| (session, Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap(), alloc_sine(step)))
-                .collect();
+            let mut encoders: Vec<(u32, Encoder, Vec<i16>)> =
+                [(11u32, 0.05f32), (12, 0.07), (13, 0.11)]
+                    .into_iter()
+                    .map(|(session, step)| {
+                        (
+                            session,
+                            Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap(),
+                            alloc_sine(step),
+                        )
+                    })
+                    .collect();
             let mut held = None;
             let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
             let mut block = Vec::new();
@@ -2467,7 +2521,7 @@ mod tests {
     fn a_talk_spurt_allocates_only_at_its_edges() {
         let (mut path, mut server) = relay_rig();
         path.add_known_session(11);
-        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let mut encoder = Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap();
         let pcm = alloc_sine(0.05);
         let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
         let mut block = Vec::new();
@@ -2579,9 +2633,13 @@ mod tests {
     fn test_voice_path_with_packetization(packet_samples: usize, frame_number_step: u64, channels: usize) -> VoicePath {
         VoicePath {
             session: VoiceSession::new(
-                &CryptSetup { key: Some(vec![0u8; 16]), client_nonce: Some(vec![0u8; 16]), server_nonce: Some(vec![0u8; 16]) },
+                &SecretCryptSetup::from(CryptSetup {
+                    key: Some(vec![0u8; 16]),
+                    client_nonce: Some(vec![0u8; 16]),
+                    server_nonce: Some(vec![0u8; 16]),
+                }),
                 None,
-                Encoder::new(channels as u8, SAMPLE_RATE, Preset::Voip).unwrap(),
+                Encoder::new(opus_channels(channels), SAMPLE_RATE, Preset::Voip).unwrap(),
             )
             .unwrap(),
             resync: ResyncRule::new(ClockInstant::now()),

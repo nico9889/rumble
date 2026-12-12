@@ -5,9 +5,8 @@ use tracing::Instrument;
 
 use mumble_client::connect::{self, ConnectError, Timeouts};
 use mumble_client::connection::{Connection, ConnectionOptions, Event};
-use mumble_client::handshake::{HandshakeError, HandshakeOutcome};
+use mumble_client::handshake::{HandshakeError, HandshakeOutcome, RejectKind};
 use mumble_client::message::Message;
-use mumble_client::mumble_proto::tcp::reject::RejectType;
 use mumble_client::mumble_proto::tcp::{permission_denied, ChannelRemove, ChannelState, PermissionDenied, ServerConfig, TextMessage, UserRemove, UserState};
 use mumble_client::ping;
 use mumble_client::tcp::MessageType;
@@ -1061,8 +1060,10 @@ async fn run_connection_with_deadline(
         os_version: std::env::consts::ARCH.to_string(),
         ..Default::default()
     };
-    let credentials =
-        handshake::Credentials { username: params.username, password: params.password, tokens: vec![] };
+    let mut credentials = handshake::Credentials::new(params.username);
+    if let Some(password) = params.password {
+        credentials = credentials.with_password(Zeroizing::new(password));
+    }
 
     let established = Connection::establish(stream, &client_info, &credentials, ConnectionOptions::default(), &timeouts).await;
     let (connection, outcome) = match established {
@@ -1129,15 +1130,14 @@ fn describe_handshake_error(error: &HandshakeError) -> String {
     let HandshakeError::Rejected(reject) = error else {
         return error.to_string();
     };
-    let reject_type = reject.r#type.and_then(|t| RejectType::try_from(t).ok());
-    let reason = match reject_type {
-        Some(RejectType::InvalidUsername) => {
+    let reason = match reject.kind {
+        RejectKind::InvalidUsername => {
             "According to the server's configuration, your username is considered invalid.".to_string()
         }
-        Some(RejectType::UsernameInUse) => "Username in use.".to_string(),
-        Some(RejectType::WrongUserPw) => "Wrong certificate or password.".to_string(),
-        Some(RejectType::WrongServerPw) => "Wrong password.".to_string(),
-        Some(RejectType::AuthenticatorFail) => {
+        RejectKind::UsernameInUse => "Username in use.".to_string(),
+        RejectKind::WrongUserPassword => "Wrong certificate or password.".to_string(),
+        RejectKind::WrongServerPassword => "Wrong password.".to_string(),
+        RejectKind::AuthenticatorFail => {
             "Your account information can not be verified currently. Please try again later.".to_string()
         }
         _ => reject.reason.clone().unwrap_or_else(|| "Connection rejected by the server.".to_string()),
@@ -1186,10 +1186,13 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
         .map(|endpoints| endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).capture_channels)
         .unwrap_or(1);
     // STEP 9.9 (WP-R03 D-7): the handshake's `CryptSetup` carries the voice key and nonces. It is taken
-    // out of `outcome` into a wiping guard that lends it to `VoicePath::start` and is dropped (and the
-    // copy zeroed) at the end of this block, on every path: started, failed, or no voice at all.
+    // out of `outcome` into a local that lends it to `VoicePath::start` and is dropped (and the copy
+    // zeroed) at the end of this block, on every path: started, failed, or no voice at all. Since STEP
+    // 9.12 the value is librumble's `SecretCryptSetup`, which wipes itself on drop (WP-L07), so the
+    // `Zeroizing` guard of STEP 9.9 is gone; the `take()` stays so the key does not live on in
+    // `outcome` for the whole connection.
     let (udp_socket, mut voice_path): (Option<UdpSocket>, Option<VoicePath>) = {
-        let crypt_setup = Zeroizing::new(outcome.crypt_setup.take());
+        let crypt_setup = outcome.crypt_setup.take();
         match voice_setup {
             Some(setup) => match VoicePath::start(
                 &setup,
@@ -1519,8 +1522,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // (`Messages.cpp:1096-1098`).
                     Message::CryptSetup(crypt_setup) => {
                         // STEP 9.9 (WP-R03 D-7): this copy of the key material is wiped when the arm
-                        // ends, also without a voice path and on the `break` below.
-                        let crypt_setup = Zeroizing::new(crypt_setup);
+                        // ends, also without a voice path and on the `break` below. Since STEP 9.12 it
+                        // is librumble's self-wiping `SecretCryptSetup` (WP-L07), so no guard is needed.
                         if let Some(path) = voice_path.as_mut() {
                             match path.apply_crypt_setup_update(&crypt_setup) {
                                 Ok(CryptSetupUpdate::UnexpectedShape) => {
@@ -1606,7 +1609,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         }
                         if plan.udp {
-                            if let Err(e) = path.send_udp_ping(socket, timestamp, ClockInstant::now()).await {
+                            if let Err(e) = path.send_udp_ping(socket, timestamp).await {
                                 tracing::warn!("voice ping failed: {e}");
                             }
                         }
@@ -1935,6 +1938,7 @@ async fn refuse_outgoing_voice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mumble_client::mumble_proto::tcp::reject::RejectType;
 
     #[test]
     fn only_the_legacy_sending_error_refuses_outgoing_voice() {
@@ -1989,14 +1993,16 @@ mod tests {
     }
 
     fn test_credentials() -> handshake::Credentials {
-        handshake::Credentials { username: "rumble-test".into(), password: None, tokens: vec![] }
+        handshake::Credentials::new("rumble-test")
     }
 
     fn rejected(reject_type: Option<RejectType>, reason: Option<&str>) -> HandshakeError {
-        HandshakeError::Rejected(mumble_client::mumble_proto::tcp::Reject {
-            r#type: reject_type.map(|t| t as i32),
-            reason: reason.map(String::from),
-        })
+        HandshakeError::Rejected(mumble_client::handshake::Reject::from(
+            mumble_client::mumble_proto::tcp::Reject {
+                r#type: reject_type.map(|t| t as i32),
+                reason: reason.map(String::from),
+            },
+        ))
     }
 
     #[test]
@@ -2037,6 +2043,28 @@ mod tests {
             describe_handshake_error(&rejected(None, None)),
             "Server connection rejected: Connection rejected by the server."
         );
+    }
+
+    /// STEP 9.12 (WP-L07): a typed `Reject` built by the library maps the same way as one read off the
+    /// wire, and the two new handshake failures (no session in `ServerSync`, too much state before it)
+    /// are shown with the library's own text, like every other non-`Reject` failure.
+    #[test]
+    fn typed_rejects_and_the_new_handshake_failures_are_described() {
+        use mumble_client::handshake::{HandshakeLimit, Reject};
+        let typed = HandshakeError::Rejected(Reject::new(
+            RejectKind::WrongServerPassword,
+            Some("ignored".into()),
+        ));
+        assert_eq!(
+            describe_handshake_error(&typed),
+            "Server connection rejected: Wrong password."
+        );
+        for error in [
+            HandshakeError::MissingSession,
+            HandshakeError::LimitExceeded(HandshakeLimit::Users { limit: 65_536 }),
+        ] {
+            assert_eq!(describe_handshake_error(&error), error.to_string());
+        }
     }
 
     /// A commands receiver with its sender kept alive for the test's duration — `drive_connection`'s
@@ -2329,9 +2357,9 @@ mod tests {
 
             match mumble_client::message::read_message(&mut server_io).await.unwrap() {
                 Message::CryptSetup(reply) => {
-                    assert!(reply.key.is_none());
-                    assert!(reply.server_nonce.is_none());
-                    assert_eq!(reply.client_nonce.as_ref().map(Vec::len), Some(16));
+                    assert!(reply.key().is_none());
+                    assert!(reply.server_nonce().is_none());
+                    assert_eq!(reply.client_nonce().map(<[u8]>::len), Some(16));
                 }
                 other => panic!("expected a CryptSetup reply, got {other:?}"),
             }
@@ -2433,7 +2461,12 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut encoder = Encoder::new(1, crate::audio::SAMPLE_RATE, Preset::Voip).unwrap();
+            let mut encoder = Encoder::new(
+                mumble_client::codec::Channels::Mono,
+                crate::audio::SAMPLE_RATE,
+                Preset::Voip,
+            )
+            .unwrap();
             voice(&mut io, &mut encoder, 9, 0).await;
             voice(&mut io, &mut encoder, 5, 0).await;
             announce(&mut io, 10).await;
@@ -2661,7 +2694,10 @@ mod tests {
             mumble_client::message::write_message(
                 &mut server_io,
                 mumble_client::tcp::MessageType::ServerSync,
-                &mumble_client::mumble_proto::tcp::ServerSync::default(),
+                &mumble_client::mumble_proto::tcp::ServerSync {
+                    session: Some(1),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -2681,8 +2717,14 @@ mod tests {
         let (_commands_tx, commands_rx) = test_connection_commands();
         drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 0 });
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
+        assert_eq!(
+            events_rx.recv().await.unwrap(),
+            NetEvent::ServerConnected { session: 1 }
+        );
+        assert_eq!(
+            events_rx.recv().await.unwrap(),
+            NetEvent::InitialSyncComplete
+        );
         match events_rx.recv().await.unwrap() {
             NetEvent::ServerDisconnected { reason: Some(_) } => {}
             other => panic!("expected ServerDisconnected with a reason, got {other:?}"),
