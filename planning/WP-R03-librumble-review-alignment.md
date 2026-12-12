@@ -25,7 +25,7 @@ librumble `origin/main` at `27e057e`; `upstream:` is `mumble-voip/mumble` at `ca
 
 ### 1.1 Target revision and lock impact
 
-**Target (amended 2026-12-12):** librumble `main` at the merge that removes the pin text form, on top of the WP-L06 merge **`27e057e010adca3a7d57b58dcf231ca53e066175`** (`Merge pull request
+**Target:** librumble `main` at the WP-L06 merge, **`27e057e010adca3a7d57b58dcf231ca53e066175`** (`Merge pull request
 #11: WP-L06, review fixes wave 1 (additive)`). It contains, since rumble's pin `c156822`: WP-L05's documentation tail
 (`ac75709`), the BeautifulRust skills (PR #8), the review (PR #10), the OCB2 tag fix (PR #9, `2d8949f`) and WP-L06
 (T1-T12 and the review corrections).
@@ -351,9 +351,9 @@ and an older rumble simply prompts once for a public server whose pin the new ve
 
 **Reading (owner, 2026-12-12):** **exactly 64 ASCII hex digits, either case** →
 `CertificatePin::from_digest(PinAlgorithm::Sha256, bytes)`. Anything else marks the file damaged and moves it aside, as
-today (fail closed, review M4). The `sha256:` text form is not read: the owner had librumble remove it (pin storage
-is the client's job, not the library's; librumble ADR-0058 amendment of 2026-12-12), so the pin moves to the librumble
-commit that contains the removal, not to `27e057e`.
+today (fail closed, review M4). librumble's `sha256:` text form (`Display`/`FromStr` of `CertificatePin`) is not
+used: rumble keeps its own format. The text form stays in librumble (librumble-bot uses it); the owner's concern was
+the storage medium (SQL, file or other), which stays each client's choice.
 
 #### 1.7.6 Root store
 
@@ -460,7 +460,7 @@ client against a self-signed Murmur (first use, Accept, reconnect without prompt
 ### 1.9 Tasks
 
 STEP 9.9 (pin and wave-1 adoption), in this order:
-1. Pin to the librumble merge that removes the pin text form (on top of `27e057e`), `cargo update -p mumble-client`, check the lock diff against §1.1; the L1 test of §1.3. Own commit
+1. Pin to `27e057e`, `cargo update -p mumble-client`, check the lock diff against §1.1; the L1 test of §1.3. Own commit
    (own PR if D-5 is still under discussion).
 2. `ping_stats` through `From` (§1.6). 3. The two `Zeroizing` guards (D-7).
 4. D-5: known sessions in `VoicePath`, `UnknownSender`, the stream cap, tests.
@@ -505,8 +505,9 @@ STEP 9.10 (certificates):
 ### 1.11 Decisions for the owner
 
 **Owner decisions (2026-12-12).** D-1 (A), D-2 (E), D-5 (C), D-6 (A), D-7 (A), D-8 (A), D-9 (A) as recommended.
-D-3: today's format only, as (A), but without reading librumble's `sha256:` form, which the owner had removed from
-librumble ("storage must be provided by the client that implements the library, not by the library"). D-4: (C) 64;
+D-3: today's format only, as (A), without reading librumble's `sha256:` form. The storage medium (file, SQL or other)
+is each client's: rumble keeps its file, near its database. librumble's text form of a pin stays (owner, 2026-12-12:
+the concern was the storage medium, not the text form). D-4: (C) 64;
 the churn concern was checked (§1.4) and does not arise with alternating speakers.
 
 **D-1 — Root store for the "valid" half of the rule**
