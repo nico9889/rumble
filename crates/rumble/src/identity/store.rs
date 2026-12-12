@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use chrono::{DateTime, Utc};
+
 use super::Identity;
 use super::error::IdentityError;
 use super::generate::{CertificateSubject, generate_identity};
 use super::pkcs12;
+use super::summary::CertificateSummary;
 use crate::secret_store::{KeyringSecretStore, SecretStore};
 
 /// The on-disk extension for a Keychain-backed identity (STEP 7.7): the certificate alone (raw DER,
@@ -19,28 +22,101 @@ const FILE_EXTENSION: &str = "p12";
 /// later — filenames are a creation-time timestamp, not derived from the (mutable, free-text) label, so
 /// callers must not try to guess a path from a label.
 ///
-/// Metadata only (review M5): no certificate or private key is read to build one, so listing
-/// identities never touches the Keychain (a D-Bus round-trip, or an authorisation prompt on macOS, per
-/// identity) and never holds key material that only a connect needs. [`IdentityStore::load`] reads
-/// the key, at connect time.
+/// No private key is read to build one (review M5), so listing identities never touches the Keychain
+/// (a D-Bus round-trip, or an authorisation prompt on macOS, per identity). Since UX-36 (STEP 9.11) the
+/// *certificate* is read, once per [`IdentityStore::list`], for what the lists show
+/// ([`Self::display_name`], [`Self::summary`]): from the `.cert` file of a Keychain-backed identity, or
+/// from the password-less `.p12` of a file-backed one. [`IdentityStore::load`] reads the key, at
+/// connect time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredIdentity {
     pub path: PathBuf,
-    /// What the identity pickers show; the file stem, exactly as [`IdentityStore::load`] labels the
-    /// loaded `Identity`.
-    pub label: String,
+    /// The file stem (`identity-<nanoseconds>`), exactly as [`IdentityStore::load`] labels the loaded
+    /// `Identity`; shown only as a secondary detail, and as the name when the certificate has no CN.
+    pub file_stem: String,
+    /// The certificate's name, email and fingerprint; empty when the certificate could not be read
+    /// (damaged file, `.p12` with a password): the lists then show the file stem, without prompting.
+    pub summary: CertificateSummary,
+    /// When the identity was added to rumble (generated or imported), from the file stem — see
+    /// [`super::summary::added_at`] for why not the certificate's notBefore.
+    pub added: Option<DateTime<Utc>>,
 }
 
 impl StoredIdentity {
     fn from_path(path: PathBuf) -> Self {
-        let label = label_for(&path);
-        Self { path, label }
+        let file_stem = label_for(&path);
+        let summary = read_certificate(&path)
+            .map(|der| CertificateSummary::from_der(&der))
+            .unwrap_or_default();
+        let added = super::summary::added_at(&path);
+        Self {
+            path,
+            file_stem,
+            summary,
+            added,
+        }
+    }
+
+    /// The name the lists show: the certificate's subject Common Name, or the file stem without one.
+    pub fn display_name(&self) -> &str {
+        self.summary
+            .common_name
+            .as_deref()
+            .unwrap_or(&self.file_stem)
+    }
+
+    /// [`Self::display_name`] followed by the fingerprint prefix, `Alice (BA:4B:1F:9C)`, for one-line
+    /// places (pickers, confirmations) where two identities with the same name must still differ.
+    pub fn distinct_name(&self) -> String {
+        match &self.summary.fingerprint_prefix {
+            Some(fingerprint) => format!("{} ({fingerprint})", self.display_name()),
+            None => self.display_name().to_string(),
+        }
+    }
+
+    /// [`Self::added`] as a local `YYYY-MM-DD HH:MM`.
+    pub fn added_local(&self) -> Option<String> {
+        self.added.map(super::summary::format_local)
     }
 }
 
 /// The label of the identity stored at `path` (its file stem).
 fn label_for(path: &Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("identity").to_string()
+}
+
+/// The largest identity file whose certificate the lists read; a real one is a few KiB. A bigger file
+/// is not read into memory just to show a name.
+const MAX_IDENTITY_FILE_BYTES: u64 = 256 * 1024;
+
+/// The certificate (DER) of the identity stored at `path`, never touching the Keychain: the `.cert`
+/// file itself, or the certificate of a `.p12` opened with rumble's empty password. `None` (logged at
+/// debug level) when the file cannot be read, is too large, or is a `.p12` that needs another password.
+fn read_certificate(path: &Path) -> Option<Vec<u8>> {
+    let result = (|| {
+        let len = std::fs::metadata(path)?.len();
+        if len > MAX_IDENTITY_FILE_BYTES {
+            return Err(IdentityError::Io(std::io::Error::other(format!(
+                "{len} bytes, more than an identity file holds"
+            ))));
+        }
+        let bytes = std::fs::read(path)?;
+        if path.extension().and_then(|ext| ext.to_str()) == Some(KEYCHAIN_EXTENSION) {
+            Ok(bytes)
+        } else {
+            pkcs12::read_certificate(&bytes, pkcs12::EMPTY_PASSWORD)
+        }
+    })();
+    match result {
+        Ok(der) => Some(der),
+        Err(e) => {
+            tracing::debug!(
+                "cannot read the certificate of {} for the identity list: {e}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 /// The result of migrating one identity between file and Keychain storage (STEP 7.7) —
@@ -129,6 +205,17 @@ impl IdentityStore {
         Self { dir, secrets: Box::new(crate::secret_store::MockSecretStore::new()), use_keychain: AtomicBool::new(false) }
     }
 
+    /// For tests: same as [`Self::at`], with the given `SecretStore` (e.g. a counting
+    /// `MockSecretStore`, to prove a path never asks the Keychain anything).
+    #[cfg(test)]
+    pub(super) fn at_with_secrets(dir: PathBuf, secrets: Box<dyn SecretStore>) -> Self {
+        Self {
+            dir,
+            secrets,
+            use_keychain: AtomicBool::new(false),
+        }
+    }
+
     /// For tests: same as [`Self::at`], but every `SecretStore` operation fails — simulates a Keychain
     /// backend that's unreachable at runtime (e.g. no Secret Service daemon), to exercise `save`'s
     /// fallback-to-file behavior.
@@ -199,9 +286,10 @@ impl IdentityStore {
     }
 
     /// Lists every identity currently on disk (both storage formats — see this module's own
-    /// `KEYCHAIN_EXTENSION`/`FILE_EXTENSION` doc), from the directory listing alone: no file is read and
-    /// no Keychain entry is fetched (review M5, see [`StoredIdentity`]). A damaged identity therefore
-    /// still shows up here and fails at [`Self::load`] time, with an error the connect flow reports.
+    /// `KEYCHAIN_EXTENSION`/`FILE_EXTENSION` doc). Each file's certificate is read for the summary the
+    /// lists show, but no Keychain entry is fetched (review M5, UX-36; see [`StoredIdentity`]). A damaged
+    /// identity therefore still shows up here, named by its file stem, and fails at [`Self::load`] time,
+    /// with an error the connect flow reports.
     /// Sorted by path (= creation time), so the pickers show a stable order.
     pub fn list(&self) -> Result<Vec<StoredIdentity>, IdentityError> {
         let mut found = Vec::new();
@@ -650,7 +738,129 @@ mod tests {
         let store = IdentityStore::at_with_poisoned_keychain(dir.path().to_path_buf());
         let listed = store.list().unwrap();
         assert_eq!(listed, vec![generated.clone()]);
-        assert_eq!(listed[0].label, generated.path.file_stem().unwrap().to_str().unwrap());
+        assert_eq!(listed[0].file_stem, generated.path.file_stem().unwrap().to_str().unwrap());
         assert!(store.load(&generated.path).is_err(), "the key itself is only read by load()");
+    }
+
+    fn alice() -> CertificateSubject {
+        CertificateSubject {
+            common_name: Some("Alice".into()),
+            email: Some("alice@example.com".into()),
+        }
+    }
+
+    /// UX-36: a file-backed identity is listed with its certificate's name, email, fingerprint and the
+    /// time from its file stem.
+    #[test]
+    fn list_shows_the_certificate_of_a_p12_identity() {
+        let (store, _dir) = temp_store();
+        let generated = store.generate("label", alice()).unwrap();
+        let cert_der = store.load(&generated.path).unwrap().cert_der.clone();
+
+        let listed = store.list().unwrap();
+
+        assert_eq!(listed[0].display_name(), "Alice");
+        assert_eq!(listed[0].summary, CertificateSummary::from_der(&cert_der));
+        assert_eq!(
+            listed[0].summary.email.as_deref(),
+            Some("alice@example.com")
+        );
+        let fingerprint = listed[0].summary.fingerprint_prefix.clone().unwrap();
+        assert_eq!(listed[0].distinct_name(), format!("Alice ({fingerprint})"));
+        assert!(
+            listed[0].added.is_some(),
+            "the file stem holds the time it was added"
+        );
+        assert!(listed[0]
+            .added_local()
+            .is_some_and(|date| date.len() == "2026-12-12 13:19".len()));
+        assert!(listed[0].file_stem.starts_with("identity-"));
+    }
+
+    /// UX-36: a Keychain-backed identity is listed from its `.cert` file alone; the Keychain is not asked
+    /// anything by `list()`.
+    #[test]
+    fn list_shows_the_certificate_of_a_keychain_identity_without_asking_the_keychain() {
+        let dir = TestDir::new("identity-store-list-keychain");
+        let (mock, calls) = crate::secret_store::MockSecretStore::counting();
+        let store = IdentityStore::at_with_secrets(dir.path().to_path_buf(), Box::new(mock));
+        store.set_use_keychain(true);
+        let generated = store.generate("label", alice()).unwrap();
+        assert_eq!(
+            generated.path.extension().and_then(|e| e.to_str()),
+            Some(KEYCHAIN_EXTENSION)
+        );
+        let before = calls.load(Ordering::Relaxed);
+        assert_eq!(before, 1, "generate wrote the key once");
+
+        let listed = store.list().unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            before,
+            "list() must not call the Keychain"
+        );
+        assert_eq!(listed[0].display_name(), "Alice");
+        assert_eq!(
+            listed[0].summary.email.as_deref(),
+            Some("alice@example.com")
+        );
+        assert!(listed[0].summary.fingerprint_prefix.is_some());
+    }
+
+    /// UX-36: a file that is not an identity, or a `.p12` that needs a password, is still listed, by its
+    /// file stem, without a prompt or a panic.
+    #[test]
+    fn list_falls_back_to_the_file_stem_when_the_certificate_cannot_be_read() {
+        let (store, dir) = temp_store();
+        std::fs::write(
+            dir.path().join("identity-1797081588360110581.p12"),
+            b"garbage",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("identity-1797081588360110582.cert"),
+            b"garbage",
+        )
+        .unwrap();
+        let identity = generate_identity("label", alice()).unwrap();
+        let protected =
+            {
+                let key = p12_keystore::PrivateKey::from_der(&identity.key_der).unwrap();
+                let cert = p12_keystore::Certificate::from_der(&identity.cert_der).unwrap();
+                let mut keystore = p12_keystore::KeyStore::new();
+                keystore.add_entry(
+                    "a",
+                    p12_keystore::KeyStoreEntry::PrivateKeyChain(
+                        p12_keystore::PrivateKeyChain::new("a", key, [cert]),
+                    ),
+                );
+                keystore.writer("secret").write().unwrap()
+            };
+        std::fs::write(
+            dir.path().join("identity-1797081588360110583.p12"),
+            protected,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("identity-1797081588360110584.cert"),
+            vec![0u8; MAX_IDENTITY_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+
+        let listed = store.list().unwrap();
+
+        assert_eq!(listed.len(), 4);
+        for stored in &listed {
+            assert_eq!(
+                stored.summary,
+                CertificateSummary::default(),
+                "{}",
+                stored.file_stem
+            );
+            assert_eq!(stored.display_name(), stored.file_stem);
+            assert_eq!(stored.distinct_name(), stored.file_stem);
+            assert!(stored.added.is_some());
+        }
     }
 }

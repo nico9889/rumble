@@ -359,6 +359,25 @@ fn delete_identity_copy(label: &str) -> (String, String) {
     )
 }
 
+/// The second line of a saved identity's row (UX-36): the certificate's email, when the identity was
+/// added and the first digits of its SHA-256 fingerprint, joined by " · "; `None` when none is known
+/// (an unreadable certificate whose file is not named by rumble).
+fn identity_details_line(stored: &StoredIdentity) -> Option<String> {
+    let parts: Vec<String> = [
+        stored.summary.email.clone(),
+        stored.added_local().map(|added| format!("Added {added}")),
+        stored
+            .summary
+            .fingerprint_prefix
+            .as_ref()
+            .map(|fingerprint| format!("SHA-256 {fingerprint}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
+}
+
 fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
     let active_path = cx.global::<SettingsStore>().settings().active_identity_path.clone();
 
@@ -413,7 +432,10 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
         let entity_for_delete = entity.clone();
         let path_for_select = stored.path.clone();
         let path_for_delete = stored.path.clone();
-        let label = stored.label.clone();
+        let name = stored.display_name().to_string();
+        let distinct_name = stored.distinct_name();
+        let details = identity_details_line(&stored);
+        let file_stem = stored.file_stem.clone();
 
         group = group.item(SettingItem::render(move |_, _, cx| {
             let path_for_select = path_for_select.clone();
@@ -425,17 +447,59 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                 .items_center()
                 .justify_between()
                 .child(
+                    // UX-36: name, then email · added · fingerprint, then the file stem, muted. The text
+                    // column takes the free width and may shrink below its longest line (`flex_1` +
+                    // `min_w_0`, as in `ui::cert_trust`), so a long name or email wraps instead of
+                    // pushing the buttons out of the row.
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .gap_1p5()
-                        .items_center()
+                        .items_start()
                         .child(Icon::new(IconName::CircleUser).text_color(cx.theme().muted_foreground))
-                        .child(label.clone())
-                        .when(is_active, |this| {
-                            this.child(div().text_xs().text_color(crate::ui::colors::status_text(cx.theme().success, cx)).child("(active)"))
-                        }),
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(div().min_w_0().child(name.clone()))
+                                        .when(is_active, |this| {
+                                            this.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(crate::ui::colors::status_text(
+                                                        cx.theme().success,
+                                                        cx,
+                                                    ))
+                                                    .child("(active)"),
+                                            )
+                                        }),
+                                )
+                                .when_some(details.clone(), |this, details| {
+                                    this.child(
+                                        div()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(details),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(file_stem.clone()),
+                                ),
+                        ),
                 )
                 .child(
                     h_flex()
+                        .flex_none()
                         .gap_1()
                         .child(Button::new("select").small().label("Use this identity").disabled(is_active).on_click(
                             move |_, _, cx| {
@@ -447,11 +511,11 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                         // use to recognise registered accounts, so it is confirmed first — same `AlertDialog`
                         // pattern as `ui::server_list`'s "Remove favorite?" confirmation.
                         .child(Button::new("delete").small().danger().label("Delete…").on_click({
-                            let label = label.clone();
+                            let distinct_name = distinct_name.clone();
                             move |_, window, cx| {
                                 let entity_for_delete = entity_for_delete.clone();
                                 let path_for_delete = path_for_delete.clone();
-                                let (title, description) = delete_identity_copy(&label);
+                                let (title, description) = delete_identity_copy(&distinct_name);
                                 window.open_alert_dialog(cx, move |alert, _window, _cx| {
                                     let entity_for_delete = entity_for_delete.clone();
                                     let path_for_delete = path_for_delete.clone();
@@ -1711,7 +1775,10 @@ fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_vad_threshold, default_label_for_path, delete_identity_copy, load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options};
+    use super::{
+        clamp_vad_threshold, default_label_for_path, delete_identity_copy, identity_details_line,
+        load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options,
+    };
     use crate::net::TransmitMode;
     use gpui::SharedString;
     use gpui_component::ThemeRegistry;
@@ -1723,6 +1790,42 @@ mod tests {
         assert_eq!(title, "Delete identity \u{201c}Work laptop\u{201d}?");
         assert!(description.contains("no longer recognise you"), "{description}");
         assert!(description.contains("can't be undone"), "{description}");
+    }
+
+    /// UX-36: the second line of an identity row lists what is known, in a fixed order, and nothing for
+    /// an identity whose certificate could not be read and whose file is not named by rumble.
+    #[test]
+    fn the_identity_details_line_lists_email_added_time_and_fingerprint() {
+        use crate::identity::{CertificateSummary, StoredIdentity};
+        let added = chrono::DateTime::from_timestamp(1_797_081_588, 0);
+        let mut stored = StoredIdentity {
+            path: "/x/identity-1797081588000000000.p12".into(),
+            file_stem: "identity-1797081588000000000".to_string(),
+            summary: CertificateSummary {
+                common_name: Some("Alice".to_string()),
+                email: Some("alice@example.com".to_string()),
+                fingerprint_prefix: Some("BA:4B:1F:9C".to_string()),
+            },
+            added,
+        };
+        let date = stored.added_local().unwrap();
+        assert_eq!(
+            identity_details_line(&stored).unwrap(),
+            format!("alice@example.com \u{b7} Added {date} \u{b7} SHA-256 BA:4B:1F:9C")
+        );
+        assert_eq!(stored.display_name(), "Alice");
+        assert_eq!(stored.distinct_name(), "Alice (BA:4B:1F:9C)");
+
+        stored.summary.email = None;
+        assert_eq!(
+            identity_details_line(&stored).unwrap(),
+            format!("Added {date} \u{b7} SHA-256 BA:4B:1F:9C")
+        );
+
+        stored.summary = CertificateSummary::default();
+        stored.added = None;
+        assert_eq!(identity_details_line(&stored), None);
+        assert_eq!(stored.display_name(), "identity-1797081588000000000");
     }
 
     #[test]

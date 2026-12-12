@@ -35,6 +35,22 @@ pub(super) fn read(data: &[u8], password: &str) -> Result<(Vec<u8>, Vec<u8>), Id
     Ok((cert.as_der().to_vec(), chain.key().as_der().to_vec()))
 }
 
+/// Parses PKCS#12 bytes and returns only the first private-key entry's certificate (DER), for the
+/// identity lists (UX-36). `p12_keystore` has no certificate-only reader, so the key bag is decrypted
+/// in memory as by [`read`]; it is not copied out and is dropped with the keystore.
+pub(super) fn read_certificate(data: &[u8], password: &str) -> Result<Vec<u8>, IdentityError> {
+    let policy = p12_keystore::Pkcs12ImportPolicy::Strict;
+    let keystore = p12_keystore::KeyStore::from_pkcs12(data, password, policy)?;
+    let (_alias, chain) = keystore
+        .private_key_chain()
+        .ok_or(IdentityError::NoPrivateKeyInKeystore)?;
+    let cert = chain.certs().first();
+    Ok(cert
+        .ok_or(IdentityError::NoCertificateInKeystore)?
+        .as_der()
+        .to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,6 +64,16 @@ mod tests {
         let (cert_der, key_der) = read(&bytes, EMPTY_PASSWORD).unwrap();
         assert_eq!(cert_der, identity.cert_der);
         assert_eq!(key_der, identity.key_der);
+    }
+
+    #[test]
+    fn read_certificate_returns_the_certificate_alone() {
+        let identity = generate_identity("cert-only", CertificateSubject::default()).unwrap();
+        let bytes = write(&identity.label, &identity.cert_der, &identity.key_der).unwrap();
+
+        let cert_der = read_certificate(&bytes, EMPTY_PASSWORD).unwrap();
+        assert_eq!(cert_der, identity.cert_der);
+        assert!(read_certificate(&bytes, "not the password").is_err());
     }
 
     #[test]

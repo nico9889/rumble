@@ -14,6 +14,7 @@ use std::path::PathBuf;
 
 use super::error::IdentityError;
 use super::pkcs12;
+use super::summary::common_name_of;
 use super::{Identity, IdentityStore};
 
 /// The filename the official client writes its backup identity under — see the module doc.
@@ -48,19 +49,6 @@ pub fn import_official_backup(store: &IdentityStore, path: &std::path::Path, pas
     let identity = Identity { label, cert_der, key_der };
     store.save(&identity)?;
     Ok(identity)
-}
-
-/// The certificate's Subject Common Name, if it has one — `None` for a cert with no CN attribute at
-/// all (or one that isn't valid UTF-8), never for a merely-generic one; the caller decides what "no
-/// CN" falls back to. Real-world imported certs may carry other Subject RDN components (O, OU, C, …)
-/// besides CN, unlike the certs this app itself generates (CN-only) — `x509_parser::X509Name::
-/// iter_common_name` reads just the CN attribute regardless of what else is present, rather than
-/// assuming (as a naive "strip a `CN=` prefix off the whole subject string" approach would) that CN is
-/// the *only* RDN.
-fn common_name_of(cert_der: &[u8]) -> Option<String> {
-    let (_, cert) = x509_parser::parse_x509_certificate(cert_der).ok()?;
-    let common_name = cert.subject().iter_common_name().next()?.as_str().ok()?.to_string();
-    Some(common_name)
 }
 
 #[cfg(test)]
