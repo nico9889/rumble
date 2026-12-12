@@ -32,6 +32,11 @@ the changed lines is in the test commit.
 | no pin, roots | `tls::pin_or_pkix_server_certificate([], roots)` | a chain valid for the host as typed connects silently; otherwise "Untrusted certificate" with the reason |
 | no pin, no roots | `tls::pin_server_certificate([sentinel])`, sentinel = 32 zero bytes | every server asks, reason "no trusted certificate authorities configured" |
 
+*Note 2026-12-12 (STEP 9.13):* the no-pin, no-roots row now calls librumble's `tls::refuse_server_certificate`
+(F-R1-10g, librumble `498caa9`) instead of the sentinel pin, and `client_cert_tls::no_roots_sentinel` is removed. The
+refusal reports the presented certificate with an empty `expected()` and no PKIX error; the reason and the absent
+previous pin are the same as above.
+
 Never accept-any: a verifier builder error (for example an empty `RootCertStore`) is the connection failure
 "Certificate verification could not be set up: …". The refusal happens inside the TLS handshake, before the client
 certificate and before any Mumble message, so no password is sent. Tested with an identity against a server that
@@ -197,7 +202,7 @@ code before the review fix) fails the copied-certificate test.
 
 | Item | Source | Status |
 | --- | --- | --- |
-| A verifier that refuses every server certificate and reports the presented one in a `CertificatePinMismatch` (or `pin_server_certificate` with an explicit "refuse all" mode), so that a client without roots and pins needs no sentinel pin of 32 zero bytes (rumble `client_cert_tls::no_roots_sentinel`) | rumble WP-R03 §1.7.3 step 2, review R3-06; STEP 9.10 | open |
+| A verifier that refuses every server certificate and reports the presented one in a `CertificatePinMismatch` (or `pin_server_certificate` with an explicit "refuse all" mode), so that a client without roots and pins needs no sentinel pin of 32 zero bytes (rumble `client_cert_tls::no_roots_sentinel`) | rumble WP-R03 §1.7.3 step 2, review R3-06; STEP 9.10 | open; closed 2026-12-12 by librumble `498caa9` (F-R1-10g), used since STEP 9.13 |
 | A second `CryptSetup` during the handshake overwrites the first in `HandshakeOutcome` without wiping it (`handshake.rs:329`); the overwritten key copy is freed unzeroed (rumble wipes only the copies it owns, STEP 9.9 D-7) | rumble WP-R03 §1.6, R3-08; STEP 9.9 | open |
 
 ## 9. Needs a live check (owner)

@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use mumble_client::tls::{self, CertificatePin, PinAlgorithm};
+use mumble_client::tls::{self, CertificatePin};
 use rustls::client::VerifierBuilderError;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, RootCertStore};
@@ -53,20 +53,12 @@ impl std::fmt::Display for TlsConfigError {
 
 impl std::error::Error for TlsConfigError {}
 
-/// A digest no certificate has (32 zero bytes): the only pin of the config used when there are neither pins
-/// nor roots, so that every server is refused inside the handshake with the presented certificate in the
-/// refusal (WP-R03 §1.7.3 step 2, review R3-06). A verifier that refuses everything would make it unneeded
-/// (a librumble follow-up).
-pub fn no_roots_sentinel() -> CertificatePin {
-    CertificatePin::from_digest(PinAlgorithm::Sha256, &[0; 32])
-        .expect("32 bytes is the SHA-256 digest length")
-}
-
 /// The client config of one connection attempt, with exactly one server verifier, never accept-any
 /// (WP-R03 §1.7.3 step 2):
 /// - `pins` not empty: only a certificate with one of the pins (`tls::pin_server_certificate`);
 /// - no pins, `roots`: only a chain that validates for the server name (`tls::pin_or_pkix_server_certificate`);
-/// - no pins, no roots: the [`no_roots_sentinel`] pin, so every server is refused.
+/// - no pins, no roots: `tls::refuse_server_certificate`, so every server is refused with the presented
+///   certificate in the refusal (no pins expected, no PKIX error).
 ///
 /// A refusal ends the handshake before the client certificate is presented and before any Mumble message.
 pub fn server_trust_config(
@@ -79,8 +71,7 @@ pub fn server_trust_config(
         (false, _) => tls::pin_server_certificate(&mut config, pins).expect("`pins` is not empty"),
         (true, Some(roots)) => tls::pin_or_pkix_server_certificate(&mut config, Vec::new(), roots)
             .map_err(TlsConfigError::Verifier)?,
-        (true, None) => tls::pin_server_certificate(&mut config, vec![no_roots_sentinel()])
-            .expect("one pin is given"),
+        (true, None) => tls::refuse_server_certificate(&mut config),
     }
     Ok(config)
 }
@@ -111,6 +102,7 @@ fn base_config(identity: Option<&ClientCertificate>) -> Result<ClientConfig, Tls
 
 #[cfg(test)]
 mod tests {
+    use mumble_client::tls::PinAlgorithm;
     use rustls::client::danger::HandshakeSignatureValid;
     use rustls::crypto::CryptoProvider;
     use rustls::pki_types::{CertificateDer as ServerCertDer, PrivateKeyDer as ServerKeyDer, PrivatePkcs8KeyDer as ServerPkcs8KeyDer, ServerName, UnixTime};
@@ -253,11 +245,15 @@ mod tests {
             "no pin: the chain was validated"
         );
 
-        let sentinel = handshake_with(server_trust_config(None, Vec::new(), None).unwrap())
+        let refused = handshake_with(server_trust_config(None, Vec::new(), None).unwrap())
             .await
             .unwrap_err();
-        let mismatch = tls::pin_mismatch(&sentinel).expect("no roots: refused with a pin mismatch");
-        assert_eq!(mismatch.expected(), &[no_roots_sentinel()]);
+        let mismatch = tls::pin_mismatch(&refused).expect("no roots: refused with a pin mismatch");
+        assert!(mismatch.expected().is_empty());
+        assert!(
+            mismatch.pkix_error().is_none(),
+            "no roots: nothing was validated"
+        );
     }
 
     #[test]
