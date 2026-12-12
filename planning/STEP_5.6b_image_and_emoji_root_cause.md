@@ -112,3 +112,16 @@ Asked by the owner whether the emoji limitation above still holds. Findings, fro
 - **Conclusion:** the limitation recorded above no longer applies to the current dependency, as far as shaping goes;
   the owner's live check of a chat message with emoji confirms it or not. Remaining known gap: characters that the
   primary or an earlier fallback font covers in monochrome (😀, ❤️ with DejaVu) are not shown in colour.
+
+### Upstream issues (searched 2026-12-12)
+
+- The font-removal cause is upstream's zed-industries/zed#61660 ("fonts without a Latin 'm' glyph are removed from the
+  font database, making emoji and symbol fonts unusable"), fixed by zed-industries/zed#65269 (drop the removal, keep the
+  check for primary fonts); `gpui-pre` 0.3.15 carries that fix, as the source above shows.
+- **A second cause remains on Fedora 43 and later:** Fedora ships Noto Color Emoji as a COLRv1 font, and gpui's Linux
+  rasterizer asks swash (0.2.10 in rumble's lock) for `ColorOutline`, `ColorBitmap`, then `Outline`; swash draws
+  COLRv0 and bitmap (CBDT) colour glyphs, not COLRv1, so the emoji is shaped but nothing is drawn and nothing is
+  logged (zed-industries/zed#42255, zed-industries/zed#51171, zed-industries/gpui#86; a proposed fix routes COLRv1
+  glyphs to a dedicated renderer, zed-industries/zed#66365, not in `gpui-pre` 0.3.15). The probe above passed because
+  Ubuntu's Noto Color Emoji is the CBDT build. Users' workaround upstream: install the CBDT build of
+  `NotoColorEmoji.ttf` in the user font directory, or a fontconfig rule that rejects the COLRv1 file.
