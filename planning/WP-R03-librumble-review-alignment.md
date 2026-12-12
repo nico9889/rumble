@@ -7,7 +7,9 @@
   Delivered in two steps (D-9): **STEP 9.9 implemented** (2026-12-12, `STEP_9.9_librumble_wave1.md`: pin, L1 test,
   L11, D-7, D-5, D-4); **STEP 9.10 implemented** (2026-12-12, `STEP_9.10_certificate_verification.md`: §1.7,
   tasks 6-13). **Part 1 done.**
-- **Part 2 (wave 2, API changes): stub**, waits for librumble's breaking release.
+- **Part 2 (wave 2, API changes): implemented** as STEP 9.12 (2026-12-12, `STEP_9.12_librumble_wave2.md`): pin
+  moved to librumble WP-L07 (`2f2587a`, PR Mello-Bot/librumble#15), on the owner's request relayed by the librumble
+  review session. Written as a record of what was adopted, not as a plan reviewed beforehand (§2.6).
 - **A1 (common server-state model): stub**, separate plan.
 
 **Target repository:** `rumble`. Base: `origin/main` `8a25a6e`, pinning librumble `c156822` (WP-L05, default
@@ -631,11 +633,74 @@ the churn concern was checked (§1.4) and does not arise with alternating speake
 
 ---
 
-## Part 2 — Wave 2 (API changes, coordinated pin move) — stub
+## Part 2 — Wave 2 (API changes, coordinated pin move): librumble WP-L07
 
-- **L3** `Credentials` with redacted, zeroized secrets (the struct literal in `net/bridge.rs` breaks).
-- **L6** bound on the handshake state. **L7** `#[non_exhaustive]` error enums (exhaustive matches to update).
-- **L15** `Channels` in `Encoder::new`.
+Sources: librumble `main` at the WP-L07 merge **`2f2587aa7d37a824a027ae3706d8d847b0e3c4c0`** (`Merge pull request #15:
+review fixes, wave 2 (WP-L07)`): `porting/MIGRATION-L07.md` §1 and §2.2 (rumble's table, written against rumble
+`c882f78`), `porting/WP-L07-rumble-migration.diff` (a scratch migration of rumble that compiled and passed `net::`),
+`porting/WP-L07.md`, `porting/decisions/ADR-0063-review-fixes-wave-2.md`, `porting/FOLLOW-UPS.md`. Base: rumble
+`origin/main` `225e522` (STEP 9.10, 9.11 and the UI text fixes after `c882f78`).
+
+### 2.1 Pin and lock
+
+`crates/rumble/Cargo.toml:15`: `rev = "2f2587aa7d37a824a027ae3706d8d847b0e3c4c0"`. **Lock diff: the `source` lines of
+`mumble-client`, `mumble-crypto` and `mumble-proto` move to the new rev (3 lines); no package added or removed, no
+dependency edge changed** (WP-L07's only lock change is the removed edge `mumble-client` to `mumble-server`, a package
+rumble's lock never had). `cargo update -p mumble-client` itself also re-selected `heck`/`itertools` for
+`prost-build`/`prost-derive` and `getrandom` for `tempfile` among versions already in the lock (the reverse of STEP
+9.9's re-selection); those edge moves are not needed by the new rev, so the lock keeps today's selections and only the
+three `source` lines change. `cargo metadata --locked` and every gate below ran with `--locked`. Default features
+(`rustls`, `legacy-udp`) unchanged; the removed `openssl`/`server` features were never used.
+
+### 2.2 API migration (MIGRATION-L07 §2.2)
+
+| Change | rumble | Decision |
+| --- | --- | --- |
+| L3 `Credentials` builder | `run_connection_with_deadline`: `Credentials::new(username)`, `with_password` when set; test helper `Credentials::new` | **`ConnectParams::password` becomes `Option<Zeroizing<String>>`** (the table's "can become"): the password resolved from the favourite moves into the buffer at once (`ui/server_list.rs`) and from there into `Credentials` without a plain copy; the retry copy in `NetEvent::CertificateUntrusted` is wiped too. The hand-written redacted `Debug` stays. Own commit. |
+| typed `Reject` | `describe_handshake_error` matches `RejectKind`; the wildcard arm (non-exhaustive) keeps the server's reason, then the generic text | Texts unchanged. Tests keep building the `Reject` from the prost message (`Reject::from`), so they still check wire value to text; one new test builds `Reject::new(RejectKind::WrongServerPassword, ..)` |
+| `HandshakeError::{LimitExceeded, MissingSession}` | fall into the existing non-`Reject` path: the library's `Display` in the chat log, as every other handshake failure | Tested (same new test) |
+| L7 `#[non_exhaustive]` error enums | every match over a librumble error already had a wildcard that does something: `describe_connect_error` (`other.to_string()`), `describe_handshake_error`, `handle_incoming` (`Err(_)` → malformed packet); none swallows | no change needed |
+| `SecretCryptSetup` (F-R1-4) | `VoicePath::start` and `apply_crypt_setup_update` take it; tests wrap prost values with `SecretCryptSetup::from`; the bridge fake reads the reply through `key()`/`client_nonce()`/`server_nonce()` | **STEP 9.9's two `Zeroizing` guards removed** (D-7): the value wipes itself on drop. Behaviour kept: the handshake copy is still `take()`n out of the outcome into a local that is dropped once the voice path is built (otherwise it would live in `outcome` for the whole connection); the `Message::CryptSetup` arm's value is dropped at the end of the arm as before |
+| `HandshakeOutcome` non-exhaustive | four test literals → `default()` then assign | clippy's `field_reassign_with_default` does not fire across crates |
+| L15 `codec::Channels` | `VoicePath::start` and a test helper map the ring's channel count through a new `opus_channels(count)` (2 → stereo, else mono, as the old `as u8` with the clamp); the test sites use `Channels::Mono`/`Stereo`; `preset()` without `Result` | `DecodeChannels` only appeared in a comment (updated) |
+| `on_udp_ping_sent()` | `send_udp_ping(udp, timestamp)` loses its `now` parameter and the bridge its `ClockInstant::now()` argument | the migration diff renamed it `_now`; dropped as MIGRATION-L07 suggests |
+| `ResyncRule::observe_datagram` | adopted in `handle_incoming` for UDP (tunnel: never counts) | same classification as rumble's hand-written match (decrypted good, `Rejected` failure, `TooShort`/`TooLong` neither), now librumble's shared rule, as L11's `PingStats::from` in part 1. Own commit; a mutant (rule bypassed) fails `udp_decrypt_failures_ask_for_resync_only_after_five_quiet_seconds` |
+| `ServerSync` needs a session | `drive_connection_reports_disconnect_with_a_reason_on_stream_error` sends `session: Some(1)` and expects session 1 | other fakes already sent one |
+| L6 handshake limits | none: rumble uses `ConnectionOptions::default()`, so librumble's defaults (65 536 channels, 65 536 users, about 16 MiB) apply | no rumble setting |
+| exact-read functions, `perform_handshake`, `ping::send_ping`, `UdpFallbackPolicy` | not used | — |
+
+### 2.3 Behaviour
+
+**No change visible to users from rumble's code.** Behaviour that comes with the pin alone (librumble):
+- a server whose state before `ServerSync` passes the limits, or whose `ServerSync` has no session, fails the
+  handshake; the chat log shows the library's text ("the server sent more state before ServerSync than allowed: …",
+  "the server's ServerSync carried no session ID");
+- a datagram above 1028 bytes is `Decrypt(TooLong)`, dropped undecrypted, and does not count for the resync rule;
+- a malformed `CryptSetup` is a decode error instead of being repaired leniently;
+- a second `CryptSetup` during the handshake replaces the first, which wipes itself (F-R1-4c, the residual of §1.6);
+  librumble also wipes its read-path copies of a `CryptSetup` frame (F-R1-4b);
+- `set_preset` keeps the configured bitrate, VBR and phase inversion: before, it kept the bitrate and reset VBR and
+  phase inversion to libopus's defaults, which rumble never changes, so a preset switch in Settings encodes as before.
+
+### 2.4 Follow-ups
+
+- **Closed by WP-L07 and taken with the pin:** F-R1-4, F-R1-4b, F-R1-4c (the residuals of §1.6).
+- **Left as is: F-R1-10g** (a refuse-all verifier replacing `client_cert_tls::no_roots_sentinel`) is still open in
+  librumble's register at `2f2587a`; the sentinel stays.
+- Still outside rumble's reach: F-L07-2 (copies of key material librumble cannot wipe, rustls's buffers), F-L07-1
+  (decoded `Authenticate` keeps plain strings; rumble never decodes its own `Authenticate`).
+
+### 2.5 Deviations from the migration diff
+
+The diff applied cleanly to `225e522` (STEP 9.10/9.11 touched other parts of `net/bridge.rs`). Beyond it: the
+`ConnectParams` password type, the removal of the `Zeroizing` guards, `send_udp_ping` without `now` (the diff kept
+`_now`), `opus_channels` instead of two inline `if` expressions, `RejectKind` imported at the top of `bridge.rs`,
+`observe_datagram`, the comment on `DecodeChannels`, the new test, and rustfmt on the lines it touched.
+
+### 2.6 Process
+
+Part 2 was not planned and reviewed ahead like part 1: the owner asked for the alignment directly, with librumble's
+migration notes as the specification. Recorded afterwards in this section and in STEP 9.12.
 
 ## Later — stub
 
