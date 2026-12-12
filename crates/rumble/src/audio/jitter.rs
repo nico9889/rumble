@@ -287,14 +287,22 @@ impl JitterBuffer {
             self.evict_least_recently_heard();
         }
         let room = 2 * max.get() + 2;
-        self.speakers.reserve(room.saturating_sub(self.speakers.len()));
+        self.speakers
+            .reserve(room.saturating_sub(self.speakers.len()));
     }
 
     /// Removes the stream of the speaker heard least recently (none when there is no stream).
     fn evict_least_recently_heard(&mut self) {
-        let oldest = self.speakers.iter().min_by_key(|(_, speaker)| speaker.heard).map(|(&session, _)| session);
+        let oldest = self
+            .speakers
+            .iter()
+            .min_by_key(|(_, speaker)| speaker.heard)
+            .map(|(&session, _)| session);
         if let Some(session) = oldest {
-            tracing::debug!(session, "jitter stream cap reached, least recently heard speaker evicted");
+            tracing::debug!(
+                session,
+                "jitter stream cap reached, least recently heard speaker evicted"
+            );
             self.remove_speaker(session);
         }
     }
@@ -326,7 +334,11 @@ impl JitterBuffer {
     /// least recently (see there).
     pub fn push(&mut self, sender_session: u32, frame_number: u64, pcm: Vec<i16>, is_terminator: bool, now: Instant) {
         let is_new = !self.speakers.contains_key(&sender_session);
-        if is_new && self.max_speakers.is_some_and(|max| self.speakers.len() >= max.get()) {
+        if is_new
+            && self
+                .max_speakers
+                .is_some_and(|max| self.speakers.len() >= max.get())
+        {
             self.evict_least_recently_heard();
         }
         let config = self.config;
@@ -858,11 +870,17 @@ mod tests {
         }
         // Speaker 1 speaks again, so speaker 2 is now the one heard least recently.
         buffer.push(1, 1, frame(1, 1), false, t0);
-        assert_eq!(buffer.take_talking_changes(), vec![(1, true), (2, true), (3, true)]);
+        assert_eq!(
+            buffer.take_talking_changes(),
+            vec![(1, true), (2, true), (3, true)]
+        );
 
         buffer.push(4, 0, frame(1, 1), false, t0);
         assert_eq!(buffer.speakers.len(), 3);
-        assert!(!buffer.speakers.contains_key(&2), "the least recently heard speaker is evicted");
+        assert!(
+            !buffer.speakers.contains_key(&2),
+            "the least recently heard speaker is evicted"
+        );
         assert_eq!(buffer.take_talking_changes(), vec![(2, false), (4, true)]);
 
         // A known speaker's next packet never evicts anyone.
@@ -885,7 +903,13 @@ mod tests {
 
         buffer.set_max_speakers(NonZeroUsize::new(2).unwrap());
         assert_eq!(buffer.speakers.len(), 2);
-        assert_eq!(buffer.take_talking_changes(), vec![(1, false), (2, false), (3, false)]);
-        assert!(buffer.speakers.capacity() >= 2 * 2 + 2, "room for 2 x cap + 2 streams is reserved");
+        assert_eq!(
+            buffer.take_talking_changes(),
+            vec![(1, false), (2, false), (3, false)]
+        );
+        assert!(
+            buffer.speakers.capacity() >= 2 * 2 + 2,
+            "room for 2 x cap + 2 streams is reserved"
+        );
     }
 }

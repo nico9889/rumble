@@ -470,7 +470,9 @@ pub enum IncomingOutcome {
     /// STEP 9.9 (WP-R03 D-5): audio from a session the server has not announced (no `UserState`, or
     /// removed since). Decoded, then dropped: no jitter stream, no talking change, as upstream plays
     /// nothing from a session it has no user for (`ServerHandler.cpp:315-322`).
-    UnknownSender { sender_session: u32 },
+    UnknownSender {
+        sender_session: u32,
+    },
 }
 
 /// The outgoing packets one [`VoicePath::drain_capture`] call produced, as `(pcm, is_terminator)`.
@@ -655,7 +657,9 @@ impl VoicePath {
         // STEP 7.2: `jitter_buffer_margin_ms` only seeds the *starting* target — see
         // `VoiceOptions::jitter_buffer_margin_ms`'s doc for why this is read here (connection
         // start) and nowhere else (not `update_options`, which never touches `jitter`).
-        let mut jitter = JitterBuffer::new(JitterConfig::new((options.jitter_buffer_margin_ms as usize * SAMPLES_PER_10MS) / 10));
+        let mut jitter = JitterBuffer::new(JitterConfig::new(
+            (options.jitter_buffer_margin_ms as usize * SAMPLES_PER_10MS) / 10,
+        ));
         // STEP 9.9 (WP-R03 D-5): no more streams than the session keeps decoders, read from the session
         // so the two caps stay equal.
         jitter.set_max_speakers(session.max_decoders());
@@ -1092,7 +1096,9 @@ impl VoicePath {
         }
         let outcome = match decoded {
             // STEP 9.9 (WP-R03 D-5): decoded (librumble's decoder table is capped), but not queued.
-            Ok(DecodedVoice::Audio { sender_session, .. }) if !self.known_sessions.contains(&sender_session) => {
+            Ok(DecodedVoice::Audio { sender_session, .. })
+                if !self.known_sessions.contains(&sender_session) =>
+            {
                 IncomingOutcome::UnknownSender { sender_session }
             }
             Ok(DecodedVoice::Audio { sender_session, frame_number, pcm_len, is_terminator, .. }) => {
@@ -1206,18 +1212,36 @@ mod tests {
                     version_v2: Some(mumble_client::handshake::pack_version_v2(1, 4, 0)),
                     ..Default::default()
                 };
-                path.session = VoiceSession::new(&setup, Some(&version), Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap()).unwrap();
-                assert_eq!(path.session.format(), WireFormat::Legacy, "a 1.4 server speaks the legacy format");
+                path.session = VoiceSession::new(
+                    &setup,
+                    Some(&version),
+                    Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    path.session.format(),
+                    WireFormat::Legacy,
+                    "a 1.4 server speaks the legacy format"
+                );
 
                 let mut payload = vec![0x80u8];
                 payload.resize(1 + 100_000, 0xF8);
-                let outcome = path.handle_incoming(&payload, Transport::Tunnel, ClockInstant::now());
-                assert!(matches!(outcome, IncomingOutcome::MalformedTunnelPacket), "refused, got {outcome:?}");
+                let outcome =
+                    path.handle_incoming(&payload, Transport::Tunnel, ClockInstant::now());
+                assert!(
+                    matches!(outcome, IncomingOutcome::MalformedTunnelPacket),
+                    "refused, got {outcome:?}"
+                );
                 assert_eq!(path.jitter.speaker_count(), 0, "no speaker stream");
-                assert!(path.jitter.take_talking_changes().is_empty(), "no talking change");
+                assert!(
+                    path.jitter.take_talking_changes().is_empty(),
+                    "no talking change"
+                );
             })
             .unwrap();
-        worker.join().expect("the legacy payload must not crash the voice path");
+        worker
+            .join()
+            .expect("the legacy payload must not crash the voice path");
     }
 
     #[test]
@@ -1261,11 +1285,29 @@ mod tests {
     #[tokio::test]
     async fn a_started_voice_path_keeps_sixty_four_decoders_and_streams() {
         let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let crypt_setup = CryptSetup { key: Some(vec![7u8; 16]), client_nonce: Some(vec![1u8; 16]), server_nonce: Some(vec![2u8; 16]) };
-        let setup = VoiceSetup { peer: server_socket.local_addr().unwrap() };
-        let options = VoiceOptions { aec_enabled: false, ..Default::default() };
-        let (_socket, path) =
-            VoicePath::start(&setup, Some(&crypt_setup), None, options, Arc::new(LevelStats::default()), 1, &TransportStart::default()).await.unwrap();
+        let crypt_setup = CryptSetup {
+            key: Some(vec![7u8; 16]),
+            client_nonce: Some(vec![1u8; 16]),
+            server_nonce: Some(vec![2u8; 16]),
+        };
+        let setup = VoiceSetup {
+            peer: server_socket.local_addr().unwrap(),
+        };
+        let options = VoiceOptions {
+            aec_enabled: false,
+            ..Default::default()
+        };
+        let (_socket, path) = VoicePath::start(
+            &setup,
+            Some(&crypt_setup),
+            None,
+            options,
+            Arc::new(LevelStats::default()),
+            1,
+            &TransportStart::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(VOICE_MAX_DECODERS.get(), 64);
         assert_eq!(path.session.max_decoders(), VOICE_MAX_DECODERS);
         assert_eq!(path.jitter.max_speakers(), Some(VOICE_MAX_DECODERS));
@@ -2154,7 +2196,8 @@ mod tests {
     /// Sets the session's decoder cap and the jitter buffer's stream cap from it, as `VoicePath::start`
     /// does with [`VOICE_MAX_DECODERS`].
     fn cap_decoders(path: &mut VoicePath, max: usize) {
-        path.session.set_max_decoders(std::num::NonZeroUsize::new(max).unwrap());
+        path.session
+            .set_max_decoders(std::num::NonZeroUsize::new(max).unwrap());
         path.jitter.set_max_speakers(path.session.max_decoders());
     }
 
@@ -2174,12 +2217,25 @@ mod tests {
         let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
         let now = ClockInstant::now();
         for frame in 0..3u64 {
-            let outcome = path.handle_incoming(&relayed_audio(21, frame * FRAME_NUMBER_STEP, &opus_frame(&mut encoder)), Transport::Tunnel, now);
-            assert!(matches!(outcome, IncomingOutcome::UnknownSender { sender_session: 21 }), "got {outcome:?}");
+            let outcome = path.handle_incoming(
+                &relayed_audio(21, frame * FRAME_NUMBER_STEP, &opus_frame(&mut encoder)),
+                Transport::Tunnel,
+                now,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    IncomingOutcome::UnknownSender { sender_session: 21 }
+                ),
+                "got {outcome:?}"
+            );
         }
         assert_eq!(path.session.decoder_count(), 1, "decoded nonetheless");
         assert_eq!(path.jitter.speaker_count(), 0, "no stream");
-        assert!(path.jitter_mut().take_talking_changes().is_empty(), "no talking change");
+        assert!(
+            path.jitter_mut().take_talking_changes().is_empty(),
+            "no talking change"
+        );
     }
 
     /// STEP 9.9 (WP-R03 D-5): a session announced by a `UserState` plays; after its `UserRemove`
@@ -2193,22 +2249,41 @@ mod tests {
         let mut frame = 0u64;
         let mut next = |path: &mut VoicePath, encoder: &mut Encoder| {
             frame += 1;
-            path.handle_incoming(&relayed_audio(21, frame * FRAME_NUMBER_STEP, &opus_frame(encoder)), Transport::Tunnel, now)
+            path.handle_incoming(
+                &relayed_audio(21, frame * FRAME_NUMBER_STEP, &opus_frame(encoder)),
+                Transport::Tunnel,
+                now,
+            )
         };
 
         path.add_known_session(21);
-        assert!(matches!(next(&mut path, &mut encoder), IncomingOutcome::Audio { sender_session: 21, .. }));
+        assert!(matches!(
+            next(&mut path, &mut encoder),
+            IncomingOutcome::Audio {
+                sender_session: 21,
+                ..
+            }
+        ));
         assert_eq!(path.jitter.speaker_count(), 1);
         assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, true)]);
 
         path.forget_sender(21);
         assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, false)]);
-        assert!(matches!(next(&mut path, &mut encoder), IncomingOutcome::UnknownSender { sender_session: 21 }));
+        assert!(matches!(
+            next(&mut path, &mut encoder),
+            IncomingOutcome::UnknownSender { sender_session: 21 }
+        ));
         assert_eq!(path.jitter.speaker_count(), 0);
         assert!(path.jitter_mut().take_talking_changes().is_empty());
 
         path.add_known_session(21);
-        assert!(matches!(next(&mut path, &mut encoder), IncomingOutcome::Audio { sender_session: 21, .. }));
+        assert!(matches!(
+            next(&mut path, &mut encoder),
+            IncomingOutcome::Audio {
+                sender_session: 21,
+                ..
+            }
+        ));
         assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, true)]);
     }
 
@@ -2225,12 +2300,26 @@ mod tests {
             path.add_known_session(session);
         }
         for (session, frame) in [(1, 0), (2, 0), (3, 0), (1, 1), (4, 0)] {
-            let outcome = path.handle_incoming(&relayed_audio(session, frame * FRAME_NUMBER_STEP, &opus_frame(&mut encoder)), Transport::Tunnel, now);
-            assert!(matches!(outcome, IncomingOutcome::Audio { .. }), "session {session}: {outcome:?}");
+            let outcome = path.handle_incoming(
+                &relayed_audio(
+                    session,
+                    frame * FRAME_NUMBER_STEP,
+                    &opus_frame(&mut encoder),
+                ),
+                Transport::Tunnel,
+                now,
+            );
+            assert!(
+                matches!(outcome, IncomingOutcome::Audio { .. }),
+                "session {session}: {outcome:?}"
+            );
         }
         assert_eq!(path.jitter.speaker_count(), 3);
         assert_eq!(path.session.decoder_count(), 3);
-        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(1, true), (2, true), (3, true), (2, false), (4, true)]);
+        assert_eq!(
+            path.jitter_mut().take_talking_changes(),
+            vec![(1, true), (2, true), (3, true), (2, false), (4, true)]
+        );
     }
 
     /// The plaintext of an `Audio` packet as the server relays it.
