@@ -1012,6 +1012,12 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     for channel_state in outcome.channel_states {
         let _ = events.send(NetEvent::ChannelState(channel_state)).await;
     }
+    // STEP 9.9 (WP-R03 D-5): the users the handshake announced are the sessions whose voice plays.
+    if let Some(path) = voice_path.as_mut() {
+        for session in outcome.user_states.iter().filter_map(|user_state| user_state.session) {
+            path.add_known_session(session);
+        }
+    }
     for user_state in outcome.user_states {
         let _ = events.send(NetEvent::UserState(user_state)).await;
     }
@@ -1195,6 +1201,11 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         let _ = events.send(NetEvent::ChannelRemove(channel_remove)).await;
                     }
                     Message::UserState(user_state) => {
+                        // STEP 9.9 (WP-R03 D-5): a user the server announces (new or updated) is a
+                        // session whose voice plays; `UserRemove` below forgets it again.
+                        if let (Some(path), Some(session)) = (voice_path.as_mut(), user_state.session) {
+                            path.add_known_session(session);
+                        }
                         let _ = events.send(NetEvent::UserState(user_state)).await;
                     }
                     Message::UserRemove(user_remove) => {
@@ -1202,6 +1213,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         // packets carried — drop their jitter buffer now instead of waiting out
                         // `SPURT_TIMEOUT` on a stream that will never receive its terminator.
                         // The Opus decoder goes too: a recycled session id must not inherit its state.
+                        // STEP 9.9: and the session is no longer announced, so its voice stops playing.
                         if let Some(path) = voice_path.as_mut() {
                             path.forget_sender(user_remove.session);
                         }
@@ -1596,6 +1608,10 @@ fn handle_voice_incoming(path: &mut VoicePath, packet: &[u8], transport: Transpo
         }
         voice::IncomingOutcome::MalformedTunnelPacket => {
             tracing::debug!("malformed tunnelled voice packet ignored");
+            false
+        }
+        voice::IncomingOutcome::UnknownSender { sender_session } => {
+            tracing::debug!(sender_session, ?transport, "voice from a session the server has not announced ignored");
             false
         }
         voice::IncomingOutcome::MalformedUdpPacket => {
@@ -2014,6 +2030,81 @@ mod tests {
         );
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+    }
+
+    /// STEP 9.9 (WP-R03 D-5), end to end through `drive_connection`: voice plays only from sessions the
+    /// server announced. Session 5 comes with the handshake, session 10 with a later `UserState`; session
+    /// 9 is never announced; after `UserRemove` of 5, its voice no longer plays. Only announced sessions
+    /// produce `TalkingChanged`.
+    #[tokio::test]
+    async fn drive_connection_plays_voice_only_from_announced_sessions() {
+        use mumble_client::mumble_proto::tcp::{CryptSetup, ServerSync, UserRemove, UserState};
+        use mumble_client::tcp::MessageType;
+
+        fn tunnelled_voice(encoder: &mut mumble_client::codec::Encoder, sender_session: u32, frame_number: u64) -> Vec<u8> {
+            let pcm: Vec<i16> = (0..crate::audio::FRAME_SAMPLES).map(|i| ((i as f32 * 0.05).sin() * 8000.0) as i16).collect();
+            let mut opus = vec![0u8; 960];
+            let len = encoder.encode_i16(&pcm, &mut opus).unwrap();
+            opus.truncate(len);
+            let audio = mumble_client::mumble_proto::udp::Audio {
+                header: Some(mumble_client::mumble_proto::udp::audio::Header::Context(0)),
+                sender_session,
+                frame_number,
+                opus_data: opus,
+                ..Default::default()
+            };
+            mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Audio(audio)).to_vec()
+        }
+
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            let crypt_setup = CryptSetup { key: Some(vec![1u8; 16]), client_nonce: Some(vec![2u8; 16]), server_nonce: Some(vec![3u8; 16]) };
+            mumble_client::message::write_message(&mut server_io, MessageType::CryptSetup, &crypt_setup).await.unwrap();
+            for session in [5, 7] {
+                let user_state = UserState { session: Some(session), name: Some(format!("user{session}")), ..Default::default() };
+                mumble_client::message::write_message(&mut server_io, MessageType::UserState, &user_state).await.unwrap();
+            }
+            mumble_client::message::write_message(&mut server_io, MessageType::ServerSync, &ServerSync { session: Some(7), ..Default::default() })
+                .await
+                .unwrap();
+
+            let mut encoder = mumble_client::codec::Encoder::new(1, crate::audio::SAMPLE_RATE, mumble_client::codec::Preset::Voip).unwrap();
+            let tunnel = MessageType::UdpTunnel as u16;
+            let step = crate::audio::FRAME_NUMBER_STEP;
+            mumble_client::tcp::write_frame(&mut server_io, tunnel, &tunnelled_voice(&mut encoder, 9, 0)).await.unwrap();
+            mumble_client::tcp::write_frame(&mut server_io, tunnel, &tunnelled_voice(&mut encoder, 5, 0)).await.unwrap();
+            let user_state = UserState { session: Some(10), name: Some("user10".into()), ..Default::default() };
+            mumble_client::message::write_message(&mut server_io, MessageType::UserState, &user_state).await.unwrap();
+            mumble_client::tcp::write_frame(&mut server_io, tunnel, &tunnelled_voice(&mut encoder, 10, 0)).await.unwrap();
+            let user_remove = UserRemove { session: 5, ..Default::default() };
+            mumble_client::message::write_message(&mut server_io, MessageType::UserRemove, &user_remove).await.unwrap();
+            mumble_client::tcp::write_frame(&mut server_io, tunnel, &tunnelled_voice(&mut encoder, 5, step)).await.unwrap();
+            mumble_client::tcp::write_frame(&mut server_io, tunnel, &tunnelled_voice(&mut encoder, 9, step)).await.unwrap();
+            // Several 20 ms pump ticks, so the talking changes are drained before the connection ends.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(server_io);
+        });
+
+        let (connection, outcome) = Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        let voice_setup = VoiceSetup { peer: "127.0.0.1:9".parse().unwrap() };
+        let local = LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart { force_tcp: true, ..Default::default() } };
+        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), local, no_audio()).await;
+        server.await.unwrap();
+
+        let mut talking = Vec::new();
+        while let Ok(event) = events_rx.try_recv() {
+            if let NetEvent::TalkingChanged { session, talking: now_talking } = event {
+                talking.push((session, now_talking));
+            }
+        }
+        assert!(!talking.iter().any(|&(session, _)| session == 9), "never announced: {talking:?}");
+        let of = |wanted: u32| talking.iter().filter(|&&(session, _)| session == wanted).map(|&(_, t)| t).collect::<Vec<_>>();
+        assert_eq!(of(5), vec![true, false], "plays, stops at its UserRemove, and stays silent after it");
+        assert_eq!(of(10).first(), Some(&true), "announced by a later UserState: {talking:?}");
     }
 
     #[tokio::test]

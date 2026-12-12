@@ -15,6 +15,7 @@
 //! only *after* releasing that guard — a `std::sync::Mutex` guard must never be held across an
 //! `.await`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -454,6 +455,10 @@ pub enum IncomingOutcome {
     /// A plaintext `UDPTunnel` payload that does not parse as a voice packet. Never touches the resync
     /// rule: no crypto is involved, so a resync cannot help.
     MalformedTunnelPacket,
+    /// STEP 9.9 (WP-R03 D-5): audio from a session the server has not announced (no `UserState`, or
+    /// removed since). Decoded, then dropped: no jitter stream, no talking change, as upstream plays
+    /// nothing from a session it has no user for (`ServerHandler.cpp:315-322`).
+    UnknownSender { sender_session: u32 },
 }
 
 /// The outgoing packets one [`VoicePath::drain_capture`] call produced, as `(pcm, is_terminator)`.
@@ -509,8 +514,14 @@ pub struct VoicePath {
     /// that constant's own doc). Fixed for the connection's lifetime, same as `packet_samples`.
     frame_number_step: u64,
     /// Every remote speaker's jitter buffer for this connection — reset per-connection along with
-    /// everything else here, rather than persisted across reconnects.
+    /// everything else here, rather than persisted across reconnects. STEP 9.9: its streams are capped
+    /// at the session's decoder cap ([`VoiceSession::max_decoders`]).
     jitter: JitterBuffer,
+    /// STEP 9.9 (WP-R03 D-5): the sessions the server has announced and not removed — filled from the
+    /// handshake's user states and every later `UserState`, shrunk by [`Self::forget_sender`]. Only
+    /// their voice reaches [`Self::jitter`] (see [`IncomingOutcome::UnknownSender`]), so a server that
+    /// invents senders creates no streams and no talking events. Bounded by the roster.
+    known_sessions: HashSet<u32>,
     capture_drain: CaptureDrain,
     /// STEP 7.3: DSP'd 20ms sub-chunks (`capture_drain`/`dsp` both still operate in the fixed
     /// `audio::FRAME_SAMPLES` grain, see `drain_capture`'s doc) not yet forming one whole outgoing
@@ -627,6 +638,14 @@ impl VoicePath {
             level_stats.set_vad(None);
         }
 
+        // STEP 7.2: `jitter_buffer_margin_ms` only seeds the *starting* target — see
+        // `VoiceOptions::jitter_buffer_margin_ms`'s doc for why this is read here (connection
+        // start) and nowhere else (not `update_options`, which never touches `jitter`).
+        let mut jitter = JitterBuffer::new(JitterConfig::new((options.jitter_buffer_margin_ms as usize * SAMPLES_PER_10MS) / 10));
+        // STEP 9.9 (WP-R03 D-5): no more streams than the session keeps decoders, read from the session
+        // so the two caps stay equal.
+        jitter.set_max_speakers(session.max_decoders());
+
         Ok((
             socket,
             Self {
@@ -635,12 +654,8 @@ impl VoicePath {
                 transport: TransportPolicy::new(transport_mode(transport.force_tcp), transport.udp_known_broken, ClockInstant::now()),
                 frame_number: 0,
                 frame_number_step: frame_duration_ms / 10,
-                // STEP 7.2: `jitter_buffer_margin_ms` only seeds the *starting* target — see
-                // `VoiceOptions::jitter_buffer_margin_ms`'s doc for why this is read here (connection
-                // start) and nowhere else (not `update_options`, which never touches `jitter`).
-                jitter: JitterBuffer::new(JitterConfig::new(
-                    (options.jitter_buffer_margin_ms as usize * SAMPLES_PER_10MS) / 10,
-                )),
+                jitter,
+                known_sessions: HashSet::new(),
                 capture_drain: CaptureDrain::new(channels),
                 packet_acc: Vec::new(),
                 packet_samples: SAMPLES_PER_10MS * (frame_duration_ms / 10) as usize,
@@ -759,9 +774,17 @@ impl VoicePath {
         &mut self.jitter
     }
 
-    /// A user left: drop their jitter stream and their Opus decoder. The server hands the session id to the
-    /// next user who connects, who must start from a fresh decoder (upstream PR #7402).
+    /// The server announced `session` (a `UserState` carrying it, in the handshake or later): its voice
+    /// is played from now on (WP-R03 D-5, see [`Self::known_sessions`]).
+    pub fn add_known_session(&mut self, session: u32) {
+        self.known_sessions.insert(session);
+    }
+
+    /// A user left: drop their jitter stream and their Opus decoder, and stop playing their session's
+    /// voice until the server announces it again. The server hands the session id to the next user who
+    /// connects, who must start from a fresh decoder (upstream PR #7402).
     pub fn forget_sender(&mut self, session: u32) {
+        self.known_sessions.remove(&session);
         self.jitter.remove_speaker(session);
         self.session.forget_sender(session);
     }
@@ -1054,6 +1077,10 @@ impl VoicePath {
             (_, Transport::Udp) => self.resync.on_decrypted(now),
         }
         let outcome = match decoded {
+            // STEP 9.9 (WP-R03 D-5): decoded (librumble's decoder table is capped), but not queued.
+            Ok(DecodedVoice::Audio { sender_session, .. }) if !self.known_sessions.contains(&sender_session) => {
+                IncomingOutcome::UnknownSender { sender_session }
+            }
             Ok(DecodedVoice::Audio { sender_session, frame_number, pcm_len, is_terminator, .. }) => {
                 self.jitter.push(sender_session, frame_number, pcm, is_terminator, now.into_std());
                 return IncomingOutcome::Audio { sender_session, frame_number, samples: pcm_len, is_terminator };
@@ -1413,6 +1440,8 @@ mod tests {
         let pcm = vec![321i16; crate::audio::FRAME_SAMPLES];
         let mut payload = BytesMut::new();
         peer.encode_tunnel_audio_frame_into(&pcm, 0, 0, false, &mut payload).unwrap();
+        // A client-side encoder leaves `sender_session` at 0; announce it so the frame plays (STEP 9.9).
+        path.add_known_session(0);
 
         let now = ClockInstant::now();
         match path.handle_incoming(&payload, Transport::Tunnel, now) {
@@ -2093,6 +2122,88 @@ mod tests {
         (path, server)
     }
 
+    /// Sets the session's decoder cap and the jitter buffer's stream cap from it, as `VoicePath::start`
+    /// does from the session.
+    fn cap_decoders(path: &mut VoicePath, max: usize) {
+        path.session.set_max_decoders(std::num::NonZeroUsize::new(max).unwrap());
+        path.jitter.set_max_speakers(path.session.max_decoders());
+    }
+
+    /// One 20 ms Opus frame of a sine, from `encoder`.
+    fn opus_frame(encoder: &mut Encoder) -> Vec<u8> {
+        let mut opus = vec![0u8; 960];
+        let len = encoder.encode_i16(&alloc_sine(0.05), &mut opus).unwrap();
+        opus.truncate(len);
+        opus
+    }
+
+    /// STEP 9.9 (WP-R03 D-5): voice from a session the server never announced is decoded (librumble
+    /// keeps a decoder for it, within its cap) but creates no jitter stream and no talking change.
+    #[test]
+    fn voice_from_a_session_never_announced_is_not_played() {
+        let (mut path, _server) = relay_rig();
+        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let now = ClockInstant::now();
+        for frame in 0..3u64 {
+            let outcome = path.handle_incoming(&relayed_audio(21, frame * FRAME_NUMBER_STEP, &opus_frame(&mut encoder)), Transport::Tunnel, now);
+            assert!(matches!(outcome, IncomingOutcome::UnknownSender { sender_session: 21 }), "got {outcome:?}");
+        }
+        assert_eq!(path.session.decoder_count(), 1, "decoded nonetheless");
+        assert_eq!(path.jitter.speaker_count(), 0, "no stream");
+        assert!(path.jitter_mut().take_talking_changes().is_empty(), "no talking change");
+    }
+
+    /// STEP 9.9 (WP-R03 D-5): a session announced by a `UserState` plays; after its `UserRemove`
+    /// (`forget_sender`) its voice no longer plays, until the server announces the session again (ids
+    /// are reused).
+    #[test]
+    fn an_announced_session_plays_until_the_server_removes_it() {
+        let (mut path, _server) = relay_rig();
+        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let now = ClockInstant::now();
+        let mut frame = 0u64;
+        let mut next = |path: &mut VoicePath, encoder: &mut Encoder| {
+            frame += 1;
+            path.handle_incoming(&relayed_audio(21, frame * FRAME_NUMBER_STEP, &opus_frame(encoder)), Transport::Tunnel, now)
+        };
+
+        path.add_known_session(21);
+        assert!(matches!(next(&mut path, &mut encoder), IncomingOutcome::Audio { sender_session: 21, .. }));
+        assert_eq!(path.jitter.speaker_count(), 1);
+        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, true)]);
+
+        path.forget_sender(21);
+        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, false)]);
+        assert!(matches!(next(&mut path, &mut encoder), IncomingOutcome::UnknownSender { sender_session: 21 }));
+        assert_eq!(path.jitter.speaker_count(), 0);
+        assert!(path.jitter_mut().take_talking_changes().is_empty());
+
+        path.add_known_session(21);
+        assert!(matches!(next(&mut path, &mut encoder), IncomingOutcome::Audio { sender_session: 21, .. }));
+        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, true)]);
+    }
+
+    /// STEP 9.9 (WP-R03 D-5): the jitter buffer's streams are capped at the session's decoder cap. With
+    /// N = 3, a 4th announced sender leaves 3 streams; the sender heard least recently is evicted and
+    /// reported as no longer talking.
+    #[test]
+    fn announced_senders_beyond_the_decoder_cap_evict_the_least_recently_heard_stream() {
+        let (mut path, _server) = relay_rig();
+        cap_decoders(&mut path, 3);
+        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let now = ClockInstant::now();
+        for session in 1..=4 {
+            path.add_known_session(session);
+        }
+        for (session, frame) in [(1, 0), (2, 0), (3, 0), (1, 1), (4, 0)] {
+            let outcome = path.handle_incoming(&relayed_audio(session, frame * FRAME_NUMBER_STEP, &opus_frame(&mut encoder)), Transport::Tunnel, now);
+            assert!(matches!(outcome, IncomingOutcome::Audio { .. }), "session {session}: {outcome:?}");
+        }
+        assert_eq!(path.jitter.speaker_count(), 3);
+        assert_eq!(path.session.decoder_count(), 3);
+        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(1, true), (2, true), (3, true), (2, false), (4, true)]);
+    }
+
     /// The plaintext of an `Audio` packet as the server relays it.
     fn relayed_audio(sender_session: u32, frame_number: u64, opus: &[u8]) -> Vec<u8> {
         let audio = mumble_client::mumble_proto::udp::Audio {
@@ -2172,6 +2283,11 @@ mod tests {
     fn the_receive_path_allocates_nothing_per_packet_or_tick() {
         for transport in [Transport::Udp, Transport::Tunnel] {
             let (mut path, mut server) = relay_rig();
+            // STEP 9.9: a fixed set of announced senders, exactly at the decoder and stream cap.
+            cap_decoders(&mut path, 3);
+            for session in [11, 12, 13] {
+                path.add_known_session(session);
+            }
             let mut encoders: Vec<(u32, Encoder, Vec<i16>)> = [(11u32, 0.05f32), (12, 0.07), (13, 0.11)]
                 .into_iter()
                 .map(|(session, step)| (session, Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap(), alloc_sine(step)))
@@ -2232,6 +2348,7 @@ mod tests {
     #[test]
     fn a_talk_spurt_allocates_only_at_its_edges() {
         let (mut path, mut server) = relay_rig();
+        path.add_known_session(11);
         let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
         let pcm = alloc_sine(0.05);
         let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
@@ -2354,6 +2471,7 @@ mod tests {
             frame_number: 0,
             frame_number_step,
             jitter: JitterBuffer::new(JitterConfig::default()),
+            known_sessions: HashSet::new(),
             capture_drain: CaptureDrain::new(channels),
             packet_acc: Vec::new(),
             packet_samples,

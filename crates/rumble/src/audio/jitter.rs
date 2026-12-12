@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crate::audio::SAMPLES_PER_10MS;
@@ -98,6 +99,10 @@ struct SpeakerStream {
     /// Contiguous, ready-to-render samples already pulled out of `queue`.
     residual: VecDeque<i16>,
     state: SpeakerState,
+    /// [`JitterBuffer::heard`] at this speaker's latest packet: the smallest is the speaker heard least
+    /// recently, the one evicted at the stream cap (a counter, not `last_arrival`, so packets that
+    /// arrive within the same instant still have an order).
+    heard: u64,
     /// The `frame_number` the next contiguous sample belongs to — the render cursor. `None` until the
     /// first sample has actually been consumed: a brand-new speaker's very first packets can arrive in
     /// any order (there's nothing yet to be "late" relative to), so the cursor is seeded from whichever
@@ -121,6 +126,7 @@ impl SpeakerStream {
             queued_samples: 0,
             residual: VecDeque::new(),
             state: SpeakerState::Buffering,
+            heard: 0,
             next_frame_number: None,
             target_samples: config.target_samples,
             last_arrival: now,
@@ -250,6 +256,12 @@ pub struct JitterBuffer {
     /// [`Self::take_pcm_buffer`] so the receive path decodes into a reused buffer instead of a fresh
     /// `Vec` per packet (STEP 9.6, CLAUDE.md hot-path rule). At most [`MAX_SPARE_PCM_BUFFERS`].
     spare_pcm: Vec<Vec<i16>>,
+    /// The most speaker streams kept at once ([`Self::set_max_speakers`]); `None` until set, then no
+    /// cap. STEP 9.9 (WP-R03 D-5): the voice path sets it to its session's decoder cap, as a second
+    /// line of defence behind its rule that only announced sessions are pushed here.
+    max_speakers: Option<NonZeroUsize>,
+    /// Counts pushed packets; each speaker records it at its latest packet ([`SpeakerStream::heard`]).
+    heard: u64,
 }
 
 impl JitterBuffer {
@@ -259,6 +271,31 @@ impl JitterBuffer {
             config,
             talking_changes: Vec::new(),
             spare_pcm: Vec::with_capacity(MAX_SPARE_PCM_BUFFERS),
+            max_speakers: None,
+            heard: 0,
+        }
+    }
+
+    /// Caps the speaker streams at `max`: a packet from a new speaker while `max` streams exist first
+    /// removes the stream of the speaker heard least recently, reporting `(session, false)` for it so a
+    /// talking indicator cannot stick. Streams above a lowered cap are removed at once, least recently
+    /// heard first. Reserves room for `2 × max + 2` streams (as librumble's decoder table), so a new
+    /// speaker at the cap does not grow the map; call it when the connection is set up, not per packet.
+    pub fn set_max_speakers(&mut self, max: NonZeroUsize) {
+        self.max_speakers = Some(max);
+        while self.speakers.len() > max.get() {
+            self.evict_least_recently_heard();
+        }
+        let room = 2 * max.get() + 2;
+        self.speakers.reserve(room.saturating_sub(self.speakers.len()));
+    }
+
+    /// Removes the stream of the speaker heard least recently (none when there is no stream).
+    fn evict_least_recently_heard(&mut self) {
+        let oldest = self.speakers.iter().min_by_key(|(_, speaker)| speaker.heard).map(|(&session, _)| session);
+        if let Some(session) = oldest {
+            tracing::debug!(session, "jitter stream cap reached, least recently heard speaker evicted");
+            self.remove_speaker(session);
         }
     }
 
@@ -284,10 +321,18 @@ impl JitterBuffer {
     /// Feeds one decoded `VoiceEvent::Audio` (already split into its scalar fields, so this module
     /// never needs to depend on `mumble-client`'s types — see the crate's `audio::` module doc). The
     /// buffer is kept for reuse once its samples have been rendered (see [`Self::take_pcm_buffer`]).
+    ///
+    /// A new speaker while [`Self::set_max_speakers`]' cap is reached first evicts the speaker heard
+    /// least recently (see there).
     pub fn push(&mut self, sender_session: u32, frame_number: u64, pcm: Vec<i16>, is_terminator: bool, now: Instant) {
         let is_new = !self.speakers.contains_key(&sender_session);
+        if is_new && self.max_speakers.is_some_and(|max| self.speakers.len() >= max.get()) {
+            self.evict_least_recently_heard();
+        }
         let config = self.config;
+        self.heard += 1;
         let speaker = self.speakers.entry(sender_session).or_insert_with(|| SpeakerStream::new(now, &config));
+        speaker.heard = self.heard;
         if is_new {
             self.talking_changes.push((sender_session, true));
         }
@@ -793,5 +838,48 @@ mod tests {
         buffer.render_into(&mut out, t0, &muted, &volumes);
 
         assert!(out.iter().all(|&s| s == 0.0), "muted must silence the speaker even with a volume entry present");
+    }
+
+    /// STEP 9.9 (WP-R03 D-5): with a cap of N, an (N+1)th speaker leaves N streams; the speaker heard
+    /// least recently (not the first one created) is evicted and reported as no longer talking.
+    #[test]
+    fn a_new_speaker_at_the_cap_evicts_the_least_recently_heard_one() {
+        let mut buffer = JitterBuffer::new(test_config());
+        buffer.set_max_speakers(NonZeroUsize::new(3).unwrap());
+        let t0 = Instant::now();
+        for session in [1, 2, 3] {
+            buffer.push(session, 0, frame(1, 1), false, t0);
+        }
+        // Speaker 1 speaks again, so speaker 2 is now the one heard least recently.
+        buffer.push(1, 1, frame(1, 1), false, t0);
+        assert_eq!(buffer.take_talking_changes(), vec![(1, true), (2, true), (3, true)]);
+
+        buffer.push(4, 0, frame(1, 1), false, t0);
+        assert_eq!(buffer.speakers.len(), 3);
+        assert!(!buffer.speakers.contains_key(&2), "the least recently heard speaker is evicted");
+        assert_eq!(buffer.take_talking_changes(), vec![(2, false), (4, true)]);
+
+        // A known speaker's next packet never evicts anyone.
+        buffer.push(3, 1, frame(1, 1), false, t0);
+        assert_eq!(buffer.speakers.len(), 3);
+        assert!(buffer.take_talking_changes().is_empty());
+    }
+
+    /// Lowering the cap removes the surplus at once, least recently heard first; without a cap the
+    /// buffer keeps every speaker (the pre-STEP 9.9 behaviour, used by the tests above).
+    #[test]
+    fn lowering_the_cap_evicts_the_surplus_at_once() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        for session in 1..=5 {
+            buffer.push(session, 0, frame(1, 1), false, t0);
+        }
+        assert_eq!(buffer.speakers.len(), 5, "no cap until one is set");
+        buffer.take_talking_changes();
+
+        buffer.set_max_speakers(NonZeroUsize::new(2).unwrap());
+        assert_eq!(buffer.speakers.len(), 2);
+        assert_eq!(buffer.take_talking_changes(), vec![(1, false), (2, false), (3, false)]);
+        assert!(buffer.speakers.capacity() >= 2 * 2 + 2, "room for 2 x cap + 2 streams is reserved");
     }
 }
