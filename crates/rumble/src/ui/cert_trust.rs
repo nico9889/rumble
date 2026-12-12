@@ -1,9 +1,10 @@
-//! TLS certificate trust prompt (PLAN.md STEP 8.3), shown when `net::NetEvent::CertificateUntrusted`
-//! fires — an unknown or changed server certificate. Mirrors the original client's own reaction,
-//! verified against source (`ServerHandler::setSslErrors`/`MainWindow::serverDisconnected`,
+//! TLS certificate trust prompt (PLAN.md STEP 8.3, texts of STEP 9.10), shown when
+//! `net::NetEvent::CertificateUntrusted` fires — a certificate that could not be verified (no pin stored) or
+//! that differs from the pinned one. Mirrors the original client's own reaction, verified against source
+//! (`ServerHandler::setSslErrors`/`MainWindow::serverDisconnected`,
 //! `ServerHandler.cpp:550-593`/`MainWindow.cpp:3709-3761`): by the time this shows, the connection
-//! attempt has already failed (`net::bridge::run_connection`'s digest check runs post-handshake and
-//! returns without proceeding to the Mumble handshake on a mismatch) — this is a fail-fast +
+//! attempt has already failed (the TLS verifier of `net::bridge::run_connection` refused the certificate
+//! inside the handshake, before any Mumble message) — this is a fail-fast +
 //! reconnect-after-accept design, not a paused-in-place handshake the original doesn't have either
 //! (it reconnects via its own `on_Reconnect_timeout` after `Database::setDigest`, it doesn't resume
 //! the stalled connection).
@@ -18,8 +19,13 @@
 //!
 //! **Accept/Reject default posture**: Escape and the window's own close button both behave like
 //! Reject (nothing persisted, nothing retried) — mirrors `QMessageBox::setDefaultButton`/
-//! `setEscapeButton` both set to "No" in the original. Accept is the only path that persists a digest
-//! or reconnects.
+//! `setEscapeButton` both set to "No" in the original. Accept is the only path that changes the pin store
+//! or reconnects: it stores the presented pin, or, when a pinned server's new certificate is publicly valid,
+//! removes the pin (WP-R03 §1.7.3, D-2 (E)).
+//!
+//! **Texts (STEP 9.10, D-8 (A))**: first use says the certificate "could not be verified" plus a reason
+//! line ([`reason_sentence`]); "Certificate changed" keeps its text and, for a publicly valid new
+//! certificate, adds the warning of WP-R03 §1.7.3.
 //!
 //! **Certificate details**: a collapsed-by-default `Accordion` section (STEP 8.3's `/grill-me`
 //! session) showing the presented leaf certificate's Subject/Issuer/validity/serial/SAN — mirroring
@@ -41,7 +47,8 @@ use mumble_client::tls::{CertificatePin, PinAlgorithm};
 
 use crate::net::{ConnectParams, NetworkBridge, TrustDecision, UntrustedReason};
 
-const WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(480.0), px(440.0));
+// Taller than STEP 8.3's 440 px for the reason line and the "publicly valid" paragraph.
+const WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(480.0), px(520.0));
 
 /// Opens the trust prompt for one `NetEvent::CertificateUntrusted` occurrence. Always a fresh window,
 /// never a reused singleton (unlike `ui::server_list`/`ui::settings`): `NetworkBridge` only ever has
@@ -102,6 +109,11 @@ struct CertTrustWindow {
 impl CertTrustWindow {
     fn new(net_bridge: Rc<NetworkBridge>, prompt: CertificatePrompt, cx: &mut Context<Self>) -> Self {
         let CertificatePrompt { presented_cert_der, presented_pin, previous_pin, reason, presented_is_valid, retry } = prompt;
+        let mut details = describe_certificate(&presented_cert_der);
+        // R3-05: rustls's technical text only here, never in the reason line.
+        if let Some(UntrustedReason::Unverifiable { detail }) = &reason {
+            details.push(("Verification error".to_string(), detail.clone()));
+        }
         let release = cx.on_release(|_, cx| {
             if crate::ui::connection_status::current(cx).phase == crate::ui::connection_status::Phase::AwaitingTrust {
                 crate::ui::connection_status::cancel(cx);
@@ -114,7 +126,7 @@ impl CertTrustWindow {
             reason,
             presented_is_valid,
             retry,
-            details: describe_certificate(&presented_cert_der),
+            details,
             details_open: false,
             _release: release,
         }
@@ -142,29 +154,8 @@ impl CertTrustWindow {
 
 impl Render for CertTrustWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let changed = self.previous_pin.is_some();
-
-        // The two wordings the original distinguishes (`MainWindow.cpp:3720-3727`, verified against
-        // source): a stored digest that no longer matches gets the strongly-worded warning with both
-        // digests shown; no stored digest at all (first time ever) gets the milder "review before
-        // trusting" framing.
-        let (headline, body) = if changed {
-            (
-                "Certificate changed".to_string(),
-                format!(
-                    "The server at {}:{} presented a certificate different from the one you previously trusted.",
-                    self.retry.host, self.retry.port
-                ),
-            )
-        } else {
-            (
-                "Untrusted certificate".to_string(),
-                format!(
-                    "You're connecting to {}:{} for the first time. Review the certificate below before trusting it.",
-                    self.retry.host, self.retry.port
-                ),
-            )
-        };
+        let texts = PromptTexts::new(&self.retry.host, self.retry.port, self.previous_pin.is_some(), self.reason.as_ref(), self.presented_is_valid);
+        let PromptTexts { headline, body, reason_line, valid_warning } = texts;
 
         v_flex()
             .size_full()
@@ -180,7 +171,15 @@ impl Render for CertTrustWindow {
                             .gap_2()
                             .items_start()
                             .child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger).mt_0p5())
-                            .child(div().flex_1().text_sm().child(body)),
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_2()
+                                    .text_sm()
+                                    .child(body)
+                                    .when_some(reason_line, |this, line| this.child(line))
+                                    .when_some(valid_warning, |this, warning| this.child(div().font_weight(FontWeight::MEDIUM).child(warning))),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -225,6 +224,57 @@ impl Render for CertTrustWindow {
                             ),
                     ),
             )
+    }
+}
+
+/// The prompt's sentences, decided apart from rendering so they can be tested.
+#[derive(Debug, PartialEq, Eq)]
+struct PromptTexts {
+    headline: String,
+    body: String,
+    /// "Why it could not be verified: …" (none for a pinned server: the headline says it).
+    reason_line: Option<String>,
+    /// The warning for a pinned server's new, publicly valid certificate.
+    valid_warning: Option<String>,
+}
+
+impl PromptTexts {
+    fn new(host: &str, port: u16, changed: bool, reason: Option<&UntrustedReason>, presented_is_valid: bool) -> Self {
+        // The two wordings the original distinguishes (`MainWindow.cpp:3720-3727`): a stored pin that no
+        // longer matches gets the strongly-worded warning with both digests shown; a certificate that could
+        // not be verified, with no pin stored, gets the milder "review before trusting" framing (D-8 (A)).
+        let (headline, body) = if changed {
+            (
+                "Certificate changed".to_string(),
+                format!("The server at {host}:{port} presented a certificate different from the one you previously trusted."),
+            )
+        } else {
+            (
+                "Untrusted certificate".to_string(),
+                format!("The server at {host}:{port} presented a certificate that could not be verified. Review it below before trusting it."),
+            )
+        };
+        let reason_line = reason.map(|reason| format!("Why it could not be verified: {}.", reason_sentence(reason)));
+        let valid_warning = (changed && presented_is_valid).then(|| {
+            format!(
+                "The new certificate is issued for {host} by an authority this computer trusts. This is normal if the server's operator moved to a public certificate; it is also what someone who took over the server's name would present. Accept only if you expected the change."
+            )
+        });
+        Self { headline, body, reason_line, valid_warning }
+    }
+}
+
+/// The sentence of WP-R03 §1.7.3's reason table, completing "Why it could not be verified: …".
+fn reason_sentence(reason: &UntrustedReason) -> String {
+    match reason {
+        UntrustedReason::UnknownIssuer => "it is not signed by an authority this computer trusts (for example, it is self-signed)".to_string(),
+        UntrustedReason::Expired => "it has expired".to_string(),
+        UntrustedReason::NotValidYet => "it is not valid yet (check this computer's clock)".to_string(),
+        UntrustedReason::NotValidForName { name } => format!("it was issued for another name than {name}"),
+        UntrustedReason::NotForServers => "it is not meant for servers".to_string(),
+        UntrustedReason::Revoked => "it has been revoked".to_string(),
+        UntrustedReason::NoTrustedAuthorities => "this computer has no trusted certificate authorities configured".to_string(),
+        UntrustedReason::Unverifiable { .. } => "it could not be verified (see the certificate details)".to_string(),
     }
 }
 
@@ -278,4 +328,50 @@ fn describe_certificate(der: &[u8]) -> Vec<(String, String)> {
     }
 
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_use_prompt_says_the_certificate_could_not_be_verified_and_why() {
+        let texts = PromptTexts::new("example.org", 64738, false, Some(&UntrustedReason::UnknownIssuer), false);
+        assert_eq!(texts.headline, "Untrusted certificate");
+        assert_eq!(
+            texts.body,
+            "The server at example.org:64738 presented a certificate that could not be verified. Review it below before trusting it."
+        );
+        assert_eq!(
+            texts.reason_line.as_deref(),
+            Some("Why it could not be verified: it is not signed by an authority this computer trusts (for example, it is self-signed).")
+        );
+        assert_eq!(texts.valid_warning, None);
+    }
+
+    #[test]
+    fn a_changed_certificate_keeps_its_text_and_warns_when_the_new_one_is_publicly_valid() {
+        let plain = PromptTexts::new("example.org", 64738, true, None, false);
+        assert_eq!(plain.headline, "Certificate changed");
+        assert_eq!(plain.body, "The server at example.org:64738 presented a certificate different from the one you previously trusted.");
+        assert_eq!((plain.reason_line, plain.valid_warning), (None, None));
+
+        let valid = PromptTexts::new("example.org", 64738, true, None, true);
+        assert_eq!(valid.headline, "Certificate changed");
+        assert!(valid.valid_warning.unwrap().starts_with("The new certificate is issued for example.org by an authority this computer trusts."));
+    }
+
+    #[test]
+    fn every_reason_is_a_sentence_and_the_technical_text_stays_in_the_details() {
+        let other = UntrustedReason::Unverifiable { detail: "invalid peer certificate: Other(CaUsedAsEndEntity)".into() };
+        assert_eq!(reason_sentence(&other), "it could not be verified (see the certificate details)");
+        assert_eq!(reason_sentence(&UntrustedReason::Expired), "it has expired");
+        assert_eq!(reason_sentence(&UntrustedReason::NotValidForName { name: "localhost".into() }), "it was issued for another name than localhost");
+        assert_eq!(reason_sentence(&UntrustedReason::NoTrustedAuthorities), "this computer has no trusted certificate authorities configured");
+    }
+
+    #[test]
+    fn digests_are_shown_upper_case_and_colon_separated() {
+        assert_eq!(format_digest(&[0x0a, 0xff, 0x10]), "0A:FF:10");
+    }
 }

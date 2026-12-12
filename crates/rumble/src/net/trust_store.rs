@@ -207,8 +207,9 @@ fn pin_from_hex(hex: &str) -> Option<CertificatePin> {
     if hex.len() != STORED_HEX_LEN || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    // Every pair is two ASCII hex digits (checked above), so `from_str_radix` cannot fail.
-    let digest: Vec<u8> = hex.as_bytes().chunks_exact(2).filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect();
+    // Every byte is an ASCII hex digit (checked above), so `to_digit` cannot fail.
+    let nibble = |b: u8| char::from(b).to_digit(16).unwrap_or(0) as u8;
+    let digest: Vec<u8> = hex.as_bytes().as_chunks::<2>().0.iter().map(|[high, low]| nibble(*high) << 4 | nibble(*low)).collect();
     CertificatePin::from_digest(STORED_ALGORITHM, &digest).ok()
 }
 
