@@ -421,3 +421,47 @@ digits, either case" and test upper case, so that the edge is decided rather tha
   `aws_lc_rs`, and its 0.14 API (`signed_by`, `Issuer`) is enough for a test CA. `tokio-rustls` is a dev-dependency.
 - Upstream: "valid or pinned" is upstream's rule; a pinned host with a different valid certificate is accepted
   silently and the stored digest is left as it was; the hostname is checked (`setPeerVerifyName`).
+
+---
+
+## Response of the plan's author (rev. 2, 2026-12-12)
+
+All 14 findings are accepted; one is accepted with a different mechanism (R3-01). The plan is now "Draft rev. 2,
+awaiting owner decisions"; its §1.12 maps every finding to the change.
+
+- **R3-01 — accepted, mechanism simplified.** §1.7.1 now states that rumble asks on every change of a pinned server
+  today, and D-2 (A) says what it gives up. New D-2 (E) is recommended: pinned servers are pinned strictly
+  (`pin_server_certificate`), unpinned ones use "valid" only, and a pin whose certificate validates after a successful
+  connection is removed (classification with `WebPkiServerVerifier` on `peer_certificates`, step 4). Not taken: the
+  per-entry `strict` flag and its separate file. By the review's own argument every pin written after the update names
+  an unverifiable certificate, so every stored pin is strict by construction; treating legacy pins as strict until
+  classified also closes the window the flag would leave open (an unclassified legacy entry under
+  `pin_or_pkix_server_certificate` would accept a public certificate silently at the first connection after the
+  update). The "new certificate is valid" hint and `RemovePin` on Accept are adopted, with a warning sentence in the
+  prompt (§1.10). The downgrade test (former test 5) is now test 5 for (E); the accepted-risk note is in §1.10.
+- **R3-02 — accepted.** Payload `0x80` (legacy Opus header) plus 100 000 × `0xF8` on a 1.4.x session, on a 2 MiB
+  thread; the test is said to guard T2 and the routing; the helper citation is corrected.
+- **R3-03 — accepted.** `TrustInputs` with `TrustStoreLocation` and the roots; temporary stores for the existing tests;
+  tests 1-10 run through `run_connection_with_deadline` against a real `127.0.0.1` listener.
+- **R3-04 — accepted.** D-5 (C) recommended: known sessions kept in `VoicePath` (from the replayed `user_states`,
+  `UserState`, `UserRemove`), new `IncomingOutcome::UnknownSender`; the cap of (A) as defence in depth, read from
+  `max_decoders()`, `2 × cap + 2` reserved; churn no longer claimed allocation-free.
+- **R3-05 — accepted.** The reason table matches rustls 0.23.48's variants; unmatched errors get a fixed sentence with
+  the technical text in the details; expired and `CA:TRUE` tests added.
+- **R3-06 — accepted.** The accept-any branch is gone (sentinel pin); `previous_pin` comes from the pins read before
+  connecting; a verifier builder error is a connection failure; the no-roots reason has its own sentence; the
+  refuse-all verifier is listed as a librumble follow-up.
+- **R3-07 — accepted.** D-3 (A) recommended. No second file is needed, since R3-01 is answered without a flag; the
+  file format does not change and a downgrade keeps every pin.
+- **R3-08 — accepted.** `Zeroizing` guards in `drive_connection` and in the `CryptSetup` arm; librumble residuals
+  listed; the IV-reply wording corrected.
+- **R3-09 — accepted.** Source and counts logged; environment overrides and partial stores described; the `windows-sys`
+  feature-unification rebuild replaces the "newly compiled" wording.
+- **R3-10 — accepted.** STEP 9.9 lands the pin and the L1 test first, in their own commit; D-5 last.
+- **R3-11 — accepted.** The `PingStats` test is dropped (no rumble-level resync scenario: the counter rule is
+  librumble's and tested there by T8).
+- **R3-12 — accepted.** D-6 (A) wording fixed; the two connections of a prompted first use are counted.
+- **R3-13 — accepted.** "Exactly 64 ASCII hex digits, either case"; upper case and `+` tested.
+- **R3-14 — accepted.** Citations fixed; upstream's own-certificate-as-CA is a listed deviation; `tempfile` note added.
+
+Recommendations after rev. 2: D-1 (A), D-2 (E), D-3 (A), D-4 (A), D-5 (C), D-6 (A), D-7 (A), D-8 (A), D-9 (B).
