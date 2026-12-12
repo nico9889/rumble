@@ -347,7 +347,7 @@ fn migration_failure_message<T, E: std::fmt::Display>(
     let detail = outcome.failures.first().map(|e| e.to_string()).unwrap_or_default();
     let count = outcome.failures.len();
     let noun = if count == 1 { singular } else { plural };
-    format!("Unable to migrate {count} {noun} — nothing was changed: {detail}")
+    format!("Unable to migrate {count} {noun}, nothing was changed: {detail}")
 }
 
 /// Title and description of the identity-delete confirmation (UX-02, STEP 9.5; wording from the review's
@@ -413,7 +413,7 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
             ),
         )
         .description(
-            "Store each identity's private key in the operating system's Keychain instead of a plain file. Existing identities are migrated immediately when you flip this switch, all at once — if even one fails (e.g. the Keychain isn't reachable), nothing is changed and the switch reverts, with an error shown on this page.",
+            "Store each identity's private key in the operating system's Keychain instead of a plain file. Existing identities are migrated immediately when you flip this switch, all at once. If even one fails (e.g. the Keychain isn't reachable), nothing is changed and the switch reverts, with an error shown on this page.",
         ),
     );
 
@@ -681,7 +681,7 @@ fn servers_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, _cx: &App
             ),
         )
         .description(
-            "Store each saved server's password in the operating system's Keychain instead of settings.toml. Existing saved passwords are migrated immediately when you flip this switch, all at once — if even one fails (e.g. the Keychain isn't reachable), nothing is changed and the switch reverts, with an error shown on this page.",
+            "Store each saved server's password in the operating system's Keychain instead of settings.toml. Existing saved passwords are migrated immediately when you flip this switch, all at once. If even one fails (e.g. the Keychain isn't reachable), nothing is changed and the switch reverts, with an error shown on this page.",
         ),
     );
 
@@ -839,7 +839,7 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
                 },
             ),
         )
-        .description("Audio backend ('host' in cpal terms) devices are opened through — applied immediately. Most platforms only ever offer one."),
+        .description("Audio backend ('host' in cpal terms) devices are opened through. Applied immediately. Most platforms only ever offer one."),
     );
 
     let input_options = dropdown_options_with_default_label(audio::device::list_input_device_names(&listing_host), "System default");
@@ -871,7 +871,7 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
                 },
             ),
         )
-        .description("Microphone capture device — applied immediately."),
+        .description("Microphone capture device. Applied immediately."),
     );
 
     let controller_for_output = this.audio_controller.clone().unwrap();
@@ -939,7 +939,7 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
             ),
         )
         .description(
-            "Stereo captures two channels from the microphone. Noise suppression/AGC/echo cancellation run independently on each channel — applied immediately.",
+            "Stereo captures two channels from the microphone. Noise suppression/AGC/echo cancellation run independently on each channel. Applied immediately.",
         ),
     );
 
@@ -951,7 +951,7 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
             div()
                 .text_sm()
                 .text_color(crate::ui::colors::status_text(cx.theme().warning, cx))
-                .child("Stereo is selected, but the current input device only has one channel — the same signal is duplicated into both channels. This is not real stereo separation.")
+                .child("Stereo is selected, but the current input device only has one channel, so the same signal is duplicated into both channels. This is not real stereo separation.")
         }));
     }
 
@@ -1106,7 +1106,7 @@ fn loopback_test_group(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingGroup 
                     },
                 ),
             )
-            .description("Hear your own microphone through this device's speakers instead of sending it anywhere — replaces sending to a server while on."),
+            .description("Hear your own microphone through this device's speakers instead of sending it anywhere. While on, it replaces sending to a server."),
         )
         .item(
             SettingItem::new(
@@ -1393,7 +1393,7 @@ fn open_themes_folder_item() -> SettingItem {
             }
         })
     })
-    .description("Drop your own theme JSON files here — rescanned every time Settings opens.")
+    .description("Drop your own theme JSON files here. They are rescanned every time Settings opens.")
 }
 
 /// STEP 9: theme picker + window-behavior toggles — the "preferenze UI" third of this STEP's scope (the
@@ -1597,7 +1597,7 @@ fn transmit_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
             },
         ),
     )
-    .description("How rumble decides whether to send captured audio — applied immediately, even during an active call.")
+    .description("How rumble decides whether to send captured audio. Applied immediately, even during an active call.")
 }
 
 /// STEP 7.2: mirrors the original client's `Settings::iJitterBufferSize` slider (1-5, 10ms units —
@@ -1623,7 +1623,7 @@ fn jitter_buffer_margin_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
             },
         ),
     )
-    .description("Starting playback delay before adapting to real jitter — takes effect on the next connection, not the current call.")
+    .description("Starting playback delay before adapting to real jitter. Takes effect on the next connection, not the current call.")
 }
 
 /// STEP 7.6 (Bug 1 fix): unconditionally reads/writes `VoiceOptions::vad_threshold` — no mode guard
@@ -1648,7 +1648,7 @@ fn vad_threshold_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
             },
         ),
     )
-    .description("Only in \"Voice activation\" mode — minimum probability (0-1) for speech to be transmitted.")
+    .description("Minimum probability (0-1) for speech to be transmitted. Only in \"Voice activation\" mode.")
 }
 
 const QUALITY_PRESET_OPTIONS: &[(&str, &str)] = &[("low", "Low"), ("balanced", "Balanced"), ("ultra", "Ultra"), ("custom", "Custom")];
@@ -1732,7 +1732,7 @@ fn custom_frame_duration_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
             },
         ),
     )
-    .description("Only used when Preset is \"Custom\" — snapped to the nearest of 10/20/40/60ms.")
+    .description("Only used when Preset is \"Custom\". Snapped to the nearest of 10/20/40/60ms.")
 }
 
 fn low_delay_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
@@ -1748,7 +1748,7 @@ fn low_delay_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
             },
         ),
     )
-    .description("Trades some quality for lower algorithmic delay — only changes anything at 64kbps or above. Takes effect on the next connection, not the current call.")
+    .description("Trades some quality for lower algorithmic delay. Only changes anything at 64kbps or above. Takes effect on the next connection, not the current call.")
 }
 
 const NS_LEVEL_OPTIONS: &[(&str, &str)] =
