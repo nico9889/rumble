@@ -111,6 +111,18 @@ architectural/UX decisions from that same review live in `planning/PLAN.md`'s ST
   but the kind of thing that's cheap to get right early and only gets more annoying to fix the more call
   sites accumulate downstream.
 
+## User interface: symbols and texts (owner, 2026-12-12)
+
+Design line: `gpui-component` (its components and its Lucide icon set; rumble vendors extra Lucide icons in
+`crates/rumble/assets/icons/rumble/`, registered in `ui/assets.rs`). Audience: Mumble users on the desktop, UI text in
+English.
+
+- **No text characters as separators or decorations** in visible text: `·`, `•`, `›`, `»`, `→`, `|`, `—`, `✓`, `★`
+  and the like, and no emoji in place of icons. Separate items with layout (spacing, rows, an icon per item, a tag or
+  badge component); refer to a settings page in words ("in the Network settings"), not as a breadcrumb in a sentence.
+  A list marker in rendered chat Markdown is content, not decoration.
+- Where the graphical equivalent is not obvious with the components at hand, ask the owner instead of choosing.
+
 ## General Rust skills (BeautifulRust)
 
 The `beautiful-rust` plugin ([BeautifulRust](https://github.com/morganlinton/BeautifulRust), MIT) adds general Rust

@@ -537,7 +537,7 @@ impl Render for FavoriteForm {
         // any) gets used is never left for the user to guess.
         let none_label = match &self.global_identity_label {
             Some(label) => format!("Use global identity ({label})"),
-            None => "Use global identity (none set — connects anonymously)".to_string(),
+            None => "Use global identity (none set, connects anonymously)".to_string(),
         };
         identity_rows = identity_rows.child(
             Button::new("identity-none")

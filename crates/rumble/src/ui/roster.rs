@@ -792,7 +792,7 @@ pub(crate) fn transport_tooltip(state: VoiceTransportState) -> Option<&'static s
         VoiceTransportState::Fallback(FallbackReason::Other) => {
             "Voice through TCP: UDP does not work with this server. Checking UDP again in the background."
         }
-        VoiceTransportState::Forced => "Voice through TCP: Force TCP mode is on (Settings › Network).",
+        VoiceTransportState::Forced => "Voice through TCP: Force TCP mode is on in the Network settings.",
     })
 }
 
@@ -1208,7 +1208,7 @@ mod tests {
                 "Voice through TCP: UDP packets cannot be sent to or received from the server. Checking UDP again in the background.",
             ),
             (fallback(FallbackReason::Other), "Voice through TCP: UDP does not work with this server. Checking UDP again in the background."),
-            (VoiceTransportState::Forced, "Voice through TCP: Force TCP mode is on (Settings › Network)."),
+            (VoiceTransportState::Forced, "Voice through TCP: Force TCP mode is on in the Network settings."),
         ];
         for (state, text) in cases {
             assert_eq!(transport_tooltip(state), Some(text));

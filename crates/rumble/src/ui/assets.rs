@@ -23,6 +23,10 @@
 //! WP-R02 part 2 adds `cable.svg` (Lucide, as the others): the voice transport icon on the own roster row
 //! while voice goes through the TCP tunnel. Its `radio.svg` (voice over UDP) was removed in STEP 9.8, when
 //! the owner decided to show no icon over UDP.
+//!
+//! The owner's "no text separators" rule (2026-12-12) adds `mail.svg`, `calendar.svg` and `fingerprint.svg`
+//! (Lucide `fingerprint-pattern`, as vendored by `gpui-kit-assets`): each detail of a saved identity (UX-36)
+//! is its own item with an icon instead of a " · "-joined line.
 
 use std::borrow::Cow;
 
@@ -37,6 +41,9 @@ const DOWNLOAD: &[u8] = include_bytes!("../../assets/icons/rumble/download.svg")
 const KEYBOARD: &[u8] = include_bytes!("../../assets/icons/rumble/keyboard.svg");
 const LOG_OUT: &[u8] = include_bytes!("../../assets/icons/rumble/log-out.svg");
 const CABLE: &[u8] = include_bytes!("../../assets/icons/rumble/cable.svg");
+const MAIL: &[u8] = include_bytes!("../../assets/icons/rumble/mail.svg");
+const CALENDAR: &[u8] = include_bytes!("../../assets/icons/rumble/calendar.svg");
+const FINGERPRINT: &[u8] = include_bytes!("../../assets/icons/rumble/fingerprint.svg");
 
 pub struct Assets;
 
@@ -52,6 +59,9 @@ impl AssetSource for Assets {
             "icons/rumble/keyboard.svg" => Some(KEYBOARD),
             "icons/rumble/log-out.svg" => Some(LOG_OUT),
             "icons/rumble/cable.svg" => Some(CABLE),
+            "icons/rumble/mail.svg" => Some(MAIL),
+            "icons/rumble/calendar.svg" => Some(CALENDAR),
+            "icons/rumble/fingerprint.svg" => Some(FINGERPRINT),
             _ => None,
         };
         if let Some(bytes) = rumble_icon {
@@ -72,6 +82,9 @@ impl AssetSource for Assets {
             "icons/rumble/keyboard.svg",
             "icons/rumble/log-out.svg",
             "icons/rumble/cable.svg",
+            "icons/rumble/mail.svg",
+            "icons/rumble/calendar.svg",
+            "icons/rumble/fingerprint.svg",
         ];
         items.extend(RUMBLE_ICONS.iter().filter(|p| p.starts_with(path)).map(|p| SharedString::from(*p)));
         Ok(items)

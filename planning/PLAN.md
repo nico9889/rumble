@@ -1817,7 +1817,7 @@ read in either case; `sha256:` is not read) and is read before the TCP connect. 
 ### STEP 9.11 — Readable saved identities: certificate name, email, date and fingerprint (UX-36) — ✅ done (see `STEP_9.11_identity_labels.md`)
 UX-36 (owner, 2026-12-12): Settings › Identity › "Saved identities" showed each identity by its file stem, so an
 auto-generated identity and one imported from a Mumble backup looked alike. Each row now shows the certificate's
-subject CN (file stem without one) with "(active)", then "email · Added YYYY-MM-DD HH:MM · SHA-256 BA:4B:1F:9C", then
+subject CN (file stem without one) with "(active)", then the email, "Added YYYY-MM-DD HH:MM" and "SHA-256 BA:4B:1F:9C" as separate items with an icon each (no text separator, owner 2026-12-12), then
 the file stem, muted; the text column shrinks and wraps. The date is the file-name timestamp (when the identity was
 generated or imported), not notBefore, which is 1975-01-01 for every certificate rumble generates. `IdentityStore::list`
 reads each certificate once, never the Keychain (`.cert` file, or the password-less `.p12`); an unreadable file or a

@@ -359,23 +359,24 @@ fn delete_identity_copy(label: &str) -> (String, String) {
     )
 }
 
-/// The second line of a saved identity's row (UX-36): the certificate's email, when the identity was
-/// added and the first digits of its SHA-256 fingerprint, joined by " · "; `None` when none is known
-/// (an unreadable certificate whose file is not named by rumble).
-fn identity_details_line(stored: &StoredIdentity) -> Option<String> {
-    let parts: Vec<String> = [
-        stored.summary.email.clone(),
-        stored.added_local().map(|added| format!("Added {added}")),
+/// The details of a saved identity's row (UX-36), each with its icon: the certificate's email, when the
+/// identity was added and the first digits of its SHA-256 fingerprint, in that order and only those that are
+/// known. Rendered as separate items, not joined by a text separator (owner's rule, 2026-12-12).
+fn identity_details(stored: &StoredIdentity) -> Vec<(&'static str, String)> {
+    [
+        stored.summary.email.clone().map(|email| ("icons/rumble/mail.svg", email)),
+        stored
+            .added_local()
+            .map(|added| ("icons/rumble/calendar.svg", format!("Added {added}"))),
         stored
             .summary
             .fingerprint_prefix
             .as_ref()
-            .map(|fingerprint| format!("SHA-256 {fingerprint}")),
+            .map(|fingerprint| ("icons/rumble/fingerprint.svg", format!("SHA-256 {fingerprint}"))),
     ]
     .into_iter()
     .flatten()
-    .collect();
-    (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
+    .collect()
 }
 
 fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
@@ -434,7 +435,7 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
         let path_for_delete = stored.path.clone();
         let name = stored.display_name().to_string();
         let distinct_name = stored.distinct_name();
-        let details = identity_details_line(&stored);
+        let details = identity_details(&stored);
         let file_stem = stored.file_stem.clone();
 
         group = group.item(SettingItem::render(move |_, _, cx| {
@@ -447,7 +448,7 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                 .items_center()
                 .justify_between()
                 .child(
-                    // UX-36: name, then email · added · fingerprint, then the file stem, muted. The text
+                    // UX-36: name, then email, added and fingerprint as separate items, then the file stem, muted. The text
                     // column takes the free width and may shrink below its longest line (`flex_1` +
                     // `min_w_0`, as in `ui::cert_trust`), so a long name or email wraps instead of
                     // pushing the buttons out of the row.
@@ -479,13 +480,24 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                                             )
                                         }),
                                 )
-                                .when_some(details.clone(), |this, details| {
+                                .when(!details.is_empty(), |this| {
+                                    // Spacing and an icon per item separate the details, not a text character.
                                     this.child(
-                                        div()
+                                        h_flex()
                                             .min_w_0()
+                                            .flex_wrap()
+                                            .gap_x_3()
+                                            .gap_y_0p5()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(details),
+                                            .children(details.iter().map(|(icon, text)| {
+                                                h_flex()
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(Icon::empty().path(*icon).xsmall())
+                                                    .child(div().min_w_0().child(text.clone()))
+                                            })),
                                     )
                                 })
                                 .child(
@@ -1776,7 +1788,7 @@ fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_vad_threshold, default_label_for_path, delete_identity_copy, identity_details_line,
+        clamp_vad_threshold, default_label_for_path, delete_identity_copy, identity_details,
         load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options,
     };
     use crate::net::TransmitMode;
@@ -1792,10 +1804,11 @@ mod tests {
         assert!(description.contains("can't be undone"), "{description}");
     }
 
-    /// UX-36: the second line of an identity row lists what is known, in a fixed order, and nothing for
-    /// an identity whose certificate could not be read and whose file is not named by rumble.
+    /// UX-36: the details of an identity row list what is known, in a fixed order, each with its icon and no
+    /// text separator, and nothing for an identity whose certificate could not be read and whose file is not
+    /// named by rumble.
     #[test]
-    fn the_identity_details_line_lists_email_added_time_and_fingerprint() {
+    fn the_identity_details_list_email_added_time_and_fingerprint() {
         use crate::identity::{CertificateSummary, StoredIdentity};
         let added = chrono::DateTime::from_timestamp(1_797_081_588, 0);
         let mut stored = StoredIdentity {
@@ -1810,21 +1823,28 @@ mod tests {
         };
         let date = stored.added_local().unwrap();
         assert_eq!(
-            identity_details_line(&stored).unwrap(),
-            format!("alice@example.com \u{b7} Added {date} \u{b7} SHA-256 BA:4B:1F:9C")
+            identity_details(&stored),
+            vec![
+                ("icons/rumble/mail.svg", "alice@example.com".to_string()),
+                ("icons/rumble/calendar.svg", format!("Added {date}")),
+                ("icons/rumble/fingerprint.svg", "SHA-256 BA:4B:1F:9C".to_string()),
+            ]
         );
         assert_eq!(stored.display_name(), "Alice");
         assert_eq!(stored.distinct_name(), "Alice (BA:4B:1F:9C)");
 
         stored.summary.email = None;
         assert_eq!(
-            identity_details_line(&stored).unwrap(),
-            format!("Added {date} \u{b7} SHA-256 BA:4B:1F:9C")
+            identity_details(&stored),
+            vec![
+                ("icons/rumble/calendar.svg", format!("Added {date}")),
+                ("icons/rumble/fingerprint.svg", "SHA-256 BA:4B:1F:9C".to_string()),
+            ]
         );
 
         stored.summary = CertificateSummary::default();
         stored.added = None;
-        assert_eq!(identity_details_line(&stored), None);
+        assert!(identity_details(&stored).is_empty());
         assert_eq!(stored.display_name(), "identity-1797081588000000000");
     }
 
