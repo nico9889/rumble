@@ -1,10 +1,10 @@
 # WP-R03 — rumble: alignment to the 2026-12-11 librumble review
 
 **Status:**
-- **Part 1 (wave 1: pin move, the additive fixes, certificate verification through WP-L06): Draft rev. 2, awaiting
-  owner decisions** (2026-12-12). Rev. 1 (`6e03ee0`) was reviewed adversarially
-  (`planning/reviews/WP-R03-part1.review.md`, `44789fa`: 1 blocking, 4 major, 5 minor, 4 nits); every finding is
-  answered in §1.12 and at the end of the review. Open decisions: D-1..D-9 (§1.11). Nothing is implemented.
+- **Part 1 (wave 1: pin move, the additive fixes, certificate verification through WP-L06): Accepted** (owner,
+  2026-12-12), rev. 2 with the owner's changes to D-3 and D-4 (§1.11, "Owner decisions"). Rev. 1 (`6e03ee0`) was
+  reviewed adversarially (`planning/reviews/WP-R03-part1.review.md`, `44789fa`); every finding is answered in §1.12.
+  Delivered in two steps (D-9): STEP 9.9, then STEP 9.10.
 - **Part 2 (wave 2, API changes): stub**, waits for librumble's breaking release.
 - **A1 (common server-state model): stub**, separate plan.
 
@@ -25,7 +25,7 @@ librumble `origin/main` at `27e057e`; `upstream:` is `mumble-voip/mumble` at `ca
 
 ### 1.1 Target revision and lock impact
 
-**Target:** librumble `main` at the WP-L06 merge, **`27e057e010adca3a7d57b58dcf231ca53e066175`** (`Merge pull request
+**Target (amended 2026-12-12):** librumble `main` at the merge that removes the pin text form, on top of the WP-L06 merge **`27e057e010adca3a7d57b58dcf231ca53e066175`** (`Merge pull request
 #11: WP-L06, review fixes wave 1 (additive)`). It contains, since rumble's pin `c156822`: WP-L05's documentation tail
 (`ac75709`), the BeautifulRust skills (PR #8), the review (PR #10), the OCB2 tag fix (PR #9, `2d8949f`) and WP-L06
 (T1-T12 and the review corrections).
@@ -109,7 +109,11 @@ so a new sender at the cap allocates nothing in Rust. A server that changes the 
 moment does not happen in practice; if it did, an evicted speaker loses only the packet-loss concealment continuity
 of their decoder (at worst a short click on their next frame). No error, no log line.
 
-**The value (D-4, recommended (A)):** keep the library default; rumble does not call `set_max_decoders`.
+**The value (D-4, owner: (C) 64):** rumble calls `set_max_decoders(64)` on every new `VoiceSession`. Alternating
+speakers never rebuild a decoder: one is dropped only when a new sender arrives while 64 are held, so churn needs more
+than 64 distinct speakers taking turns, and a rebuilt decoder costs what upstream pays on every talk spurt (upstream
+destroys a speaker's `AudioOutputSpeech`, and its Opus decoder, when the speaker's buffer runs dry:
+`upstream:src/mumble/AudioOutput.cpp:451-452, 869-871`, `AudioOutputSpeech.cpp:84, 158`).
 `forget_sender` on `UserRemove` (`net/bridge.rs:1189`, `net/voice.rs:757-762`) stays: session ids are reused, and the
 cap does not replace that rule.
 
@@ -345,10 +349,11 @@ every pin for good (nothing restores the backup) and asking again for every serv
 entry (§1.7.3: every stored pin is strict), so the file format does not change at all: a downgrade keeps every pin,
 and an older rumble simply prompts once for a public server whose pin the new version removed.
 
-**Reading:** the rule is decided, not inherited from `u8::from_str_radix` (which accepts a `+`): **exactly 64 ASCII
-hex digits, either case** → `CertificatePin::from_digest(PinAlgorithm::Sha256, bytes)`; **`<algorithm>:<digest>`** →
-`CertificatePin::from_str` (lets a later version write another algorithm without breaking this reader). Anything else,
-including an unknown algorithm, marks the file damaged and moves it aside, as today (fail closed, review M4).
+**Reading (owner, 2026-12-12):** **exactly 64 ASCII hex digits, either case** →
+`CertificatePin::from_digest(PinAlgorithm::Sha256, bytes)`. Anything else marks the file damaged and moves it aside, as
+today (fail closed, review M4). The `sha256:` text form is not read: the owner had librumble remove it (pin storage
+is the client's job, not the library's; librumble ADR-0058 amendment of 2026-12-12), so the pin moves to the librumble
+commit that contains the removal, not to `27e057e`.
 
 #### 1.7.6 Root store
 
@@ -455,7 +460,7 @@ client against a self-signed Murmur (first use, Accept, reconnect without prompt
 ### 1.9 Tasks
 
 STEP 9.9 (pin and wave-1 adoption), in this order:
-1. Pin to `27e057e`, `cargo update -p mumble-client`, check the lock diff against §1.1; the L1 test of §1.3. Own commit
+1. Pin to the librumble merge that removes the pin text form (on top of `27e057e`), `cargo update -p mumble-client`, check the lock diff against §1.1; the L1 test of §1.3. Own commit
    (own PR if D-5 is still under discussion).
 2. `ping_stats` through `From` (§1.6). 3. The two `Zeroizing` guards (D-7).
 4. D-5: known sessions in `VoicePath`, `UnknownSender`, the stream cap, tests.
@@ -498,6 +503,11 @@ STEP 9.10 (certificates):
   per server in the UI, a connection budget (D-6), the user's own certificate as a CA (§1.7.2).
 
 ### 1.11 Decisions for the owner
+
+**Owner decisions (2026-12-12).** D-1 (A), D-2 (E), D-5 (C), D-6 (A), D-7 (A), D-8 (A), D-9 (A) as recommended.
+D-3: today's format only, as (A), but without reading librumble's `sha256:` form, which the owner had removed from
+librumble ("storage must be provided by the client that implements the library, not by the library"). D-4: (C) 64;
+the churn concern was checked (§1.4) and does not arise with alternating speakers.
 
 **D-1 — Root store for the "valid" half of the rule**
 - (A) **Recommended:** the operating system's certificate store, read with `rustls-native-certs` (in the lock already;
