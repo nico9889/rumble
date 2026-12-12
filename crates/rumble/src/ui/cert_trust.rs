@@ -202,25 +202,32 @@ impl Render for CertTrustWindow {
                     .gap_3()
                     .child(
                         h_flex()
+                            .w_full()
                             .gap_2()
                             .items_start()
                             .child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger).mt_0p5())
                             .child(
+                                // Each sentence is its own full-width block, and the column may shrink below
+                                // its longest line (`min_w_0`): without both, a flex column sizes itself to the
+                                // unwrapped text and the sentences run off the window's right edge.
                                 v_flex()
                                     .flex_1()
+                                    .min_w_0()
                                     .gap_2()
                                     .text_sm()
-                                    .child(body)
-                                    .when_some(reason_line, |this, line| this.child(line))
+                                    .child(div().w_full().child(body))
+                                    .when_some(reason_line, |this, line| this.child(div().w_full().child(line)))
                                     .when_some(valid_warning, |this, warning| {
                                         this.child(
-                                            div().font_weight(FontWeight::MEDIUM).child(warning),
+                                            div().w_full().font_weight(FontWeight::MEDIUM).child(warning),
                                         )
                                     }),
                             ),
                     )
                     .child(
                         v_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_1()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
@@ -245,10 +252,14 @@ impl Render for CertTrustWindow {
                                         .gap_1()
                                         .text_xs()
                                         .children(self.details.iter().map(|(label, value)| {
+                                            // The value takes the rest of the row and wraps (a long subject or
+                                            // verification error must not widen the window's content).
                                             h_flex()
+                                                .w_full()
                                                 .gap_2()
-                                                .child(div().font_weight(FontWeight::MEDIUM).child(format!("{label}:")))
-                                                .child(div().text_color(cx.theme().muted_foreground).child(value.clone()))
+                                                .items_start()
+                                                .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(format!("{label}:")))
+                                                .child(div().flex_1().min_w_0().text_color(cx.theme().muted_foreground).child(value.clone()))
                                         })),
                                 )
                             }).on_toggle_click(cx.listener(|this, open_ixs: &[usize], _window, cx| {
