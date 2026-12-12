@@ -399,7 +399,7 @@ fn render_welcome() -> AnyElement {
         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Set up your audio"))
         .child(div().text_sm().child(
             "Before you connect to a server, let's pick your microphone and speakers and make sure they work. \
-             This only runs once — you can always change these later from Settings.",
+             This only runs once. You can always change these later in Settings.",
         ))
         .into_any_element()
 }
@@ -548,7 +548,7 @@ fn render_test(this: &AudioWizard, entity: Entity<AudioWizard>, cx: &App) -> Any
     let entity_for_switch = entity.clone();
 
     column = column
-        .child(div().text_sm().child("Turn this on, then speak into your microphone — you should hear yourself through your speakers."))
+        .child(div().text_sm().child("Turn this on, then speak into your microphone. You should hear yourself through your speakers."))
         .child(
             h_flex()
                 .gap_2()
