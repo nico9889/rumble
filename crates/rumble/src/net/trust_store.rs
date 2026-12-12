@@ -97,7 +97,9 @@ pub struct TrustStoreLocation {
 impl TrustStoreLocation {
     /// `trusted_certs.toml` in the per-user configuration directory.
     pub fn per_user() -> Self {
-        Self { path: crate::config_file::default_path("trusted_certs.toml") }
+        Self {
+            path: crate::config_file::default_path("trusted_certs.toml"),
+        }
     }
 
     /// A store at `path` (tests).
@@ -113,7 +115,10 @@ impl TrustStoreLocation {
             Some(path) => read(path)?,
             None => BTreeMap::new(),
         };
-        Ok(TrustStore { path: self.path.clone(), entries })
+        Ok(TrustStore {
+            path: self.path.clone(),
+            entries,
+        })
     }
 }
 
@@ -127,20 +132,33 @@ pub struct TrustStore {
 impl TrustStore {
     /// The pins accepted for `host:port`: none or one (a `Vec` because the verifier takes several).
     pub fn pins_for(&self, host: &str, port: u16) -> Vec<CertificatePin> {
-        self.entries.get(&key(host, port)).and_then(|hex| pin_from_hex(hex)).into_iter().collect()
+        self.entries
+            .get(&key(host, port))
+            .and_then(|hex| pin_from_hex(hex))
+            .into_iter()
+            .collect()
     }
 
     /// Stores `pin` as the accepted certificate for `host:port`, replacing any previous pin: from now on only
     /// this certificate is accepted for it. The write is atomic and owner-only (`secure_fs`); a failure is
     /// returned, not just logged (see [`TrustStoreError::SaveFailed`]). Only SHA-256 pins are stored (D-3).
-    pub fn accept(&mut self, host: &str, port: u16, pin: &CertificatePin) -> Result<(), TrustStoreError> {
+    pub fn accept(
+        &mut self,
+        host: &str,
+        port: u16,
+        pin: &CertificatePin,
+    ) -> Result<(), TrustStoreError> {
         if pin.algorithm() != STORED_ALGORITHM || pin.digest().len() * 2 != STORED_HEX_LEN {
             return Err(TrustStoreError::SaveFailed {
                 path: self.path.clone(),
-                error: std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("only SHA-256 pins are stored, not {pin:?}")),
+                error: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("only SHA-256 pins are stored, not {pin:?}"),
+                ),
             });
         }
-        self.entries.insert(key(host, port), encode_hex(pin.digest()));
+        self.entries
+            .insert(key(host, port), encode_hex(pin.digest()));
         self.save()
     }
 
@@ -209,7 +227,13 @@ fn pin_from_hex(hex: &str) -> Option<CertificatePin> {
     }
     // Every byte is an ASCII hex digit (checked above), so `to_digit` cannot fail.
     let nibble = |b: u8| char::from(b).to_digit(16).unwrap_or(0) as u8;
-    let digest: Vec<u8> = hex.as_bytes().as_chunks::<2>().0.iter().map(|[high, low]| nibble(*high) << 4 | nibble(*low)).collect();
+    let digest: Vec<u8> = hex
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[high, low]| nibble(*high) << 4 | nibble(*low))
+        .collect();
     CertificatePin::from_digest(STORED_ALGORITHM, &digest).ok()
 }
 
@@ -228,7 +252,10 @@ pub(crate) mod tests {
             static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Self(std::env::temp_dir().join(format!("rumble-trust-test-{}-{nanos}-{n}.toml", std::process::id())))
+            Self(std::env::temp_dir().join(format!(
+                "rumble-trust-test-{}-{nanos}-{n}.toml",
+                std::process::id()
+            )))
         }
 
         pub(crate) fn location(&self) -> TrustStoreLocation {
@@ -246,9 +273,15 @@ pub(crate) mod tests {
     /// Removes `<path>.bck*` backups a test created.
     fn remove_backups(path: &Path) {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let Ok(entries) = std::fs::read_dir(path.parent().unwrap()) else { return };
+        let Ok(entries) = std::fs::read_dir(path.parent().unwrap()) else {
+            return;
+        };
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&format!("{name}.bck")) {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{name}.bck"))
+            {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -263,7 +296,8 @@ pub(crate) mod tests {
     /// Any bytes stand for a certificate DER here: a pin is the SHA-256 of the DER, whatever it encodes.
     const FIXTURE_DER: &[u8] = b"rumble-trust-store-legacy-fixture";
     /// `printf 'rumble-trust-store-legacy-fixture' | sha256sum`, as STEP 8.3 stored it.
-    const FIXTURE_SHA256_HEX: &str = "c92ca6ebf6b7918bc81104f08478c510a1841aa24b92d721a3774cf7c2f09c82";
+    const FIXTURE_SHA256_HEX: &str =
+        "c92ca6ebf6b7918bc81104f08478c510a1841aa24b92d721a3774cf7c2f09c82";
 
     #[test]
     fn unknown_host_port_has_no_pin() {
@@ -279,7 +313,11 @@ pub(crate) mod tests {
         store.accept("example.org", 64738, &pin(1)).unwrap();
         assert_eq!(store.pins_for("example.org", 64738), vec![pin(1)]);
         store.accept("example.org", 64738, &pin(2)).unwrap();
-        assert_eq!(store.pins_for("example.org", 64738), vec![pin(2)], "a new accept replaces the old pin");
+        assert_eq!(
+            store.pins_for("example.org", 64738),
+            vec![pin(2)],
+            "a new accept replaces the old pin"
+        );
     }
 
     #[test]
@@ -287,15 +325,31 @@ pub(crate) mod tests {
         let path = TestPath::new();
         let mut store = path.location().open().unwrap();
         store.accept("Example.org", 64738, &pin(1)).unwrap();
-        assert!(store.pins_for("example.org", 64738).is_empty(), "no case-folding of the host key");
-        assert!(store.pins_for("Example.org", 64739).is_empty(), "port is part of the key");
+        assert!(
+            store.pins_for("example.org", 64738).is_empty(),
+            "no case-folding of the host key"
+        );
+        assert!(
+            store.pins_for("Example.org", 64739).is_empty(),
+            "port is part of the key"
+        );
     }
 
     #[test]
     fn persists_across_reopening_the_same_path() {
         let path = TestPath::new();
-        path.location().open().unwrap().accept("example.org", 64738, &pin(7)).unwrap();
-        assert_eq!(path.location().open().unwrap().pins_for("example.org", 64738), vec![pin(7)]);
+        path.location()
+            .open()
+            .unwrap()
+            .accept("example.org", 64738, &pin(7))
+            .unwrap();
+        assert_eq!(
+            path.location()
+                .open()
+                .unwrap()
+                .pins_for("example.org", 64738),
+            vec![pin(7)]
+        );
     }
 
     /// D-3: the file format does not change. STEP 8.3's file (64 lower-case hex digits of the SHA-256 of the
@@ -303,27 +357,57 @@ pub(crate) mod tests {
     #[test]
     fn a_legacy_file_is_read_and_its_pins_match_their_certificates() {
         let path = TestPath::new();
-        std::fs::write(&path.0, format!("\"example.org:64738\" = \"{FIXTURE_SHA256_HEX}\"\n")).unwrap();
-        let pins = path.location().open().unwrap().pins_for("example.org", 64738);
+        std::fs::write(
+            &path.0,
+            format!("\"example.org:64738\" = \"{FIXTURE_SHA256_HEX}\"\n"),
+        )
+        .unwrap();
+        let pins = path
+            .location()
+            .open()
+            .unwrap()
+            .pins_for("example.org", 64738);
         assert_eq!(pins.len(), 1);
         assert!(pins[0].matches(&CertificateDer::from(FIXTURE_DER)));
-        assert_eq!(pins[0], CertificatePin::of(&CertificateDer::from(FIXTURE_DER), PinAlgorithm::Sha256));
+        assert_eq!(
+            pins[0],
+            CertificatePin::of(&CertificateDer::from(FIXTURE_DER), PinAlgorithm::Sha256)
+        );
     }
 
     #[test]
     fn accept_writes_sixty_four_lower_case_hex_digits_without_a_prefix() {
         let path = TestPath::new();
         let fixture = CertificatePin::of(&CertificateDer::from(FIXTURE_DER), PinAlgorithm::Sha256);
-        path.location().open().unwrap().accept("example.org", 64738, &fixture).unwrap();
-        let written: BTreeMap<String, String> = toml::from_str(&std::fs::read_to_string(&path.0).unwrap()).unwrap();
-        assert_eq!(written.get("example.org:64738").map(String::as_str), Some(FIXTURE_SHA256_HEX));
+        path.location()
+            .open()
+            .unwrap()
+            .accept("example.org", 64738, &fixture)
+            .unwrap();
+        let written: BTreeMap<String, String> =
+            toml::from_str(&std::fs::read_to_string(&path.0).unwrap()).unwrap();
+        assert_eq!(
+            written.get("example.org:64738").map(String::as_str),
+            Some(FIXTURE_SHA256_HEX)
+        );
     }
 
     #[test]
     fn upper_case_hex_is_read() {
         let path = TestPath::new();
-        std::fs::write(&path.0, format!("\"example.org:64738\" = \"{}\"\n", FIXTURE_SHA256_HEX.to_uppercase())).unwrap();
-        let pins = path.location().open().unwrap().pins_for("example.org", 64738);
+        std::fs::write(
+            &path.0,
+            format!(
+                "\"example.org:64738\" = \"{}\"\n",
+                FIXTURE_SHA256_HEX.to_uppercase()
+            ),
+        )
+        .unwrap();
+        let pins = path
+            .location()
+            .open()
+            .unwrap()
+            .pins_for("example.org", 64738);
         assert!(pins[0].matches(&CertificateDer::from(FIXTURE_DER)));
     }
 
@@ -337,12 +421,21 @@ pub(crate) mod tests {
         let md5 = "md5:0123456789abcdef0123456789abcdef".to_string();
         for value in [plus, short, prefixed, md5] {
             let path = TestPath::new();
-            let contents = format!("\"a.org:1\" = \"{FIXTURE_SHA256_HEX}\"\n\"b.org:2\" = \"{value}\"\n");
+            let contents =
+                format!("\"a.org:1\" = \"{FIXTURE_SHA256_HEX}\"\n\"b.org:2\" = \"{value}\"\n");
             std::fs::write(&path.0, &contents).unwrap();
-            let Err(TrustStoreError::Corrupt { backup: Some(backup), .. }) = path.location().open() else {
+            let Err(TrustStoreError::Corrupt {
+                backup: Some(backup),
+                ..
+            }) = path.location().open()
+            else {
                 panic!("{value:?} must mark the store as corrupt, with a backup");
             };
-            assert_eq!(std::fs::read_to_string(&backup).unwrap(), contents, "{value:?}");
+            assert_eq!(
+                std::fs::read_to_string(&backup).unwrap(),
+                contents,
+                "{value:?}"
+            );
         }
     }
 
@@ -372,7 +465,11 @@ pub(crate) mod tests {
         let path = TestPath::new();
         std::fs::write(&path.0, "\"example.org:64738\" = \"00").unwrap();
 
-        let Err(TrustStoreError::Corrupt { backup: Some(backup), .. }) = path.location().open() else {
+        let Err(TrustStoreError::Corrupt {
+            backup: Some(backup),
+            ..
+        }) = path.location().open()
+        else {
             panic!("a corrupt store must be reported as Corrupt with a backup");
         };
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "\"example.org:64738\" = \"00");
@@ -384,8 +481,14 @@ pub(crate) mod tests {
 
     #[test]
     fn accept_without_a_config_directory_is_an_error_not_a_silent_no_op() {
-        let mut store = TrustStore { path: None, entries: BTreeMap::new() };
-        assert!(matches!(store.accept("example.org", 64738, &pin(1)), Err(TrustStoreError::SaveFailed { .. })));
+        let mut store = TrustStore {
+            path: None,
+            entries: BTreeMap::new(),
+        };
+        assert!(matches!(
+            store.accept("example.org", 64738, &pin(1)),
+            Err(TrustStoreError::SaveFailed { .. })
+        ));
     }
 
     #[cfg(unix)]
@@ -393,7 +496,14 @@ pub(crate) mod tests {
     fn the_store_is_written_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let path = TestPath::new();
-        path.location().open().unwrap().accept("example.org", 64738, &pin(1)).unwrap();
-        assert_eq!(std::fs::metadata(&path.0).unwrap().permissions().mode() & 0o777, 0o600);
+        path.location()
+            .open()
+            .unwrap()
+            .accept("example.org", 64738, &pin(1))
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path.0).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

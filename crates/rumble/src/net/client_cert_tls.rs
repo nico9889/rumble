@@ -40,8 +40,13 @@ pub enum TlsConfigError {
 impl std::fmt::Display for TlsConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TlsConfigError::Identity(e) => write!(f, "TLS handshake failed: the identity's certificate cannot be used: {e}"),
-            TlsConfigError::Verifier(e) => write!(f, "Certificate verification could not be set up: {e}"),
+            TlsConfigError::Identity(e) => write!(
+                f,
+                "TLS handshake failed: the identity's certificate cannot be used: {e}"
+            ),
+            TlsConfigError::Verifier(e) => {
+                write!(f, "Certificate verification could not be set up: {e}")
+            }
         }
     }
 }
@@ -53,7 +58,8 @@ impl std::error::Error for TlsConfigError {}
 /// refusal (WP-R03 §1.7.3 step 2, review R3-06). A verifier that refuses everything would make it unneeded
 /// (a librumble follow-up).
 pub fn no_roots_sentinel() -> CertificatePin {
-    CertificatePin::from_digest(PinAlgorithm::Sha256, &[0; 32]).expect("32 bytes is the SHA-256 digest length")
+    CertificatePin::from_digest(PinAlgorithm::Sha256, &[0; 32])
+        .expect("32 bytes is the SHA-256 digest length")
 }
 
 /// The client config of one connection attempt, with exactly one server verifier, never accept-any
@@ -74,8 +80,10 @@ pub fn server_trust_config(
     };
     match (pins.is_empty(), roots) {
         (false, _) => tls::pin_server_certificate(&mut config, pins).expect("`pins` is not empty"),
-        (true, Some(roots)) => tls::pin_or_pkix_server_certificate(&mut config, Vec::new(), roots).map_err(TlsConfigError::Verifier)?,
-        (true, None) => tls::pin_server_certificate(&mut config, vec![no_roots_sentinel()]).expect("one pin is given"),
+        (true, Some(roots)) => tls::pin_or_pkix_server_certificate(&mut config, Vec::new(), roots)
+            .map_err(TlsConfigError::Verifier)?,
+        (true, None) => tls::pin_server_certificate(&mut config, vec![no_roots_sentinel()])
+            .expect("one pin is given"),
     }
     Ok(config)
 }
@@ -147,7 +155,7 @@ mod tests {
         }
     }
 
-    fn test_server_config() -> ServerConfig {
+    fn test_server_config() -> (ServerConfig, CertificateDer<'static>) {
         let server_identity = generate_identity("test-server", CertificateSubject::default()).unwrap();
         // `.clone()`, not a move: `Identity` is `ZeroizeOnDrop` now, so its fields can't be moved out
         // piecemeal (the whole struct must stay intact for `Drop` to zeroize `key_der`).
@@ -158,27 +166,113 @@ mod tests {
         // side), not the ambiguous `ServerConfig::builder()`/process-level default — this test never
         // calls `CryptoProvider::install_default()`, and relying on exactly-one-feature auto-detection
         // is fragile across a workspace that also depends on `mumble-client`'s own `rustls` feature.
-        ServerConfig::builder_with_provider(Arc::clone(&provider))
+        let config = ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .expect("aws-lc-rs supports rustls's default protocol versions")
             .with_client_cert_verifier(Arc::new(AcceptAnyClientCert { provider }))
-            .with_single_cert(vec![cert], key)
-            .expect("generated test cert/key must be valid")
+            .with_single_cert(vec![cert.clone()], key)
+            .expect("generated test cert/key must be valid");
+        (config, cert)
+    }
+
+    /// Runs a TLS handshake of `config` against the test server and returns the client's result.
+    async fn handshake_with(config: ClientConfig) -> std::io::Result<()> {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (server_config, _) = test_server_config();
+        let server = tokio::spawn(async move {
+            TlsAcceptor::from(Arc::new(server_config))
+                .accept(server_io)
+                .await
+                .map(drop)
+        });
+        let server_name = ServerName::try_from("rumble-test.invalid").unwrap();
+        let result =
+            mumble_client::tls::connect_with_config(client_io, server_name, Arc::new(config))
+                .await
+                .map(drop);
+        let _ = server.await;
+        result
+    }
+
+    fn some_roots() -> Option<Arc<RootCertStore>> {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(params.self_signed(&key).unwrap().der().clone())
+            .unwrap();
+        Some(Arc::new(roots))
+    }
+
+    /// WP-R03 §1.7.8: each case installs its own verifier, and none accepts an unknown certificate.
+    #[tokio::test]
+    async fn server_trust_config_installs_one_refusing_verifier_per_case() {
+        let other_pin = CertificatePin::from_digest(PinAlgorithm::Sha256, &[7; 32]).unwrap();
+
+        let pinned = handshake_with(
+            server_trust_config(None, vec![other_pin.clone()], some_roots()).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        let mismatch = tls::pin_mismatch(&pinned).expect("pinned: refused with a pin mismatch");
+        assert_eq!(mismatch.expected(), std::slice::from_ref(&other_pin));
+        assert!(
+            mismatch.pkix_error().is_none(),
+            "a pinned server is checked against its pins only"
+        );
+
+        let pkix = handshake_with(server_trust_config(None, Vec::new(), some_roots()).unwrap())
+            .await
+            .unwrap_err();
+        let mismatch = tls::pin_mismatch(&pkix).expect("no pin: refused with a pin mismatch");
+        assert!(mismatch.expected().is_empty());
+        assert!(
+            mismatch.pkix_error().is_some(),
+            "no pin: the chain was validated"
+        );
+
+        let sentinel = handshake_with(server_trust_config(None, Vec::new(), None).unwrap())
+            .await
+            .unwrap_err();
+        let mismatch = tls::pin_mismatch(&sentinel).expect("no roots: refused with a pin mismatch");
+        assert_eq!(mismatch.expected(), &[no_roots_sentinel()]);
+    }
+
+    #[test]
+    fn a_verifier_builder_error_is_an_error_not_a_fallback() {
+        let empty = Some(Arc::new(RootCertStore::empty()));
+        let error = server_trust_config(None, Vec::new(), empty).unwrap_err();
+        assert!(matches!(error, TlsConfigError::Verifier(_)));
+        assert!(
+            error
+                .to_string()
+                .starts_with("Certificate verification could not be set up: "),
+            "{error}"
+        );
     }
 
     #[tokio::test]
     async fn presents_the_identity_as_a_client_certificate() {
         let (client_io, server_io) = tokio::io::duplex(8192);
 
+        let (server_config, server_cert) = test_server_config();
         let server = tokio::spawn(async move {
-            let acceptor = TlsAcceptor::from(Arc::new(test_server_config()));
+            let acceptor = TlsAcceptor::from(Arc::new(server_config));
             acceptor.accept(server_io).await.unwrap()
         });
 
         let client_identity = generate_identity("test-client", CertificateSubject::default()).unwrap();
         let server_name = ServerName::try_from("rumble-test.invalid").unwrap();
-        let config = config_for(&client_identity.client_certificate()).unwrap();
-        let client_tls = mumble_client::tls::connect_with_config(client_io, server_name, Arc::new(config)).await.unwrap();
+        // STEP 9.10: with the pinned verifier installed, the identity is still presented.
+        let pin = CertificatePin::of(&server_cert, PinAlgorithm::Sha256);
+        let config =
+            server_trust_config(Some(&client_identity.client_certificate()), vec![pin], None)
+                .unwrap();
+        let client_tls =
+            mumble_client::tls::connect_with_config(client_io, server_name, Arc::new(config))
+                .await
+                .unwrap();
 
         let server_tls = server.await.unwrap();
         let presented = server_tls.get_ref().1.peer_certificates().expect("client must have presented a certificate");

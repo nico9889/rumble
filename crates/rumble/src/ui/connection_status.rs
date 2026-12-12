@@ -227,7 +227,11 @@ mod tests {
         assert_eq!(status.phase, Phase::Connecting, "unrelated events change nothing");
         status.apply(&NetEvent::CertificateUntrusted {
             presented_cert_der: Vec::new(),
-            presented_pin: mumble_client::tls::CertificatePin::from_digest(mumble_client::tls::PinAlgorithm::Sha256, &[0; 32]).unwrap(),
+            presented_pin: mumble_client::tls::CertificatePin::from_digest(
+                mumble_client::tls::PinAlgorithm::Sha256,
+                &[0; 32],
+            )
+            .unwrap(),
             previous_pin: None,
             reason: Some(crate::net::UntrustedReason::UnknownIssuer),
             presented_is_valid: false,
