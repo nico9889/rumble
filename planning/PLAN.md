@@ -1800,6 +1800,18 @@ no talking event, and the jitter buffer caps its streams at the session's decode
 speaker with a `false` talking change. D-4 (C, owner): `VOICE_MAX_DECODERS` = 64 on every `VoiceSession`. 590 → 598
 tests. Certificate verification (WP-R03 §1.7) is STEP 9.10.
 
+### STEP 9.10 — Server certificate verification: public certificates validate, self-signed ones stay pinned (WP-R03 part 1) — ✅ done (see `STEP_9.10_certificate_verification.md`)
+WP-R03 §1.7, owner decisions D-1 (A), D-2 (E), D-3 (today's format only), D-8 (A). The server certificate is now
+checked inside the TLS handshake by librumble's verifiers (`27e057e`), never by the accept-any one: a server with a
+stored pin is accepted only with that certificate (strict, as before); a server without one is accepted when its
+chain validates for the host name against the operating system's roots (`rustls-native-certs`, loaded once per
+process, source and counts logged; empty store → every unpinned server asks); otherwise "Untrusted certificate" says
+why (unknown authority, expired, other name, …). A pinned server whose certificate validates loses its pin after the
+connection, so public servers stop asking on renewals; a pinned server presenting a new, publicly valid certificate
+still asks "Certificate changed", says so, and Accept removes the pin. The trust file keeps its format (64 hex digits,
+read in either case; `sha256:` is not read) and is read before the TCP connect. `sha2`/`subtle` left the manifest.
+598 → 623 tests, 11 of them through a real TLS listener with `rcgen` certificates.
+
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.
