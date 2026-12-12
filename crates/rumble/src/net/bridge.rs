@@ -29,7 +29,7 @@ use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOpt
 use crate::identity::ClientCertificate;
 use crate::net::client_cert_tls;
 use crate::net::root_store;
-use crate::net::trust_store::{TrustStoreError, TrustStoreLocation};
+use crate::net::trust_store::TrustStoreLocation;
 use crate::net::voice::{self, Transport, TransportStart, VoicePath, VoiceSetup};
 pub use crate::net::voice::{FallbackReason, QualityPreset, TransmitMode, TransportTransition, VoiceOptions, VoiceTransportState};
 
@@ -125,11 +125,11 @@ pub enum NetCommand {
     /// while loopback owns both rings — see that variant's doc.
     SetLoopbackOptions(LoopbackOptions),
     /// STEP 8.3: the user accepted an unknown/changed server certificate shown in response to
-    /// `NetEvent::CertificateUntrusted` — applies `decision` for `params.host`/`params.port` (stores the
-    /// pin, so this exact certificate matches silently from now on, or removes the pin of a server whose new
-    /// certificate is publicly valid, STEP 9.10) and then connects with `params`, exactly like `Connect`.
-    /// A separate variant rather than reusing `Connect` after a side-channel persist call: keeps `net::trust_store::TrustStore` reachable only from this thread (see that
-    /// module's doc), with no direct UI-thread access to it at all.
+    /// `NetEvent::CertificateUntrusted` — connects with `params` like `Connect`, with `decision` for that
+    /// attempt. The decision is applied in memory and reaches the store only after the attempt's TLS
+    /// handshake has proven the server's key, and only if the stored pin is still the one the prompt showed
+    /// (STEP 9.10, see [`TrustDecision`]). A separate variant rather than a side-channel persist call: keeps
+    /// `net::trust_store::TrustStore` reachable only from this thread, with no UI-thread access to it at all.
     AcceptCertificateAndConnect {
         decision: TrustDecision,
         params: ConnectParams,
@@ -411,34 +411,49 @@ fn chain_validates(
         .is_ok()
 }
 
-/// What Accept in the certificate prompt does (WP-R03 §1.7.3).
+/// What Accept in the certificate prompt does (WP-R03 §1.7.3). Nothing is written when the user accepts: the
+/// decision travels with the next attempt, which uses it in memory, and the store changes only once that
+/// attempt's TLS handshake has completed, so the server has proven the key of the certificate (review of
+/// STEP 9.10, finding 1: the refused certificate is only bytes the peer sent, since rustls verifies the
+/// certificate before the handshake signature). Each decision carries the pin the prompt showed as stored, and
+/// the store changes only if that is still the stored one (compare-and-set, finding 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustDecision {
-    /// Trust exactly this certificate for the server from now on.
-    StorePin(CertificatePin),
-    /// The presented certificate is publicly valid: the server needs no pin any more.
-    RemovePin,
+    /// Trust exactly `pin` for the server from now on: the next attempt accepts only that certificate and stores
+    /// its pin after the handshake. `previous` is the pin the prompt showed as stored (`None` at first use).
+    StorePin {
+        pin: CertificatePin,
+        previous: Option<CertificatePin>,
+    },
+    /// A pinned server's new certificate appeared to be publicly valid: the next attempt accepts the old pin or a
+    /// chain that validates, and the pin `previous` is removed only if the chain the server proved validates.
+    RemovePin { previous: CertificatePin },
 }
 
-/// Applies the user's [`TrustDecision`] for `host:port` to the store at `store`.
-fn apply_trust_decision(
-    store: &TrustStoreLocation,
-    host: &str,
-    port: u16,
-    decision: &TrustDecision,
-) -> Result<(), TrustStoreError> {
-    let mut store = store.open()?;
-    match decision {
-        TrustDecision::StorePin(pin) => store.accept(host, port, pin),
-        TrustDecision::RemovePin => store.remove(host, port),
+impl TrustDecision {
+    /// The pin the prompt showed as stored.
+    fn previous(&self) -> Option<&CertificatePin> {
+        match self {
+            TrustDecision::StorePin { previous, .. } => previous.as_ref(),
+            TrustDecision::RemovePin { previous } => Some(previous),
+        }
     }
 }
 
 /// Where a connection attempt reads its pins and its roots (WP-R03 §1.7.3, review R3-03): `run_connection`
-/// passes the per-user store and the process's roots; tests pass a temporary store and a test CA.
+/// passes the per-user store and the process's roots; tests pass a temporary store and a test CA. `pending` is
+/// the user's decision when this attempt follows an Accept.
 struct TrustInputs {
     store: TrustStoreLocation,
     roots: Option<Arc<RootCertStore>>,
+    pending: Option<TrustDecision>,
+}
+
+/// The message when the stored pin changed between the prompt and the attempt that applies its decision.
+fn stale_decision_reason(host: &str, port: u16) -> String {
+    format!(
+        "The trusted certificate of {host}:{port} changed while the certificate prompt was open, so nothing was saved. Connect again to review the certificate."
+    )
 }
 
 /// Owns the dedicated Tokio runtime thread (PLAN.md's "Async runtime" constraint) and the command
@@ -734,22 +749,14 @@ async fn command_loop(
                 match command {
                     NetCommand::Connect { params, self_audio, force_tcp } => {
                         let local = local_voice(&params, voice_options, self_audio, force_tcp);
-                        active = Some(spawn_connection(params, local, active.take(), &connection_commands, events.clone(), audio.clone()));
+                        active = Some(spawn_connection((params, local, None), active.take(), &connection_commands, events.clone(), audio.clone()));
                     }
                     NetCommand::AcceptCertificateAndConnect { decision, params, self_audio, force_tcp } => {
-                        // Persisted before connecting, not after: `run_connection` reads the pins
-                        // afresh before it connects, so the retry must already see this decision, or
-                        // it would just fail the exact same check again.
-                        // Review M4: a store that cannot be read or saved ends the attempt with an
-                        // explicit reason instead of connecting (a failed save would otherwise ask again
-                        // on every reconnect, forever).
-                        if let Err(e) = apply_trust_decision(&TrustStoreLocation::per_user(), &params.host, params.port, &decision) {
-                            tracing::warn!(server = %format!("{}:{}", params.host, params.port), "{e}");
-                            let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
-                            continue;
-                        }
+                        // Not persisted here: the attempt applies the decision in memory and saves it only
+                        // after its TLS handshake has proven the server's key (see `TrustDecision`).
                         let local = local_voice(&params, voice_options, self_audio, force_tcp);
-                        active = Some(spawn_connection(params, local, active.take(), &connection_commands, events.clone(), audio.clone()));
+                        let connection = (params, local, Some(decision));
+                        active = Some(spawn_connection(connection, active.take(), &connection_commands, events.clone(), audio.clone()));
                     }
                     NetCommand::Disconnect => {
                         if let Some(handle) = active.take() {
@@ -802,8 +809,7 @@ fn local_voice(params: &ConnectParams, options: VoiceOptions, self_audio: SelfAu
 /// backlog, then spawns a fresh one — the shared shape `NetCommand::Connect` and
 /// `AcceptCertificateAndConnect` both need, factored out since it's identical either way.
 fn spawn_connection(
-    params: ConnectParams,
-    local: LocalVoice,
+    (params, local, pending): (ConnectParams, LocalVoice, Option<TrustDecision>),
     previous: Option<tokio::task::JoinHandle<()>>,
     connection_commands: &async_channel::Receiver<ConnectionCommand>,
     events: async_channel::Sender<NetEvent>,
@@ -817,7 +823,17 @@ fn spawn_connection(
     // server it targets and, once TCP connects, the peer address actually reached (`run_connection`
     // records it). A `warn` span so the fields are there under the default `warn` filter too.
     let span = tracing::warn_span!("connection", server = %format!("{}:{}", params.host, params.port), peer = tracing::field::Empty);
-    tokio::task::spawn(run_connection(params, local, events, connection_commands.clone(), audio).instrument(span))
+    tokio::task::spawn(
+        run_connection(
+            params,
+            local,
+            pending,
+            events,
+            connection_commands.clone(),
+            audio,
+        )
+        .instrument(span),
+    )
 }
 
 /// The disconnect reason shown when a stage of establishing the connection runs out of time, naming
@@ -855,6 +871,7 @@ fn describe_connect_error(host: &str, port: u16, error: &ConnectError, overall: 
 async fn run_connection(
     params: ConnectParams,
     local: LocalVoice,
+    pending: Option<TrustDecision>,
     events: async_channel::Sender<NetEvent>,
     connection_commands: async_channel::Receiver<ConnectionCommand>,
     audio: AudioHandles,
@@ -865,6 +882,7 @@ async fn run_connection(
     let trust = TrustInputs {
         store: TrustStoreLocation::per_user(),
         roots: root_store::process_roots().await,
+        pending,
     };
     run_connection_with_deadline(
         params,
@@ -918,36 +936,52 @@ async fn run_connection_with_deadline(
 
     // Step 1 (WP-R03 §1.7.3): the pins, before any connection. Review M4: fail closed; a store that cannot
     // be read is never treated as empty, which would show a changed certificate as "first time seen".
+    let failure = |reason: String| {
+        tracing::warn!("{reason}");
+        NetEvent::ServerDisconnected {
+            reason: Some(reason),
+        }
+    };
     let pins = match trust.store.open() {
         Ok(store) => store.pins_for(&params.host, params.port),
         Err(e) => {
-            tracing::warn!("{e}");
-            let _ = events
-                .send(NetEvent::ServerDisconnected {
-                    reason: Some(e.to_string()),
-                })
-                .await;
+            let _ = events.send(failure(e.to_string())).await;
             return;
         }
     };
+    if let Some(decision) = &trust.pending {
+        if decision.previous() != pins.first() {
+            let _ = events
+                .send(failure(stale_decision_reason(&params.host, params.port)))
+                .await;
+            return;
+        }
+    }
 
     // Step 2: exactly one verifier (pins; "publicly valid"; or refuse all when there are no roots), and the
-    // identity as a TLS client certificate (STEP 3). Built before any connection, so an unusable key or root
-    // store fails without costing one of the server's connection attempts.
-    let tls_config = match client_cert_tls::server_trust_config(
-        params.identity.as_ref(),
-        pins.clone(),
-        trust.roots.clone(),
-    ) {
+    // identity as a TLS client certificate (STEP 3). After an Accept, the decision's verifier, in memory only.
+    // Built before any connection, so an unusable key or root store fails without costing one of the server's
+    // connection attempts.
+    let identity = params.identity.as_ref();
+    let config = match (&trust.pending, &trust.roots) {
+        (Some(TrustDecision::StorePin { pin, .. }), _) => {
+            client_cert_tls::server_trust_config(identity, vec![pin.clone()], None)
+        }
+        (Some(TrustDecision::RemovePin { previous }), Some(roots)) => {
+            client_cert_tls::pins_or_valid_config(
+                identity,
+                vec![previous.clone()],
+                Arc::clone(roots),
+            )
+        }
+        (Some(TrustDecision::RemovePin { .. }), None) | (None, _) => {
+            client_cert_tls::server_trust_config(identity, pins.clone(), trust.roots.clone())
+        }
+    };
+    let tls_config = match config {
         Ok(config) => Arc::new(config),
         Err(e) => {
-            let reason = e.to_string();
-            tracing::warn!("{reason}");
-            let _ = events
-                .send(NetEvent::ServerDisconnected {
-                    reason: Some(reason),
-                })
-                .await;
+            let _ = events.send(failure(e.to_string())).await;
             return;
         }
     };
@@ -968,18 +1002,46 @@ async fn run_connection_with_deadline(
         };
     tracing::Span::current().record("peer", tracing::field::display(peer));
 
-    // Step 4: a pinned server whose certificate now validates needs no pin any more (D-2 (E)). A failure to
-    // save the removal keeps the pin (strict is the safe side).
-    if let (false, Some(roots)) = (pins.is_empty(), trust.roots.as_ref()) {
+    // The handshake has completed: the server holds the key of the certificate it presented. Only now does
+    // an accepted pin reach the store, and only if the stored pin is still the one the prompt showed.
+    let mut stored = pins.first().cloned();
+    if let Some(TrustDecision::StorePin { pin, previous }) = &trust.pending {
+        let saved = trust.store.open().and_then(|mut store| {
+            store.set_pin_if(&params.host, params.port, previous.as_ref(), Some(pin))
+        });
+        match saved {
+            Ok(true) => stored = Some(pin.clone()),
+            Ok(false) => {
+                let _ = events
+                    .send(failure(stale_decision_reason(&params.host, params.port)))
+                    .await;
+                return;
+            }
+            // Review M4: a pin that cannot be saved would ask again on every reconnect, forever.
+            Err(e) => {
+                let _ = events.send(failure(e.to_string())).await;
+                return;
+            }
+        }
+    }
+
+    // Step 4: a pinned server whose proven chain validates needs no pin any more (D-2 (E)); this is also how a
+    // `RemovePin` decision takes effect. A failure to save the removal keeps the pin (strict is the safe side).
+    if let (Some(pin), Some(roots)) = (stored.as_ref(), trust.roots.as_ref()) {
         let chain = tls::peer_certificates(&stream).unwrap_or_default();
         if chain_validates(roots, chain, &params.host) {
-            match trust
+            let removed = trust
                 .store
                 .open()
-                .and_then(|mut store| store.remove(&params.host, params.port))
-            {
-                Ok(()) => tracing::info!(
+                .and_then(|mut store| store.set_pin_if(&params.host, params.port, Some(pin), None));
+            match removed {
+                Ok(true) => tracing::info!(
                     "the certificate of {}:{} now validates; its pin was removed",
+                    params.host,
+                    params.port
+                ),
+                Ok(false) => tracing::warn!(
+                    "the certificate of {}:{} now validates, but its pin changed meanwhile and was left alone",
                     params.host,
                     params.port
                 ),
@@ -2008,6 +2070,19 @@ mod tests {
             TrustInputs {
                 store: self.location(),
                 roots,
+                pending: None,
+            }
+        }
+
+        /// The inputs of the attempt that follows an Accept with `decision`.
+        fn after_accept(
+            &self,
+            roots: Option<Arc<RootCertStore>>,
+            decision: TrustDecision,
+        ) -> TrustInputs {
+            TrustInputs {
+                pending: Some(decision),
+                ..self.inputs(roots)
             }
         }
     }
@@ -3653,10 +3728,6 @@ mod tests {
             fn pin(&self) -> CertificatePin {
                 CertificatePin::of(&self.der, PinAlgorithm::Sha256)
             }
-
-            fn key_der(&self) -> PrivateKeyDer<'static> {
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.serialize_der()))
-            }
         }
 
         /// A test certificate authority: its certificate is the only root of `roots()`.
@@ -3732,8 +3803,11 @@ mod tests {
         /// What the test server saw on one accepted TCP connection.
         #[derive(Debug, PartialEq, Eq)]
         enum Seen {
-            /// The TLS handshake failed (the client refused the certificate with an alert).
+            /// The TLS handshake failed (the client refused the certificate with an alert) before any client
+            /// certificate reached the server.
             TlsRefused,
+            /// The TLS handshake failed after the client presented a certificate.
+            TlsRefusedAfterClientCertificate,
             /// The handshake completed; the types of the first two Mumble messages and whether the client
             /// presented a certificate.
             Mumble {
@@ -3741,6 +3815,90 @@ mod tests {
                 second: u16,
                 client_certificate: bool,
             },
+        }
+
+        /// Offers client authentication (optional, as Murmur does), accepts any client certificate, and records
+        /// that one was presented; the handshake signatures are verified with the provider.
+        #[derive(Debug)]
+        struct RecordingClientVerifier {
+            provider: Arc<rustls::crypto::CryptoProvider>,
+            presented: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl rustls::server::danger::ClientCertVerifier for RecordingClientVerifier {
+            fn offer_client_auth(&self) -> bool {
+                true
+            }
+
+            fn client_auth_mandatory(&self) -> bool {
+                false
+            }
+
+            fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+                &[]
+            }
+
+            fn verify_client_cert(
+                &self,
+                _end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _now: UnixTime,
+            ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+                self.presented
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(rustls::server::danger::ClientCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                self.provider
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        /// Always presents the same certificate and signing key, which need not belong together (rustls's
+        /// `CertifiedKey::new` does not check that they match): an impostor that copied someone else's
+        /// certificate.
+        #[derive(Debug)]
+        struct FixedCert(Arc<rustls::sign::CertifiedKey>);
+
+        impl rustls::server::ResolvesServerCert for FixedCert {
+            fn resolve(
+                &self,
+                _hello: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
         }
 
         /// A TLS listener on 127.0.0.1 presenting `cert`; it reports every accepted connection, reads the first
@@ -3752,14 +3910,33 @@ mod tests {
             async_channel::Receiver<Seen>,
             tokio::task::JoinHandle<()>,
         ) {
+            spawn_server_signing_with(cert, &cert.key).await
+        }
+
+        /// Like [`spawn_server`], but signs the handshake with `signing_key`.
+        async fn spawn_server_signing_with(
+            cert: &ServerCert,
+            signing_key: &rcgen::KeyPair,
+        ) -> (
+            u16,
+            async_channel::Receiver<Seen>,
+            tokio::task::JoinHandle<()>,
+        ) {
             let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let client_verifier = rustls::server::WebPkiClientVerifier::no_client_auth();
+            let key_der =
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+            let signer = provider.key_provider.load_private_key(key_der).unwrap();
+            let certified = rustls::sign::CertifiedKey::new(vec![cert.der.clone()], signer);
+            let presented = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let client_verifier = Arc::new(RecordingClientVerifier {
+                provider: Arc::clone(&provider),
+                presented: Arc::clone(&presented),
+            });
             let config = rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_client_cert_verifier(client_verifier)
-                .with_single_cert(vec![cert.der.clone()], cert.key_der())
-                .unwrap();
+                .with_cert_resolver(Arc::new(FixedCert(Arc::new(certified))));
             let acceptor = TlsAcceptor::from(Arc::new(config));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -3769,10 +3946,13 @@ mod tests {
                     let Ok((socket, _)) = listener.accept().await else {
                         return;
                     };
-                    let seen = match acceptor.accept(socket).await {
+                    presented.store(false, std::sync::atomic::Ordering::SeqCst);
+                    let accepted = acceptor.accept(socket).await;
+                    let client_certificate = presented.load(std::sync::atomic::Ordering::SeqCst);
+                    let seen = match accepted {
+                        Err(_) if client_certificate => Seen::TlsRefusedAfterClientCertificate,
                         Err(_) => Seen::TlsRefused,
                         Ok(mut tls) => {
-                            let client_certificate = tls.get_ref().1.peer_certificates().is_some();
                             let first = mumble_client::tcp::read_frame(&mut tls)
                                 .await
                                 .map(|f| f.type_id)
@@ -3800,6 +3980,40 @@ mod tests {
                 first: MessageType::Version as u16,
                 second: MessageType::Authenticate as u16,
                 client_certificate: false,
+            }
+        }
+
+        fn store_pin(trust: &TempTrust, port: u16, pin: &CertificatePin) {
+            trust
+                .location()
+                .open()
+                .unwrap()
+                .accept("127.0.0.1", port, pin)
+                .unwrap();
+        }
+
+        fn stored_pins(trust: &TempTrust, port: u16) -> Vec<CertificatePin> {
+            trust.location().open().unwrap().pins_for("127.0.0.1", port)
+        }
+
+        fn with_identity(params: ConnectParams) -> ConnectParams {
+            let identity = crate::identity::generate_identity(
+                "u",
+                crate::identity::CertificateSubject::default(),
+            )
+            .unwrap();
+            ConnectParams {
+                identity: Some(identity.client_certificate()),
+                ..params
+            }
+        }
+
+        fn disconnect_reason(events: &[NetEvent]) -> &str {
+            match events {
+                [NetEvent::ServerDisconnected {
+                    reason: Some(reason),
+                }] => reason,
+                other => panic!("expected one ServerDisconnected with a reason, got {other:?}"),
             }
         }
 
@@ -3892,14 +4106,24 @@ mod tests {
             );
             assert_eq!(next_seen(&seen).await, Seen::TlsRefused);
 
-            apply_trust_decision(
-                &trust.location(),
-                "127.0.0.1",
-                port,
-                &TrustDecision::StorePin(presented_pin),
+            let accept = TrustDecision::StorePin {
+                pin: presented_pin,
+                previous: None,
+            };
+            assert!(
+                trust
+                    .location()
+                    .open()
+                    .unwrap()
+                    .pins_for("127.0.0.1", port)
+                    .is_empty(),
+                "Accept itself writes nothing"
+            );
+            let events = attempt(
+                params("127.0.0.1", port),
+                trust.after_accept(ca.roots(), accept),
             )
-            .unwrap();
-            let events = attempt(params("127.0.0.1", port), trust.inputs(ca.roots())).await;
+            .await;
             no_prompt(&events);
             assert_eq!(next_seen(&seen).await, reached_the_mumble_handshake());
             assert_eq!(
@@ -3916,19 +4140,161 @@ mod tests {
             let cert = self_signed(false);
             let (port, seen, server) = spawn_server(&cert).await;
             let trust = TempTrust::new();
-            let identity = crate::identity::generate_identity(
-                "u",
-                crate::identity::CertificateSubject::default(),
-            )
-            .unwrap();
-            let params = ConnectParams {
-                identity: Some(identity.client_certificate()),
-                ..params("127.0.0.1", port)
-            };
+            let params = with_identity(params("127.0.0.1", port));
 
             let events = attempt(params, trust.inputs(TestCa::new().roots())).await;
             untrusted(&events);
+            assert_eq!(
+                next_seen(&seen).await,
+                Seen::TlsRefused,
+                "no client certificate reached the server"
+            );
+            server.abort();
+        }
+
+        /// The counterpart of the refusal test (review of STEP 9.10, finding 3): the recording server does see
+        /// the client certificate when the server is trusted, so the refusal test can fail.
+        #[tokio::test]
+        async fn a_trusted_server_gets_the_client_certificate() {
+            let cert = self_signed(false);
+            let (port, seen, server) = spawn_server(&cert).await;
+            let trust = TempTrust::new();
+            store_pin(&trust, port, &cert.pin());
+
+            let events =
+                attempt(with_identity(params("127.0.0.1", port)), trust.inputs(None)).await;
+            no_prompt(&events);
+            assert_eq!(
+                next_seen(&seen).await,
+                Seen::Mumble {
+                    first: MessageType::Version as u16,
+                    second: MessageType::Authenticate as u16,
+                    client_certificate: true,
+                }
+            );
+            server.abort();
+        }
+
+        /// Review of STEP 9.10, finding 1: the refused certificate is only bytes the peer sent. An impostor
+        /// presents a copy of a publicly valid certificate but cannot sign with its key: whatever the user
+        /// accepts, the next handshake fails and the original pin stays stored.
+        #[tokio::test]
+        async fn accepting_a_copied_certificate_whose_key_the_server_lacks_changes_nothing() {
+            let ca = TestCa::new();
+            let old = self_signed(false);
+            let copied = ca.leaf(false);
+            let impostor_key = rcgen::KeyPair::generate().unwrap();
+            let (port, seen, server) = spawn_server_signing_with(&copied, &impostor_key).await;
+            let trust = TempTrust::new();
+            store_pin(&trust, port, &old.pin());
+
+            let events = attempt(params("127.0.0.1", port), trust.inputs(ca.roots())).await;
+            let (presented_pin, previous_pin, _, presented_is_valid) = untrusted(&events);
+            assert_eq!(
+                (presented_pin.clone(), previous_pin, presented_is_valid),
+                (copied.pin(), Some(old.pin()), true)
+            );
             assert_eq!(next_seen(&seen).await, Seen::TlsRefused);
+
+            let decisions = [
+                TrustDecision::RemovePin {
+                    previous: old.pin(),
+                },
+                TrustDecision::StorePin {
+                    pin: presented_pin,
+                    previous: Some(old.pin()),
+                },
+            ];
+            for decision in decisions {
+                let events = attempt(
+                    params("127.0.0.1", port),
+                    trust.after_accept(ca.roots(), decision.clone()),
+                )
+                .await;
+                let reason = disconnect_reason(&events);
+                assert!(
+                    reason.starts_with("TLS handshake failed"),
+                    "{decision:?}: {reason}"
+                );
+                assert_eq!(next_seen(&seen).await, Seen::TlsRefused, "{decision:?}");
+                assert_eq!(
+                    stored_pins(&trust, port),
+                    vec![old.pin()],
+                    "{decision:?}: the original pin stays"
+                );
+            }
+            server.abort();
+        }
+
+        /// Review of STEP 9.10, finding 2: a decision applies only if the pin the prompt showed is still the
+        /// stored one; otherwise nothing is saved and no connection is opened.
+        #[tokio::test]
+        async fn a_decision_from_a_stale_prompt_changes_nothing() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let ca = TestCa::new();
+            let (shown, newer) = (self_signed(false).pin(), self_signed(false).pin());
+            let trust = TempTrust::new();
+            store_pin(&trust, port, &newer);
+
+            let decisions = [
+                TrustDecision::RemovePin {
+                    previous: shown.clone(),
+                },
+                TrustDecision::StorePin {
+                    pin: shown.clone(),
+                    previous: None,
+                },
+                TrustDecision::StorePin {
+                    pin: shown.clone(),
+                    previous: Some(shown.clone()),
+                },
+            ];
+            for decision in decisions {
+                let events = attempt(
+                    params("127.0.0.1", port),
+                    trust.after_accept(ca.roots(), decision.clone()),
+                )
+                .await;
+                assert!(
+                    disconnect_reason(&events)
+                        .contains("changed while the certificate prompt was open"),
+                    "{decision:?}"
+                );
+                assert_eq!(
+                    stored_pins(&trust, port),
+                    vec![newer.clone()],
+                    "{decision:?}"
+                );
+            }
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                    .await;
+            assert!(accepted.is_err(), "a stale decision opens no connection");
+        }
+
+        /// Accept on a pinned server that changed to another self-signed certificate (`StorePin` with the old
+        /// pin as `previous`) replaces the pin once the handshake succeeds.
+        #[tokio::test]
+        async fn accepting_a_changed_certificate_replaces_the_pin_after_the_handshake() {
+            let old = self_signed(false);
+            let new = self_signed(false);
+            let (port, seen, server) = spawn_server(&new).await;
+            let trust = TempTrust::new();
+            store_pin(&trust, port, &old.pin());
+
+            let accept = TrustDecision::StorePin {
+                pin: new.pin(),
+                previous: Some(old.pin()),
+            };
+            let events = attempt(
+                params("127.0.0.1", port),
+                trust.after_accept(TestCa::new().roots(), accept),
+            )
+            .await;
+            no_prompt(&events);
+            assert_eq!(next_seen(&seen).await, reached_the_mumble_handshake());
+            assert_eq!(stored_pins(&trust, port), vec![new.pin()]);
             server.abort();
         }
 
@@ -3985,13 +4351,7 @@ mod tests {
             let new = ca.leaf(false);
             let (port, seen, server) = spawn_server(&new).await;
             let trust = TempTrust::new();
-            apply_trust_decision(
-                &trust.location(),
-                "127.0.0.1",
-                port,
-                &TrustDecision::StorePin(old.pin()),
-            )
-            .unwrap();
+            store_pin(&trust, port, &old.pin());
 
             let events = attempt(params("127.0.0.1", port), trust.inputs(ca.roots())).await;
             let (presented_pin, previous_pin, reason, presented_is_valid) = untrusted(&events);
@@ -4003,16 +4363,25 @@ mod tests {
                 "strict: no silent acceptance of a valid certificate"
             );
 
-            apply_trust_decision(
-                &trust.location(),
-                "127.0.0.1",
-                port,
-                &TrustDecision::RemovePin,
+            let accept = TrustDecision::RemovePin {
+                previous: old.pin(),
+            };
+            let events = attempt(
+                params("127.0.0.1", port),
+                trust.after_accept(ca.roots(), accept),
             )
-            .unwrap();
-            let events = attempt(params("127.0.0.1", port), trust.inputs(ca.roots())).await;
+            .await;
             no_prompt(&events);
             assert_eq!(next_seen(&seen).await, reached_the_mumble_handshake());
+            assert!(
+                trust
+                    .location()
+                    .open()
+                    .unwrap()
+                    .pins_for("127.0.0.1", port)
+                    .is_empty(),
+                "removed once the handshake proved the key and the chain validated"
+            );
             server.abort();
         }
 
@@ -4024,13 +4393,7 @@ mod tests {
             let new = self_signed(false);
             let (port, seen, server) = spawn_server(&new).await;
             let trust = TempTrust::new();
-            apply_trust_decision(
-                &trust.location(),
-                "127.0.0.1",
-                port,
-                &TrustDecision::StorePin(old.pin()),
-            )
-            .unwrap();
+            store_pin(&trust, port, &old.pin());
 
             let events = attempt(params("127.0.0.1", port), trust.inputs(ca.roots())).await;
             let (presented_pin, previous_pin, reason, presented_is_valid) = untrusted(&events);
@@ -4049,13 +4412,7 @@ mod tests {
             let cert = ca.leaf(false);
             let (port, seen, server) = spawn_server(&cert).await;
             let trust = TempTrust::new();
-            apply_trust_decision(
-                &trust.location(),
-                "127.0.0.1",
-                port,
-                &TrustDecision::StorePin(cert.pin()),
-            )
-            .unwrap();
+            store_pin(&trust, port, &cert.pin());
 
             let events = attempt(params("127.0.0.1", port), trust.inputs(ca.roots())).await;
             no_prompt(&events);
@@ -4079,13 +4436,7 @@ mod tests {
             let cert = self_signed(false);
             let (port, seen, server) = spawn_server(&cert).await;
             let trust = TempTrust::new();
-            apply_trust_decision(
-                &trust.location(),
-                "127.0.0.1",
-                port,
-                &TrustDecision::StorePin(cert.pin()),
-            )
-            .unwrap();
+            store_pin(&trust, port, &cert.pin());
 
             let events = attempt(params("127.0.0.1", port), trust.inputs(ca.roots())).await;
             no_prompt(&events);

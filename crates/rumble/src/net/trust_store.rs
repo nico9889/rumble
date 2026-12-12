@@ -171,6 +171,26 @@ impl TrustStore {
         self.save()
     }
 
+    /// Compare-and-set (review of STEP 9.10, finding 2): sets the pin of `host:port` to `new` (`None` removes it)
+    /// only if the stored pin is still `expected` (`None`: no pin stored). `Ok(false)`, and nothing written, when
+    /// it is not: the store changed since the prompt that led here was shown.
+    pub fn set_pin_if(
+        &mut self,
+        host: &str,
+        port: u16,
+        expected: Option<&CertificatePin>,
+        new: Option<&CertificatePin>,
+    ) -> Result<bool, TrustStoreError> {
+        if self.pins_for(host, port).first() != expected {
+            return Ok(false);
+        }
+        match new {
+            Some(pin) => self.accept(host, port, pin)?,
+            None => self.remove(host, port)?,
+        }
+        Ok(true)
+    }
+
     fn save(&self) -> Result<(), TrustStoreError> {
         let Some(path) = self.path.as_deref() else {
             return Err(TrustStoreError::SaveFailed {
@@ -449,6 +469,38 @@ pub(crate) mod tests {
         let reopened = path.location().open().unwrap();
         assert!(reopened.pins_for("a.org", 1).is_empty());
         assert_eq!(reopened.pins_for("b.org", 2), vec![pin(2)]);
+    }
+
+    #[test]
+    fn set_pin_if_changes_the_store_only_when_the_expected_pin_is_still_stored() {
+        let path = TestPath::new();
+        let mut store = path.location().open().unwrap();
+        assert!(
+            store.set_pin_if("a.org", 1, None, Some(&pin(1))).unwrap(),
+            "first use: nothing stored, as expected"
+        );
+        assert!(
+            !store.set_pin_if("a.org", 1, None, Some(&pin(2))).unwrap(),
+            "a pin is stored now"
+        );
+        assert!(
+            !store.set_pin_if("a.org", 1, Some(&pin(9)), None).unwrap(),
+            "another pin than the one shown"
+        );
+        assert_eq!(
+            path.location().open().unwrap().pins_for("a.org", 1),
+            vec![pin(1)]
+        );
+        assert!(store
+            .set_pin_if("a.org", 1, Some(&pin(1)), Some(&pin(3)))
+            .unwrap());
+        assert!(store.set_pin_if("a.org", 1, Some(&pin(3)), None).unwrap());
+        assert!(path
+            .location()
+            .open()
+            .unwrap()
+            .pins_for("a.org", 1)
+            .is_empty());
     }
 
     #[test]

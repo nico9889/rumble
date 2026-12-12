@@ -24,8 +24,9 @@
 //! removes the pin (WP-R03 §1.7.3, D-2 (E)).
 //!
 //! **Texts (STEP 9.10, D-8 (A))**: first use says the certificate "could not be verified" plus a reason
-//! line ([`reason_sentence`]); "Certificate changed" keeps its text and, for a publicly valid new
-//! certificate, adds the warning of WP-R03 §1.7.3.
+//! line ([`reason_sentence`]); "Certificate changed" keeps its text and, for a new certificate that appears
+//! to be publicly valid, adds the warning of WP-R03 §1.7.3. "Appears": the refused certificate is only what the
+//! peer sent, its key unproven (the handshake stopped at the certificate), so the text claims no more.
 //!
 //! **Certificate details**: a collapsed-by-default `Accordion` section (STEP 8.3's `/grill-me`
 //! session) showing the presented leaf certificate's Subject/Issuer/validity/serial/SAN — mirroring
@@ -144,11 +145,17 @@ impl CertTrustWindow {
     }
 
     fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // WP-R03 §1.7.3: a pinned server's new certificate that is publicly valid needs no pin.
-        let decision = if self.presented_is_valid {
-            TrustDecision::RemovePin
-        } else {
-            TrustDecision::StorePin(self.presented_pin.clone())
+        // WP-R03 §1.7.3: a pinned server's new certificate that appears to be publicly valid needs no pin. The
+        // decision carries the pin shown as stored; the store changes only after the next handshake has proven
+        // the server's key, and only if that pin is still stored (`net::TrustDecision`).
+        let decision = match (self.presented_is_valid, &self.previous_pin) {
+            (true, Some(previous)) => TrustDecision::RemovePin {
+                previous: previous.clone(),
+            },
+            _ => TrustDecision::StorePin {
+                pin: self.presented_pin.clone(),
+                previous: self.previous_pin.clone(),
+            },
         };
         self.net_bridge
             .accept_certificate_and_connect(decision, self.retry.clone());
@@ -303,7 +310,7 @@ impl PromptTexts {
             .map(|reason| format!("Why it could not be verified: {}.", reason_sentence(reason)));
         let valid_warning = (changed && presented_is_valid).then(|| {
             format!(
-                "The new certificate is issued for {host} by an authority this computer trusts. This is normal if the server's operator moved to a public certificate; it is also what someone who took over the server's name would present. Accept only if you expected the change."
+                "The new certificate appears to be issued for {host} by an authority this computer trusts; this is checked when connecting. This is normal if the server's operator moved to a public certificate; it is also what someone who took over the server's name would present. Accept only if you expected the change."
             )
         });
         Self {
@@ -431,7 +438,7 @@ mod tests {
         let valid = PromptTexts::new("example.org", 64738, true, None, true);
         assert_eq!(valid.headline, "Certificate changed");
         assert!(valid.valid_warning.unwrap().starts_with(
-            "The new certificate is issued for example.org by an authority this computer trusts."
+            "The new certificate appears to be issued for example.org by an authority this computer trusts; this is checked when connecting."
         ));
     }
 

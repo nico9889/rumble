@@ -74,10 +74,7 @@ pub fn server_trust_config(
     pins: Vec<CertificatePin>,
     roots: Option<Arc<RootCertStore>>,
 ) -> Result<ClientConfig, TlsConfigError> {
-    let mut config = match identity {
-        Some(identity) => config_for(identity).map_err(TlsConfigError::Identity)?,
-        None => tls::client_config(),
-    };
+    let mut config = base_config(identity)?;
     match (pins.is_empty(), roots) {
         (false, _) => tls::pin_server_certificate(&mut config, pins).expect("`pins` is not empty"),
         (true, Some(roots)) => tls::pin_or_pkix_server_certificate(&mut config, Vec::new(), roots)
@@ -86,6 +83,30 @@ pub fn server_trust_config(
             .expect("one pin is given"),
     }
     Ok(config)
+}
+
+/// The config of the attempt after the user accepted a pinned server's new certificate that appeared to be
+/// publicly valid (`TrustDecision::RemovePin`): the old `pins`, **or** a chain that validates against `roots`
+/// for the server name. Only that attempt uses it, in memory; the pin is removed only once its handshake has
+/// completed (the key proven) and the whole chain validates (review of STEP 9.10, finding 1).
+pub fn pins_or_valid_config(
+    identity: Option<&ClientCertificate>,
+    pins: Vec<CertificatePin>,
+    roots: Arc<RootCertStore>,
+) -> Result<ClientConfig, TlsConfigError> {
+    let mut config = base_config(identity)?;
+    tls::pin_or_pkix_server_certificate(&mut config, pins, roots)
+        .map_err(TlsConfigError::Verifier)?;
+    Ok(config)
+}
+
+/// librumble's config, with the identity as a TLS client certificate when there is one. Its accept-any
+/// verifier is always replaced by the callers.
+fn base_config(identity: Option<&ClientCertificate>) -> Result<ClientConfig, TlsConfigError> {
+    match identity {
+        Some(identity) => config_for(identity).map_err(TlsConfigError::Identity),
+        None => Ok(tls::client_config()),
+    }
 }
 
 #[cfg(test)]
