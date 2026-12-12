@@ -37,7 +37,8 @@ use gpui_component::accordion::Accordion;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Root, TitleBar};
 
-use crate::net::trust_store::{format_digest, DIGEST_LEN};
+use mumble_client::tls::{CertificatePin, PinAlgorithm};
+
 use crate::net::{ConnectParams, NetworkBridge};
 
 const WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(480.0), px(440.0));
@@ -49,8 +50,8 @@ const WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(480.0), px(440.0));
 pub fn open(
     net_bridge: Rc<NetworkBridge>,
     presented_cert_der: Vec<u8>,
-    presented_digest: [u8; DIGEST_LEN],
-    previous_digest: Option<[u8; DIGEST_LEN]>,
+    presented_pin: CertificatePin,
+    previous_pin: Option<CertificatePin>,
     retry: ConnectParams,
     cx: &mut App,
 ) {
@@ -72,7 +73,7 @@ pub fn open(
         // `retry` would clone a `ConnectParams` that can embed `ClientCertificate::key_der`, an
         // unnecessary extra copy of private-key bytes sitting in memory).
         move |window, cx| {
-            let view = cx.new(|cx| CertTrustWindow::new(net_bridge, presented_cert_der, presented_digest, previous_digest, retry, cx));
+            let view = cx.new(|cx| CertTrustWindow::new(net_bridge, presented_cert_der, presented_pin, previous_pin, retry, cx));
             cx.new(|cx| Root::new(view, window, cx))
         },
     );
@@ -80,8 +81,8 @@ pub fn open(
 
 struct CertTrustWindow {
     net_bridge: Rc<NetworkBridge>,
-    presented_digest: [u8; DIGEST_LEN],
-    previous_digest: Option<[u8; DIGEST_LEN]>,
+    presented_pin: CertificatePin,
+    previous_pin: Option<CertificatePin>,
     /// Also this prompt's `host`/`port` (`retry.host`/`retry.port`) — not repeated as separate fields.
     retry: ConnectParams,
     /// Parsed once at construction (the certificate itself never changes for the lifetime of this
@@ -97,8 +98,8 @@ impl CertTrustWindow {
     fn new(
         net_bridge: Rc<NetworkBridge>,
         presented_cert_der: Vec<u8>,
-        presented_digest: [u8; DIGEST_LEN],
-        previous_digest: Option<[u8; DIGEST_LEN]>,
+        presented_pin: CertificatePin,
+        previous_pin: Option<CertificatePin>,
         retry: ConnectParams,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -109,8 +110,8 @@ impl CertTrustWindow {
         });
         Self {
             net_bridge,
-            presented_digest,
-            previous_digest,
+            presented_pin,
+            previous_pin,
             retry,
             details: describe_certificate(&presented_cert_der),
             details_open: false,
@@ -119,7 +120,7 @@ impl CertTrustWindow {
     }
 
     fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.net_bridge.accept_certificate_and_connect(self.presented_digest, self.retry.clone());
+        self.net_bridge.accept_certificate_and_connect(self.presented_pin.clone(), self.retry.clone());
         // UX-03 (STEP 9.5): the retry is a new attempt for the same target (its label was recorded when
         // Connect was clicked; `host:port` if this attempt somehow had none).
         let target = crate::ui::connection_status::current(cx).target.unwrap_or_else(|| crate::ui::connection_status::ConnectTarget {
@@ -138,7 +139,7 @@ impl CertTrustWindow {
 
 impl Render for CertTrustWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let changed = self.previous_digest.is_some();
+        let changed = self.previous_pin.is_some();
 
         // The two wordings the original distinguishes (`MainWindow.cpp:3720-3727`, verified against
         // source): a stored digest that no longer matches gets the strongly-worded warning with both
@@ -183,13 +184,10 @@ impl Render for CertTrustWindow {
                             .gap_1()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .when(changed, |this| {
-                                this.child(format!(
-                                    "Previously trusted digest (SHA-256):\n{}",
-                                    format_digest(&self.previous_digest.expect("checked by `changed`"))
-                                ))
+                            .when_some(self.previous_pin.as_ref(), |this, previous| {
+                                this.child(format!("Previously trusted digest ({}):\n{}", algorithm_label(previous), format_digest(previous.digest())))
                             })
-                            .child(format!("Presented digest (SHA-256):\n{}", format_digest(&self.presented_digest))),
+                            .child(format!("Presented digest ({}):\n{}", algorithm_label(&self.presented_pin), format_digest(self.presented_pin.digest()))),
                     )
                     .child(
                         div().flex_1().overflow_hidden().child(
@@ -224,6 +222,22 @@ impl Render for CertTrustWindow {
                             ),
                     ),
             )
+    }
+}
+
+/// Uppercase, colon-separated hex — the original client's own `ViewCert::prettifyDigest` formatting
+/// (`ViewCert.cpp:89-97`), applied to a SHA-256 digest instead of a SHA-1 one. Display only: the trust
+/// file stores 64 lower-case hex digits (`net::trust_store`).
+fn format_digest(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+}
+
+/// The name of a pin's algorithm as people write it ("SHA-256").
+fn algorithm_label(pin: &CertificatePin) -> &'static str {
+    match pin.algorithm() {
+        PinAlgorithm::Sha256 => "SHA-256",
+        // `PinAlgorithm` is `#[non_exhaustive]`; a future algorithm shows its text-form name.
+        other => other.name(),
     }
 }
 

@@ -227,8 +227,8 @@ mod tests {
         assert_eq!(status.phase, Phase::Connecting, "unrelated events change nothing");
         status.apply(&NetEvent::CertificateUntrusted {
             presented_cert_der: Vec::new(),
-            presented_digest: [0; crate::net::trust_store::DIGEST_LEN],
-            previous_digest: None,
+            presented_pin: mumble_client::tls::CertificatePin::from_digest(mumble_client::tls::PinAlgorithm::Sha256, &[0; 32]).unwrap(),
+            previous_pin: None,
             retry: crate::net::ConnectParams {
                 host: "h".into(),
                 port: 1,

@@ -13,6 +13,7 @@ use mumble_client::ping;
 use mumble_client::tcp::MessageType;
 use mumble_client::transport::VoiceRoute;
 use mumble_client::voice::CryptSetupUpdate;
+use mumble_client::tls::{CertificatePin, PinAlgorithm};
 use mumble_client::{handshake, tls};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UdpSocket;
@@ -22,7 +23,7 @@ use zeroize::Zeroizing;
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
 use crate::net::client_cert_tls;
-use crate::net::trust_store::{self, TrustStore};
+use crate::net::trust_store::TrustStoreLocation;
 use crate::net::voice::{self, Transport, TransportStart, VoicePath, VoiceSetup};
 pub use crate::net::voice::{FallbackReason, QualityPreset, TransmitMode, TransportTransition, VoiceOptions, VoiceTransportState};
 
@@ -118,12 +119,12 @@ pub enum NetCommand {
     /// while loopback owns both rings — see that variant's doc.
     SetLoopbackOptions(LoopbackOptions),
     /// STEP 8.3: the user accepted an unknown/changed server certificate shown in response to
-    /// `NetEvent::CertificateUntrusted` — persists `digest` as trusted for `params.host`/`params.port`
+    /// `NetEvent::CertificateUntrusted` — persists `pin` as trusted for `params.host`/`params.port`
     /// (so this exact certificate matches silently from now on) and then connects with `params`,
     /// exactly like `Connect`. A separate variant rather than reusing `Connect` after a side-channel
     /// persist call: keeps `net::trust_store::TrustStore` reachable only from this thread (see that
     /// module's doc), with no direct UI-thread access to it at all.
-    AcceptCertificateAndConnect { digest: [u8; trust_store::DIGEST_LEN], params: ConnectParams, self_audio: SelfAudioState, force_tcp: bool },
+    AcceptCertificateAndConnect { pin: CertificatePin, params: ConnectParams, self_audio: SelfAudioState, force_tcp: bool },
 }
 
 /// Commands the UI side sends to the *currently active* connection (STEP 4): moving the local user to
@@ -287,7 +288,7 @@ pub enum NetEvent {
     /// incoming chat message is, rather than showing raw tags.
     WelcomeText(String),
     /// STEP 8.3: the server presented a certificate that doesn't match what's pinned for this
-    /// `host:port` (`net::trust_store::TrustStore`) — either never seen before (`previous_digest:
+    /// `host:port` (`net::trust_store::TrustStore`) — either never seen before (`previous_pin:
     /// None`) or changed since (`Some`). Mirrors the original client's own reaction, verified against
     /// source (`ServerHandler::setSslErrors`/`MainWindow::serverDisconnected`,
     /// `ServerHandler.cpp:550-593`/`MainWindow.cpp:3709-3761`): the connection attempt has *already*
@@ -303,8 +304,8 @@ pub enum NetEvent {
         /// can parse and show Subject/Issuer/validity/SAN details (`ui::cert_trust`'s "Certificate
         /// details" section), mirroring the original's own `ViewCert`.
         presented_cert_der: Vec<u8>,
-        presented_digest: [u8; trust_store::DIGEST_LEN],
-        previous_digest: Option<[u8; trust_store::DIGEST_LEN]>,
+        presented_pin: CertificatePin,
+        previous_pin: Option<CertificatePin>,
         retry: ConnectParams,
     },
 }
@@ -390,10 +391,10 @@ impl NetworkBridge {
 
     /// STEP 8.3: called from `ui::cert_trust`'s Accept button — see `NetCommand::
     /// AcceptCertificateAndConnect`'s doc.
-    pub fn accept_certificate_and_connect(&self, digest: [u8; trust_store::DIGEST_LEN], params: ConnectParams) {
+    pub fn accept_certificate_and_connect(&self, pin: CertificatePin, params: ConnectParams) {
         let _ = self
             .commands
-            .try_send(NetCommand::AcceptCertificateAndConnect { digest, params, self_audio: self.self_audio.get(), force_tcp: self.force_tcp.get() });
+            .try_send(NetCommand::AcceptCertificateAndConnect { pin, params, self_audio: self.self_audio.get(), force_tcp: self.force_tcp.get() });
     }
 
     /// STEP 8: called from `ui::server_list`'s Disconnect action and `ui::roster`'s toolbar button —
@@ -599,14 +600,14 @@ async fn command_loop(
                         let local = local_voice(&params, voice_options, self_audio, force_tcp);
                         active = Some(spawn_connection(params, local, active.take(), &connection_commands, events.clone(), audio.clone()));
                     }
-                    NetCommand::AcceptCertificateAndConnect { digest, params, self_audio, force_tcp } => {
+                    NetCommand::AcceptCertificateAndConnect { pin, params, self_audio, force_tcp } => {
                         // Persisted before connecting, not after: `run_connection`'s own digest check
                         // re-reads the store fresh (see its doc), so the retry must already see this
                         // accepted digest as trusted, or it would just fail the exact same check again.
                         // Review M4: a store that cannot be read or saved ends the attempt with an
                         // explicit reason instead of connecting (a failed save would otherwise ask again
                         // on every reconnect, forever).
-                        if let Err(e) = TrustStore::open().and_then(|mut store| store.accept(&params.host, params.port, digest)) {
+                        if let Err(e) = TrustStoreLocation::PerUser.open().and_then(|mut store| store.accept(&params.host, params.port, &pin)) {
                             tracing::warn!(server = %format!("{}:{}", params.host, params.port), "{e}");
                             let _ = events.send(NetEvent::ServerDisconnected { reason: Some(e.to_string()) }).await;
                             continue;
@@ -791,11 +792,11 @@ async fn run_connection_with_deadline(
     // handshake. Time spent here counts against the same overall deadline. A missing/empty chain is treated as a mismatch (fail
     // closed): `rustls` cannot complete a client-side TLS handshake with zero server certificates, so
     // this is unreachable in practice, not a real case to special-case around.
-    let leaf_der = tls::peer_certificates(&stream).and_then(|chain| chain.first()).map(|cert| cert.as_ref().to_vec()).unwrap_or_default();
-    let presented_digest = trust_store::digest_of(&leaf_der);
+    let leaf = tls::peer_certificates(&stream).and_then(|chain| chain.first()).cloned().unwrap_or_else(|| rustls::pki_types::CertificateDer::from(Vec::new()));
+    let presented_pin = CertificatePin::of(&leaf, PinAlgorithm::Sha256);
     // Review M4: fail closed. A store that cannot be read is never treated as empty, which would show a
     // changed certificate as "first time seen".
-    let trust_store = match TrustStore::open() {
+    let trust_store = match TrustStoreLocation::PerUser.open() {
         Ok(store) => store,
         Err(e) => {
             tracing::warn!("{e}");
@@ -803,15 +804,15 @@ async fn run_connection_with_deadline(
             return;
         }
     };
-    let (trusted, previous_digest) = trust_store.check(&params.host, params.port, &presented_digest);
-    if !trusted {
+    let previous_pin = trust_store.pins_for(&params.host, params.port).into_iter().next();
+    if previous_pin.as_ref() != Some(&presented_pin) {
         tracing::warn!(
             host = %params.host, port = params.port,
             "server certificate not trusted ({})",
-            if previous_digest.is_some() { "changed since last connection" } else { "first time seen" }
+            if previous_pin.is_some() { "changed since last connection" } else { "first time seen" }
         );
         let _ = events
-            .send(NetEvent::CertificateUntrusted { presented_cert_der: leaf_der, presented_digest, previous_digest, retry: params })
+            .send(NetEvent::CertificateUntrusted { presented_cert_der: leaf.to_vec(), presented_pin, previous_pin, retry: params })
             .await;
         return;
     }

@@ -820,9 +820,9 @@ fn main() {
                             cx.notify();
                         });
                     }
-                    NetEvent::CertificateUntrusted { presented_cert_der, presented_digest, previous_digest, retry } => {
+                    NetEvent::CertificateUntrusted { presented_cert_der, presented_pin, previous_pin, retry } => {
                         let (presented_cert_der, presented_digest, previous_digest, retry) =
-                            (presented_cert_der.clone(), *presented_digest, *previous_digest, retry.clone());
+                            (presented_cert_der.clone(), presented_pin.clone(), previous_pin.clone(), retry.clone());
                         let net_bridge = net_bridge.clone();
                         cx.update(|cx| {
                             ui::cert_trust::open(net_bridge, presented_cert_der, presented_digest, previous_digest, retry, cx);

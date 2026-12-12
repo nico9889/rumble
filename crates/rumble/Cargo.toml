@@ -149,12 +149,6 @@ uuid = { version = "1", features = ["v4"] }
 # Identity`/`ClientCertificate` can zeroize their private-key bytes on drop instead of relying on plain
 # `Drop`. Already resolves transitively at this exact version, so no new crate in the build graph.
 zeroize = { version = "1.9.0", features = ["derive"] }
-# STEP 8.3: TLS certificate pinning (`net::trust_store`) — SHA-256 digest of the presented leaf
-# certificate, compared via `subtle::ConstantTimeEq`. Both already resolve transitively (`sha2` via
-# several deps, `subtle` via `mumble-crypto`/`aws-lc-rs`), so this is a manifest-only promotion, not a
-# new crate in the build graph.
-sha2 = "0.11.0"
-subtle = "2.6.1"
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["io-util", "test-util"] }
