@@ -353,7 +353,7 @@ pub enum UntrustedReason {
 }
 
 /// The reason of a refusal: from the PKIX error when there was one (a server without a pin); the
-/// no-roots case when the sentinel config ran; `None` for a pinned server (only the pin was checked).
+/// no-roots case when the refuse-all config ran; `None` for a pinned server (only the pin was checked).
 fn untrusted_reason(
     pkix: Option<&rustls::Error>,
     pinned: bool,
@@ -1082,7 +1082,7 @@ async fn run_connection_with_deadline(
 }
 
 /// The prompt event of a refusal inside the TLS handshake (WP-R03 §1.7.3 step 3). `pins` are the ones read
-/// before connecting (never `mismatch.expected()`, which holds the sentinel when there are no roots).
+/// before connecting (never `mismatch.expected()`, which is empty when there are no roots).
 fn untrusted_event(
     mismatch: &CertificatePinMismatch,
     pins: Vec<CertificatePin>,
@@ -4492,8 +4492,8 @@ mod tests {
             server.abort();
         }
 
-        /// Test 8: no roots and no pin: every server is refused (sentinel), with the no-authorities reason
-        /// and no previous pin (never the sentinel).
+        /// Test 8: no roots and no pin: every server is refused (`tls::refuse_server_certificate`), with the
+        /// no-authorities reason and no previous pin.
         #[tokio::test]
         async fn without_roots_every_unpinned_server_asks_with_the_no_authorities_reason() {
             let ca = TestCa::new();
@@ -4617,7 +4617,7 @@ mod tests {
             untrusted_reason(Some(&rustls::Error::General("x".into())), false, true, "h"),
             Some(UntrustedReason::Unverifiable { .. })
         ));
-        // No PKIX error: a pinned server (the headline says it), or the no-roots sentinel.
+        // No PKIX error: a pinned server (the headline says it), or the no-roots refuse-all config.
         assert_eq!(untrusted_reason(None, true, true, "h"), None);
         assert_eq!(untrusted_reason(None, true, false, "h"), None);
         assert_eq!(
