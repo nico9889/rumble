@@ -139,3 +139,9 @@ A probe (branch `wip/emoji-probe`, since deleted) checked whether rumble can bun
 The owner chose neither a patched `gpui-pre` nor a renamed font: rumble waits for upstream COLRv1 rendering
 (zed-industries/zed#66365) to reach a `gpui-pre` release. Until then emoji stay invisible on Linux systems whose
 emoji font is COLRv1 only (Fedora 43 and later); re-check on each `gpui-pre` bump.
+
+Related upstream change, checked 2026-12-13: zed-industries/gpui#417 (merged 2026-12-12, not yet in a `gpui-pre`
+release) stops shaping COLRv1-only glyphs as colour emoji on Linux and draws them as text in the text colour, and
+expands an emoji outline fallback to black instead of overrunning the colour atlas (gpui#388). It adds no COLRv1
+renderer. Noto Color Emoji's COLRv1 build has empty outlines (the probe above got empty bounds from the outline
+fallback), so on Fedora emoji are expected to stay invisible after it; the fix to wait for remains COLRv1 rendering.
