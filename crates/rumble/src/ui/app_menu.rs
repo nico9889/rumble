@@ -46,7 +46,7 @@ use crate::net::NetworkBridge;
 use crate::state::SettingsStore;
 use crate::ui::{audio_wizard, server_list, settings, talking_ui, RosterView};
 
-actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect]);
+actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, ToggleHiddenChannels]);
 
 /// Builds the menu bar and wires the actions it dispatches. Returns the `Entity` to place in
 /// `RumbleWindow`'s `TitleBar`. Deliberately does **not** apply the persisted Talking UI visibility —
@@ -63,8 +63,17 @@ pub fn init(
     cx: &mut App,
 ) -> Entity<AppMenuBar> {
     let app_menu_bar = AppMenuBar::new(cx);
-    update_menu(&app_menu_bar, cx);
-    let on_close = build_on_close(app_menu_bar.clone());
+    update_menu(&app_menu_bar, &roster, cx);
+    let on_close = build_on_close(app_menu_bar.clone(), roster.clone());
+
+    cx.on_action({
+        let app_menu_bar = app_menu_bar.clone();
+        let roster = roster.clone();
+        move |_: &ToggleHiddenChannels, cx: &mut App| {
+            roster.update(cx, |view, cx| view.toggle_hidden_channels(cx));
+            update_menu(&app_menu_bar, &roster, cx);
+        }
+    });
 
     cx.on_action({
         let app_menu_bar = app_menu_bar.clone();
@@ -72,7 +81,7 @@ pub fn init(
             let show = !cx.global::<SettingsStore>().settings().show_talking_ui;
             cx.global_mut::<SettingsStore>().set_show_talking_ui(show);
             talking_ui::set_visible(show, roster.clone(), on_close.clone(), cx);
-            update_menu(&app_menu_bar, cx);
+            update_menu(&app_menu_bar, &roster, cx);
         }
     });
 
@@ -111,7 +120,7 @@ pub fn init(
 /// currently holds keyboard focus (see `ui::talking_ui`'s module doc); calling this before the main
 /// window exists at all would leave the restored Talking UI window with no parent to attach to.
 pub fn restore_startup_visibility(roster: Entity<RosterView>, app_menu_bar: Entity<AppMenuBar>, cx: &mut App) {
-    let on_close = build_on_close(app_menu_bar);
+    let on_close = build_on_close(app_menu_bar, roster.clone());
     let show = cx.global::<SettingsStore>().settings().show_talking_ui;
     talking_ui::set_visible(show, roster, on_close, cx);
 }
@@ -120,33 +129,39 @@ pub fn restore_startup_visibility(roster: Entity<RosterView>, app_menu_bar: Enti
 /// action (built separately in [`init`], never calls this) and the window's own close button
 /// (`ui::talking_ui::TalkingUiWindow`, which has no other way to reach `SettingsStore`/the menu's
 /// checkmark) — so clicking either one leaves the persisted setting and the menu in sync.
-fn build_on_close(app_menu_bar: Entity<AppMenuBar>) -> Rc<dyn Fn(&mut App)> {
+fn build_on_close(app_menu_bar: Entity<AppMenuBar>, roster: Entity<RosterView>) -> Rc<dyn Fn(&mut App)> {
     Rc::new(move |cx: &mut App| {
         cx.global_mut::<SettingsStore>().set_show_talking_ui(false);
-        update_menu(&app_menu_bar, cx);
+        update_menu(&app_menu_bar, &roster, cx);
     })
 }
 
 /// Rebuilds the menu from current state and pushes it to both surfaces (native `set_menus` +
 /// `AppMenuBar`'s own `GlobalState` copy), then asks the bar to `reload()` — needed every time
-/// `ToggleTalkingUi`'s checked state should flip, not just once at startup.
-fn update_menu(app_menu_bar: &Entity<AppMenuBar>, cx: &mut App) {
-    cx.set_menus(build_menus(cx));
-    let owned = build_menus(cx).into_iter().map(Menu::owned).collect();
+/// an item's checked state should flip, not just once at startup.
+fn update_menu(app_menu_bar: &Entity<AppMenuBar>, roster: &Entity<RosterView>, cx: &mut App) {
+    let show_hidden_channels = roster.read(cx).shows_hidden_channels();
+    cx.set_menus(build_menus(show_hidden_channels, cx));
+    let owned = build_menus(show_hidden_channels, cx).into_iter().map(Menu::owned).collect();
     GlobalState::global_mut(cx).set_app_menus(owned);
     app_menu_bar.update(cx, |bar, cx| bar.reload(cx));
 }
 
-fn build_menus(cx: &App) -> Vec<Menu> {
+fn build_menus(show_hidden_channels: bool, cx: &App) -> Vec<Menu> {
     let show_talking_ui = cx.global::<SettingsStore>().settings().show_talking_ui;
     vec![
         // STEP 8: mirrors the original client's own "Server" menu (`MainWindow.ui`'s `menuServer`) —
-        // placed first, same position as upstream. Only "Connect..."/"Disconnect" exist here; the
+        // placed first, same position as upstream. Besides "Connect..."/"Disconnect" it holds "Show hidden channels" (STEP 9.18); the
         // original's Information/Search/Access Tokens/Registered Users/Ban List entries belong to
         // later admin-focused STEPs (PLAN.md's post-v1 "Amministrazione server avanzata").
         Menu {
             name: "Server".into(),
-            items: vec![MenuItem::action("Connect...", OpenServerList), MenuItem::action("Disconnect", Disconnect)],
+            items: vec![
+                MenuItem::action("Connect...", OpenServerList),
+                MenuItem::action("Disconnect", Disconnect),
+                MenuItem::separator(),
+                MenuItem::action("Show hidden channels", ToggleHiddenChannels).checked(show_hidden_channels),
+            ],
             disabled: false,
         },
         Menu {
