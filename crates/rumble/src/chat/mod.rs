@@ -15,5 +15,5 @@ pub mod sanitize;
 
 pub use compose::plain_to_html;
 pub use markdown::markdown_to_html;
-pub use model::{Block, Document, Image, ImageMime, Inline, List, TextRun};
+pub use model::{Block, Document, Image, Inline, List, TextRun};
 pub use sanitize::sanitize;

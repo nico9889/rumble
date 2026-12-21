@@ -183,6 +183,13 @@ impl TalkingUiWindow {
 
 impl Render for TalkingUiWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A talker's row in the roster may be out of sight, so nothing else asks for the avatar.
+        self.roster.update(cx, |view, _| {
+            let roster = view.roster();
+            let channel_id = roster.my_channel_id();
+            let talkers: Vec<u32> = channel_id.map(|id| talking_users_in_channel(roster, id).iter().map(|user| user.session).collect()).unwrap_or_default();
+            view.request_avatars(talkers);
+        });
         let roster_view = self.roster.read(cx);
         let roster = roster_view.roster();
 
@@ -246,12 +253,12 @@ fn talking_users_in_channel(roster: &Roster, channel_id: u32) -> Vec<&User> {
 }
 
 /// One talker row — avatar/icon, name, mute/deafen status icon, same building blocks
-/// (`ui::decode_avatar`/`ui::user_status_icon_path`, `avatar::Avatar`) `ui::roster::render_row` uses
+/// (`ui::user_status_icon_path`, `avatar::Avatar`) `ui::roster::render_row` uses
 /// for its own user rows, minus the click/selection handling this read-only window has no use for.
 /// Every user reaching this function is already known to be talking (the caller already filtered), so
 /// the talking-border highlight is unconditional here, unlike `ui::roster`'s own conditional one.
 fn render_talker(user: &User, prefs: &LocalUserPrefs, cx: &App) -> impl IntoElement {
-    let avatar = user.texture.as_deref().and_then(super::decode_avatar);
+    let avatar = user.avatar.value().map(|avatar| avatar.image().clone());
     let status_icon = super::user_status_icon_path(user);
 
     h_flex()
@@ -294,7 +301,8 @@ mod tests {
             self_deaf: false,
             priority_speaker: false,
             listening_channels: Default::default(),
-            texture: None,
+            avatar: Default::default(),
+            comment: Default::default(),
             talking,
             cert_hash: None,
             user_id: None,

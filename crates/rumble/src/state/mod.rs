@@ -2,6 +2,8 @@
 //! slice: connection lifecycle. STEP 4 adds the channel/user roster (`roster` submodule). STEP 5 adds
 //! chat scrollback (`chat` submodule).
 
+mod avatar;
+mod blob;
 mod chat;
 mod key_combo;
 mod permissions;
@@ -11,11 +13,15 @@ mod settings;
 mod shortcuts;
 mod window_geometry;
 
+#[cfg(test)]
+pub(crate) use avatar::test_support as avatar_test_support;
+pub use avatar::Avatar;
+pub use blob::Blob;
 pub use chat::{format_permission_denied, format_timestamp, ChatLog, ChatMessage, MessageScope};
 pub use key_combo::KeyCombo;
 pub use permissions::KnownPermissions;
 pub use preferences::LinkWarningPreference;
-pub use roster::{forget_channels, forget_session, Roster, RosterEvent, Row, RowFilters, RowKind, User};
+pub use roster::{forget_channels, forget_session, Roster, RosterEvent, Channel, Row, RowFilters, RowKind, User};
 pub use settings::{LocalUserPrefs, SettingsStore};
 pub use shortcuts::{ShortcutAction, TriggerKind};
 pub use window_geometry::WindowGeometry;
@@ -49,6 +55,7 @@ impl ConnectionState {
             | NetEvent::PermissionDenied(_)
             | NetEvent::PermissionsGranted { .. }
             | NetEvent::PermissionsDropped
+            | NetEvent::UserStats { .. }
             | NetEvent::TextMessage(_)
             | NetEvent::ServerConfig(_)
             | NetEvent::VoiceUnavailable { .. }

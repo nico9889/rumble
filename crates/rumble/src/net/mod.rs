@@ -14,9 +14,13 @@ mod bridge;
 mod client_cert_tls;
 mod root_store;
 pub mod trust_store;
+mod user_stats;
 mod voice;
 
+#[cfg(test)]
+pub use user_stats::ClientDetails;
+pub use user_stats::{PacketCount, Packets, Ping, UserStats};
 pub use bridge::{
-    server_key, ConnectParams, FallbackReason, MuteChange, NetEvent, NetworkBridge, QualityPreset, SelfAudioState, TransmitMode, TransportTransition,
+    server_key, ConnectParams, ContentRequest, FallbackReason, MuteChange, NetEvent, NetworkBridge, QualityPreset, SelfAudioState, StatsScope, TransmitMode, TransportTransition,
     TrustDecision, UntrustedReason, VoiceOptions, VoiceTransportState,
 };

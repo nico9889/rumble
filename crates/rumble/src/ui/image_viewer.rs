@@ -212,13 +212,13 @@ fn open_new_window(image: ChatImage, display_id: Option<DisplayId>, display_boun
 
 impl ImageViewer {
     fn new(source: ChatImage, focus_handle: gpui::FocusHandle) -> Self {
-        let gpui_image = Arc::new(gpui::Image::from_bytes(super::gpui_image_format(source.mime), source.bytes.to_vec()));
+        let gpui_image = Arc::new(gpui::Image::from_bytes(source.mime.into(), source.bytes.to_vec()));
         let natural_size = (source.width.max(1), source.height.max(1));
         Self { source, image: gpui_image, natural_size, zoom: 1.0, pan_delta: point(px(0.), px(0.)), dragging: None, focus_handle }
     }
 
     fn set_image(&mut self, source: ChatImage, cx: &mut Context<Self>) {
-        let gpui_image = Arc::new(gpui::Image::from_bytes(super::gpui_image_format(source.mime), source.bytes.to_vec()));
+        let gpui_image = Arc::new(gpui::Image::from_bytes(source.mime.into(), source.bytes.to_vec()));
         self.natural_size = (source.width.max(1), source.height.max(1));
         self.zoom = 1.0;
         self.pan_delta = point(px(0.), px(0.));
@@ -394,7 +394,7 @@ impl Render for ImageViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::ImageMime;
+    use crate::chat::model::ImageMime;
     use std::sync::Arc as StdArc;
 
     fn sample_image(width: u32, height: u32) -> ChatImage {

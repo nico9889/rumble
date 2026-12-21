@@ -45,8 +45,15 @@ pub const ALLOWED_LINK_SCHEMES: &[&str] = &[
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 4096;
 
+/// How deep tags may nest before what is inside is taken as plain text. The walk is recursive, and a message of a few
+/// thousand nested tags would otherwise overflow the stack. Real messages stay well below it.
+const MAX_NESTING: usize = 64;
+
+/// What the tags around a piece of text amount to.
 #[derive(Clone, Copy, Default)]
 struct Style {
+    /// How many tags are around it.
+    depth: usize,
     bold: bool,
     italic: bool,
     strikethrough: bool,
@@ -93,8 +100,11 @@ pub fn sanitize(raw_html: &str) -> Document {
 }
 
 fn flush_paragraph(blocks: &mut Vec<Block>, paragraph: &mut Vec<Inline>) {
-    if !paragraph.is_empty() {
-        blocks.push(Block::Paragraph(std::mem::take(paragraph)));
+    let paragraph = std::mem::take(paragraph);
+    // White space between two tags is layout of the source, not a line of its own.
+    let blank = paragraph.iter().all(|inline| matches!(inline, Inline::Text(run) if run.text.trim().is_empty()));
+    if !blank {
+        blocks.push(Block::Paragraph(paragraph));
     }
 }
 
@@ -127,7 +137,14 @@ fn visit_top_level(node: NodeRef<'_, Node>, blocks: &mut Vec<Block>, paragraph: 
             }
             "ul" | "ol" => {
                 flush_paragraph(blocks, paragraph);
-                blocks.push(Block::List(parse_list(el)));
+                blocks.push(Block::List(parse_list(el, 0)));
+                return;
+            }
+            // The official client writes a comment or a description as one `<p>` per line.
+            "p" | "div" => {
+                flush_paragraph(blocks, paragraph);
+                visit_inline(node, Style::default(), paragraph);
+                flush_paragraph(blocks, paragraph);
                 return;
             }
             _ => {}
@@ -140,20 +157,20 @@ fn visit_top_level(node: NodeRef<'_, Node>, blocks: &mut Vec<Block>, paragraph: 
 /// Qt-client-relayed bot message — a channel listed as a top-level item, its users nested one level
 /// under it as their own `<ul>`), which must become that item's own [`ListItem::sublist`], not get
 /// flattened into the parent item's `inlines` with no separator at all.
-fn parse_list(el: ElementRef<'_>) -> List {
+fn parse_list(el: ElementRef<'_>, depth: usize) -> List {
     let ordered = el.value().name() == "ol";
-    let items = el.children().filter_map(ElementRef::wrap).filter(|child| child.value().name() == "li").map(parse_list_item).collect();
+    let items = el.children().filter_map(ElementRef::wrap).filter(|child| child.value().name() == "li").map(|li| parse_list_item(li, depth)).collect();
     List { ordered, items }
 }
 
-fn parse_list_item(li: ElementRef<'_>) -> ListItem {
+fn parse_list_item(li: ElementRef<'_>, depth: usize) -> ListItem {
     let mut inlines = Vec::new();
     let mut sublist = None;
     for child in li.children() {
-        if let Some(child_el) = ElementRef::wrap(child).filter(|el| matches!(el.value().name(), "ul" | "ol")) {
+        if let Some(child_el) = ElementRef::wrap(child).filter(|el| depth < MAX_NESTING && matches!(el.value().name(), "ul" | "ol")) {
             // Last nested list wins if there's somehow more than one directly inside the same `<li>` —
             // not a shape any real producer emits, just avoids silently picking one arbitrarily.
-            sublist = Some(Box::new(parse_list(child_el)));
+            sublist = Some(Box::new(parse_list(child_el, depth + 1)));
             continue;
         }
         visit_inline(child, Style::default(), &mut inlines);
@@ -197,6 +214,13 @@ fn visit_inline(node: NodeRef<'_, Node>, style: Style, out: &mut Vec<Inline>) {
             }
         Node::Element(_) => {
             let el = ElementRef::wrap(node).expect("Node::Element always wraps as ElementRef");
+            if style.depth >= MAX_NESTING {
+                let text = collapse_whitespace(&el.text().collect::<String>());
+                if !text.is_empty() {
+                    out.push(Inline::Text(style.to_run(text)));
+                }
+                return;
+            }
             let name = el.value().name();
             if let Some(next) = style_for_tag(name, el.value().attr("style"), style) {
                 return visit_children(el, next, out);
@@ -235,9 +259,16 @@ fn visit_inline(node: NodeRef<'_, Node>, style: Style, out: &mut Vec<Inline>) {
                         out.push(Inline::Image(image));
                     }
                 }
-                // Any other tag (div/p wrappers some clients emit, table/list markup Markdown.cpp never
+                // Any other tag (table/list markup Markdown.cpp never
                 // produces, …): drop the tag but keep its content flowing, matching Qt silently dropping
                 // tags outside its rich-text subset instead of erroring.
+                "p" | "div" => {
+                    // Inside another tag there is no block to open: a line break keeps the lines apart.
+                    if out.last().is_some_and(|last| *last != Inline::Break) && style.depth > 0 {
+                        out.push(Inline::Break);
+                    }
+                    visit_children(el, style, out);
+                }
                 _ => visit_children(el, style, out),
             }
         }
@@ -246,6 +277,7 @@ fn visit_inline(node: NodeRef<'_, Node>, style: Style, out: &mut Vec<Inline>) {
 }
 
 fn visit_children(el: ElementRef<'_>, style: Style, out: &mut Vec<Inline>) {
+    let style = Style { depth: style.depth + 1, ..style };
     for child in el.children() {
         visit_inline(child, style, out);
     }
@@ -254,6 +286,11 @@ fn visit_children(el: ElementRef<'_>, style: Style, out: &mut Vec<Inline>) {
 /// Like [`visit_inline`] but flattens to `TextRun`s only — used for `<a>` content, since neither the
 /// composer nor any known Mumble-ecosystem client nests links/images/breaks inside a link.
 fn collect_text_runs(node: NodeRef<'_, Node>, style: Style, out: &mut Vec<TextRun>) {
+    // The text below the deepest level is left out: a link's text is a few words.
+    if style.depth >= MAX_NESTING {
+        return;
+    }
+    let style = Style { depth: style.depth + 1, ..style };
     for child in node.children() {
         match child.value() {
             Node::Text(text)
@@ -341,16 +378,20 @@ fn decode_data_image(src: &str) -> Option<Image> {
 fn decode_base64_image(unwrapped: &str) -> Option<Image> {
     let decoded_str = percent_encoding::percent_decode_str(unwrapped).decode_utf8().ok()?;
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, decoded_str.as_ref()).ok()?;
+    let (mime, width, height) = check_image(&bytes)?;
+    Some(Image { mime, bytes: Arc::from(bytes), width, height, link: None })
+}
+
+/// The format and dimensions of an image from the network, read from its header without decoding it. `None` when it is
+/// no supported image or is too large. Every untrusted image goes through this: chat images and avatars.
+pub(crate) fn check_image(bytes: &[u8]) -> Option<(ImageMime, u32, u32)> {
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return None;
     }
-    let format = image::guess_format(&bytes).ok()?;
+    let format = image::guess_format(bytes).ok()?;
     let mime = ImageMime::from_image_format(format)?;
-    let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format).into_dimensions().ok()?;
-    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
-        return None;
-    }
-    Some(Image { mime, bytes: Arc::from(bytes), width, height, link: None })
+    let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format).into_dimensions().ok()?;
+    (width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION).then_some((mime, width, height))
 }
 
 /// Returns the `src` of `el`'s sole child, if `el`'s children are exactly one `<img>` element
@@ -514,6 +555,38 @@ mod tests {
     }
 
     #[test]
+    fn each_p_is_a_paragraph_of_its_own() {
+        let lines = Document(vec![Block::Paragraph(vec![text("one")]), Block::Paragraph(vec![text("two")])]);
+        assert_eq!(sanitize("<p>one</p><p>two</p>"), lines);
+        assert_eq!(sanitize("<p>one</p>\n<p>two</p>\n"), lines, "the newline between the tags is no paragraph");
+        assert_eq!(
+            sanitize("<div><p>one</p><p>two</p></div>"),
+            Document(vec![Block::Paragraph(vec![text("one"), Inline::Break, text("two")])])
+        );
+    }
+
+    #[test]
+    fn an_empty_line_of_the_official_client_is_kept() {
+        assert_eq!(sanitize("<p>one</p><p><br /></p>").0.len(), 2);
+    }
+
+    /// The stack is small, so that a few thousand tags are enough (the parser is slow on nested ones). Without the limit
+    /// the main thread's stack overflows on a message of 25,000 tags, which a server passes on.
+    #[test]
+    fn deep_nesting_does_not_overflow_the_stack() {
+        let check = || {
+            for open in ["<div>", "<b>", "<ul><li>", "<a href=\"https://a.b\"><i>", "<blockquote>"] {
+                let document = sanitize(&format!("{}text", open.repeat(2_000)));
+                assert!(!document.0.is_empty(), "{open}");
+                document.to_plain_text();
+            }
+            let document = sanitize(&format!("{}text", "<div>".repeat(1_000)));
+            assert!(document.to_plain_text().contains("text"), "the text is kept, without its formatting");
+        };
+        std::thread::Builder::new().stack_size(512 * 1024).spawn(check).unwrap().join().unwrap();
+    }
+
+    #[test]
     fn a_paragraph_before_a_list_is_flushed_as_its_own_block() {
         let doc = sanitize("intro<ul><li>item</li></ul>");
         assert_eq!(doc, Document(vec![Block::Paragraph(vec![text("intro")]), Block::List(List { ordered: false, items: vec![item("item")] })]));
@@ -614,7 +687,7 @@ mod tests {
         let doc = sanitize("<script>evil()</script><div>kept</div>");
         // <script> content is real text content to the parser (no JS execution anywhere in this
         // pipeline) — dropping the tag still surfaces the text, exactly like every other unknown tag.
-        assert_eq!(doc, Document(vec![Block::Paragraph(vec![text("evil()"), text("kept")])]));
+        assert_eq!(doc, Document(vec![Block::Paragraph(vec![text("evil()")]), Block::Paragraph(vec![text("kept")])]));
     }
 
     #[test]

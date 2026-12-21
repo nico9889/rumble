@@ -25,6 +25,7 @@ pub(crate) enum UserEntry {
     Nickname,
     JoinTheirChannel,
     MoveToMyChannel,
+    Information,
     Moderate(ModerationEntry),
 }
 
@@ -43,6 +44,7 @@ pub(crate) enum ChannelEntry {
     Listen,
     SendMessage,
     CopyLink,
+    Description,
     Pin,
     Hide,
 }
@@ -88,7 +90,7 @@ pub(crate) fn user_menu(roster: &Roster, session: u32) -> UserMenu {
             (UserEntry::Moderate(ModerationEntry::ServerDeafen), moderates_there && user.deaf),
             (UserEntry::Moderate(ModerationEntry::PrioritySpeaker), moderates_there),
         ]);
-        let groups = [vec![UserEntry::MuteMyself, UserEntry::DeafenMyself], lifting];
+        let groups = [vec![UserEntry::MuteMyself, UserEntry::DeafenMyself], lifting, vec![UserEntry::Information]];
         return UserMenu { groups: groups.into_iter().filter(|group| !group.is_empty()).collect(), moderation: Vec::new() };
     }
 
@@ -116,26 +118,34 @@ pub(crate) fn user_menu(roster: &Roster, session: u32) -> UserMenu {
         (ModerationEntry::Kick, may_kick),
         (ModerationEntry::Ban, may_ban),
     ]);
-    UserMenu { groups: [everyday, moving].into_iter().filter(|group| !group.is_empty()).collect(), moderation }
+    UserMenu { groups: [everyday, moving, vec![UserEntry::Information]].into_iter().filter(|group| !group.is_empty()).collect(), moderation }
 }
 
 /// The menu of the channel `channel_id`, in groups. Empty for a channel that is gone.
 pub(crate) fn channel_menu(roster: &Roster, channel_id: u32) -> Vec<Vec<ChannelEntry>> {
-    if !roster.channels.contains_key(&channel_id) {
-        return Vec::new();
-    }
+    let Some(channel) = roster.channels.get(&channel_id) else { return Vec::new() };
     let there = roster.permissions_in(channel_id);
     let listening = roster.is_listening_to(channel_id);
     let everyday = present(&[
-        (ChannelEntry::Join, roster.my_channel_id() != Some(channel_id) && may(there, Permissions::ENTER)),
+        (ChannelEntry::Join, roster.my_channel_id() != Some(channel_id) && !channel.is_locked() && may(there, Permissions::ENTER)),
         // Whoever already listens can always stop.
         (ChannelEntry::Listen, listening || may(there, Permissions::LISTEN)),
         (ChannelEntry::SendMessage, may(there, Permissions::TEXT_MESSAGE)),
         (ChannelEntry::CopyLink, true),
+        (ChannelEntry::Description, channel.description.exists()),
     ]);
     let not_root = channel_id != ROOT_CHANNEL;
     let display = present(&[(ChannelEntry::Pin, not_root), (ChannelEntry::Hide, not_root)]);
     [everyday, display].into_iter().filter(|group| !group.is_empty()).collect()
+}
+
+/// Whether the server will answer a question about the connection of `session`. It answers a refused one with a permission
+/// error, which rumble shows, so nothing is asked while the permissions are unknown.
+pub(crate) fn may_see_statistics(roster: &Roster, session: u32) -> bool {
+    let Some(user) = roster.users.get(&session) else { return false };
+    roster.my_session == Some(session)
+        || may_administer(roster.permissions_in(user.channel_id), Permissions::ENTER)
+        || may_administer(roster.permissions_in(ROOT_CHANNEL), Permissions::BAN)
 }
 
 /// What "Mute on the server" does to `user`: it lifts whatever silences them, or mutes them.
@@ -206,6 +216,7 @@ mod tests {
             vec![
                 vec![UserEntry::SendMessage, UserEntry::MuteForMe, UserEntry::IgnoreMessages, UserEntry::Volume, UserEntry::Nickname],
                 vec![UserEntry::JoinTheirChannel],
+                vec![UserEntry::Information],
             ]
         );
         assert!(menu.moderation.is_empty());
@@ -216,7 +227,33 @@ mod tests {
         let menu = user_menu(&roster_with(Permissions::WRITE, Permissions::WRITE), CAROL);
         assert!(!has(&menu, UserEntry::JoinTheirChannel));
         assert!(!has(&menu, UserEntry::MoveToMyChannel));
-        assert_eq!(menu.groups.len(), 1, "no empty group, so no stray separator");
+        assert_eq!(menu.groups.len(), 2, "no empty group, so no stray separator");
+    }
+
+    #[test]
+    fn a_description_is_offered_only_where_there_is_one() {
+        let mut roster = roster();
+        assert!(!channel_has(&roster, OTHER_CHANNEL, ChannelEntry::Description));
+        roster.apply_channel_state(&ChannelState { channel_id: Some(OTHER_CHANNEL), description_hash: Some(vec![1]), ..Default::default() });
+        assert!(channel_has(&roster, OTHER_CHANNEL, ChannelEntry::Description));
+    }
+
+    #[test]
+    fn a_locked_channel_cannot_be_joined() {
+        let mut roster = roster();
+        assert!(channel_has(&roster, OTHER_CHANNEL, ChannelEntry::Join));
+        roster.apply_channel_state(&ChannelState { channel_id: Some(OTHER_CHANNEL), can_enter: Some(false), ..Default::default() });
+        assert!(!channel_has(&roster, OTHER_CHANNEL, ChannelEntry::Join));
+    }
+
+    #[test]
+    fn statistics_are_asked_for_only_when_the_server_will_answer() {
+        assert!(may_see_statistics(&roster(), ME));
+        assert!(!may_see_statistics(&roster(), BOB), "unknown permissions");
+        assert!(may_see_statistics(&roster_with(Permissions::NONE, Permissions::ENTER), BOB));
+        assert!(!may_see_statistics(&roster_with(Permissions::ENTER, Permissions::TRAVERSE), BOB));
+        assert!(may_see_statistics(&roster_with(Permissions::BAN, Permissions::NONE), BOB));
+        assert!(!may_see_statistics(&roster(), 99), "a user who left");
     }
 
     #[test]
@@ -284,15 +321,16 @@ mod tests {
     #[test]
     fn my_own_menu_has_my_switches_and_lifts_what_the_server_did() {
         let switches = vec![UserEntry::MuteMyself, UserEntry::DeafenMyself];
-        assert_eq!(user_menu(&roster_with(ordinary(), ordinary()), ME).groups, vec![switches.clone()]);
+        let information = vec![UserEntry::Information];
+        assert_eq!(user_menu(&roster_with(ordinary(), ordinary()), ME).groups, vec![switches.clone(), information.clone()]);
 
         let mut roster = roster_with(Permissions::WRITE, Permissions::NONE);
         let priority = UserEntry::Moderate(ModerationEntry::PrioritySpeaker);
-        assert_eq!(user_menu(&roster, ME).groups, vec![switches.clone(), vec![priority]]);
+        assert_eq!(user_menu(&roster, ME).groups, vec![switches.clone(), vec![priority], information.clone()]);
 
         roster.apply_user_state(&UserState { session: Some(ME), suppress: Some(true), deaf: Some(true), ..Default::default() });
         let (mute, deafen) = (UserEntry::Moderate(ModerationEntry::ServerMute), UserEntry::Moderate(ModerationEntry::ServerDeafen));
-        assert_eq!(user_menu(&roster, ME).groups, vec![switches, vec![mute, deafen, priority]]);
+        assert_eq!(user_menu(&roster, ME).groups, vec![switches, vec![mute, deafen, priority], information]);
     }
 
     #[test]

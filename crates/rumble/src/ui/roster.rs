@@ -22,8 +22,9 @@
 //! `click_count` says — `RosterView::render`'s doc has more on why this is app-level state, not
 //! per-row state that would reset on every re-render.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -36,9 +37,11 @@ use gpui_component::{avatar::Avatar, ActiveTheme, Disableable, Icon, IconName, S
 
 use mumble_client::permissions::Permissions;
 
-use crate::net::{FallbackReason, NetworkBridge, TransmitMode, TransportTransition, VoiceTransportState};
+use crate::net::{ContentRequest, FallbackReason, NetworkBridge, TransmitMode, TransportTransition, VoiceTransportState};
 use crate::sound::{SoundEngine, SoundEvent};
-use crate::state::{forget_channels, forget_session, KeyCombo, LocalUserPrefs, Roster, RowFilters, RowKind, SettingsStore, ShortcutAction};
+use crate::state::{
+    forget_channels, forget_session, Channel, KeyCombo, LocalUserPrefs, Roster, RowFilters, RowKind, SettingsStore, ShortcutAction, User,
+};
 use crate::ui::colors::TransportIconTone;
 use crate::ui::ChatView;
 use crate::ui::roster_actions;
@@ -180,6 +183,10 @@ pub struct RosterView {
     row_focus: FocusHandle,
     /// F06: keeps the keyboard-selected row scrolled into view.
     scroll_handle: UniformListScrollHandle,
+    /// The users whose rows were last drawn.
+    visible_users: BTreeSet<u32>,
+    /// Every avatar gpui may hold in decoded form, by address, so that it is told when one is no longer used.
+    drawn_avatars: BTreeMap<usize, Arc<gpui::Image>>,
     /// F34 (STEP 9.8): re-renders the empty state when the connection status changes.
     _status_subscription: Subscription,
 }
@@ -189,6 +196,16 @@ pub struct RosterView {
 pub(crate) struct PermissionsChanged;
 
 impl EventEmitter<PermissionsChanged> for RosterView {}
+
+/// The user asked for the details of the row that is now selected.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShowDetails;
+
+impl EventEmitter<ShowDetails> for RosterView {}
+
+/// How much memory decoded avatars may take before those out of sight are dropped. They are asked for again when their
+/// row comes back.
+const AVATAR_MEMORY: usize = 64 * 1024 * 1024;
 
 impl RosterView {
     /// Bugfix: `self_mute`/`self_deaf` seed the toolbar's initial state from `state::Settings` (the
@@ -213,6 +230,8 @@ impl RosterView {
             list_focus: cx.focus_handle(),
             row_focus: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
+            visible_users: BTreeSet::new(),
+            drawn_avatars: BTreeMap::new(),
             _status_subscription: crate::ui::connection_status::observe(cx),
         }
     }
@@ -232,7 +251,6 @@ impl RosterView {
         self.collapsed.contains(&channel_id)
     }
 
-    #[cfg(test)]
     pub(crate) fn selected(&self) -> Option<RowKind> {
         self.selected
     }
@@ -445,6 +463,68 @@ impl RosterView {
         }
     }
 
+    /// Selects a row and shows its details in the panel at the right.
+    pub(crate) fn show_details(&mut self, kind: RowKind, cx: &mut Context<Self>) {
+        self.select(kind);
+        cx.emit(ShowDetails);
+        cx.notify();
+    }
+
+    /// Asks for the avatars of `sessions` that the server only announced.
+    pub(crate) fn request_avatars(&mut self, sessions: impl IntoIterator<Item = u32>) {
+        let users = &mut self.roster.users;
+        let wanted: Vec<u32> =
+            sessions.into_iter().filter(|session| users.get_mut(session).is_some_and(|user| user.avatar.start_request())).collect();
+        if !wanted.is_empty() {
+            self.net.request_content(ContentRequest::Avatars(wanted));
+        }
+    }
+
+    /// Asks for the avatar and the comment of `session`, where the server only announced them.
+    pub(crate) fn request_user_content(&mut self, session: u32) {
+        self.request_avatars([session]);
+        if self.roster.users.get_mut(&session).is_some_and(|user| user.comment.start_request()) {
+            self.net.request_content(ContentRequest::Comment(session));
+        }
+    }
+
+    /// Asks for the description of `channel_id`, where the server only announced it.
+    pub(crate) fn request_channel_description(&mut self, channel_id: u32) {
+        if self.roster.channels.get_mut(&channel_id).is_some_and(|channel| channel.description.start_request()) {
+            self.net.request_content(ContentRequest::Description(channel_id));
+        }
+    }
+
+    /// Notes which users' rows are on screen and asks for their avatars.
+    fn show_users(&mut self, sessions: BTreeSet<u32>) {
+        self.request_avatars(sessions.iter().copied());
+        self.visible_users = sessions;
+    }
+
+    /// Drops the avatars out of sight when all together take more than `limit`, and tells gpui to forget the decoded
+    /// form of every avatar nobody holds any more.
+    fn trim_avatars(&mut self, limit: usize, cx: &mut App) {
+        let loaded = |users: &BTreeMap<u32, User>| users.values().filter_map(|user| user.avatar.value()).map(crate::state::Avatar::decoded_size).sum::<usize>();
+        if loaded(&self.roster.users) > limit {
+            for (session, user) in &mut self.roster.users {
+                let in_use = self.visible_users.contains(session) || user.talking || self.selected == Some(RowKind::User(*session));
+                if !in_use {
+                    user.avatar.unload();
+                }
+            }
+        }
+        for avatar in self.roster.users.values().filter_map(|user| user.avatar.value()) {
+            self.drawn_avatars.entry(Arc::as_ptr(avatar.image()) as usize).or_insert_with(|| avatar.image().clone());
+        }
+        self.drawn_avatars.retain(|_, image| {
+            let used = Arc::strong_count(image) > 1;
+            if !used {
+                image.clone().remove_asset(cx);
+            }
+            used
+        });
+    }
+
     /// Asks the server what the local user may do in `channel_id`, unless that is known or already asked.
     pub(crate) fn request_permissions(&mut self, channel_id: u32) {
         if self.roster.start_permission_request(channel_id) {
@@ -547,6 +627,7 @@ impl RosterView {
 
 impl Render for RosterView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.trim_avatars(AVATAR_MEMORY, cx);
         let rows = self.visible_rows();
         let state = Rc::new(RowRenderState {
             roster: self.roster.clone(),
@@ -605,6 +686,12 @@ impl Render for RosterView {
                     .on_action(cx.listener(|this, _: &ActivateRow, window, cx| this.activate_selected(window, cx)))
                     .child(
                 uniform_list("roster-rows", rows.len(), move |range, _window, cx| {
+                    let users = rows[range.clone()].iter().filter_map(|row| match row.kind {
+                        RowKind::User(session) => Some(session),
+                        RowKind::Channel(_) => None,
+                    });
+                    let users = users.collect();
+                    view.update(cx, |view, _| view.show_users(users));
                     range.map(|ix| render_row(rows[ix], &state, view.clone(), net.clone(), cx)).collect::<Vec<_>>()
                 })
                 .track_scroll(&self.scroll_handle)
@@ -801,15 +888,18 @@ struct RowRenderState {
 }
 
 /// The accessible name of a channel row, with the states it shows.
-fn channel_row_label(name: &str, collapsed: bool, hidden: bool) -> String {
-    let mut label = format!("{name}, channel");
-    if collapsed {
-        label.push_str(", collapsed");
-    }
-    if hidden {
-        label.push_str(", hidden");
-    }
-    label
+fn channel_row_label(name: &str, marks: ChannelMarks) -> String {
+    let marks = [(marks.collapsed, "collapsed"), (marks.locked, "can't enter"), (marks.has_description, "has a description"), (marks.hidden, "hidden")];
+    marks.iter().filter(|(shown, _)| *shown).fold(format!("{name}, channel"), |label, (_, mark)| format!("{label}, {mark}"))
+}
+
+/// What a channel row shows beside the name.
+#[derive(Debug, Clone, Copy, Default)]
+struct ChannelMarks {
+    collapsed: bool,
+    hidden: bool,
+    locked: bool,
+    has_description: bool,
 }
 
 /// The accessible name of a user row (F06/F08): the name plus the states the row shows as icons or a
@@ -832,6 +922,9 @@ pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool, prefs: &L
         label.push_str(", deafened");
     } else if user.mute || user.self_mute {
         label.push_str(", muted");
+    }
+    if user.comment.exists() {
+        label.push_str(", has a comment");
     }
     for icon in super::local_pref_icons(prefs) {
         label.push_str(", ");
@@ -932,12 +1025,15 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             let collapsed = state.collapsed.contains(&channel_id);
             // Only listed while "Show hidden channels" is on.
             let hidden = view.read(cx).is_channel_hidden(channel_id);
+            let channel = roster.channels.get(&channel_id);
+            let locked = channel.is_some_and(Channel::is_locked);
+            let has_description = channel.is_some_and(|channel| channel.description.exists());
             let foreground = if hidden { cx.theme().muted_foreground } else { cx.theme().secondary_foreground };
             let list_item = ListItem::new(("roster-channel", channel_id as u64))
                 .w_full()
                 .selected(is_selected)
                 .pl(indent)
-                .accessibility_label(channel_row_label(&name, has_children && collapsed, hidden))
+                .accessibility_label(channel_row_label(&name, ChannelMarks { collapsed: has_children && collapsed, hidden, locked, has_description }))
                 // Secondary background (STEP 5.2) on top of the bold name + icon (STEP 5.1) so channels
                 // read as distinct group headers rather than just slightly-bolder user rows.
                 .bg(cx.theme().secondary)
@@ -980,6 +1076,13 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                         // (see `ui::assets`'s doc) since `gpui-component`'s `IconName` has no such icon.
                         .child(Icon::empty().path("icons/rumble/users.svg").text_color(foreground))
                         .child(div().font_weight(FontWeight::BOLD).text_color(foreground).child(name.clone()))
+                        .children(locked.then(|| {
+                            div()
+                                .id("locked-channel")
+                                .child(Icon::empty().path("icons/rumble/lock.svg").text_color(foreground))
+                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("You can't enter this channel").build(window, cx))
+                        }))
+                        .children(has_description.then(|| details_icon(row_kind, "Description", foreground, view.clone())))
                         .children(hidden.then(|| {
                             div()
                                 .id("hidden-channel")
@@ -1005,7 +1108,7 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             let status_icon = user.and_then(super::user_status_icon_path);
             let prefs = view.read(cx).effective_local_prefs(cx, session, user.and_then(|u| u.cert_hash.as_deref()));
             let row_label = user.map(|u| user_row_label(u, roster.my_session == Some(session), &prefs, roster.voice_transport)).unwrap_or_default();
-            let avatar = user.and_then(|u| u.texture.as_deref()).and_then(super::decode_avatar);
+            let avatar = user.and_then(|u| u.avatar.value()).map(|avatar| avatar.image().clone());
             let is_self = roster.my_session == Some(session);
             let transport = roster.voice_transport.filter(|_| is_self).and_then(transport_icon);
             let list_item = ListItem::new(("roster-user", session as u64))
@@ -1048,6 +1151,10 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                         // the ring's colour alone (the row's accessible name says "talking" too).
                         .child(div().when(talking, |el| el.font_weight(FontWeight::BOLD)).child(name.clone()))
                         .children(prefs.nickname.clone().map(|nickname| div().text_color(cx.theme().muted_foreground).child(nickname)))
+                        .children(
+                            user.is_some_and(|user| user.comment.exists())
+                                .then(|| details_icon(row_kind, "Comment", cx.theme().muted_foreground, view.clone())),
+                        )
                         // Mute/deafen status as an icon (STEP 5.2) instead of a text label — reuses the
                         // same vendored mic/volume icons as the self mute/deafen toolbar buttons.
                         .children(status_icon.map(|path| Icon::empty().path(path).text_color(cx.theme().muted_foreground)))
@@ -1102,6 +1209,21 @@ fn wrap_with_context_menu(
         .context_menu(menu_fn)
         .child(list_item)
         .into_any_element()
+}
+
+/// The icon of a row with a text to read; a click opens the details.
+fn details_icon(row: RowKind, tooltip: &'static str, color: gpui::Hsla, view: Entity<RosterView>) -> impl IntoElement {
+    div()
+        .id("details-icon")
+        .debug_selector(move || format!("details-icon-{row:?}"))
+        .cursor_pointer()
+        .child(Icon::empty().path("icons/rumble/message-square-text.svg").text_color(color))
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip).build(window, cx))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            view.update(cx, |view, cx| view.show_details(row, cx));
+        })
 }
 
 /// The channel row's expand/collapse chevron (F26).
@@ -1195,8 +1317,12 @@ mod tests {
 
     #[test]
     fn a_channel_rows_accessible_name_includes_its_states() {
-        assert_eq!(channel_row_label("Lobby", false, false), "Lobby, channel");
-        assert_eq!(channel_row_label("Lobby", true, true), "Lobby, channel, collapsed, hidden");
+        assert_eq!(channel_row_label("Lobby", ChannelMarks::default()), "Lobby, channel");
+        assert_eq!(channel_row_label("Lobby", ChannelMarks { collapsed: true, hidden: true, ..Default::default() }), "Lobby, channel, collapsed, hidden");
+        assert_eq!(
+            channel_row_label("Staff", ChannelMarks { locked: true, has_description: true, ..Default::default() }),
+            "Staff, channel, can't enter, has a description"
+        );
     }
 
     #[test]
@@ -1340,6 +1466,50 @@ mod tests {
         assert_eq!(roster_empty_state(&status), not_connected);
         status.phase = Phase::ConnectionLost { reason: "Kicked.".to_string() };
         assert_eq!(roster_empty_state(&status), not_connected);
+    }
+
+    /// Bob's avatar is asked for once his row is drawn, stays while it is on screen, and is dropped out of sight when the
+    /// avatars take too much memory; gpui is told once nobody holds it.
+    #[gpui::test]
+    async fn avatars_are_asked_for_when_shown_and_dropped_when_out_of_sight(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(crate::ui::init);
+        let dir = std::env::temp_dir().join(format!("rumble-roster-avatar-test-{}", std::process::id()));
+        cx.update(|cx| cx.set_global(SettingsStore::at(dir.join("settings.toml"))));
+        let holder: Rc<RefCell<Option<Entity<RosterView>>>> = Rc::new(RefCell::new(None));
+        let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
+        let (_root, cx) = {
+            let holder = holder.clone();
+            cx.add_window_view(move |window, cx| {
+                let view = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
+                view.update(cx, |view, _| {
+                    view.roster = roster();
+                    let announced = UserState { session: Some(2), texture_hash: Some(vec![1; 20]), ..Default::default() };
+                    view.roster.apply_user_state(&announced);
+                });
+                *holder.borrow_mut() = Some(view.clone());
+                Root::new(view, window, cx)
+            })
+        };
+        let view = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(view.visible_users.contains(&2));
+            let picture = crate::state::avatar_test_support::png(64, 64);
+            assert!(!view.roster.users.get_mut(&2).unwrap().avatar.start_request(), "drawing the row asked already");
+            view.roster.apply_user_state(&UserState { session: Some(2), texture: Some(picture), ..Default::default() });
+            view.trim_avatars(0, cx);
+            assert!(view.roster.users[&2].avatar.value().is_some(), "on screen");
+            assert_eq!(view.drawn_avatars.len(), 1);
+            view.visible_users.clear();
+            view.trim_avatars(usize::MAX, cx);
+            assert!(view.roster.users[&2].avatar.value().is_some(), "there is room");
+            view.trim_avatars(0, cx);
+            assert!(view.roster.users[&2].avatar.value().is_none());
+            assert!(view.drawn_avatars.is_empty());
+            view.show_users(BTreeSet::from([2]));
+            assert!(!view.roster.users.get_mut(&2).unwrap().avatar.start_request(), "asked for again when it comes back");
+        });
     }
 
     /// F34: the empty state replaces the list until the first channel arrives.

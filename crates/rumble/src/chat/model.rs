@@ -182,6 +182,18 @@ pub enum ImageMime {
     Bmp,
 }
 
+impl From<ImageMime> for gpui::ImageFormat {
+    fn from(mime: ImageMime) -> Self {
+        match mime {
+            ImageMime::Png => Self::Png,
+            ImageMime::Jpeg => Self::Jpeg,
+            ImageMime::Gif => Self::Gif,
+            ImageMime::Webp => Self::Webp,
+            ImageMime::Bmp => Self::Bmp,
+        }
+    }
+}
+
 impl ImageMime {
     /// Maps an `image`-crate-sniffed format to the small subset this app supports displaying —
     /// `None` for anything else, so callers fall back to "show nothing"/a placeholder rather than a

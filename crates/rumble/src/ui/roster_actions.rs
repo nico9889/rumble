@@ -15,7 +15,7 @@ use gpui_component::{v_flex, WindowExt};
 
 use crate::chat::markdown_to_html;
 use crate::net::NetworkBridge;
-use crate::state::{LocalUserPrefs, MessageScope};
+use crate::state::{LocalUserPrefs, MessageScope, RowKind};
 use crate::ui::roster::PermissionsChanged;
 use crate::ui::roster_menu::{self, ChannelEntry, ModerationEntry, UserEntry, UserMenu};
 use crate::ui::RosterView;
@@ -128,6 +128,9 @@ fn user_item(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge
                 net.move_user_to_channel(session, mine);
             }
         }),
+        UserEntry::Information => PopupMenuItem::new("Information").on_click(move |_, _window, cx| {
+            view.update(cx, |view, cx| view.show_details(RowKind::User(session), cx));
+        }),
         UserEntry::Moderate(entry) => moderation_item(entry, &view, &net, session, cx),
     }
 }
@@ -223,6 +226,9 @@ fn channel_item(entry: ChannelEntry, view: &Entity<RosterView>, net: &Rc<Network
         }),
         ChannelEntry::CopyLink => PopupMenuItem::new("Copy link").on_click(move |_, _window, cx| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(channel_url(channel_id, &name)));
+        }),
+        ChannelEntry::Description => PopupMenuItem::new("Description").on_click(move |_, _window, cx| {
+            view.update(cx, |view, cx| view.show_details(RowKind::Channel(channel_id), cx));
         }),
         ChannelEntry::Pin => {
             let pinned = roster_view.is_channel_pinned(channel_id);
