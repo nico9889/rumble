@@ -869,18 +869,21 @@ fn main() {
                             preview = %text_message.message.chars().take(500).collect::<String>(),
                             "incoming text message"
                         );
-                        let sender_name = match text_message.actor {
-                            Some(actor) => {
-                                roster.update(cx, |view, _cx| view.roster().user_display_name(actor).map(String::from))
-                            }
-                            None => None,
+                        let (sender_name, ignored) = match text_message.actor {
+                            Some(actor) => roster.update(cx, |view, cx| {
+                                (view.roster().user_display_name(actor).map(String::from), view.ignores_messages_from(cx, actor))
+                            }),
+                            None => (None, false),
                         };
-                        let sound = chat.update(cx, |view, cx| {
-                            let sound = view.push_incoming(&text_message, sender_name);
-                            cx.notify();
-                            sound
-                        });
-                        sounds_to_play.push(sound);
+                        // "Ignore messages": dropped without a trace or a sound, as upstream (`msgTextMessage`).
+                        if !ignored {
+                            let sound = chat.update(cx, |view, cx| {
+                                let sound = view.push_incoming(&text_message, sender_name);
+                                cx.notify();
+                                sound
+                            });
+                            sounds_to_play.push(sound);
+                        }
                     }
                 }
 

@@ -105,7 +105,7 @@ use gpui::{
 };
 use gpui_component::{avatar::Avatar, button::Button, h_flex, v_flex, window_border, ActiveTheme, Icon, IconName, Sizable, Size};
 
-use crate::state::{Roster, User};
+use crate::state::{LocalUserPrefs, Roster, User};
 use crate::ui::single_window::SingleWindow;
 use crate::ui::RosterView;
 
@@ -194,7 +194,10 @@ impl Render for TalkingUiWindow {
                 v_flex()
                     .gap_1()
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child(channel_name))
-                    .children(talkers.into_iter().map(|user| render_talker(user, cx)))
+                    .children(talkers.into_iter().map(|user| {
+                        let prefs = roster_view.effective_local_prefs(cx, user.session, user.cert_hash.as_deref());
+                        render_talker(user, &prefs, cx)
+                    }))
                     .into_any_element()
             }
         };
@@ -247,7 +250,7 @@ fn talking_users_in_channel(roster: &Roster, channel_id: u32) -> Vec<&User> {
 /// for its own user rows, minus the click/selection handling this read-only window has no use for.
 /// Every user reaching this function is already known to be talking (the caller already filtered), so
 /// the talking-border highlight is unconditional here, unlike `ui::roster`'s own conditional one.
-fn render_talker(user: &User, cx: &App) -> impl IntoElement {
+fn render_talker(user: &User, prefs: &LocalUserPrefs, cx: &App) -> impl IntoElement {
     let avatar = user.texture.as_deref().and_then(super::decode_avatar);
     let status_icon = super::user_status_icon_path(user);
 
@@ -264,7 +267,13 @@ fn render_talker(user: &User, cx: &App) -> impl IntoElement {
         )
         // STEP 9.5 (F08): bold as well as ringed, so the state isn't carried by colour alone.
         .child(div().font_weight(gpui::FontWeight::BOLD).child(user.name.clone()))
-        .children(status_icon.map(|path| Icon::empty().path(path).text_color(cx.theme().muted_foreground)))
+        .children(prefs.nickname.clone().map(|nickname| div().text_color(cx.theme().muted_foreground).child(nickname)))
+        .children(
+            status_icon
+                .into_iter()
+                .chain(super::local_pref_icons(prefs).map(|icon| icon.path))
+                .map(|path| Icon::empty().path(path).text_color(cx.theme().muted_foreground)),
+        )
 }
 
 #[cfg(test)]

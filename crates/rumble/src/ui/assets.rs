@@ -27,6 +27,9 @@
 //! The owner's "no text separators" rule (2026-12-12) adds `mail.svg`, `calendar.svg` and `fingerprint.svg`
 //! (Lucide `fingerprint-pattern`, as vendored by `gpui-kit-assets`): each detail of a saved identity (UX-36)
 //! is its own item with an icon instead of a " · "-joined line.
+//!
+//! STEP 9.17 adds `ear-off.svg` and `message-square-off.svg` (Lucide, as vendored by `gpui-kit-assets`): the
+//! user is muted for me, or their messages are ignored.
 
 use std::borrow::Cow;
 
@@ -44,6 +47,8 @@ const CABLE: &[u8] = include_bytes!("../../assets/icons/rumble/cable.svg");
 const MAIL: &[u8] = include_bytes!("../../assets/icons/rumble/mail.svg");
 const CALENDAR: &[u8] = include_bytes!("../../assets/icons/rumble/calendar.svg");
 const FINGERPRINT: &[u8] = include_bytes!("../../assets/icons/rumble/fingerprint.svg");
+const EAR_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/ear-off.svg");
+const MESSAGE_SQUARE_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/message-square-off.svg");
 
 pub struct Assets;
 
@@ -62,6 +67,8 @@ impl AssetSource for Assets {
             "icons/rumble/mail.svg" => Some(MAIL),
             "icons/rumble/calendar.svg" => Some(CALENDAR),
             "icons/rumble/fingerprint.svg" => Some(FINGERPRINT),
+            "icons/rumble/ear-off.svg" => Some(EAR_OFF),
+            "icons/rumble/message-square-off.svg" => Some(MESSAGE_SQUARE_OFF),
             _ => None,
         };
         if let Some(bytes) = rumble_icon {
@@ -85,6 +92,8 @@ impl AssetSource for Assets {
             "icons/rumble/mail.svg",
             "icons/rumble/calendar.svg",
             "icons/rumble/fingerprint.svg",
+            "icons/rumble/ear-off.svg",
+            "icons/rumble/message-square-off.svg",
         ];
         items.extend(RUMBLE_ICONS.iter().filter(|p| p.starts_with(path)).map(|p| SharedString::from(*p)));
         Ok(items)

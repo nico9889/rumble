@@ -170,7 +170,7 @@ someone, moving a user.
 ## 5. Wave 2: interface fixes
 
 The review of the whole application first planned here is dropped (owner, 2026-12-21). The wave fixes the problems the
-owner reports from the builds, and B4. Questions about a later wave's own screens are settled in that wave's plan.
+owner reports from the builds, and B4. The first report is done (`STEP_9.17_local_preferences_shown.md`); B4 is open. Questions about a later wave's own screens are settled in that wave's plan.
 
 ## 6. Decisions for the owner
 

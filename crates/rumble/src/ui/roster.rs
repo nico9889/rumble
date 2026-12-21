@@ -332,12 +332,18 @@ impl RosterView {
         }
     }
 
+    /// Whether the local user chose "Ignore messages" for `session`.
+    pub fn ignores_messages_from(&self, cx: &App, session: u32) -> bool {
+        let cert_hash = self.roster.users.get(&session).and_then(|u| u.cert_hash.as_deref());
+        self.effective_local_prefs(cx, session, cert_hash).local_ignore
+    }
+
     /// Persists (or, for an anonymous user, remembers in-session) `prefs` for `session`, and applies
     /// the two prefs with a real-time audio effect (Local Mute/Volume) via the network bridge. Every
     /// write path in `ui::roster_actions` (toggle Local Mute/Ignore, set a nickname, adjust volume)
     /// funnels through here so those two stay in sync with storage rather than each caller remembering
     /// to send both `ConnectionCommand`s itself.
-    pub(crate) fn set_local_prefs(&mut self, cx: &mut App, session: u32, cert_hash: Option<&str>, prefs: LocalUserPrefs) {
+    pub(crate) fn set_local_prefs(&mut self, cx: &mut Context<Self>, session: u32, cert_hash: Option<&str>, prefs: LocalUserPrefs) {
         match cert_hash {
             Some(hash) => cx.global_mut::<SettingsStore>().set_local_user_prefs(hash, prefs.clone()),
             None if prefs == LocalUserPrefs::default() => {
@@ -349,6 +355,7 @@ impl RosterView {
         }
         self.net.set_local_mute(session, prefs.local_mute);
         self.net.set_local_volume(session, prefs.local_volume);
+        cx.notify();
     }
 
     /// STEP 8.1: re-applies this user's persisted Local Mute/Volume to the network thread's per-session
@@ -778,8 +785,12 @@ struct RowRenderState {
 /// ring, so a screen reader hears them too. The own row also says when voice goes through TCP, as its
 /// transport icon shows (WP-R02 part 2; since STEP 9.8 nothing is said over UDP, where no icon is shown
 /// either); other rows never do.
-pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool, transport: Option<VoiceTransportState>) -> String {
+pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool, prefs: &LocalUserPrefs, transport: Option<VoiceTransportState>) -> String {
     let mut label = user.name.clone();
+    if let Some(nickname) = &prefs.nickname {
+        label.push_str(", nickname ");
+        label.push_str(nickname);
+    }
     if is_self {
         label.push_str(" (you)");
     }
@@ -790,6 +801,10 @@ pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool, transport
         label.push_str(", deafened");
     } else if user.mute || user.self_mute {
         label.push_str(", muted");
+    }
+    for icon in super::local_pref_icons(prefs) {
+        label.push_str(", ");
+        label.push_str(&icon.label.to_lowercase());
     }
     if let Some(spoken) = transport.filter(|_| is_self).and_then(transport_spoken) {
         label.push_str(", ");
@@ -948,7 +963,8 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             let name = user.map(|u| u.name.clone()).unwrap_or_default();
             let talking = user.is_some_and(|u| u.talking);
             let status_icon = user.and_then(super::user_status_icon_path);
-            let row_label = user.map(|u| user_row_label(u, roster.my_session == Some(session), roster.voice_transport)).unwrap_or_default();
+            let prefs = view.read(cx).effective_local_prefs(cx, session, user.and_then(|u| u.cert_hash.as_deref()));
+            let row_label = user.map(|u| user_row_label(u, roster.my_session == Some(session), &prefs, roster.voice_transport)).unwrap_or_default();
             let avatar = user.and_then(|u| u.texture.as_deref()).and_then(super::decode_avatar);
             let is_self = roster.my_session == Some(session);
             let transport = roster.voice_transport.filter(|_| is_self).and_then(transport_icon);
@@ -991,9 +1007,17 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                         // STEP 9.5 (F08): a talking user's name is also bold, so the state isn't carried by
                         // the ring's colour alone (the row's accessible name says "talking" too).
                         .child(div().when(talking, |el| el.font_weight(FontWeight::BOLD)).child(name.clone()))
+                        .children(prefs.nickname.clone().map(|nickname| div().text_color(cx.theme().muted_foreground).child(nickname)))
                         // Mute/deafen status as an icon (STEP 5.2) instead of a text label — reuses the
                         // same vendored mic/volume icons as the self mute/deafen toolbar buttons.
                         .children(status_icon.map(|path| Icon::empty().path(path).text_color(cx.theme().muted_foreground)))
+                        // What the local user set on this user (STEP 9.17); nobody else sees it.
+                        .children(super::local_pref_icons(&prefs).map(|icon| {
+                            div()
+                                .id(icon.path)
+                                .child(Icon::empty().path(icon.path).text_color(cx.theme().muted_foreground))
+                                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.label).build(window, cx))
+                        }))
                         // WP-R02 part 2 (R-D1, R-D2 as amended in STEP 9.8): voice through TCP, on the own
                         // row only, after the name and the mute/deafen icon; the tooltip says why. Nothing
                         // over UDP.
@@ -1133,12 +1157,25 @@ mod tests {
     fn a_user_rows_accessible_name_includes_its_states() {
         let roster = roster();
         let mut me = roster.users[&1].clone();
-        assert_eq!(user_row_label(&me, true, None), "me (you)");
+        assert_eq!(user_row_label(&me, true, &LocalUserPrefs::default(), None), "me (you)");
         me.talking = true;
         me.self_mute = true;
-        assert_eq!(user_row_label(&me, true, None), "me (you), talking, muted");
+        assert_eq!(user_row_label(&me, true, &LocalUserPrefs::default(), None), "me (you), talking, muted");
         me.self_deaf = true;
-        assert_eq!(user_row_label(&me, false, None), "me, talking, deafened");
+        assert_eq!(user_row_label(&me, false, &LocalUserPrefs::default(), None), "me, talking, deafened");
+    }
+
+    /// STEP 9.17: "Mute for me" and "Ignore messages" left no trace on the row.
+    #[test]
+    fn a_user_rows_accessible_name_includes_the_local_prefs() {
+        let mut bob = roster().users[&2].clone();
+        bob.self_mute = true;
+        let muted = LocalUserPrefs { local_mute: true, ..Default::default() };
+        assert_eq!(user_row_label(&bob, false, &muted, None), "bob, muted, muted for me");
+        let named = LocalUserPrefs { nickname: Some("Robert".to_string()), ..Default::default() };
+        assert_eq!(user_row_label(&bob, false, &named, None), "bob, nickname Robert, muted");
+        let both = LocalUserPrefs { local_ignore: true, ..muted };
+        assert_eq!(user_row_label(&bob, false, &both, None), "bob, muted, muted for me, messages ignored");
     }
 
     /// WP-R02 part 2: the own row's accessible name says when voice goes through TCP; other rows never do.
@@ -1149,11 +1186,11 @@ mod tests {
         let bob = roster.users[&2].clone();
         let fallback = Some(VoiceTransportState::Fallback(FallbackReason::CannotSend));
         // STEP 9.8: nothing is said over UDP, where no icon is shown either.
-        assert_eq!(user_row_label(&me, true, Some(VoiceTransportState::Udp { confirmed: true })), "me (you)");
-        assert_eq!(user_row_label(&me, true, Some(VoiceTransportState::Udp { confirmed: false })), "me (you)");
-        assert_eq!(user_row_label(&me, true, fallback), "me (you), voice over TCP (fallback)");
-        assert_eq!(user_row_label(&me, true, Some(VoiceTransportState::Forced)), "me (you), voice over TCP (Force TCP)");
-        assert_eq!(user_row_label(&bob, false, fallback), "bob");
+        assert_eq!(user_row_label(&me, true, &LocalUserPrefs::default(), Some(VoiceTransportState::Udp { confirmed: true })), "me (you)");
+        assert_eq!(user_row_label(&me, true, &LocalUserPrefs::default(), Some(VoiceTransportState::Udp { confirmed: false })), "me (you)");
+        assert_eq!(user_row_label(&me, true, &LocalUserPrefs::default(), fallback), "me (you), voice over TCP (fallback)");
+        assert_eq!(user_row_label(&me, true, &LocalUserPrefs::default(), Some(VoiceTransportState::Forced)), "me (you), voice over TCP (Force TCP)");
+        assert_eq!(user_row_label(&bob, false, &LocalUserPrefs::default(), fallback), "bob");
     }
 
     /// WP-R02 part 2 (R-D6): a chat line on every automatic fallback and return, upstream's sentences;
@@ -1289,6 +1326,21 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("roster-empty").is_none(), "the list replaces the empty state");
         assert!(cx.debug_bounds("roster-list").is_some());
+
+        // STEP 9.17: changing a local preference repaints the row, and "Ignore messages" is read back.
+        let repaints = Rc::new(std::cell::Cell::new(0));
+        let _observer = cx.update(|_, cx| {
+            let repaints = repaints.clone();
+            cx.observe(&view, move |_, _| repaints.set(repaints.get() + 1))
+        });
+        view.update(cx, |view, cx| {
+            assert!(!view.ignores_messages_from(cx, 2));
+            view.set_local_prefs(cx, 2, None, LocalUserPrefs { local_ignore: true, ..Default::default() });
+            assert!(view.ignores_messages_from(cx, 2));
+            assert!(!view.ignores_messages_from(cx, 1));
+        });
+        cx.run_until_parked();
+        assert_eq!(repaints.get(), 1);
     }
 
     #[test]
