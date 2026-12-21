@@ -5,6 +5,9 @@ A list of features present in the original Qt client that are not yet planned in
 (see the rule in `PLAN.md` → "Conventions"). It is not a prioritized backlog: each item should be picked up
 with a dedicated `/grill-me` session when it is decided to plan it into a proper STEP.
 
+Since 2026-12-21 the order in which these are taken up is planned in `WP-R04-parity-waves.md`. An item leaves this list when
+its wave is done.
+
 ## Identified during STEP 9 (grilling of 2026-07-30)
 
 These emerged from comparing `GlobalShortcutType` (`mumble/src/mumble/GlobalShortcutTypes.h`) with the features
