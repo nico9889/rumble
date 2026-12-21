@@ -13,6 +13,7 @@ pub mod image_viewer;
 pub mod keystroke_capture;
 mod roster;
 mod roster_actions;
+mod roster_menu;
 pub mod server_list;
 pub mod settings;
 mod single_window;

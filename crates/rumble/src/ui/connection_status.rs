@@ -79,6 +79,8 @@ impl ConnectionStatus {
             | NetEvent::UserRemove(_)
             | NetEvent::InitialSyncComplete
             | NetEvent::PermissionDenied(_)
+            | NetEvent::PermissionsGranted { .. }
+            | NetEvent::PermissionsDropped
             | NetEvent::TextMessage(_)
             | NetEvent::ServerConfig(_)
             | NetEvent::VoiceUnavailable { .. }

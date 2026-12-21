@@ -4,6 +4,7 @@
 
 mod chat;
 mod key_combo;
+mod permissions;
 mod preferences;
 mod roster;
 mod settings;
@@ -12,6 +13,7 @@ mod window_geometry;
 
 pub use chat::{format_permission_denied, format_timestamp, ChatLog, ChatMessage, MessageScope};
 pub use key_combo::KeyCombo;
+pub use permissions::KnownPermissions;
 pub use preferences::LinkWarningPreference;
 pub use roster::{forget_channels, forget_session, Roster, RosterEvent, Row, RowFilters, RowKind, User};
 pub use settings::{LocalUserPrefs, SettingsStore};
@@ -45,6 +47,8 @@ impl ConnectionState {
             | NetEvent::UserRemove(_)
             | NetEvent::InitialSyncComplete
             | NetEvent::PermissionDenied(_)
+            | NetEvent::PermissionsGranted { .. }
+            | NetEvent::PermissionsDropped
             | NetEvent::TextMessage(_)
             | NetEvent::ServerConfig(_)
             | NetEvent::VoiceUnavailable { .. }

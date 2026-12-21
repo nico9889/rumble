@@ -4402,7 +4402,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "mumble-client"
 version = "0.1.0"
-source = "git+https://github.com/Mello-Bot/librumble?rev=498caa95b3d46a5f4dbbfed9c0ef9de2dd3d55a9#498caa95b3d46a5f4dbbfed9c0ef9de2dd3d55a9"
+source = "git+https://github.com/Mello-Bot/librumble?rev=015d069ffe6a789e0b317d0686bd1e4b11c0d5a6#015d069ffe6a789e0b317d0686bd1e4b11c0d5a6"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -4419,7 +4419,7 @@ dependencies = [
 [[package]]
 name = "mumble-crypto"
 version = "0.1.0"
-source = "git+https://github.com/Mello-Bot/librumble?rev=498caa95b3d46a5f4dbbfed9c0ef9de2dd3d55a9#498caa95b3d46a5f4dbbfed9c0ef9de2dd3d55a9"
+source = "git+https://github.com/Mello-Bot/librumble?rev=015d069ffe6a789e0b317d0686bd1e4b11c0d5a6#015d069ffe6a789e0b317d0686bd1e4b11c0d5a6"
 dependencies = [
  "aes",
  "getrandom 0.4.3",
@@ -4429,7 +4429,7 @@ dependencies = [
 [[package]]
 name = "mumble-proto"
 version = "0.1.0"
-source = "git+https://github.com/Mello-Bot/librumble?rev=498caa95b3d46a5f4dbbfed9c0ef9de2dd3d55a9#498caa95b3d46a5f4dbbfed9c0ef9de2dd3d55a9"
+source = "git+https://github.com/Mello-Bot/librumble?rev=015d069ffe6a789e0b317d0686bd1e4b11c0d5a6#015d069ffe6a789e0b317d0686bd1e4b11c0d5a6"
 dependencies = [
  "prost",
  "prost-build",

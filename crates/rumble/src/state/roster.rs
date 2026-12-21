@@ -23,9 +23,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mumble_client::mumble_proto::tcp::{ChannelState, UserRemove, UserState};
+use mumble_client::permissions::Permissions;
 
 use crate::net::VoiceTransportState;
 use crate::sound::SoundEvent;
+use crate::state::KnownPermissions;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Channel {
@@ -74,9 +76,16 @@ pub struct User {
     /// persisted per certificate, matching the original client's buddy-list-style identity, not per
     /// session (a session id is only valid for the current connection).
     pub cert_hash: Option<String>,
+    /// The number of the user's registration on this server, `None` when unregistered. 0 is the SuperUser.
+    pub user_id: Option<u32>,
 }
 
 impl User {
+    /// Whether this is the server's SuperUser, who may do almost anything and whom nobody else may act on.
+    pub fn is_superuser(&self) -> bool {
+        self.user_id == Some(0)
+    }
+
     fn new(session: u32) -> Self {
         Self {
             session,
@@ -92,6 +101,7 @@ impl User {
             texture: None,
             talking: false,
             cert_hash: None,
+            user_id: None,
         }
     }
 }
@@ -144,6 +154,8 @@ pub struct Roster {
     /// shown as an icon on the own user row. `None` before the voice path starts and when it is
     /// unavailable; cleared with the rest of the roster on (re)connect and disconnect.
     pub voice_transport: Option<VoiceTransportState>,
+    /// What the server lets the local user do, as far as it has said. Read it through [`Self::permissions_in`].
+    pub permissions: KnownPermissions,
 }
 
 impl Roster {
@@ -153,6 +165,39 @@ impl Roster {
     /// has arrived (or before `my_session` itself is known).
     pub fn my_channel_id(&self) -> Option<u32> {
         self.users.get(&self.my_session?).map(|u| u.channel_id)
+    }
+
+    /// Whether the local user listens to `channel_id` without being in it.
+    pub fn is_listening_to(&self, channel_id: u32) -> bool {
+        self.my_session.and_then(|session| self.users.get(&session)).is_some_and(|user| user.listening_channels.contains(&channel_id))
+    }
+
+    /// The local user's permissions in `channel_id`, `None` while the server has not said.
+    ///
+    /// The server never answers the SuperUser's questions, so theirs are known without asking.
+    pub fn permissions_in(&self, channel_id: u32) -> Option<Permissions> {
+        if self.i_am_superuser() {
+            return Some(Permissions::ALL);
+        }
+        self.permissions.get(channel_id)
+    }
+
+    /// Records the server's answer about `channel_id`. Channels this port has no record of are ignored, so a server
+    /// cannot grow the table with made-up ids; the root is accepted before the channel list arrives.
+    pub fn apply_permissions(&mut self, channel_id: u32, permissions: Permissions) {
+        if channel_id == 0 || self.channels.contains_key(&channel_id) {
+            self.permissions.grant(channel_id, permissions);
+        }
+    }
+
+    /// Whether the server must be asked about `channel_id` now. The caller sends the question.
+    #[must_use]
+    pub fn start_permission_request(&mut self, channel_id: u32) -> bool {
+        !self.i_am_superuser() && self.channels.contains_key(&channel_id) && self.permissions.start_request(channel_id)
+    }
+
+    fn i_am_superuser(&self) -> bool {
+        self.my_session.and_then(|session| self.users.get(&session)).is_some_and(User::is_superuser)
     }
 
     /// Silently upserts a `ChannelState` delta — only the fields actually present in `cs` are applied,
@@ -213,6 +258,7 @@ impl Roster {
         for user in self.users.values_mut() {
             user.listening_channels.retain(|id| !subtree.contains(id));
         }
+        self.permissions.forget(&subtree);
         Some(subtree)
     }
 
@@ -277,6 +323,9 @@ impl Roster {
                 }
                 _ => user.cert_hash = hash,
             }
+        }
+        if us.user_id.is_some() {
+            user.user_id = us.user_id;
         }
         if let Some(texture) = &us.texture {
             // The server also uses an empty `texture` delta to mean "avatar cleared" (matching the
@@ -796,6 +845,31 @@ mod tests {
     #[test]
     fn my_channel_id_reflects_the_local_users_current_channel() {
         assert_eq!(synced_roster().my_channel_id(), Some(0));
+    }
+
+    #[test]
+    fn permissions_are_kept_for_known_channels_and_leave_with_them() {
+        let mut roster = synced_roster();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(5), parent: Some(0), ..Default::default() });
+        roster.apply_permissions(5, Permissions::ENTER);
+        roster.apply_permissions(77, Permissions::ENTER);
+        assert_eq!(roster.permissions_in(5), Some(Permissions::ENTER));
+        assert_eq!(roster.permissions_in(77), None, "a channel nobody has heard of");
+        assert!(!roster.start_permission_request(77));
+
+        roster.apply_channel_remove(5);
+        roster.apply_channel_state(&ChannelState { channel_id: Some(5), parent: Some(0), ..Default::default() });
+        assert_eq!(roster.permissions_in(5), None, "the server reused the id");
+        assert!(roster.start_permission_request(5));
+    }
+
+    /// The server never answers a `PermissionQuery` of the SuperUser.
+    #[test]
+    fn the_superuser_is_never_asked_about() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { session: roster.my_session, user_id: Some(0), ..Default::default() });
+        assert_eq!(roster.permissions_in(0), Some(Permissions::ALL));
+        assert!(!roster.start_permission_request(0));
     }
 
     #[test]

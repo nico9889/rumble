@@ -288,6 +288,7 @@ mod tests {
             texture: None,
             talking,
             cert_hash: None,
+            user_id: None,
         }
     }
 

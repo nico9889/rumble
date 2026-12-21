@@ -1872,7 +1872,8 @@ v1.
 
 ### Parity with the official client — planned in waves, see `WP-R04-parity-waves.md`
 Owner request of 2026-12-21: a few features at a time, one wave per STEP from 9.16 on, with an interface review as the
-second wave. The plan is proposed and waits for the owner's decisions. Its waves replace item 11 below.
+second wave. Accepted on 2026-12-21; wave 1 is done (`STEP_9.16_context_menus_by_permission.md`). Its waves replace item
+11 below.
 
 ## STEP — post-v1 (priority order)
 

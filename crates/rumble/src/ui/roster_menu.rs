@@ -1,0 +1,347 @@
+//! Which entries the roster's context menus show (WP-R04, wave 1, `planning/WP-R04-parity-waves.md` section 4).
+//!
+//! An entry is present only when it can work on this target now. These functions only choose;
+//! `ui::roster_actions` turns the choice into menu items.
+//!
+//! While the server has not said what is allowed, everyday entries are shown and administrative ones are not. The
+//! open menu is rebuilt when the answer arrives.
+
+use mumble_client::permissions::Permissions;
+
+use crate::net::MuteChange;
+use crate::state::{Roster, User};
+
+/// The root channel, whose permissions also cover the server-wide actions.
+pub(crate) const ROOT_CHANNEL: u32 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserEntry {
+    MuteMyself,
+    DeafenMyself,
+    SendMessage,
+    MuteForMe,
+    IgnoreMessages,
+    Volume,
+    Nickname,
+    JoinTheirChannel,
+    MoveToMyChannel,
+    Moderate(ModerationEntry),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModerationEntry {
+    ServerMute,
+    ServerDeafen,
+    PrioritySpeaker,
+    Kick,
+    Ban,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChannelEntry {
+    Join,
+    Listen,
+    SendMessage,
+    CopyLink,
+    Pin,
+    Hide,
+}
+
+/// A user's menu: groups of entries with a separator between them, then the "Moderation" submenu.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UserMenu {
+    pub groups: Vec<Vec<UserEntry>>,
+    pub moderation: Vec<ModerationEntry>,
+}
+
+/// An everyday action: offered unless the server said no.
+fn may(permissions: Option<Permissions>, needed: Permissions) -> bool {
+    permissions.is_none_or(|granted| allows(granted, needed))
+}
+
+/// An administrative action: offered only once the server said yes.
+fn may_administer(permissions: Option<Permissions>, needed: Permissions) -> bool {
+    permissions.is_some_and(|granted| allows(granted, needed))
+}
+
+/// `WRITE` stands for every permission an entry here needs, as in the official client.
+fn allows(granted: Permissions, needed: Permissions) -> bool {
+    granted.contains(needed) || granted.contains(Permissions::WRITE)
+}
+
+/// Collects the entries whose condition holds.
+fn present<E: Copy>(entries: &[(E, bool)]) -> Vec<E> {
+    entries.iter().filter(|(_, applies)| *applies).map(|(entry, _)| *entry).collect()
+}
+
+/// The menu of the user `session`. Empty for a user who has left.
+pub(crate) fn user_menu(roster: &Roster, session: u32) -> UserMenu {
+    let Some(user) = roster.users.get(&session) else { return UserMenu::default() };
+    let there = roster.permissions_in(user.channel_id);
+    // The server refuses every one of these actions on the SuperUser.
+    let moderates_there = !user.is_superuser() && may_administer(there, Permissions::MUTE_DEAFEN);
+
+    if roster.my_session == Some(session) {
+        // Undoing what the server did to oneself; silencing oneself is what Mute and Deafen are for.
+        let lifting = present(&[
+            (UserEntry::Moderate(ModerationEntry::ServerMute), moderates_there && (user.mute || user.suppress)),
+            (UserEntry::Moderate(ModerationEntry::ServerDeafen), moderates_there && user.deaf),
+            (UserEntry::Moderate(ModerationEntry::PrioritySpeaker), moderates_there),
+        ]);
+        let groups = [vec![UserEntry::MuteMyself, UserEntry::DeafenMyself], lifting];
+        return UserMenu { groups: groups.into_iter().filter(|group| !group.is_empty()).collect(), moderation: Vec::new() };
+    }
+
+    let root = roster.permissions_in(ROOT_CHANNEL);
+    let elsewhere = roster.my_channel_id().is_some_and(|mine| mine != user.channel_id);
+    let everyday = present(&[
+        (UserEntry::SendMessage, may(there, Permissions::TEXT_MESSAGE)),
+        (UserEntry::MuteForMe, true),
+        (UserEntry::IgnoreMessages, true),
+        (UserEntry::Volume, true),
+        (UserEntry::Nickname, true),
+    ]);
+    let moving = present(&[
+        (UserEntry::JoinTheirChannel, elsewhere && may(there, Permissions::ENTER)),
+        // The server also wants the right to enter for the moved user, or to move people into the target channel;
+        // only it can tell.
+        (UserEntry::MoveToMyChannel, elsewhere && !user.is_superuser() && may_administer(there, Permissions::MOVE)),
+    ]);
+    let may_ban = !user.is_superuser() && may_administer(root, Permissions::BAN);
+    let may_kick = may_ban || (!user.is_superuser() && may_administer(root, Permissions::KICK));
+    let moderation = present(&[
+        (ModerationEntry::ServerMute, moderates_there),
+        (ModerationEntry::ServerDeafen, moderates_there),
+        (ModerationEntry::PrioritySpeaker, moderates_there),
+        (ModerationEntry::Kick, may_kick),
+        (ModerationEntry::Ban, may_ban),
+    ]);
+    UserMenu { groups: [everyday, moving].into_iter().filter(|group| !group.is_empty()).collect(), moderation }
+}
+
+/// The menu of the channel `channel_id`, in groups. Empty for a channel that is gone.
+pub(crate) fn channel_menu(roster: &Roster, channel_id: u32) -> Vec<Vec<ChannelEntry>> {
+    if !roster.channels.contains_key(&channel_id) {
+        return Vec::new();
+    }
+    let there = roster.permissions_in(channel_id);
+    let listening = roster.is_listening_to(channel_id);
+    let everyday = present(&[
+        (ChannelEntry::Join, roster.my_channel_id() != Some(channel_id) && may(there, Permissions::ENTER)),
+        // Whoever already listens can always stop.
+        (ChannelEntry::Listen, listening || may(there, Permissions::LISTEN)),
+        (ChannelEntry::SendMessage, may(there, Permissions::TEXT_MESSAGE)),
+        (ChannelEntry::CopyLink, true),
+    ]);
+    let not_root = channel_id != ROOT_CHANNEL;
+    let display = present(&[(ChannelEntry::Pin, not_root), (ChannelEntry::Hide, not_root)]);
+    [everyday, display].into_iter().filter(|group| !group.is_empty()).collect()
+}
+
+/// What "Mute on the server" does to `user`: it lifts whatever silences them, or mutes them.
+pub(crate) fn mute_change(user: &User) -> MuteChange {
+    if user.mute || user.suppress {
+        MuteChange::Lift { mute: user.mute, suppress: user.suppress }
+    } else {
+        MuteChange::Mute
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
+
+    use super::*;
+
+    const ME: u32 = 1;
+    const BOB: u32 = 2;
+    const CAROL: u32 = 3;
+    const OTHER_CHANNEL: u32 = 5;
+
+    fn user(session: u32, name: &str, channel_id: u32) -> UserState {
+        UserState { session: Some(session), name: Some(name.into()), channel_id: Some(channel_id), ..Default::default() }
+    }
+
+    /// "me" and Carol in the root, Bob in another channel; nothing is known about permissions.
+    fn roster() -> Roster {
+        let mut roster = Roster { my_session: Some(ME), ..Default::default() };
+        roster.apply_channel_state(&ChannelState { channel_id: Some(ROOT_CHANNEL), name: Some("Root".into()), ..Default::default() });
+        roster.apply_channel_state(&ChannelState {
+            channel_id: Some(OTHER_CHANNEL),
+            parent: Some(ROOT_CHANNEL),
+            name: Some("Other".into()),
+            ..Default::default()
+        });
+        roster.apply_user_state(&user(ME, "me", ROOT_CHANNEL));
+        roster.apply_user_state(&user(CAROL, "carol", ROOT_CHANNEL));
+        roster.apply_user_state(&user(BOB, "bob", OTHER_CHANNEL));
+        roster
+    }
+
+    fn roster_with(root: Permissions, other: Permissions) -> Roster {
+        let mut roster = roster();
+        roster.apply_permissions(ROOT_CHANNEL, root);
+        roster.apply_permissions(OTHER_CHANNEL, other);
+        roster
+    }
+
+    /// What Murmur grants by default.
+    fn ordinary() -> Permissions {
+        Permissions::TRAVERSE | Permissions::ENTER | Permissions::SPEAK | Permissions::WHISPER | Permissions::TEXT_MESSAGE | Permissions::LISTEN
+    }
+
+    fn has(menu: &UserMenu, entry: UserEntry) -> bool {
+        menu.groups.iter().flatten().any(|e| *e == entry)
+    }
+
+    fn channel_has(roster: &Roster, channel_id: u32, entry: ChannelEntry) -> bool {
+        channel_menu(roster, channel_id).iter().flatten().any(|e| *e == entry)
+    }
+
+    #[test]
+    fn an_ordinary_user_sees_everyday_entries_and_no_moderation() {
+        let menu = user_menu(&roster_with(ordinary(), ordinary()), BOB);
+        assert_eq!(
+            menu.groups,
+            vec![
+                vec![UserEntry::SendMessage, UserEntry::MuteForMe, UserEntry::IgnoreMessages, UserEntry::Volume, UserEntry::Nickname],
+                vec![UserEntry::JoinTheirChannel],
+            ]
+        );
+        assert!(menu.moderation.is_empty());
+    }
+
+    #[test]
+    fn someone_in_my_channel_can_be_neither_joined_nor_moved_here() {
+        let menu = user_menu(&roster_with(Permissions::WRITE, Permissions::WRITE), CAROL);
+        assert!(!has(&menu, UserEntry::JoinTheirChannel));
+        assert!(!has(&menu, UserEntry::MoveToMyChannel));
+        assert_eq!(menu.groups.len(), 1, "no empty group, so no stray separator");
+    }
+
+    #[test]
+    fn unknown_permissions_show_everyday_entries_only() {
+        let menu = user_menu(&roster(), BOB);
+        assert!(has(&menu, UserEntry::SendMessage));
+        assert!(has(&menu, UserEntry::JoinTheirChannel));
+        assert!(!has(&menu, UserEntry::MoveToMyChannel));
+        assert!(menu.moderation.is_empty());
+    }
+
+    #[test]
+    fn each_entry_follows_its_own_permission() {
+        let denied = roster_with(Permissions::NONE, Permissions::NONE);
+        let menu = user_menu(&denied, BOB);
+        assert!(!has(&menu, UserEntry::SendMessage));
+        assert!(!has(&menu, UserEntry::JoinTheirChannel));
+        assert!(has(&menu, UserEntry::MuteForMe), "local entries need no permission");
+
+        let menu = user_menu(&roster_with(Permissions::NONE, Permissions::MOVE), BOB);
+        assert!(has(&menu, UserEntry::MoveToMyChannel));
+        assert!(menu.moderation.is_empty());
+
+        let menu = user_menu(&roster_with(Permissions::NONE, Permissions::MUTE_DEAFEN), BOB);
+        assert_eq!(menu.moderation, vec![ModerationEntry::ServerMute, ModerationEntry::ServerDeafen, ModerationEntry::PrioritySpeaker]);
+
+        let menu = user_menu(&roster_with(Permissions::KICK, Permissions::NONE), BOB);
+        assert_eq!(menu.moderation, vec![ModerationEntry::Kick]);
+
+        let menu = user_menu(&roster_with(Permissions::BAN, Permissions::NONE), BOB);
+        assert_eq!(menu.moderation, vec![ModerationEntry::Kick, ModerationEntry::Ban], "the server lets whoever bans kick");
+    }
+
+    #[test]
+    fn kicking_depends_on_the_root_and_muting_on_their_channel() {
+        let menu = user_menu(&roster_with(Permissions::MUTE_DEAFEN, Permissions::KICK), BOB);
+        assert!(menu.moderation.is_empty());
+    }
+
+    #[test]
+    fn write_gives_every_entry() {
+        let menu = user_menu(&roster_with(Permissions::WRITE, Permissions::WRITE), BOB);
+        assert!(has(&menu, UserEntry::SendMessage));
+        assert!(has(&menu, UserEntry::MoveToMyChannel));
+        assert_eq!(menu.moderation.len(), 5);
+    }
+
+    #[test]
+    fn the_superuser_has_every_entry_without_an_answer_from_the_server() {
+        let mut roster = roster();
+        roster.apply_user_state(&UserState { session: Some(ME), user_id: Some(0), ..Default::default() });
+        assert_eq!(user_menu(&roster, BOB).moderation.len(), 5);
+    }
+
+    #[test]
+    fn nobody_moderates_or_moves_the_superuser() {
+        let mut roster = roster_with(Permissions::WRITE, Permissions::WRITE);
+        roster.apply_user_state(&UserState { session: Some(BOB), user_id: Some(0), ..Default::default() });
+        let menu = user_menu(&roster, BOB);
+        assert!(menu.moderation.is_empty());
+        assert!(!has(&menu, UserEntry::MoveToMyChannel));
+        assert!(has(&menu, UserEntry::JoinTheirChannel));
+    }
+
+    #[test]
+    fn my_own_menu_has_my_switches_and_lifts_what_the_server_did() {
+        let switches = vec![UserEntry::MuteMyself, UserEntry::DeafenMyself];
+        assert_eq!(user_menu(&roster_with(ordinary(), ordinary()), ME).groups, vec![switches.clone()]);
+
+        let mut roster = roster_with(Permissions::WRITE, Permissions::NONE);
+        let priority = UserEntry::Moderate(ModerationEntry::PrioritySpeaker);
+        assert_eq!(user_menu(&roster, ME).groups, vec![switches.clone(), vec![priority]]);
+
+        roster.apply_user_state(&UserState { session: Some(ME), suppress: Some(true), deaf: Some(true), ..Default::default() });
+        let (mute, deafen) = (UserEntry::Moderate(ModerationEntry::ServerMute), UserEntry::Moderate(ModerationEntry::ServerDeafen));
+        assert_eq!(user_menu(&roster, ME).groups, vec![switches, vec![mute, deafen, priority]]);
+    }
+
+    #[test]
+    fn a_channel_offers_what_its_permissions_allow() {
+        let roster = roster_with(ordinary(), ordinary());
+        assert_eq!(
+            channel_menu(&roster, OTHER_CHANNEL),
+            vec![
+                vec![ChannelEntry::Join, ChannelEntry::Listen, ChannelEntry::SendMessage, ChannelEntry::CopyLink],
+                vec![ChannelEntry::Pin, ChannelEntry::Hide],
+            ]
+        );
+        let closed = roster_with(ordinary(), Permissions::NONE);
+        assert_eq!(channel_menu(&closed, OTHER_CHANNEL)[0], vec![ChannelEntry::CopyLink]);
+        let unknown = self::roster();
+        assert!(channel_has(&unknown, OTHER_CHANNEL, ChannelEntry::Join), "everyday entries wait for no answer");
+    }
+
+    #[test]
+    fn the_root_can_be_neither_pinned_nor_hidden_and_my_channel_not_joined() {
+        let roster = roster_with(ordinary(), ordinary());
+        assert_eq!(
+            channel_menu(&roster, ROOT_CHANNEL),
+            vec![vec![ChannelEntry::Listen, ChannelEntry::SendMessage, ChannelEntry::CopyLink]]
+        );
+    }
+
+    #[test]
+    fn a_listener_can_always_stop_listening() {
+        let mut roster = roster_with(ordinary(), Permissions::NONE);
+        assert!(!channel_has(&roster, OTHER_CHANNEL, ChannelEntry::Listen));
+        roster.apply_user_state(&UserState { session: Some(ME), listening_channel_add: vec![OTHER_CHANNEL], ..Default::default() });
+        assert!(channel_has(&roster, OTHER_CHANNEL, ChannelEntry::Listen));
+    }
+
+    #[test]
+    fn targets_that_are_gone_have_no_menu() {
+        assert_eq!(user_menu(&roster(), 99), UserMenu::default());
+        assert!(channel_menu(&roster(), 99).is_empty());
+    }
+
+    /// B1: the entry used to send "mute" every time, so nobody could be unmuted.
+    #[test]
+    fn muting_a_silenced_user_lifts_exactly_what_silences_them() {
+        let mut roster = roster();
+        assert_eq!(mute_change(&roster.users[&BOB]), MuteChange::Mute);
+        roster.apply_user_state(&UserState { session: Some(BOB), mute: Some(true), ..Default::default() });
+        assert_eq!(mute_change(&roster.users[&BOB]), MuteChange::Lift { mute: true, suppress: false });
+        roster.apply_user_state(&UserState { session: Some(BOB), mute: Some(false), suppress: Some(true), ..Default::default() });
+        assert_eq!(mute_change(&roster.users[&BOB]), MuteChange::Lift { mute: false, suppress: true });
+    }
+}
