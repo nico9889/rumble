@@ -16,8 +16,8 @@ at `4633b87` plus documentation. `F..` findings are those of `reviews/2026-12_ui
 - **Rust quality is reviewed while writing.** `beautiful-rust:rust-best-practices` before the code and
   `beautiful-rust:rust-review` on each wave's diff. Older code is improved where a wave touches it, not in a separate
   refactoring.
-- **The interface is reviewed on its own** in wave 2, then checked at the end of each wave against the rules that come
-  out of it.
+- **No recurring interface reviews** (owner, 2026-12-21: they cost too much). Interface problems are fixed from what the
+  owner reports while using the builds. A wave only looks at the screens it changes.
 - **Shared behaviour goes to librumble first**, recorded there as a work package.
 
 ## 2. What is there today
@@ -44,7 +44,7 @@ rumble: bridge, state, interface.
 | Wave | STEP | Content | librumble |
 | --- | --- | --- | --- |
 | 1 | 9.16 | **Context menus that fit the target**: permissions, no stubs, B1, B3 | shared `Permissions` type |
-| 2 | 9.17 | **Interface review** of the whole application, then the fixes the owner picks | none |
+| 2 | 9.17 | **Interface fixes**: what the owner reports, and B4 (see 5) | none |
 | 3 | 9.18 | **Seeing people and channels**: large avatars (B2), comments, channel descriptions, User information, a mark on channels one may not enter | none |
 | 4 | 9.19 | **Own profile and friends**: own comment and avatar, registering oneself, friends | none |
 | 5 | 9.20 | **Connecting**: ask again after a wrong password or name, "do not save the password", access tokens, automatic reconnection, users and latency in the server list, "add this server", server information | to be checked (server ping) |
@@ -167,21 +167,10 @@ come back in wave 7 as one checked entry.
 **Checked by the owner on a real server:** the menus as an ordinary user and as an administrator, muting and unmuting
 someone, moving a user.
 
-## 5. Wave 2: the interface review
+## 5. Wave 2: interface fixes
 
-**Goal.** One look at the whole application as its users see it, not only at the code as in December's review. Its
-result is a list the owner chooses from, then a STEP with the chosen fixes.
-
-- **Material:** screenshots of every window and state from a running build, light and dark, at 100% and 200%, with a local
-  test server full of channels and users. The owner's own complaints come first: please note them down while using the
-  builds.
-- **Checks:** the design line (`gpui-component`, Lucide), what is at the top level and what is hidden, density, wording and
-  its consistency (F32, F33), menus of the menu bar (F19, F25), empty and error states, keyboard, contrast, and the
-  findings of December still open or deferred.
-- **Questions to settle for the later waves:** where details of a user or channel live (a window, a side panel, a card on
-  hover); whether administration is one window or several; how settings are grouped as they grow.
-- **Output:** `reviews/<date>_ui_review.md`, each finding with a picture, a reason and the options, and the UI rules it
-  settles added to PLAN.md.
+The review of the whole application first planned here is dropped (owner, 2026-12-21). The wave fixes the problems the
+owner reports from the builds, and B4. Questions about a later wave's own screens are settled in that wave's plan.
 
 ## 6. Decisions for the owner
 
