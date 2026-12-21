@@ -45,7 +45,7 @@ rumble: bridge, state, interface.
 | --- | --- | --- | --- |
 | 1 | 9.16 | **Context menus that fit the target**: permissions, no stubs, B1, B3 | shared `Permissions` type |
 | 2 | 9.17, 9.18 | **Interface fixes**: what the owner reports, and B4 (see 5) | none |
-| 3 | 9.19 | **Seeing people and channels**: large avatars (B2), comments, channel descriptions, User information, a mark on channels one may not enter | none |
+| 3 | 9.19 | **Seeing people and channels**: large avatars (B2), comments, channel descriptions, User information, a mark on channels one may not enter. Plan: `WP-R05-seeing-people-and-channels.md` | the blob rule, if accepted |
 | 4 | 9.20 | **Own profile and friends**: own comment and avatar, registering oneself, friends | none |
 | 5 | 9.21 | **Connecting**: ask again after a wrong password or name, "do not save the password", access tokens, automatic reconnection, users and latency in the server list, "add this server", server information | to be checked (server ping) |
 | 6 | 9.22 | **Listening and volume**: master output volume, push to mute, quieter others while someone talks, Ctrl and wheel on a user, listened channels in the tree with their volume | none |
