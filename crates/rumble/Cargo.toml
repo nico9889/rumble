@@ -25,7 +25,7 @@ mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "498caa9
 # `gpui-pre = "=0.3.16"`), so the pin is auditable here again and only one copy of each crate is built.
 # Bump them together: a `gpui-pre` snapshot may change GPUI's API, and `gpui-component` names the exact
 # snapshot it was built against. `package =` keeps the Rust crate names `gpui`/`gpui_platform`.
-gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui = { version = "=0.3.0" }
 # STEP 5.9: `gpui::Application::new()` (the old entry point) is gone — constructing an `Application`
 # requires an explicit `Rc<dyn Platform>`. `gpui_platform::application()` is upstream's own replacement
 # — picks the right platform backend (`gpui_linux`/`gpui_windows`/`gpui_macos`) for the current OS
@@ -33,10 +33,10 @@ gpui = { package = "gpui-pre", version = "=0.3.16" }
 # the binary panics at startup ("At least one of the wayland or x11 features must be enabled") if
 # neither is on, and nothing else in the graph is guaranteed to enable `x11` for us (`gpui-component`
 # only asks for `wayland`).
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["wayland", "x11"] }
-gpui-component = "=0.13.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+gpui-component = "=1.1.0"
 # Was `gpui-component-assets` (the bundled default icon set); renamed upstream with the GPUI Kit split.
-gpui-kit-assets = "=0.13.0"
+gpui-kit-assets = "=1.1.0"
 tokio = { version = "1.53", features = ["rt", "net", "time", "macros"] }
 async-channel = "2"
 # `net::voice::VoicePath`'s reused packet buffer for librumble's `_into` encoders — already a
@@ -158,4 +158,4 @@ zeroize = { version = "1.9.0", features = ["derive"] }
 tokio = { version = "1.53", features = ["io-util", "test-util"] }
 # The TLS acceptor of `net::client_cert_tls`'s test server (already in the graph via `mumble-client`).
 tokio-rustls = "0.26.4"
-gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
