@@ -470,15 +470,15 @@ fn main() {
         // `gpui_component::Root` internally (its own notification/dialog/sheet overlay machinery lives
         // there) and panic if it isn't one — so `RumbleWindow` itself can't be the window's root entity,
         // it has to be `Root`'s wrapped `view`. `rumble_window_holder` recovers the actual
-        // `Entity<RumbleWindow>` out of the `open_window` callback (which runs synchronously, so the
-        // `.expect` below never actually sees `None`) for the event loop below to update.
+        // `Entity<RumbleWindow>` out of the `open_window` callback (which has run by the time its
+        // task completes, so the `.expect` below never actually sees `None`) for the event loop below to update.
         let rumble_window_holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
         // STEP 5.9: captured (was discarded via a bare `.unwrap()`) — `Entity::update` on a strong
         // handle is now unconditionally infallible at `git` HEAD, so the event loop below can no
         // longer detect "the window was closed" through `root.update(...)` failing. `WindowHandle::
         // update` is the one API that stays fallible specifically for that case (`Result`, "fails if
         // the window has been closed"), so it's threaded into the loop purely for that check.
-        let window_handle = cx.open_window(
+        let main_window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitleBar::title_bar_options()),
@@ -505,104 +505,118 @@ fn main() {
                     cx.new(|cx| Root::new(rumble_window, window, cx))
                 }
             },
-        )
-        .unwrap();
-        let root = rumble_window_holder.borrow_mut().take().expect("open_window's callback runs synchronously");
-        let chat = root.read(cx).chat.clone();
+        );
 
-        // Upstream Mumble PR #7134 port: a lost audio device (USB unplug, default device change, a
-        // stream the backend invalidated) used to leave voice dead until a restart. Polls the audio
-        // controller for lost streams, which reopens them itself, and shows what happened in the chat
-        // log. See `audio::recovery`'s module doc for why this polls instead of listening for events.
-        if let Some(controller) = audio_controller.clone() {
-            let chat = chat.clone();
-            cx.spawn(async move |cx| loop {
-                cx.background_executor().timer(audio::recovery::RECOVERY_POLL_INTERVAL).await;
-                let events = controller.borrow_mut().poll_recovery(std::time::Instant::now());
-                for event in events {
-                    chat.update(cx, |view, cx| {
-                        view.push_system_message(event.to_string());
-                        cx.notify();
+        // `gpui-pre` 0.3.16 opens the window from a task, so everything that needs it waits here.
+        cx.spawn(async move |cx| {
+            let window_handle = match main_window.await {
+                Ok(handle) => handle,
+                Err(e) => {
+                    tracing::error!("failed to open the main window: {e}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+            };
+            let root = rumble_window_holder.borrow_mut().take().expect("the window's builder has run");
+            let chat = cx.update(|cx| {
+                let chat = root.read(cx).chat.clone();
+
+                // Upstream Mumble PR #7134 port: a lost audio device (USB unplug, default device change, a
+                // stream the backend invalidated) used to leave voice dead until a restart. Polls the audio
+                // controller for lost streams, which reopens them itself, and shows what happened in the chat
+                // log. See `audio::recovery`'s module doc for why this polls instead of listening for events.
+                if let Some(controller) = audio_controller.clone() {
+                    let chat = chat.clone();
+                    cx.spawn(async move |cx| loop {
+                        cx.background_executor().timer(audio::recovery::RECOVERY_POLL_INTERVAL).await;
+                        let events = controller.borrow_mut().poll_recovery(std::time::Instant::now());
+                        for event in events {
+                            chat.update(cx, |view, cx| {
+                                view.push_system_message(event.to_string());
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                }
+
+                // STEP 9: captures the window's current size/position on every close attempt (regardless of
+                // how it's answered below — a canceled close still means the user was looking at *this* size a
+                // moment ago) and, while connected, asks for confirmation before actually disconnecting and
+                // quitting — simplified from the original's 5-way "Quit behavior" (see `Settings::
+                // confirm_quit_while_connected`'s own doc for why). `gpui` 0.2.2's `on_should_close` is
+                // synchronous (`Fn(&mut Window, &mut App) -> bool`, no room for an async dialog round-trip
+                // inside it) — the actual pattern is cancel-then-reopen-via-dialog: return `false` here to stop
+                // this close attempt, open a confirmation `AlertDialog` as a side effect, and let its own
+                // `on_ok` call `Window::remove_window()` directly (a real, unconditional close, not another
+                // `on_should_close` round-trip) once the user confirms.
+                {
+                    let root = root.clone();
+                    let net_bridge = net_bridge.clone();
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        window.on_window_should_close(cx, move |window, cx| close_requested(&root, &net_bridge, window, cx));
                     });
                 }
-            })
-            .detach();
-        }
 
-        // STEP 9: captures the window's current size/position on every close attempt (regardless of
-        // how it's answered below — a canceled close still means the user was looking at *this* size a
-        // moment ago) and, while connected, asks for confirmation before actually disconnecting and
-        // quitting — simplified from the original's 5-way "Quit behavior" (see `Settings::
-        // confirm_quit_while_connected`'s own doc for why). `gpui` 0.2.2's `on_should_close` is
-        // synchronous (`Fn(&mut Window, &mut App) -> bool`, no room for an async dialog round-trip
-        // inside it) — the actual pattern is cancel-then-reopen-via-dialog: return `false` here to stop
-        // this close attempt, open a confirmation `AlertDialog` as a side effect, and let its own
-        // `on_ok` call `Window::remove_window()` directly (a real, unconditional close, not another
-        // `on_should_close` round-trip) once the user confirms.
-        {
-            let root = root.clone();
-            let net_bridge = net_bridge.clone();
-            let _ = window_handle.update(cx, |_, window, cx| {
-                window.on_window_should_close(cx, move |window, cx| close_requested(&root, &net_bridge, window, cx));
+                // STEP 7 fix: without this, closing the main window never actually quit the app as long as any
+                // *other* window (Talking UI, `ui::image_viewer`) was still open — `gpui`'s default `QuitMode`
+                // (`LastWindowClosed` on Linux/Windows) only quits once *every* window is gone, and
+                // `ui::image_viewer`'s window is never parented to this one either (`WindowKind::Normal`, no
+                // `WM_TRANSIENT_FOR`/`xdg_toplevel::set_parent`). Reported live by the user for the Talking UI
+                // specifically, but `ui::image_viewer` had the exact same latent gap — just less likely to be
+                // noticed, since an image viewer is usually closed long before the main window is. Fixed once,
+                // for every current and future secondary window, instead of teaching each one to close itself in
+                // lockstep with the main window.
+                let main_window_id: gpui::WindowId = gpui::AnyWindowHandle::from(window_handle).window_id();
+                cx.on_window_closed(move |cx, closed_window_id| {
+                    if closed_window_id == main_window_id {
+                        cx.quit();
+                    }
+                })
+                .detach();
+
+                // STEP 7: applies the persisted Talking UI visibility now, not from `ui::app_menu::init` above
+                // (which ran before this window existed) — see `ui::app_menu::restore_startup_visibility`'s own
+                // doc for why the ordering is load-bearing (`WindowKind::Floating` needs a focused window to
+                // parent to).
+                ui::app_menu::restore_startup_visibility(roster.clone(), app_menu_bar.clone(), cx);
+
+                // STEP 7.2: forced first-run audio setup wizard, mirroring the original client's own
+                // unconditional `if (!Global::get().s.audioWizardShown) { wizard->exec(); ... }` in `main.cpp`
+                // (see `ui::audio_wizard`'s own doc for the exact source quote). Gated on a genuine first run
+                // (`SettingsStore::had_existing_config`, not just `audio_wizard_shown` itself — see that
+                // method's doc for why a pre-STEP-7.2 settings file that merely predates the field must not
+                // retrigger this) — opened right after the main window, same ordering as the original's own
+                // `mw->showRaiseWindow()` before `wizard->exec()`.
+                let settings_store = cx.global::<state::SettingsStore>();
+                if !settings_store.had_existing_config() && !settings_store.settings().audio_wizard_shown {
+                    ui::audio_wizard::open(net_bridge.clone(), audio_controller.clone(), cx);
+                }
+
+                // STEP 8 fix: opens the Server List automatically right after the main window (and after the
+                // first-run audio wizard, same ordering), mirroring the original client's own unconditional
+                // `mw->on_qaServerConnect_triggered(true)` call in `main.cpp` right after `mw->showRaiseWindow()`
+                // — connecting to a saved server never costs an extra "Server > Connect..." click. Unlike the
+                // original, this always opens (no "start hidden in tray"/"autoconnect on startup" concept exists
+                // in `rumble` yet to gate it on).
+                ui::server_list::open(net_bridge.clone(), cx);
+
+                cx.activate(true);
+                chat
             });
-        }
 
-        // STEP 7 fix: without this, closing the main window never actually quit the app as long as any
-        // *other* window (Talking UI, `ui::image_viewer`) was still open — `gpui`'s default `QuitMode`
-        // (`LastWindowClosed` on Linux/Windows) only quits once *every* window is gone, and
-        // `ui::image_viewer`'s window is never parented to this one either (`WindowKind::Normal`, no
-        // `WM_TRANSIENT_FOR`/`xdg_toplevel::set_parent`). Reported live by the user for the Talking UI
-        // specifically, but `ui::image_viewer` had the exact same latent gap — just less likely to be
-        // noticed, since an image viewer is usually closed long before the main window is. Fixed once,
-        // for every current and future secondary window, instead of teaching each one to close itself in
-        // lockstep with the main window.
-        let main_window_id: gpui::WindowId = gpui::AnyWindowHandle::from(window_handle).window_id();
-        cx.on_window_closed(move |cx, closed_window_id| {
-            if closed_window_id == main_window_id {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        // STEP 7: applies the persisted Talking UI visibility now, not from `ui::app_menu::init` above
-        // (which ran before this window existed) — see `ui::app_menu::restore_startup_visibility`'s own
-        // doc for why the ordering is load-bearing (`WindowKind::Floating` needs a focused window to
-        // parent to).
-        ui::app_menu::restore_startup_visibility(roster.clone(), app_menu_bar.clone(), cx);
-
-        // STEP 7.2: forced first-run audio setup wizard, mirroring the original client's own
-        // unconditional `if (!Global::get().s.audioWizardShown) { wizard->exec(); ... }` in `main.cpp`
-        // (see `ui::audio_wizard`'s own doc for the exact source quote). Gated on a genuine first run
-        // (`SettingsStore::had_existing_config`, not just `audio_wizard_shown` itself — see that
-        // method's doc for why a pre-STEP-7.2 settings file that merely predates the field must not
-        // retrigger this) — opened right after the main window, same ordering as the original's own
-        // `mw->showRaiseWindow()` before `wizard->exec()`.
-        let settings_store = cx.global::<state::SettingsStore>();
-        if !settings_store.had_existing_config() && !settings_store.settings().audio_wizard_shown {
-            ui::audio_wizard::open(net_bridge.clone(), audio_controller.clone(), cx);
-        }
-
-        // STEP 8 fix: opens the Server List automatically right after the main window (and after the
-        // first-run audio wizard, same ordering), mirroring the original client's own unconditional
-        // `mw->on_qaServerConnect_triggered(true)` call in `main.cpp` right after `mw->showRaiseWindow()`
-        // — connecting to a saved server never costs an extra "Server > Connect..." click. Unlike the
-        // original, this always opens (no "start hidden in tray"/"autoconnect on startup" concept exists
-        // in `rumble` yet to gate it on).
-        ui::server_list::open(net_bridge.clone(), cx);
-
-        // Reads the network bridge's event channel for the app's lifetime, folding each event into the
-        // window's connection state and the roster, and playing whatever notification sound(s) each
-        // event produces. `net_bridge` is moved in here mainly to keep its thread alive as long as this
-        // task runs — every UI-triggered outgoing command still goes through the `Rc` clone `roster`
-        // holds; the one exception is re-sending the persisted mute/deafen state on `ServerConnected`
-        // (bugfix — see that arm below), which has no UI click to hang off, so it's sent from here.
-        //
-        // `initial_sync_done` tracks the boundary `NetEvent::InitialSyncComplete` marks (see that
-        // variant's doc): before it, `ChannelState`/`UserState` fold silently (the initial handshake
-        // burst); after it, `UserState`/`UserRemove` fold through the sound-aware `Roster` methods.
-        // `ChannelState`/`ChannelRemove` never produce a sound either way (see `state::roster`'s module
-        // doc), so they always use the plain fold.
-        cx.spawn(async move |cx| {
+            // Reads the network bridge's event channel for the app's lifetime, folding each event into the
+            // window's connection state and the roster, and playing whatever notification sound(s) each
+            // event produces. `net_bridge` is moved in here mainly to keep its thread alive as long as this
+            // task runs — every UI-triggered outgoing command still goes through the `Rc` clone `roster`
+            // holds; the one exception is re-sending the persisted mute/deafen state on `ServerConnected`
+            // (bugfix — see that arm below), which has no UI click to hang off, so it's sent from here.
+            //
+            // `initial_sync_done` tracks the boundary `NetEvent::InitialSyncComplete` marks (see that
+            // variant's doc): before it, `ChannelState`/`UserState` fold silently (the initial handshake
+            // burst); after it, `UserState`/`UserRemove` fold through the sound-aware `Roster` methods.
+            // `ChannelState`/`ChannelRemove` never produce a sound either way (see `state::roster`'s module
+            // doc), so they always use the plain fold.
             // Bugfix: no longer just kept alive for the thread's lifetime — also used directly to
             // re-send the persisted mute/deafen state on every `NetEvent::ServerConnected` (see that
             // arm below). Every other outgoing command still goes through the `Rc` clone `roster`
@@ -875,8 +889,6 @@ fn main() {
             }
         })
         .detach();
-
-        cx.activate(true);
     });
 }
 

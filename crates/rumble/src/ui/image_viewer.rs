@@ -76,15 +76,16 @@
 use std::sync::Arc;
 
 use gpui::{
-    actions, div, img, point, prelude::*, px, size, App, Bounds, Context, DisplayId, Global, IntoElement, KeyBinding, MouseButton,
+    actions, div, img, point, prelude::*, px, size, App, Bounds, Context, DisplayId, IntoElement, KeyBinding, MouseButton,
     ParentElement, Pixels, Point, Render, ScrollDelta, Size, Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowHandle, WindowOptions,
+    WindowOptions,
 };
 use gpui_component::menu::ContextMenuExt;
 use gpui_component::{button::Button, window_border, Icon, IconName};
 
 use crate::chat::Image as ChatImage;
 use crate::ui::image_actions;
+use crate::ui::single_window::SingleWindow;
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
@@ -106,12 +107,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", CloseViewer, Some(VIEWER_CONTEXT))]);
 }
 
-#[derive(Default)]
-struct ImageViewerState {
-    handle: Option<WindowHandle<ImageViewer>>,
-}
-
-impl Global for ImageViewerState {}
+type ImageViewerState = SingleWindow<ImageViewer>;
 
 struct ImageViewer {
     source: ChatImage,
@@ -134,21 +130,16 @@ pub fn open(image: &ChatImage, window: &mut Window, cx: &mut App) {
     let display_id = display.as_ref().map(|d| d.id());
     let display_bounds = display.as_ref().map(|d| d.bounds());
 
-    let existing_handle = cx.default_global::<ImageViewerState>().handle;
-    if let Some(handle) = existing_handle {
-        let updated = handle.update(cx, |viewer, _window, cx| {
-            if reuse_action(&viewer.source, image) == ReuseAction::Update {
-                viewer.set_image(image.clone(), cx);
-            }
-        });
-        if updated.is_ok() {
-            return;
+    let updated = ImageViewerState::update_open(cx, |viewer, _window, cx| {
+        if reuse_action(&viewer.source, image) == ReuseAction::Update {
+            viewer.set_image(image.clone(), cx);
         }
-        // The window is already closed (e.g. via Esc/close button) — drop the dead handle instead of
-        // retrying it on every future click.
-        cx.default_global::<ImageViewerState>().handle = None;
+    });
+    if updated {
+        return;
     }
 
+    // A viewer still opening for an earlier click is replaced: the last image clicked wins.
     open_new_window(image.clone(), display_id, display_bounds, cx);
 }
 
@@ -198,7 +189,8 @@ fn restore_bounds(display_id: Option<DisplayId>, display_bounds: Option<Bounds<P
 fn open_new_window(image: ChatImage, display_id: Option<DisplayId>, display_bounds: Option<Bounds<Pixels>>, cx: &mut App) {
     let bounds = restore_bounds(display_id, display_bounds, cx);
 
-    let result = cx.open_window(
+    ImageViewerState::open(
+        cx,
         WindowOptions {
             window_bounds: Some(WindowBounds::Maximized(bounds)),
             titlebar: None,
@@ -216,10 +208,6 @@ fn open_new_window(image: ChatImage, display_id: Option<DisplayId>, display_boun
             viewer
         },
     );
-
-    if let Ok(handle) = result {
-        cx.default_global::<ImageViewerState>().handle = Some(handle);
-    }
 }
 
 impl ImageViewer {
@@ -240,13 +228,12 @@ impl ImageViewer {
         cx.notify();
     }
 
-    fn close(window: &mut Window, cx: &mut App) {
-        cx.default_global::<ImageViewerState>().handle = None;
+    fn close(window: &mut Window) {
         window.remove_window();
     }
 
-    fn on_close_action(&mut self, _: &CloseViewer, window: &mut Window, cx: &mut Context<Self>) {
-        Self::close(window, cx);
+    fn on_close_action(&mut self, _: &CloseViewer, window: &mut Window, _cx: &mut Context<Self>) {
+        Self::close(window);
     }
 }
 
@@ -371,7 +358,7 @@ impl Render for ImageViewer {
                                         .icon(IconName::WindowClose)
                                         .tooltip("Close (Esc)")
                                         .accessibility_label("Close")
-                                        .on_click(|_, window, cx| ImageViewer::close(window, cx)),
+                                        .on_click(|_, window, _cx| ImageViewer::close(window)),
                                 ),
                         ),
                 )

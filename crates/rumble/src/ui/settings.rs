@@ -34,7 +34,7 @@ use std::rc::Rc;
 
 use gpui::{
     div, prelude::*, px, size, Anchor, App, AsyncApp, Bounds, Context, Entity, Global, IntoElement, PathPromptOptions, Render, SharedString,
-    Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions,
+    Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
@@ -54,27 +54,21 @@ use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::{Favorite, FavoritesStore};
 use crate::state::{KeyCombo, ShortcutAction, SettingsStore};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
+use crate::ui::single_window::SingleWindow;
 use crate::ui::vu_meter::VuMeter;
 
-#[derive(Default)]
-struct SettingsWindowState {
-    handle: Option<WindowHandle<Root>>,
-}
-
-impl Global for SettingsWindowState {}
+type SettingsWindowState = SingleWindow<SettingsWindow, Root>;
 
 /// Opens the settings window, or brings it to the front if already open — the one entry point
 /// `ui::app_menu`'s new "Settings..." item calls into.
 pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, cx: &mut App) {
-    if let Some(handle) = cx.default_global::<SettingsWindowState>().handle {
-        if handle.update(cx, |_, window, _cx| window.activate_window()).is_ok() {
-            return;
-        }
-        cx.default_global::<SettingsWindowState>().handle = None;
+    if SettingsWindowState::is_opening(cx) || SettingsWindowState::update_open(cx, |_, window, _cx| window.activate_window()) {
+        return;
     }
 
     let bounds = Bounds::centered(None, size(px(720.0), px(560.0)), cx);
-    let result = cx.open_window(
+    SettingsWindowState::open(
+        cx,
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitleBar::title_bar_options()),
@@ -86,10 +80,6 @@ pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<A
             cx.new(|cx| Root::new(settings_window, window, cx))
         },
     );
-
-    if let Ok(handle) = result {
-        cx.default_global::<SettingsWindowState>().handle = Some(handle);
-    }
 }
 
 struct SettingsWindow {
@@ -745,7 +735,7 @@ async fn import_from_picked_file(entity: Entity<SettingsWindow>, path: std::path
     // "unable to open the identity store" message already shown on the page stands as-is.
     let Some(Err(_)) = first_try else { return };
 
-    let Some(handle) = cx.update(|cx| cx.default_global::<SettingsWindowState>().handle) else { return };
+    let Some(handle) = cx.update(SettingsWindowState::handle) else { return };
     let _ = handle.update(cx, |_, window, cx| {
         let password_input = cx.new(|cx| InputState::new(window, cx).placeholder("Password").masked(true));
         let entity = entity.clone();

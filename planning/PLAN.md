@@ -1847,6 +1847,25 @@ only the three librumble `source` lines. With no pin and no roots, `client_cert_
 `tls::refuse_server_certificate` instead of pinning 32 zero bytes, and `no_roots_sentinel` is removed. The prompt is
 unchanged (reason "no trusted certificate authorities configured", no previous pin). 641 tests, unchanged.
 
+### STEP 9.14 — gpui-pre 0.3.16, gpui-component 0.13.0 — ✅ done
+`gpui-pre` 0.3.15 to 0.3.16 (zed@344bcda) with `gpui-component` and `gpui-kit-assets` 0.12.0 to 0.13.0, the release
+that pins it. One API change matters: `App::open_window` now returns a `Task` and opens the window later, and dropping
+the task cancels the opening (so `let _ = cx.open_window(..)` compiles and never shows the window).
+
+- `main.rs`: everything that needs the main window waits for it in one task, then runs in the same order as before. A
+  failure to open it is logged and quits (it was a panic).
+- New `ui/single_window.rs`, `SingleWindow`: the handle and the pending task of the windows of which only one may be open
+  (Settings, Server List, Talking UI, image viewer). A second request while opening opens no second window; a close
+  request cancels the opening; for the image viewer the last image clicked wins. It must keep `open_window`'s own task: a
+  task that awaits it is dropped too late to cancel it (found by the tests).
+- The certificate prompt and the audio wizard detach the task and log a failure.
+- 645 tests (4 new); started under Xvfb with an empty configuration: main window, audio wizard and Server List open.
+- Emoji: 0.3.16 recognises colour fonts by their tables, not by the name `NotoColorEmoji`, but still has no COLRv1
+  drawing and not yet zed-industries/gpui#417, so nothing changes on Fedora 43+ (see `STEP_5.6b_image_and_emoji_root_cause.md`).
+- **Upstream moved:** Zed published `gpui` 0.3.0 on crates.io (2026-12-09), and `gpui-component` 1.0.0 and later build on it
+  instead of `gpui-pre`. 0.13.0 is the last `gpui-component` on `gpui-pre` so far; the move to `gpui` 0.3 and
+  `gpui-component` 1.x is an owner decision, not planned yet.
+
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.
