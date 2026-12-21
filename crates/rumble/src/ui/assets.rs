@@ -30,6 +30,9 @@
 //!
 //! STEP 9.17 adds `ear-off.svg` and `message-square-off.svg` (Lucide, as vendored by `gpui-kit-assets`): the
 //! user is muted for me, or their messages are ignored.
+//!
+//! STEP 9.19 adds `lock.svg` (a channel one may not enter) and `message-square-text.svg` (a comment or a
+//! description to read), from the same source.
 
 use std::borrow::Cow;
 
@@ -47,6 +50,8 @@ const CABLE: &[u8] = include_bytes!("../../assets/icons/rumble/cable.svg");
 const MAIL: &[u8] = include_bytes!("../../assets/icons/rumble/mail.svg");
 const CALENDAR: &[u8] = include_bytes!("../../assets/icons/rumble/calendar.svg");
 const FINGERPRINT: &[u8] = include_bytes!("../../assets/icons/rumble/fingerprint.svg");
+const LOCK: &[u8] = include_bytes!("../../assets/icons/rumble/lock.svg");
+const MESSAGE_SQUARE_TEXT: &[u8] = include_bytes!("../../assets/icons/rumble/message-square-text.svg");
 const EAR_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/ear-off.svg");
 const MESSAGE_SQUARE_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/message-square-off.svg");
 
@@ -67,6 +72,8 @@ impl AssetSource for Assets {
             "icons/rumble/mail.svg" => Some(MAIL),
             "icons/rumble/calendar.svg" => Some(CALENDAR),
             "icons/rumble/fingerprint.svg" => Some(FINGERPRINT),
+            "icons/rumble/lock.svg" => Some(LOCK),
+            "icons/rumble/message-square-text.svg" => Some(MESSAGE_SQUARE_TEXT),
             "icons/rumble/ear-off.svg" => Some(EAR_OFF),
             "icons/rumble/message-square-off.svg" => Some(MESSAGE_SQUARE_OFF),
             _ => None,
@@ -92,6 +99,8 @@ impl AssetSource for Assets {
             "icons/rumble/mail.svg",
             "icons/rumble/calendar.svg",
             "icons/rumble/fingerprint.svg",
+            "icons/rumble/lock.svg",
+            "icons/rumble/message-square-text.svg",
             "icons/rumble/ear-off.svg",
             "icons/rumble/message-square-off.svg",
         ];

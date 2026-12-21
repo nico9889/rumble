@@ -22,12 +22,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use mumble_client::blob::BlobUpdate;
 use mumble_client::mumble_proto::tcp::{ChannelState, UserRemove, UserState};
 use mumble_client::permissions::Permissions;
 
 use crate::net::VoiceTransportState;
 use crate::sound::SoundEvent;
-use crate::state::KnownPermissions;
+use crate::state::{Avatar, Blob, KnownPermissions};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Channel {
@@ -37,12 +38,35 @@ pub struct Channel {
     pub position: i32,
     pub temporary: bool,
     pub links: BTreeSet<u32>,
+    /// Untrusted HTML.
+    pub description: Blob<Arc<str>>,
+    /// Whether the local user may enter, as far as the server has said (it does since 1.4).
+    pub can_enter: Option<bool>,
 }
 
 impl Channel {
     fn new(id: u32) -> Self {
-        Self { id, parent: None, name: String::new(), position: 0, temporary: false, links: BTreeSet::new() }
+        Self {
+            id,
+            parent: None,
+            name: String::new(),
+            position: 0,
+            temporary: false,
+            links: BTreeSet::new(),
+            description: Blob::default(),
+            can_enter: None,
+        }
     }
+
+    /// Whether the server said that the local user may not enter.
+    pub fn is_locked(&self) -> bool {
+        self.can_enter == Some(false)
+    }
+}
+
+/// `None` for bytes that are not text, which the protocol does not allow.
+fn shared_text(content: &[u8]) -> Option<Arc<str>> {
+    std::str::from_utf8(content).ok().map(Arc::from)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,15 +81,10 @@ pub struct User {
     pub self_deaf: bool,
     pub priority_speaker: bool,
     pub listening_channels: BTreeSet<u32>,
-    /// Avatar image bytes (STEP 5.2, `UserState.texture` on the wire), shown in the roster in place of
-    /// the generic user icon when present. Only the *inline* case is handled: if the server instead sends
-    /// just `texture_hash` (large avatars, negotiated via a separate `RequestBlob` round-trip — see
-    /// `mumble/proto/MumbleTCP.proto`'s `UserState`/`RequestBlob` messages), this stays `None` and the
-    /// roster falls back to the generic icon rather than fetching the blob — no `RequestBlob` plumbing
-    /// exists yet in `librumble`'s `Connection`. `Arc<[u8]>` rather than `Vec<u8>` (same choice as
-    /// `chat::model::Image::bytes`) so `RosterView::render`'s per-frame `Roster` snapshot clone doesn't
-    /// deep-copy every online user's avatar bytes on every re-render.
-    pub texture: Option<Arc<[u8]>>,
+    /// The user's picture (`UserState.texture`), shown in place of the generic icon.
+    pub avatar: Blob<Avatar>,
+    /// What the user says about themselves, as untrusted HTML.
+    pub comment: Blob<Arc<str>>,
     /// STEP 6b: whether this user is currently transmitting voice — for the local user, driven by the
     /// push-to-talk edge itself; for everyone else, by their jitter buffer's talk-spurt boundaries
     /// (`JitterBuffer::take_talking_changes`). Not wire state (`UserState` has no such field), so
@@ -98,7 +117,8 @@ impl User {
             self_deaf: false,
             priority_speaker: false,
             listening_channels: BTreeSet::new(),
-            texture: None,
+            avatar: Blob::default(),
+            comment: Blob::default(),
             talking: false,
             cert_hash: None,
             user_id: None,
@@ -220,6 +240,11 @@ impl Roster {
         if let Some(temporary) = cs.temporary {
             channel.temporary = temporary;
         }
+        if cs.can_enter.is_some() {
+            channel.can_enter = cs.can_enter;
+        }
+        let known = channel.description.known();
+        channel.description.apply(BlobUpdate::description(cs, known), shared_text);
         if !cs.links.is_empty() {
             channel.links = cs.links.iter().copied().collect();
         }
@@ -327,12 +352,9 @@ impl Roster {
         if us.user_id.is_some() {
             user.user_id = us.user_id;
         }
-        if let Some(texture) = &us.texture {
-            // The server also uses an empty `texture` delta to mean "avatar cleared" (matching the
-            // original client's own handling) — not just "field not present on the wire" (that's
-            // `us.texture: None`, handled by this whole `if let` not running at all).
-            user.texture = if texture.is_empty() { None } else { Some(Arc::from(texture.as_slice())) };
-        }
+        let (avatar, comment) = (user.avatar.known(), user.comment.known());
+        user.avatar.apply(BlobUpdate::texture(us, avatar), Avatar::from_bytes);
+        user.comment.apply(BlobUpdate::comment(us, comment), shared_text);
         for added in &us.listening_channel_add {
             user.listening_channels.insert(*added);
         }
@@ -840,6 +862,53 @@ mod tests {
         roster.apply_user_state(&UserState { session: Some(1), name: Some("me".into()), channel_id: Some(0), ..Default::default() });
         roster.my_session = Some(1);
         roster
+    }
+
+    #[test]
+    fn a_large_avatar_is_announced_then_loaded_by_the_answer() {
+        let mut roster = Roster::default();
+        let picture = crate::state::avatar::test_support::png(64, 64);
+        assert!(picture.len() >= mumble_client::blob::BLOB_INLINE_LIMIT);
+        roster.apply_user_state(&UserState { session: Some(1), name: Some("bob".into()), texture_hash: Some(vec![9; 20]), ..Default::default() });
+        let avatar = |roster: &mut Roster| roster.users.get_mut(&1).unwrap().avatar.start_request();
+        assert!(avatar(&mut roster));
+        roster.apply_user_state(&UserState { session: Some(1), texture: Some(picture), ..Default::default() });
+        assert_eq!(roster.users[&1].avatar.value().map(Avatar::width), Some(64));
+        // Somebody removes it.
+        roster.apply_user_state(&UserState { session: Some(1), actor: Some(2), texture: Some(vec![]), ..Default::default() });
+        assert!(!roster.users[&1].avatar.exists());
+    }
+
+    #[test]
+    fn a_session_number_used_again_starts_without_the_old_comment() {
+        let mut roster = Roster::default();
+        let bob = UserState { session: Some(1), name: Some("bob".into()), comment: Some("hi".into()), ..Default::default() };
+        roster.apply_user_state(&bob);
+        assert_eq!(roster.users[&1].comment.value().map(|comment| &**comment), Some("hi"));
+        roster.apply_user_remove(1);
+        roster.apply_user_state(&UserState { session: Some(1), name: Some("eve".into()), ..Default::default() });
+        assert!(!roster.users[&1].comment.exists());
+    }
+
+    #[test]
+    fn a_channel_is_locked_only_once_the_server_says_so() {
+        let mut roster = Roster::default();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(3), name: Some("Staff".into()), ..Default::default() });
+        assert!(!roster.channels[&3].is_locked());
+        roster.apply_channel_state(&ChannelState { channel_id: Some(3), can_enter: Some(false), ..Default::default() });
+        assert!(roster.channels[&3].is_locked());
+        roster.apply_channel_state(&ChannelState { channel_id: Some(3), can_enter: Some(true), ..Default::default() });
+        assert!(!roster.channels[&3].is_locked());
+    }
+
+    #[test]
+    fn a_long_channel_description_follows_the_same_steps() {
+        let mut roster = Roster::default();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(3), name: Some("Lobby".into()), description_hash: Some(vec![1; 20]), ..Default::default() });
+        assert!(roster.channels.get_mut(&3).unwrap().description.start_request());
+        let text = "a".repeat(200);
+        roster.apply_channel_state(&ChannelState { channel_id: Some(3), description: Some(text.clone()), ..Default::default() });
+        assert_eq!(roster.channels[&3].description.value().map(|text| &**text), Some(text.as_str()));
     }
 
     #[test]

@@ -39,7 +39,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, WindowExt};
 
 use mumble_client::mumble_proto::tcp::TextMessage;
 
-use crate::chat::{markdown_to_html, plain_to_html, Block, Document, Image as ChatImage, Inline, List, TextRun as ChatTextRun};
+use crate::chat::{markdown_to_html, plain_to_html, sanitize, Block, Document, Image as ChatImage, Inline, List, TextRun as ChatTextRun};
 use crate::net::NetworkBridge;
 use crate::sound::SoundEvent;
 use crate::state::{format_timestamp, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, RowKind};
@@ -75,12 +75,12 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// Chrome colors pulled once from `cx.theme()` per render pass (STEP 5.1) and threaded through the free
+/// How messages are drawn: colours pulled once from `cx.theme()` per render pass (STEP 5.1) and threaded through the free
 /// render functions below, which only have `&TextStyle`/plain data to work with, not `&App`/`Context`.
 /// Replaces what used to be a couple of hardcoded `rgb(0x...)` literals — see this module's STEP 5.1 note
 /// on why those were wrong (chrome colors, not message content, ignored the active theme entirely).
 #[derive(Clone, Copy)]
-struct MessageColors {
+struct MessageLook {
     border: Hsla,
     code_block_bg: Hsla,
     own_bubble_bg: Hsla,
@@ -88,7 +88,7 @@ struct MessageColors {
     other_bubble_bg: Hsla,
     other_bubble_fg: Hsla,
     /// Secondary text (timestamps, "To #channel" badges, list markers, server notices). Set for the
-    /// log background here; [`MessageColors::for_bubble`] swaps in the variant for the bubble being drawn.
+    /// log background here; [`MessageLook::for_bubble`] swaps in the variant for the bubble being drawn.
     muted_fg: Hsla,
     /// STEP 9.5 (review F10): `muted_fg` and `link` re-derived per bubble surface, because the theme's
     /// `muted_foreground` is tuned for `background` and drops below 4.5:1 on a bubble (4.35:1 in the
@@ -104,13 +104,53 @@ struct MessageColors {
     /// this token and underlines it (see that function's `Inline::Link` arm).
     link: Hsla,
     is_dark: bool,
+    /// The longest side an image is drawn at, in pixels. It opens at full size on a click.
+    max_image_size: f32,
 }
 
-impl MessageColors {
+impl MessageLook {
+    fn new(theme: &gpui_component::Theme, max_image_size: f32) -> Self {
+        // STEP 9.5 (review F09-F11): own and other bubbles used to be `accent` and `muted`, the same colour
+        // in both default themes. The own bubble is now `muted` moved toward `primary` until it is visibly
+        // different, and every text colour on a bubble is checked against that bubble (`ui::colors`).
+        let background = theme.background;
+        let other_bubble_bg = colors::over(theme.muted, background);
+        let own_bubble_bg = colors::distinct_surface(other_bubble_bg, theme.primary);
+        Self {
+            border: theme.border,
+            code_block_bg: theme.muted,
+            own_bubble_bg,
+            own_bubble_fg: colors::readable_on(theme.foreground, own_bubble_bg, colors::TEXT),
+            other_bubble_bg,
+            other_bubble_fg: colors::readable_on(theme.foreground, other_bubble_bg, colors::TEXT),
+            muted_fg: colors::readable_on(theme.muted_foreground, background, colors::TEXT),
+            own_muted_fg: colors::readable_on(theme.muted_foreground, own_bubble_bg, colors::TEXT),
+            other_muted_fg: colors::readable_on(theme.muted_foreground, other_bubble_bg, colors::TEXT),
+            link: colors::readable_on(theme.link, background, colors::TEXT),
+            own_link: colors::readable_on(theme.link, own_bubble_bg, colors::TEXT),
+            other_link: colors::readable_on(theme.link, other_bubble_bg, colors::TEXT),
+            is_dark: theme.is_dark(),
+            max_image_size,
+        }
+    }
+
     /// The colours to draw inside one bubble: secondary text and links checked against that bubble.
     fn for_bubble(self, own: bool) -> Self {
         let (muted_fg, link) = if own { (self.own_muted_fg, self.own_link) } else { (self.other_muted_fg, self.other_link) };
         Self { muted_fg, link, ..self }
+    }
+}
+
+/// The part of a [`MessageLook`] that a run of text and images needs.
+#[derive(Clone, Copy, Default)]
+struct FlowLook {
+    link: Hsla,
+    max_image_size: f32,
+}
+
+impl From<MessageLook> for FlowLook {
+    fn from(look: MessageLook) -> Self {
+        Self { link: look.link, max_image_size: look.max_image_size }
     }
 }
 
@@ -268,10 +308,8 @@ impl SelectionState {
         }
     }
 
-    /// Test-only: the full current selection as plain text, rows joined by newlines in document
-    /// order, with none of [`ChatView::format_selected_text`]'s per-message header formatting —
-    /// exercises this type's own row-selection bookkeeping in isolation from that formatting.
-    #[cfg(test)]
+    /// The full current selection as plain text, rows joined by newlines in document order, with none of
+    /// [`ChatView::format_selected_text`]'s per-message header formatting.
     fn selected_text(&self) -> String {
         self.0.borrow().selected_text.values().cloned().collect::<Vec<_>>().join("\n")
     }
@@ -969,42 +1007,8 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Bugfix (user-reported, confirmed live): bold/italic never visually differed from plain text
-        // in chat messages. Root cause, isolated with the user's help testing a live build: this view's
-        // `base_style` (from `window.text_style()`) inherits gpui's `.SystemUIFont` sentinel on the
-        // default theme, and `FontWeight::BOLD` doesn't produce a visually distinguishable glyph when
-        // resolved through that sentinel for a multi-run `StyledText` (this view's `SelectableTextRow`
-        // is the only place in `rumble` that builds one) — even though the exact same weight visibly
-        // works for a single-style `div()` elsewhere (e.g. the bold sender-name header just below).
-        // Forcing a concrete, real font family instead of the sentinel fixed it, confirmed live. Picks a
-        // per-platform default only when the ambient family actually *is* the sentinel — a theme that
-        // sets its own real `font_family` (STEP 9's theme picker) is left alone.
-        let mut base_style = window.text_style();
-        if base_style.font_family.as_ref() == ".SystemUIFont" {
-            base_style.font_family = default_chat_font_family().into();
-        }
-        let theme = cx.theme();
-        // STEP 9.5 (review F09-F11): own and other bubbles used to be `accent` and `muted`, the same colour
-        // in both default themes. The own bubble is now `muted` moved toward `primary` until it is visibly
-        // different, and every text colour on a bubble is checked against that bubble (`ui::colors`).
-        let background = theme.background;
-        let other_bubble_bg = colors::over(theme.muted, background);
-        let own_bubble_bg = colors::distinct_surface(other_bubble_bg, theme.primary);
-        let colors = MessageColors {
-            border: theme.border,
-            code_block_bg: theme.muted,
-            own_bubble_bg,
-            own_bubble_fg: colors::readable_on(theme.foreground, own_bubble_bg, colors::TEXT),
-            other_bubble_bg,
-            other_bubble_fg: colors::readable_on(theme.foreground, other_bubble_bg, colors::TEXT),
-            muted_fg: colors::readable_on(theme.muted_foreground, background, colors::TEXT),
-            own_muted_fg: colors::readable_on(theme.muted_foreground, own_bubble_bg, colors::TEXT),
-            other_muted_fg: colors::readable_on(theme.muted_foreground, other_bubble_bg, colors::TEXT),
-            link: colors::readable_on(theme.link, background, colors::TEXT),
-            own_link: colors::readable_on(theme.link, own_bubble_bg, colors::TEXT),
-            other_link: colors::readable_on(theme.link, other_bubble_bg, colors::TEXT),
-            is_dark: theme.is_dark(),
-        };
+        let base_style = message_text_style(window);
+        let look = MessageLook::new(cx.theme(), MAX_IMAGE_DISPLAY_SIZE);
         // STEP 5.5: snapshotted once per render (not re-read per message) — dispatching a header/badge
         // click needs the live `RosterView` entity, not this snapshot. See `roster_name_maps`'s doc.
         let (channel_names, user_names) = self.roster_name_maps(cx);
@@ -1032,7 +1036,7 @@ impl Render for ChatView {
                         ix,
                         message,
                         &base_style,
-                        colors,
+                        look,
                         &channel_names,
                         &user_names,
                         roster_entity.clone(),
@@ -1278,7 +1282,7 @@ fn render_message(
     index: usize,
     message: &ChatMessage,
     base_style: &TextStyle,
-    colors: MessageColors,
+    look: MessageLook,
     channel_names: &BTreeMap<u32, String>,
     user_names: &BTreeMap<u32, String>,
     roster_entity: Entity<RosterView>,
@@ -1294,19 +1298,19 @@ fn render_message(
     // whose actor isn't yet resolved in the roster also has `sender_name: None` and must still render
     // as a normal message, not an anonymized "Server:" line.
     if message.is_system {
-        return render_system_message(index, message, base_style, colors, selection);
+        return render_system_message(index, message, base_style, look, selection);
     }
 
     let sender = message.sender_name.as_deref().unwrap_or("Server");
     let mut row_counter = 0usize;
-    let (bg, fg) = if message.own { (colors.own_bubble_bg, colors.own_bubble_fg) } else { (colors.other_bubble_bg, colors.other_bubble_fg) };
-    let colors = colors.for_bubble(message.own);
+    let (bg, fg) = if message.own { (look.own_bubble_bg, look.own_bubble_fg) } else { (look.other_bubble_bg, look.other_bubble_fg) };
+    let look = look.for_bubble(message.own);
     // Sender name color (STEP 5.2): a deterministic hash→hue for *other* users' names, an intentional
     // deviation from the reference client (which has no such algorithm at all — verified by searching
     // `Log.cpp`/the bundled `.qss` themes; see this STEP's summary). Left off the local user's own
     // messages, whose bubble has its own tint and uses the bubble's text colour instead. STEP 9.5 (F11):
     // the hue is kept but its lightness is clamped to 4.5:1 against the bubble (`ui::colors`).
-    let sender_color = if message.own { fg } else { colors::username_color(sender, colors.other_bubble_bg, colors.is_dark) };
+    let sender_color = if message.own { fg } else { colors::username_color(sender, look.other_bubble_bg, look.is_dark) };
 
     // STEP 8.1: a private message's header reads "To <name>" (own — the recipient, via
     // `target_session`, see `ChatMessage::target_session`'s doc) or "From <name>" (incoming — the
@@ -1358,7 +1362,7 @@ fn render_message(
                 .id(("chat-channel-badge", index as u64))
                 .cursor_pointer()
                 .text_xs()
-                .text_color(colors.muted_fg)
+                .text_color(look.muted_fg)
                 .child(label)
                 .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
                     cx.stop_propagation();
@@ -1408,9 +1412,9 @@ fn render_message(
                         .justify_between()
                         .gap_2()
                         .child(h_flex().gap_1().items_center().child(sender_name_el).children(channel_badge))
-                        .child(div().text_xs().text_color(colors.muted_fg).child(format_timestamp(message.timestamp))),
+                        .child(div().text_xs().text_color(look.muted_fg).child(format_timestamp(message.timestamp))),
                 )
-                .child(render_document(index, &mut row_counter, &message.document, base_style, colors, selection)),
+                .child(render_document(index, &mut row_counter, &message.document, base_style, look, selection)),
         );
 
     h_flex()
@@ -1430,18 +1434,18 @@ fn render_system_message(
     index: usize,
     message: &ChatMessage,
     base_style: &TextStyle,
-    colors: MessageColors,
+    look: MessageLook,
     selection: &SelectionState,
 ) -> AnyElement {
     let mut row_counter = 0usize;
     let mut muted_style = base_style.clone();
-    muted_style.color = colors.muted_fg;
+    muted_style.color = look.muted_fg;
 
     h_flex()
         .w_full()
         .gap_1p5()
         .text_xs()
-        .text_color(colors.muted_fg)
+        .text_color(look.muted_fg)
         .child(format_timestamp(message.timestamp))
         // STEP 9.5 (review F13): no "Server:" label any more. Almost every notice is the client's own
         // (connection errors, voice/UDP state, permission denials, roster activity); the muted inline
@@ -1451,7 +1455,7 @@ fn render_system_message(
         // belongs on *this* element specifically (see `render_list`'s doc for why: only the element
         // that actually carries `flex_1()` needs it — putting it on an ancestor too, instead of just
         // here, is what caused a real live regression there).
-        .child(div().flex_1().min_w_0().child(render_document(index, &mut row_counter, &message.document, &muted_style, colors, selection)))
+        .child(div().flex_1().min_w_0().child(render_document(index, &mut row_counter, &message.document, &muted_style, look, selection)))
         .into_any_element()
 }
 
@@ -1460,12 +1464,12 @@ fn render_document(
     row_counter: &mut usize,
     document: &Document,
     base_style: &TextStyle,
-    colors: MessageColors,
+    look: MessageLook,
     selection: &SelectionState,
 ) -> AnyElement {
     v_flex()
         .gap_1()
-        .children(document.0.iter().map(|block| render_block(message_index, row_counter, block, base_style, colors, selection)))
+        .children(document.0.iter().map(|block| render_block(message_index, row_counter, block, base_style, look, selection)))
         .into_any_element()
 }
 
@@ -1474,14 +1478,14 @@ fn render_block(
     row_counter: &mut usize,
     block: &Block,
     base_style: &TextStyle,
-    colors: MessageColors,
+    look: MessageLook,
     selection: &SelectionState,
 ) -> AnyElement {
     match block {
         Block::Paragraph(inlines) => {
             v_flex()
                 .gap_0()
-                .children(render_inline_flow(message_index, row_counter, inlines, base_style, colors.link, selection))
+                .children(render_inline_flow(message_index, row_counter, inlines, base_style, look.into(), selection))
                 .into_any_element()
         }
         Block::Header(level, inlines) => {
@@ -1490,7 +1494,7 @@ fn render_block(
             let mut style = base_style.clone();
             style.font_weight = FontWeight::BOLD;
             style.font_size = gpui::AbsoluteLength::Pixels(px(size));
-            v_flex().children(render_inline_flow(message_index, row_counter, inlines, &style, colors.link, selection)).into_any_element()
+            v_flex().children(render_inline_flow(message_index, row_counter, inlines, &style, look.into(), selection)).into_any_element()
         }
         Block::Blockquote(inlines) => {
             let mut style = base_style.clone();
@@ -1498,8 +1502,8 @@ fn render_block(
             div()
                 .pl_2()
                 .border_l_2()
-                .border_color(colors.border)
-                .child(v_flex().children(render_inline_flow(message_index, row_counter, inlines, &style, colors.link, selection)))
+                .border_color(look.border)
+                .child(v_flex().children(render_inline_flow(message_index, row_counter, inlines, &style, look.into(), selection)))
                 .into_any_element()
         }
         // Deliberately not wrapped like the other blocks: code is monospace and often meaningfully
@@ -1517,7 +1521,7 @@ fn render_block(
                 .id(("code-block", container_id))
                 .max_w_full()
                 .overflow_x_scroll()
-                .bg(colors.code_block_bg)
+                .bg(look.code_block_bg)
                 .rounded_md()
                 .p_1()
                 .children(code.split('\n').map(|line| {
@@ -1526,7 +1530,7 @@ fn render_block(
                 }))
                 .into_any_element()
         }
-        Block::List(list) => render_list(message_index, row_counter, list, base_style, colors, selection).into_any_element(),
+        Block::List(list) => render_list(message_index, row_counter, list, base_style, look, selection).into_any_element(),
     }
 }
 
@@ -1538,7 +1542,7 @@ fn render_list(
     row_counter: &mut usize,
     list: &List,
     base_style: &TextStyle,
-    colors: MessageColors,
+    look: MessageLook,
     selection: &SelectionState,
 ) -> impl IntoElement {
     // `min_w_0()` on the `flex_1()` text column *only* — not on the marker+text `h_flex` row that owns
@@ -1570,20 +1574,20 @@ fn render_list(
                     h_flex()
                         .gap_1()
                         .items_start()
-                        .child(div().min_w(px(20.0)).text_color(colors.muted_fg).child(marker))
+                        .child(div().min_w(px(20.0)).text_color(look.muted_fg).child(marker))
                         .child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
                                 .gap_0()
-                                .children(render_inline_flow(message_index, row_counter, &item.inlines, base_style, colors.link, selection)),
+                                .children(render_inline_flow(message_index, row_counter, &item.inlines, base_style, look.into(), selection)),
                         ),
                 )
                 .when_some(item.sublist.as_deref(), |parent, sublist| {
                     parent.child(
                         div()
                             .pl_4()
-                            .child(render_list(message_index, row_counter, sublist, base_style, colors, selection).into_any_element()),
+                            .child(render_list(message_index, row_counter, sublist, base_style, look, selection).into_any_element()),
                     )
                 })
         }))
@@ -1598,7 +1602,7 @@ fn render_inline_flow(
     row_counter: &mut usize,
     inlines: &[Inline],
     base_style: &TextStyle,
-    link_color: Hsla,
+    flow: FlowLook,
     selection: &SelectionState,
 ) -> Vec<AnyElement> {
     let mut rows: Vec<AnyElement> = Vec::new();
@@ -1667,7 +1671,7 @@ fn render_inline_flow(
                     // whatever `text_run_for` produced, mirroring the conventional link affordance
                     // (and `PopupMenu`'s own `link` item styling elsewhere in `gpui-component`).
                     let mut text_run = text_run_for(base_style, run);
-                    text_run.color = link_color;
+                    text_run.color = flow.link;
                     text_run.underline = Some(gpui::UnderlineStyle { thickness: px(1.0), color: None, wavy: false });
                     runs.push(text_run);
                     text.push_str(&run.text);
@@ -1682,7 +1686,7 @@ fn render_inline_flow(
             Inline::Image(image) => {
                 flush_text_row!();
                 let id = next_row_id(message_index, row_counter);
-                rows.push(render_image(id, image));
+                rows.push(render_image(id, image, flow.max_image_size));
                 has_content = true;
             }
         }
@@ -1695,6 +1699,26 @@ fn next_row_id(message_index: usize, row_counter: &mut usize) -> u64 {
     let id = ((message_index as u64) << 32) | (*row_counter as u64);
     *row_counter += 1;
     id
+}
+
+/// The text style of message content.
+///
+/// Bugfix (user-reported, confirmed live): bold/italic never visually differed from plain text
+/// in chat messages. Root cause, isolated with the user's help testing a live build: the message views'
+/// `base_style` (from `window.text_style()`) inherits gpui's `.SystemUIFont` sentinel on the
+/// default theme, and `FontWeight::BOLD` doesn't produce a visually distinguishable glyph when
+/// resolved through that sentinel for a multi-run `StyledText` (this view's `SelectableTextRow`
+/// is the only place in `rumble` that builds one) — even though the exact same weight visibly
+/// works for a single-style `div()` elsewhere (e.g. the bold sender-name header just below).
+/// Forcing a concrete, real font family instead of the sentinel fixed it, confirmed live. Picks a
+/// per-platform default only when the ambient family actually *is* the sentinel — a theme that
+/// sets its own real `font_family` (STEP 9's theme picker) is left alone.
+fn message_text_style(window: &Window) -> TextStyle {
+    let mut base_style = window.text_style();
+    if base_style.font_family.as_ref() == ".SystemUIFont" {
+        base_style.font_family = default_chat_font_family().into();
+    }
+    base_style
 }
 
 /// A concrete, real font family (not gpui's `.SystemUIFont` sentinel) with an actual Bold face, for
@@ -1736,7 +1760,7 @@ fn text_run_for(base_style: &TextStyle, run: &ChatTextRun) -> gpui::TextRun {
 /// Cap on an image's longer side in the log (never overflow) — see `render_image`'s doc.
 const MAX_IMAGE_DISPLAY_SIZE: f32 = 480.0;
 
-/// Images are capped at [`MAX_IMAGE_DISPLAY_SIZE`] on their longer side (never overflow) and open a
+/// Images are capped at `max_size` ([`MAX_IMAGE_DISPLAY_SIZE`] in the log) on their longer side (never overflow) and open a
 /// full-screen zoom/pan viewer on click (`ui::image_viewer`) — both deliberate fixes vs. the original,
 /// which lets images overflow the log with the surrounding text reflowing around them. See PLAN.md's
 /// STEP 5 "Immagini nel log" entry.
@@ -1745,7 +1769,7 @@ const MAX_IMAGE_DISPLAY_SIZE: f32 = 480.0;
 /// `<a>` handling) opens that link instead — through the same confirmation flow as a text link
 /// (`handle_link_click`) — matching Qt's own behavior of treating a clickable image exactly like the
 /// hyperlink it's wrapped in, rather than the zoom viewer a plain unlinked image gets.
-fn render_image(id: u64, image: &ChatImage) -> AnyElement {
+fn render_image(id: u64, image: &ChatImage, max_size: f32) -> AnyElement {
     let image_for_click = image.clone();
     let image_for_menu = image.clone();
     let link = image.link.clone();
@@ -1755,7 +1779,7 @@ fn render_image(id: u64, image: &ChatImage) -> AnyElement {
     // fill the available bubble width, regardless of its actual size — a tiny thumbnail rendered as
     // large (and blurry) as a full-size photo. Only *downscale* past the cap, on whichever side is
     // longer; a smaller image renders at its own native size instead of being stretched up to fill it.
-    let scale = (MAX_IMAGE_DISPLAY_SIZE / native_width.max(native_height)).min(1.0);
+    let scale = (max_size / native_width.max(native_height)).min(1.0);
     let rendered_width = native_width * scale;
     let rendered_height = native_height * scale;
     tracing::debug!(
@@ -1789,7 +1813,58 @@ fn render_image(id: u64, image: &ChatImage) -> AnyElement {
 }
 
 fn gpui_image_source(image: &ChatImage) -> std::sync::Arc<gpui::Image> {
-    std::sync::Arc::new(gpui::Image::from_bytes(super::gpui_image_format(image.mime), image.bytes.to_vec()))
+    std::sync::Arc::new(gpui::Image::from_bytes(image.mime.into(), image.bytes.to_vec()))
+}
+
+/// A formatted text outside the chat log (a comment, a channel description), with a text selection of its own.
+pub(crate) struct DocumentView {
+    document: Document,
+    max_image_size: f32,
+    selection: SelectionState,
+    focus_handle: FocusHandle,
+}
+
+impl DocumentView {
+    /// Reads untrusted `html` as a chat message is read: nothing is loaded from the network.
+    pub(crate) fn new(html: &str, max_image_size: f32, cx: &mut Context<Self>) -> Self {
+        Self { document: sanitize(html), max_image_size, selection: SelectionState::default(), focus_handle: cx.focus_handle() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plain_text(&self) -> String {
+        self.document.to_plain_text()
+    }
+
+    fn on_copy_selection(&mut self, _action: &CopySelection, _window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.selection.selected_text();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+}
+
+impl Render for DocumentView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = MessageLook::new(cx.theme(), self.max_image_size);
+        div()
+            .id("document")
+            .key_context(CHAT_LOG_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_copy_selection))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                    view.focus_handle.focus(window, cx);
+                    view.selection.start(event.position);
+                    cx.notify();
+                }),
+            )
+            // GPUI does not expose the text rows to screen readers: the name carries the text, as in the log.
+            .role(gpui::Role::Document)
+            .aria_label(self.document.to_plain_text())
+            .w_full()
+            .child(render_document(0, &mut 0, &self.document, &message_text_style(window), look, &self.selection))
+    }
 }
 
 #[cfg(test)]
@@ -2217,7 +2292,7 @@ mod tests {
             Inline::Text(ChatTextRun::plain("para two")),
         ];
 
-        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, Hsla::default(), &selection);
+        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, FlowLook::default(), &selection);
 
         assert_eq!(rows.len(), 3, "expected a row each for \"para one\", the blank line, and \"para two\"");
     }
@@ -2231,7 +2306,7 @@ mod tests {
         let selection = SelectionState::default();
         let inlines = vec![Inline::Text(ChatTextRun::plain("line one")), Inline::Break, Inline::Text(ChatTextRun::plain("line two"))];
 
-        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, Hsla::default(), &selection);
+        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, FlowLook::default(), &selection);
 
         assert_eq!(rows.len(), 2);
     }
@@ -2248,7 +2323,7 @@ mod tests {
         let selection = SelectionState::default();
         let inlines = vec![Inline::Break, Inline::Break, Inline::Text(ChatTextRun::plain("Bold"))];
 
-        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, Hsla::default(), &selection);
+        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, FlowLook::default(), &selection);
 
         assert_eq!(rows.len(), 1, "leading breaks before any content must not produce empty rows");
     }
@@ -2262,7 +2337,7 @@ mod tests {
         let selection = SelectionState::default();
         let inlines = vec![Inline::Text(ChatTextRun::plain("just one line"))];
 
-        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, Hsla::default(), &selection);
+        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, FlowLook::default(), &selection);
 
         assert_eq!(rows.len(), 1);
     }

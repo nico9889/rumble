@@ -77,6 +77,7 @@ struct RumbleWindow {
     connection: ConnectionState,
     roster: Entity<RosterView>,
     chat: Entity<ChatView>,
+    details: Entity<ui::DetailsPanel>,
     net_bridge: Rc<NetworkBridge>,
     /// STEP 7: the "Settings" menu (currently just the "Talking UI" toggle) — see
     /// `ui::app_menu`'s doc for why this is rendered here rather than relying on `gpui`'s native
@@ -115,6 +116,8 @@ impl RumbleWindow {
         });
         // UX-03 (STEP 9.5): the title bar shows `ui::connection_status`, which other windows also change.
         let status_subscription = ui::connection_status::observe(cx);
+        let details = cx.new(|cx| ui::DetailsPanel::new(roster.clone(), net_bridge.clone(), cx));
+        let details_subscription = cx.observe(&details, |_, _, cx| cx.notify());
         // The roster tells the title which channel the local user is in.
         let roster_subscription = cx.observe(&roster, |_, _, cx| cx.notify());
         // UX-04 (STEP 9.5): the roster's transmit indicator shows the transmit mode and PTT key, both
@@ -127,11 +130,12 @@ impl RumbleWindow {
             connection: ConnectionState::default(),
             roster,
             chat,
+            details,
             net_bridge,
             sound_engine,
             app_menu_bar,
             window_title: String::new(),
-            _subscriptions: vec![appearance_subscription, status_subscription, roster_subscription, settings_subscription],
+            _subscriptions: vec![appearance_subscription, status_subscription, roster_subscription, settings_subscription, details_subscription],
         }
     }
 
@@ -296,9 +300,19 @@ impl Render for RumbleWindow {
             )
             .child(
                 div().flex_1().overflow_hidden().child(
+                    // The chat gives and takes the space when the window or the details panel changes.
                     h_resizable("main-split")
-                        .child(resizable_panel().size(px(260.0)).size_range(px(180.0)..px(420.0)).child(self.roster.clone()))
-                        .child(resizable_panel().child(self.chat.clone())),
+                        .child(resizable_panel().size(px(260.0)).size_range(px(180.0)..px(420.0)).flex_none().fixed().child(self.roster.clone()))
+                        .child(resizable_panel().child(self.chat.clone()))
+                        .child(
+                            resizable_panel()
+                                .size(px(300.0))
+                                .size_range(px(300.0)..px(600.0))
+                                .flex_none()
+                                .fixed()
+                                .visible(self.details.read(cx).is_open())
+                                .child(self.details.clone()),
+                        ),
                 ),
             )
     }
@@ -824,6 +838,11 @@ fn main() {
                     NetEvent::PermissionsGranted { channel_id, permissions } => {
                         let (channel_id, permissions) = (*channel_id, *permissions);
                         roster.update(cx, |view, cx| view.apply_permissions(channel_id, permissions, cx));
+                    }
+                    NetEvent::UserStats { session, stats } => {
+                        let (session, stats) = (*session, (**stats).clone());
+                        let details = root.read_with(cx, |window, _| window.details.clone());
+                        details.update(cx, |panel, cx| panel.apply_stats(session, stats, cx));
                     }
                     NetEvent::PermissionsDropped => {
                         roster.update(cx, |view, cx| view.drop_permissions(cx));

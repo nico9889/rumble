@@ -53,6 +53,33 @@ impl CertificateSummary {
     }
 }
 
+/// The certificate another user connected with, as the server passes it on. Shown for information: the server decides
+/// what it is worth.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserCertificate {
+    pub common_name: Option<String>,
+    pub email: Option<String>,
+    /// The issuer's Common Name.
+    pub issuer: Option<String>,
+    pub valid_until: Option<DateTime<Utc>>,
+    /// The start of the SHA-256 fingerprint. Present also when the certificate cannot be read.
+    pub fingerprint_prefix: String,
+}
+
+impl UserCertificate {
+    pub fn from_der(cert_der: &[u8]) -> Self {
+        let CertificateSummary { common_name, email, .. } = CertificateSummary::from_der(cert_der);
+        let (issuer, valid_until) = match x509_parser::parse_x509_certificate(cert_der) {
+            Ok((_, cert)) => (
+                cert.issuer().iter_common_name().next().and_then(|name| name.as_str().ok()).map(bounded).filter(|name| !name.is_empty()),
+                DateTime::from_timestamp(cert.validity().not_after.timestamp(), 0),
+            ),
+            Err(_) => (None, None),
+        };
+        Self { common_name, email, issuer, valid_until, fingerprint_prefix: fingerprint_prefix(cert_der) }
+    }
+}
+
 /// The certificate's subject Common Name, unbounded — `None` for a certificate without a CN attribute
 /// (or with one that is not a string). Real-world certificates may carry other RDNs (O, OU, C, …);
 /// only the CN is read.
@@ -145,6 +172,22 @@ pub fn format_local(added: DateTime<Utc>) -> String {
 mod tests {
     use super::*;
     use crate::identity::generate::{generate_identity, CertificateSubject};
+
+    #[test]
+    fn a_user_certificate_shows_its_issuer_and_expiry() {
+        let identity = generate_identity("alice", CertificateSubject::default()).unwrap();
+        let certificate = UserCertificate::from_der(&identity.cert_der);
+        assert!(certificate.common_name.is_some());
+        assert_eq!(certificate.issuer, certificate.common_name, "self-signed");
+        assert!(certificate.valid_until.is_some());
+    }
+
+    #[test]
+    fn an_unreadable_user_certificate_has_only_a_fingerprint() {
+        let certificate = UserCertificate::from_der(&[0x30, 0xff]);
+        assert!(!certificate.fingerprint_prefix.is_empty());
+        assert_eq!(certificate, UserCertificate { fingerprint_prefix: certificate.fingerprint_prefix.clone(), ..Default::default() });
+    }
 
     #[test]
     fn a_generated_identity_shows_its_name_email_and_fingerprint() {

@@ -7,7 +7,9 @@ use mumble_client::connect::{self, ConnectError, Timeouts};
 use mumble_client::connection::{Connection, ConnectionOptions, Event};
 use mumble_client::handshake::{HandshakeError, HandshakeOutcome, RejectKind};
 use mumble_client::message::Message;
-use mumble_client::mumble_proto::tcp::{permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, ServerConfig, TextMessage, UserRemove, UserState};
+use mumble_client::mumble_proto::tcp::{
+    self, permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, RequestBlob, ServerConfig, TextMessage, UserRemove, UserState,
+};
 use mumble_client::permissions::Permissions;
 use mumble_client::ping;
 use mumble_client::tcp::MessageType;
@@ -30,6 +32,7 @@ use crate::identity::ClientCertificate;
 use crate::net::client_cert_tls;
 use crate::net::root_store;
 use crate::net::trust_store::TrustStoreLocation;
+use crate::net::user_stats::UserStats;
 use crate::net::voice::{self, Transport, TransportStart, VoicePath, VoiceSetup};
 pub use crate::net::voice::{FallbackReason, QualityPreset, TransmitMode, TransportTransition, VoiceOptions, VoiceTransportState};
 
@@ -158,6 +161,35 @@ impl MuteChange {
     }
 }
 
+/// Content the server announces by hash and sends on request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentRequest {
+    /// The avatars of these sessions.
+    Avatars(Vec<u32>),
+    /// The comment of a session.
+    Comment(u32),
+    /// The description of a channel.
+    Description(u32),
+}
+
+impl From<ContentRequest> for RequestBlob {
+    fn from(request: ContentRequest) -> Self {
+        match request {
+            ContentRequest::Avatars(sessions) => Self { session_texture: sessions, ..Self::default() },
+            ContentRequest::Comment(session) => Self { session_comment: vec![session], ..Self::default() },
+            ContentRequest::Description(channel_id) => Self { channel_description: vec![channel_id], ..Self::default() },
+        }
+    }
+}
+
+/// How much of a user's statistics to ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsScope {
+    Everything,
+    /// Only what changes: times, ping and packets.
+    Counters,
+}
+
 /// Commands the UI side sends to the *currently active* connection (STEP 4): moving the local user to
 /// another channel, and muting/deafening the local user. There are no dedicated `Connection` methods for
 /// these (`mumble-client`'s §10 design keeps that type free of business logic — see `bridge.rs`'s own
@@ -175,6 +207,11 @@ pub enum ConnectionCommand {
     /// Asks the server for the local user's permissions in a channel. The answer is a
     /// [`NetEvent::PermissionsGranted`].
     QueryPermissions(u32),
+    /// Asks for content the server only announced. Each answer is a [`NetEvent::UserState`] or
+    /// [`NetEvent::ChannelState`].
+    RequestContent(ContentRequest),
+    /// Asks about one user's connection. The answer is a [`NetEvent::UserStats`], or a permission error.
+    RequestUserStats { session: u32, scope: StatsScope },
     MoveToChannel(u32),
     SetSelfMute(bool),
     SetSelfDeaf(bool),
@@ -289,6 +326,8 @@ pub enum NetEvent {
     PermissionsGranted { channel_id: u32, permissions: Permissions },
     /// Permissions changed on the server: everything granted before no longer counts.
     PermissionsDropped,
+    /// The answer to [`NetworkBridge::request_user_stats`].
+    UserStats { session: u32, stats: Box<UserStats> },
     TextMessage(TextMessage),
     /// STEP 5.7: server-wide settings (`allow_html`, message/image size limits, …), sent once early in
     /// the session (right after the initial roster burst on a real server). `librumble` now decodes
@@ -673,6 +712,16 @@ impl NetworkBridge {
     /// Asks for the local user's permissions in `channel_id`; the answer is a [`NetEvent::PermissionsGranted`].
     pub fn query_permissions(&self, channel_id: u32) {
         let _ = self.connection_commands.try_send(ConnectionCommand::QueryPermissions(channel_id));
+    }
+
+    /// Asks for content the server announced. Asks once: the caller remembers what it asked for (`state::Blob`).
+    pub fn request_content(&self, request: ContentRequest) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::RequestContent(request));
+    }
+
+    /// Asks about one user's connection; the answer is a [`NetEvent::UserStats`].
+    pub fn request_user_stats(&self, session: u32, scope: StatsScope) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::RequestUserStats { session, scope });
     }
 
     /// STEP 8.1: server-side mutes/unmutes another user (admin action).
@@ -1550,6 +1599,12 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             let _ = events.send(NetEvent::PermissionsGranted { channel_id, permissions }).await;
                         }
                     }
+                    Message::UserStats(answer) => {
+                        if let Some(session) = answer.session {
+                            let stats = Box::new(UserStats::from(&answer));
+                            let _ = events.send(NetEvent::UserStats { session, stats }).await;
+                        }
+                    }
                     Message::PermissionDenied(permission_denied) => {
                         let _ = events.send(NetEvent::PermissionDenied(permission_denied)).await;
                     }
@@ -1623,7 +1678,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // doc) but not yet something `rumble` itself has a use for: `BanList`/`Acl`/
                     // `ContextAction(Modify)`/`UserList`/`VoiceTarget`/`RequestBlob`/
                     // `SuggestConfig`/`PluginDataTransmission` are all later-STEP admin/plugin
-                    // territory, `QueryUsers`/`CodecVersion`/`UserStats` have no current consumer
+                    // territory, `QueryUsers`/`CodecVersion` have no current consumer
                     // either. `Other` is any wire type outside the known catalog.
                     Message::Version(_)
                     | Message::Authenticate(_)
@@ -1637,7 +1692,6 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     | Message::UserList(_)
                     | Message::VoiceTarget(_)
                     | Message::CodecVersion(_)
-                    | Message::UserStats(_)
                     | Message::RequestBlob(_)
                     | Message::SuggestConfig(_)
                     | Message::PluginDataTransmission(_)
@@ -1753,6 +1807,14 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     ConnectionCommand::QueryPermissions(channel_id) => {
                         let query = PermissionQuery { channel_id: Some(channel_id), ..Default::default() };
                         connection.send_raw(MessageType::PermissionQuery, &query).await
+                    }
+                    ConnectionCommand::RequestContent(request) => {
+                        connection.send_raw(MessageType::RequestBlob, &RequestBlob::from(request)).await
+                    }
+                    ConnectionCommand::RequestUserStats { session, scope } => {
+                        let stats_only = (scope == StatsScope::Counters).then_some(true);
+                        let request = tcp::UserStats { session: Some(session), stats_only, ..Default::default() };
+                        connection.send_raw(MessageType::UserStats, &request).await
                     }
                     ConnectionCommand::SetUserMute { session, change } => {
                         let (mute, suppress) = change.wire_fields();
@@ -2919,12 +2981,17 @@ mod tests {
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
     }
 
+    enum ServerAnswer {
+        Permissions(PermissionQuery),
+        Stats(Box<tcp::UserStats>),
+    }
+
     /// Runs a connection against a server that sends `sync`, reads one message per command in `commands`, sends
     /// `answers`, and hangs up. Returns what the server read and the events the UI got.
     async fn exchange(
         sync: mumble_client::mumble_proto::tcp::ServerSync,
         commands: Vec<ConnectionCommand>,
-        answers: Vec<PermissionQuery>,
+        answers: Vec<ServerAnswer>,
     ) -> (Vec<Message>, Vec<NetEvent>) {
         let (client_io, mut server_io) = tokio::io::duplex(4096);
         let expected = commands.len();
@@ -2937,7 +3004,14 @@ mod tests {
                 read.push(mumble_client::message::read_message(&mut server_io).await.unwrap());
             }
             for answer in answers {
-                mumble_client::message::write_message(&mut server_io, MessageType::PermissionQuery, &answer).await.unwrap();
+                match answer {
+                    ServerAnswer::Permissions(answer) => {
+                        mumble_client::message::write_message(&mut server_io, MessageType::PermissionQuery, &answer).await.unwrap();
+                    }
+                    ServerAnswer::Stats(answer) => {
+                        mumble_client::message::write_message(&mut server_io, MessageType::UserStats, &*answer).await.unwrap();
+                    }
+                }
             }
             read
         });
@@ -2964,12 +3038,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn content_and_statistics_are_asked_for_and_the_statistics_reach_the_ui() {
+        let sync = tcp::ServerSync { session: Some(7), ..Default::default() };
+        let commands = vec![
+            ConnectionCommand::RequestContent(ContentRequest::Avatars(vec![1, 2])),
+            ConnectionCommand::RequestContent(ContentRequest::Comment(1)),
+            ConnectionCommand::RequestContent(ContentRequest::Description(5)),
+            ConnectionCommand::RequestUserStats { session: 1, scope: StatsScope::Everything },
+            ConnectionCommand::RequestUserStats { session: 1, scope: StatsScope::Counters },
+        ];
+        // The second answer names nobody and is dropped.
+        let answers = vec![
+            ServerAnswer::Stats(Box::new(tcp::UserStats { session: Some(1), onlinesecs: Some(3), ..Default::default() })),
+            ServerAnswer::Stats(Box::default()),
+        ];
+        let (read, events) = exchange(sync, commands, answers).await;
+        match &read[..] {
+            [Message::RequestBlob(avatars), Message::RequestBlob(comment), Message::RequestBlob(description), Message::UserStats(full), Message::UserStats(counters)] => {
+                assert_eq!(*avatars, RequestBlob { session_texture: vec![1, 2], ..Default::default() });
+                assert_eq!(*comment, RequestBlob { session_comment: vec![1], ..Default::default() });
+                assert_eq!(*description, RequestBlob { channel_description: vec![5], ..Default::default() });
+                assert_eq!((full.session, full.stats_only()), (Some(1), false));
+                assert_eq!((counters.session, counters.stats_only()), (Some(1), true));
+            }
+            other => panic!("unexpected messages: {other:?}"),
+        }
+        let answers: Vec<_> = events.iter().filter(|event| matches!(event, NetEvent::UserStats { .. })).collect();
+        let stats = UserStats { online: Some(std::time::Duration::from_secs(3)), ..Default::default() };
+        assert_eq!(answers, [&NetEvent::UserStats { session: 1, stats: Box::new(stats) }]);
+    }
+
+    #[tokio::test]
     async fn permissions_are_asked_for_and_the_answers_reach_the_ui() {
         let sync = mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), permissions: Some(0x1_0004), ..Default::default() };
         let answers = vec![
-            PermissionQuery { channel_id: Some(3), permissions: Some(0x4), flush: None },
-            PermissionQuery { channel_id: Some(3), permissions: Some(0x204), flush: Some(true) },
-            PermissionQuery { channel_id: Some(4), permissions: None, flush: None },
+            ServerAnswer::Permissions(PermissionQuery { channel_id: Some(3), permissions: Some(0x4), flush: None }),
+            ServerAnswer::Permissions(PermissionQuery { channel_id: Some(3), permissions: Some(0x204), flush: Some(true) }),
+            ServerAnswer::Permissions(PermissionQuery { channel_id: Some(4), permissions: None, flush: None }),
         ];
         let (read, events) = exchange(sync, vec![ConnectionCommand::QueryPermissions(3)], answers).await;
         match &read[..] {
