@@ -27,12 +27,14 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, prelude::FluentBuilder, AnyElement, App, ClickEvent, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    actions, prelude::FluentBuilder, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement,
     KeyBinding, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, px,
     uniform_list,
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenu};
 use gpui_component::{avatar::Avatar, ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, Size, button::Button, h_flex, list::ListItem, v_flex};
+
+use mumble_client::permissions::Permissions;
 
 use crate::net::{FallbackReason, NetworkBridge, TransmitMode, TransportTransition, VoiceTransportState};
 use crate::sound::{SoundEngine, SoundEvent};
@@ -40,6 +42,7 @@ use crate::state::{forget_channels, forget_session, KeyCombo, LocalUserPrefs, Ro
 use crate::ui::colors::TransportIconTone;
 use crate::ui::ChatView;
 use crate::ui::roster_actions;
+use crate::ui::roster_menu::ROOT_CHANNEL;
 
 /// How close together two clicks on the same channel row need to land to count as a double-click, for
 /// [`RosterView`]'s own app-level detection (STEP 5.5, see this module's doc). Matches the Linux
@@ -178,6 +181,12 @@ pub struct RosterView {
     _status_subscription: Subscription,
 }
 
+/// What the server lets the local user do has changed: an open context menu checks its entries again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PermissionsChanged;
+
+impl EventEmitter<PermissionsChanged> for RosterView {}
+
 impl RosterView {
     /// Bugfix: `self_mute`/`self_deaf` seed the toolbar's initial state from `state::Settings` (the
     /// caller's job to read — this type has no `cx` of its own) so a persisted mute survives a
@@ -248,7 +257,7 @@ impl RosterView {
         );
         match outcome {
             NavOutcome::Select(kind) => {
-                self.selected = Some(kind);
+                self.select(kind);
                 if let Some(ix) = rows.iter().position(|row| row.kind == kind) {
                     self.scroll_handle.scroll_to_item(ix, ScrollStrategy::Nearest);
                 }
@@ -288,6 +297,10 @@ impl RosterView {
     /// the window can render, let alone a user right-click it).
     pub(crate) fn chat_entity(&self) -> Option<&Entity<ChatView>> {
         self.chat.as_ref()
+    }
+
+    pub(crate) fn is_channel_pinned(&self, channel_id: u32) -> bool {
+        self.pinned_channels.contains(&channel_id)
     }
 
     /// STEP 8.1: channel context menu's "Hide" toggle — see `hidden_channels`'s own doc.
@@ -396,6 +409,42 @@ impl RosterView {
     /// tree's own row clicks already have.
     pub fn select(&mut self, kind: RowKind) {
         self.selected = Some(kind);
+        // Asked now, so the row's context menu usually has its answer when it opens.
+        let channel_id = match kind {
+            RowKind::Channel(id) => Some(id),
+            RowKind::User(session) => self.roster.users.get(&session).map(|user| user.channel_id),
+        };
+        if let Some(channel_id) = channel_id {
+            self.request_permissions(channel_id);
+        }
+    }
+
+    /// Asks the server what the local user may do in `channel_id`, unless that is known or already asked.
+    pub(crate) fn request_permissions(&mut self, channel_id: u32) {
+        if self.roster.start_permission_request(channel_id) {
+            self.net.query_permissions(channel_id);
+        }
+    }
+
+    /// Keeps the permissions of the local user's own channel known.
+    pub fn request_own_channel_permissions(&mut self) {
+        if let Some(channel_id) = self.roster.my_channel_id() {
+            self.request_permissions(channel_id);
+        }
+    }
+
+    /// Folds the server's answer about `channel_id`.
+    pub fn apply_permissions(&mut self, channel_id: u32, permissions: Permissions, cx: &mut Context<Self>) {
+        self.roster.apply_permissions(channel_id, permissions);
+        cx.emit(PermissionsChanged);
+    }
+
+    /// The server's permissions changed: forgets them all and asks again for what is on screen.
+    pub fn drop_permissions(&mut self, cx: &mut Context<Self>) {
+        self.roster.permissions.clear();
+        self.request_permissions(ROOT_CHANNEL);
+        self.request_own_channel_permissions();
+        cx.emit(PermissionsChanged);
     }
 
     /// Clears everything a fresh connection should start from scratch with (a stale roster from a
@@ -476,8 +525,6 @@ impl Render for RosterView {
         let state = Rc::new(RowRenderState {
             roster: self.roster.clone(),
             selected: self.selected,
-            hidden_channels: self.hidden_channels.clone(),
-            pinned_channels: self.pinned_channels.clone(),
             collapsed: self.collapsed.clone(),
             row_focus: self.row_focus.clone(),
         });
@@ -723,8 +770,6 @@ fn channel_has_children(roster: &Roster, channel_id: u32) -> bool {
 struct RowRenderState {
     roster: Roster,
     selected: Option<RowKind>,
-    hidden_channels: BTreeSet<u32>,
-    pinned_channels: BTreeSet<u32>,
     collapsed: BTreeSet<u32>,
     row_focus: FocusHandle,
 }
@@ -837,14 +882,6 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
     match row_kind {
         RowKind::Channel(channel_id) => {
             let name = roster.channel_display_name(channel_id).unwrap_or_default().to_string();
-            // STEP 8.1: whether the *local user* is currently listening to this channel — the channel
-            // context menu's "Listen" checkmark.
-            let listening = roster
-                .my_session
-                .and_then(|session| roster.users.get(&session))
-                .is_some_and(|user| user.listening_channels.contains(&channel_id));
-            let hidden = state.hidden_channels.contains(&channel_id);
-            let pinned = state.pinned_channels.contains(&channel_id);
             let has_children = channel_has_children(roster, channel_id);
             let collapsed = state.collapsed.contains(&channel_id);
             let list_item = ListItem::new(("roster-channel", channel_id as u64))
@@ -900,24 +937,10 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             // release — confirmed reading the vendored source directly), so the menu is attached to a
             // wrapping `div()` instead, with the `ListItem` as its only child — see `ui::roster_actions::
             // channel_menu`'s doc for the menu content itself.
-            // Bugfix (efficiency): re-reads the channel name from `view` at menu-open time instead of
-            // cloning it into this closure at row-render time — the closure is rebuilt (and would
-            // otherwise re-clone) on every render of every visible row, for a name only ever read back
-            // if this specific row gets right-clicked.
             wrap_with_context_menu(("roster-channel-menu", channel_id as u64), list_item, row_focus, {
                 let view = view.clone();
                 let net = net.clone();
-                move |menu, window, cx| {
-                    let name = view.read(cx).roster().channel_display_name(channel_id).unwrap_or_default().to_string();
-                    roster_actions::channel_menu(
-                        menu,
-                        window,
-                        cx,
-                        view.clone(),
-                        net.clone(),
-                        roster_actions::ChannelMenuContext { channel_id, name, listening, hidden, pinned },
-                    )
-                }
+                move |menu, window, cx| roster_actions::channel_menu(menu, window, cx, view.clone(), net.clone(), channel_id)
             })
         }
         RowKind::User(session) => {
@@ -927,13 +950,8 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             let status_icon = user.and_then(super::user_status_icon_path);
             let row_label = user.map(|u| user_row_label(u, roster.my_session == Some(session), roster.voice_transport)).unwrap_or_default();
             let avatar = user.and_then(|u| u.texture.as_deref()).and_then(super::decode_avatar);
-            // STEP 8.1: everything the user context menu needs about this row (`cert_hash` is read
-            // fresh from `view` at menu-open time instead, see the menu closure's own note below).
             let is_self = roster.my_session == Some(session);
             let transport = roster.voice_transport.filter(|_| is_self).and_then(transport_icon);
-            let priority_speaker = user.is_some_and(|u| u.priority_speaker);
-            let user_channel_id = user.map(|u| u.channel_id).unwrap_or(0);
-            let my_channel_id = roster.my_channel_id();
             let list_item = ListItem::new(("roster-user", session as u64))
                 .w_full()
                 .selected(is_selected)
@@ -991,28 +1009,10 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             // STEP 8.1: right-click context menu — see the channel branch's own comment just above for
             // why this wraps in a `div()` rather than chaining `.context_menu(...)` on the `ListItem`
             // itself, and `ui::roster_actions::user_menu`'s doc for the menu content.
-            //
-            // Bugfix (efficiency): re-reads name/cert_hash from `view` at menu-open time instead of
-            // cloning them into this closure at row-render time — see the channel branch's own note
-            // just above for why.
             wrap_with_context_menu(("roster-user-menu", session as u64), list_item, row_focus, {
                 let view = view.clone();
                 let net = net.clone();
-                move |menu, window, cx| {
-                    let roster = view.read(cx).roster();
-                    let user = roster.users.get(&session);
-                    let name = user.map(|u| u.name.clone()).unwrap_or_default();
-                    let cert_hash = user.and_then(|u| u.cert_hash.clone());
-                    roster_actions::user_menu(
-                        menu,
-                        window,
-                        cx,
-                        view.clone(),
-                        net.clone(),
-                        my_channel_id,
-                        roster_actions::UserMenuContext { session, name, channel_id: user_channel_id, cert_hash, is_self, priority_speaker },
-                    )
-                }
+                move |menu, window, cx| roster_actions::user_menu(menu, window, cx, view.clone(), net.clone(), session)
             })
         }
     }
@@ -1332,6 +1332,7 @@ mod tests {
 
         cx.simulate_keystrokes("down down down");
         view.update(cx, |view, _| assert_eq!(view.selected(), Some(RowKind::Channel(1))));
+        view.update(cx, |view, _| assert!(!view.roster.start_permission_request(1), "selecting a channel asks for its permissions"));
         cx.simulate_keystrokes("left");
         view.update(cx, |view, _| assert!(view.is_collapsed(1), "Left on an expanded channel collapses it"));
         cx.simulate_keystrokes("down");

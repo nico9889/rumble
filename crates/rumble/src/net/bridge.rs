@@ -7,7 +7,8 @@ use mumble_client::connect::{self, ConnectError, Timeouts};
 use mumble_client::connection::{Connection, ConnectionOptions, Event};
 use mumble_client::handshake::{HandshakeError, HandshakeOutcome, RejectKind};
 use mumble_client::message::Message;
-use mumble_client::mumble_proto::tcp::{permission_denied, ChannelRemove, ChannelState, PermissionDenied, ServerConfig, TextMessage, UserRemove, UserState};
+use mumble_client::mumble_proto::tcp::{permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, ServerConfig, TextMessage, UserRemove, UserState};
+use mumble_client::permissions::Permissions;
 use mumble_client::ping;
 use mumble_client::tcp::MessageType;
 use mumble_client::tls::{CertificatePin, CertificatePinMismatch, PinAlgorithm};
@@ -139,6 +140,24 @@ pub enum NetCommand {
     },
 }
 
+/// What a server-side mute of another user should become.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuteChange {
+    Mute,
+    /// Lets the user speak again, by lifting the mute, the server's suppression, or both.
+    Lift { mute: bool, suppress: bool },
+}
+
+impl MuteChange {
+    /// The `UserState` fields `(mute, suppress)`. Only the server suppresses, so a client can send no `true` there.
+    fn wire_fields(self) -> (Option<bool>, Option<bool>) {
+        match self {
+            Self::Mute => (Some(true), None),
+            Self::Lift { mute, suppress } => (mute.then_some(false), suppress.then_some(false)),
+        }
+    }
+}
+
 /// Commands the UI side sends to the *currently active* connection (STEP 4): moving the local user to
 /// another channel, and muting/deafening the local user. There are no dedicated `Connection` methods for
 /// these (`mumble-client`'s §10 design keeps that type free of business logic — see `bridge.rs`'s own
@@ -153,6 +172,9 @@ pub enum NetCommand {
 /// never needs a `session` list or a `tree_id` recursive flag.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConnectionCommand {
+    /// Asks the server for the local user's permissions in a channel. The answer is a
+    /// [`NetEvent::PermissionsGranted`].
+    QueryPermissions(u32),
     MoveToChannel(u32),
     SetSelfMute(bool),
     SetSelfDeaf(bool),
@@ -200,7 +222,7 @@ pub enum ConnectionCommand {
     BanUser { session: u32, reason: String },
     /// STEP 8.1: server-side mute/deafen toggle for another user (admin action, `UserState` targeting
     /// their `session` — distinct from `SetSelfMute`/`SetSelfDeaf`, which always target `my_session`).
-    SetUserMute { session: u32, muted: bool },
+    SetUserMute { session: u32, change: MuteChange },
     SetUserDeaf { session: u32, deafened: bool },
     /// STEP 8.1: toggles priority-speaker status for `session` (`UserState.priority_speaker`).
     SetPrioritySpeaker { session: u32, enabled: bool },
@@ -262,6 +284,11 @@ pub enum NetEvent {
     /// from here on is a live update. See the enum doc.
     InitialSyncComplete,
     PermissionDenied(PermissionDenied),
+    /// The local user's permissions in a channel: the root's once at connection, the others when asked for with
+    /// [`NetworkBridge::query_permissions`] or when the server sees them change.
+    PermissionsGranted { channel_id: u32, permissions: Permissions },
+    /// Permissions changed on the server: everything granted before no longer counts.
+    PermissionsDropped,
     TextMessage(TextMessage),
     /// STEP 5.7: server-wide settings (`allow_html`, message/image size limits, …), sent once early in
     /// the session (right after the initial roster burst on a real server). `librumble` now decodes
@@ -643,9 +670,14 @@ impl NetworkBridge {
         let _ = self.connection_commands.try_send(ConnectionCommand::BanUser { session, reason });
     }
 
+    /// Asks for the local user's permissions in `channel_id`; the answer is a [`NetEvent::PermissionsGranted`].
+    pub fn query_permissions(&self, channel_id: u32) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::QueryPermissions(channel_id));
+    }
+
     /// STEP 8.1: server-side mutes/unmutes another user (admin action).
-    pub fn set_user_mute(&self, session: u32, muted: bool) {
-        let _ = self.connection_commands.try_send(ConnectionCommand::SetUserMute { session, muted });
+    pub fn set_user_mute(&self, session: u32, change: MuteChange) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetUserMute { session, change });
     }
 
     /// STEP 8.1: server-side deafens/undeafens another user (admin action).
@@ -1171,6 +1203,12 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = events.send(NetEvent::WelcomeText(welcome_text.to_string())).await;
     }
 
+    // A `uint64` here only: every permission fits in the 32 bits `PermissionQuery` uses.
+    if let Some(bits) = outcome.permissions {
+        let permissions = Permissions::from_bits((bits & u64::from(u32::MAX)) as u32);
+        let _ = events.send(NetEvent::PermissionsGranted { channel_id: 0, permissions }).await;
+    }
+
     // STEP 6b: built from `&outcome` before the roster-burst replay below moves `outcome.channel_states`/
     // `user_states` out by value. `voice_setup` is `None` for every `tokio::io::duplex`-based test
     // below and whenever `run_connection` didn't ask for voice at all — `udp_socket`/`voice_path` then
@@ -1502,6 +1540,16 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         local_audio.forget_session(user_remove.session);
                         let _ = events.send(NetEvent::UserRemove(user_remove)).await;
                     }
+                    Message::PermissionQuery(answer) => {
+                        // One message can carry both: "forget everything", then the channel asked about last.
+                        if answer.flush() {
+                            let _ = events.send(NetEvent::PermissionsDropped).await;
+                        }
+                        if let (Some(channel_id), Some(bits)) = (answer.channel_id, answer.permissions) {
+                            let permissions = Permissions::from_bits(bits);
+                            let _ = events.send(NetEvent::PermissionsGranted { channel_id, permissions }).await;
+                        }
+                    }
                     Message::PermissionDenied(permission_denied) => {
                         let _ = events.send(NetEvent::PermissionDenied(permission_denied)).await;
                     }
@@ -1573,7 +1621,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // (already consumed by `Connection::from_stream`). Everything else here is now
                     // decoded by `librumble` (STEP 5.7's dependency — see `mumble_client::message`'s
                     // doc) but not yet something `rumble` itself has a use for: `BanList`/`Acl`/
-                    // `ContextAction(Modify)`/`UserList`/`VoiceTarget`/`PermissionQuery`/`RequestBlob`/
+                    // `ContextAction(Modify)`/`UserList`/`VoiceTarget`/`RequestBlob`/
                     // `SuggestConfig`/`PluginDataTransmission` are all later-STEP admin/plugin
                     // territory, `QueryUsers`/`CodecVersion`/`UserStats` have no current consumer
                     // either. `Other` is any wire type outside the known catalog.
@@ -1588,7 +1636,6 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     | Message::ContextAction(_)
                     | Message::UserList(_)
                     | Message::VoiceTarget(_)
-                    | Message::PermissionQuery(_)
                     | Message::CodecVersion(_)
                     | Message::UserStats(_)
                     | Message::RequestBlob(_)
@@ -1703,8 +1750,13 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         let user_remove = UserRemove { session, reason: Some(reason), ban: Some(true), ..Default::default() };
                         connection.send_raw(MessageType::UserRemove, &user_remove).await
                     }
-                    ConnectionCommand::SetUserMute { session, muted } => {
-                        let user_state = UserState { session: Some(session), mute: Some(muted), ..Default::default() };
+                    ConnectionCommand::QueryPermissions(channel_id) => {
+                        let query = PermissionQuery { channel_id: Some(channel_id), ..Default::default() };
+                        connection.send_raw(MessageType::PermissionQuery, &query).await
+                    }
+                    ConnectionCommand::SetUserMute { session, change } => {
+                        let (mute, suppress) = change.wire_fields();
+                        let user_state = UserState { session: Some(session), mute, suppress, ..Default::default() };
                         connection.send_raw(MessageType::UserState, &user_state).await
                     }
                     ConnectionCommand::SetUserDeaf { session, deafened } => {
@@ -2867,6 +2919,94 @@ mod tests {
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
     }
 
+    /// Runs a connection against a server that sends `sync`, reads one message per command in `commands`, sends
+    /// `answers`, and hangs up. Returns what the server read and the events the UI got.
+    async fn exchange(
+        sync: mumble_client::mumble_proto::tcp::ServerSync,
+        commands: Vec<ConnectionCommand>,
+        answers: Vec<PermissionQuery>,
+    ) -> (Vec<Message>, Vec<NetEvent>) {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let expected = commands.len();
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            mumble_client::message::write_message(&mut server_io, MessageType::ServerSync, &sync).await.unwrap();
+            let mut read = Vec::new();
+            for _ in 0..expected {
+                read.push(mumble_client::message::read_message(&mut server_io).await.unwrap());
+            }
+            for answer in answers {
+                mumble_client::message::write_message(&mut server_io, MessageType::PermissionQuery, &answer).await.unwrap();
+            }
+            read
+        });
+
+        let (connection, outcome) = Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        for command in commands {
+            commands_tx.send(command).await.unwrap();
+        }
+        let local = LocalVoice {
+            options: VoiceOptions { aec_enabled: false, ..Default::default() },
+            self_audio: SelfAudioState::default(),
+            transport: TransportStart::default(),
+        };
+        let audio = AudioHandles { endpoints: None, level_stats: std::sync::Arc::default() };
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, local, audio).await;
+        drop(events_tx);
+        let mut events = Vec::new();
+        while let Ok(event) = events_rx.recv().await {
+            events.push(event);
+        }
+        (server.await.unwrap(), events)
+    }
+
+    #[tokio::test]
+    async fn permissions_are_asked_for_and_the_answers_reach_the_ui() {
+        let sync = mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), permissions: Some(0x1_0004), ..Default::default() };
+        let answers = vec![
+            PermissionQuery { channel_id: Some(3), permissions: Some(0x4), flush: None },
+            PermissionQuery { channel_id: Some(3), permissions: Some(0x204), flush: Some(true) },
+            PermissionQuery { channel_id: Some(4), permissions: None, flush: None },
+        ];
+        let (read, events) = exchange(sync, vec![ConnectionCommand::QueryPermissions(3)], answers).await;
+        match &read[..] {
+            [Message::PermissionQuery(query)] => assert_eq!((query.channel_id, query.permissions, query.flush), (Some(3), None, None)),
+            other => panic!("expected one PermissionQuery, got {other:?}"),
+        }
+        let granted = |channel_id, permissions| NetEvent::PermissionsGranted { channel_id, permissions };
+        assert_eq!(
+            events,
+            vec![
+                NetEvent::ServerConnected { session: 7 },
+                granted(0, Permissions::KICK | Permissions::ENTER),
+                NetEvent::InitialSyncComplete,
+                granted(3, Permissions::ENTER),
+                NetEvent::PermissionsDropped,
+                granted(3, Permissions::ENTER | Permissions::TEXT_MESSAGE),
+                NetEvent::ServerDisconnected { reason: None },
+            ]
+        );
+    }
+
+    /// B1 of WP-R04: a mute can be lifted, and only what silences the user is sent.
+    #[tokio::test]
+    async fn lifting_a_mute_sends_only_what_silences_the_user() {
+        let sync = mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() };
+        let lift = |mute, suppress| ConnectionCommand::SetUserMute { session: 9, change: MuteChange::Lift { mute, suppress } };
+        let (read, _) = exchange(sync, vec![lift(true, false), lift(false, true), lift(true, true)], Vec::new()).await;
+        let sent: Vec<_> = read
+            .into_iter()
+            .map(|message| match message {
+                Message::UserState(state) => (state.session, state.mute, state.suppress),
+                other => panic!("expected UserState, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(sent, vec![(Some(9), Some(false), None), (Some(9), None, Some(false)), (Some(9), Some(false), Some(false))]);
+    }
+
     #[tokio::test]
     async fn connection_command_move_to_channel_is_sent_as_a_user_state_delta() {
         let (client_io, mut server_io) = tokio::io::duplex(4096);
@@ -3175,7 +3315,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (commands_tx, commands_rx) = async_channel::unbounded();
-        commands_tx.send(ConnectionCommand::SetUserMute { session: 9, muted: true }).await.unwrap();
+        commands_tx.send(ConnectionCommand::SetUserMute { session: 9, change: MuteChange::Mute }).await.unwrap();
 
         drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();

@@ -17,6 +17,6 @@ pub mod trust_store;
 mod voice;
 
 pub use bridge::{
-    server_key, ConnectParams, FallbackReason, NetEvent, NetworkBridge, QualityPreset, SelfAudioState, TransmitMode, TransportTransition,
+    server_key, ConnectParams, FallbackReason, MuteChange, NetEvent, NetworkBridge, QualityPreset, SelfAudioState, TransmitMode, TransportTransition,
     TrustDecision, UntrustedReason, VoiceOptions, VoiceTransportState,
 };

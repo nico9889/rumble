@@ -1,16 +1,8 @@
-//! Roster right-click context menus (PLAN.md STEP 8.1, design recorded there in full): the user and
-//! channel menus `ui::roster::render_row` attaches to each row, plus the dialogs their actions open.
-//! Split out from `ui::roster` (mirroring `ui::image_actions`'s "shared builder function" pattern, the
-//! only other context menu in the crate before this STEP) to keep `render_row` focused on the row's own
-//! render tree.
+//! The roster's right-click context menus: turns the entries `ui::roster_menu` chose into menu items, and opens the
+//! dialogs their actions need.
 //!
-//! Every real (non-stub) item here follows the same `net::bridge::ConnectionCommand` → `send_raw`
-//! pattern already established for `MoveToChannel`/`SetSelfMute`/etc. — no server-side permission
-//! tracking exists yet, so every item is always enabled (except where disabled for an obvious
-//! client-side reason, e.g. targeting yourself) and a rejected action surfaces as a visible chat error
-//! the same way `PermissionDenied` already does (see PLAN.md's STEP 8.1 entry, "no-silent-degradation").
-//! Items deferred to STEP 11 appear as disabled stubs in the same position Qt has them, so the menu's
-//! shape never needs to change again once STEP 11 fills them in.
+//! Every action goes to the server as a command and the server decides: a refusal shows up in the chat log like any
+//! other `PermissionDenied`.
 
 use std::rc::Rc;
 
@@ -24,234 +16,230 @@ use gpui_component::{v_flex, WindowExt};
 use crate::chat::markdown_to_html;
 use crate::net::NetworkBridge;
 use crate::state::{LocalUserPrefs, MessageScope};
+use crate::ui::roster::PermissionsChanged;
+use crate::ui::roster_menu::{self, ChannelEntry, ModerationEntry, UserEntry, UserMenu};
 use crate::ui::RosterView;
 
-/// Everything a user row's context menu needs about its own user, gathered once in `render_row` (which
-/// already has `&Roster`/`&User` in scope) so this module's builder functions don't each re-derive it.
-pub(crate) struct UserMenuContext {
-    pub session: u32,
-    pub name: String,
-    pub channel_id: u32,
-    pub cert_hash: Option<String>,
-    pub is_self: bool,
-    pub priority_speaker: bool,
-}
-
-/// Builds the user row context menu. `view`/`net` are cloned per-item as needed (every `on_click`
-/// closure must be `'static`).
+/// Builds the context menu of the user `session`, and builds it again when the server's answer about permissions
+/// changes what it should show.
 pub(crate) fn user_menu(
     menu: PopupMenu,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<PopupMenu>,
     view: Entity<RosterView>,
     net: Rc<NetworkBridge>,
-    my_channel_id: Option<u32>,
-    ctx: UserMenuContext,
+    session: u32,
 ) -> PopupMenu {
-    let UserMenuContext { session, name, channel_id, cert_hash, is_self, priority_speaker } = ctx;
-    let prefs = view.read(cx).effective_local_prefs(cx, session, cert_hash.as_deref());
-    // Targeting yourself with an admin/local action is either a no-op (Join, Move Here) or nonsensical
-    // (muting/ignoring/messaging yourself) — disabled rather than hidden, same "always show, disable
-    // when it can't apply" precedent the rest of this menu uses for server-side permission gating.
-    let disable_for_self = is_self;
-
-    let menu = {
+    view.update(cx, |view, _| {
+        view.request_permissions(roster_menu::ROOT_CHANNEL);
+        if let Some(channel_id) = view.roster().users.get(&session).map(|user| user.channel_id) {
+            view.request_permissions(channel_id);
+        }
+    });
+    let entries = roster_menu::user_menu(view.read(cx).roster(), session);
+    let mut shown = entries.clone();
+    cx.subscribe_in(&view, window, {
         let net = net.clone();
-        menu.item(PopupMenuItem::new("Join").disabled(disable_for_self).on_click(move |_, _window, _cx| {
-            net.move_to_channel(channel_id);
-        }))
-    };
-    let menu = {
-        let net = net.clone();
-        let target = my_channel_id;
-        menu.item(PopupMenuItem::new("Move Here").disabled(disable_for_self || target.is_none()).on_click(move |_, _window, _cx| {
-            if let Some(target) = target {
-                net.move_user_to_channel(session, target);
+        move |menu, view, _: &PermissionsChanged, window, cx| {
+            let entries = roster_menu::user_menu(view.read(cx).roster(), session);
+            // Rebuilding drops the keyboard selection, so only a real difference is worth it.
+            if entries != shown {
+                shown = entries.clone();
+                menu.rebuild(window, cx, |menu, window, cx| user_items(menu, window, cx, view, &net, session, entries));
             }
-        }))
-    };
-    let menu = menu.separator();
+        }
+    })
+    .detach();
+    user_items(menu, window, cx, &view, &net, session, entries)
+}
 
-    let menu = {
-        let net = net.clone();
-        let name = name.clone();
-        menu.item(PopupMenuItem::new("Kick...").disabled(disable_for_self).on_click(move |_, window, cx| {
-            open_reason_dialog(window, cx, format!("Kick {name}"), "Kick", net.clone(), session, false);
-        }))
-    };
-    let menu = {
-        let net = net.clone();
-        let name = name.clone();
-        menu.item(PopupMenuItem::new("Ban...").disabled(disable_for_self).on_click(move |_, window, cx| {
-            open_reason_dialog(window, cx, format!("Ban {name}"), "Ban", net.clone(), session, true);
-        }))
-    };
-    let menu = menu.separator();
+fn user_items(
+    mut menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+    view: &Entity<RosterView>,
+    net: &Rc<NetworkBridge>,
+    session: u32,
+    entries: UserMenu,
+) -> PopupMenu {
+    for group in entries.groups {
+        // A separator at the start of an empty menu is dropped by `PopupMenu` itself.
+        menu = menu.separator();
+        for entry in group {
+            menu = menu.item(user_item(entry, view, net, session, cx));
+        }
+    }
+    if entries.moderation.is_empty() {
+        return menu;
+    }
+    let (view, net) = (view.clone(), net.clone());
+    menu.separator().submenu("Moderation", window, cx, move |menu, _window, cx| {
+        entries.moderation.iter().fold(menu, |menu, entry| menu.item(moderation_item(*entry, &view, &net, session, cx)))
+    })
+}
 
-    let menu = {
-        let net = net.clone();
-        menu.item(PopupMenuItem::new("Mute").disabled(disable_for_self).on_click(move |_, _window, _cx| {
-            net.set_user_mute(session, true);
-        }))
+fn user_item(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge>, session: u32, cx: &App) -> PopupMenuItem {
+    let (view, net) = (view.clone(), net.clone());
+    let roster_view = view.read(cx);
+    let Some(user) = roster_view.roster().users.get(&session) else {
+        return PopupMenuItem::label("This user has left");
     };
-    let menu = {
-        let net = net.clone();
-        menu.item(PopupMenuItem::new("Deafen").disabled(disable_for_self).on_click(move |_, _window, _cx| {
-            net.set_user_deaf(session, true);
-        }))
-    };
-    let menu = {
-        let net = net.clone();
-        menu.item(PopupMenuItem::new("Priority Speaker").checked(priority_speaker).on_click(move |_, _window, _cx| {
-            net.set_priority_speaker(session, !priority_speaker);
-        }))
-    };
-    let menu = menu.separator();
-
-    let menu = {
-        let view = view.clone();
-        let prefs = prefs.clone();
-        let cert_hash = cert_hash.clone();
-        menu.item(PopupMenuItem::new("Local Mute").disabled(disable_for_self).checked(prefs.local_mute).on_click(move |_, _window, cx| {
-            let mut prefs = prefs.clone();
-            prefs.local_mute = !prefs.local_mute;
-            view.update(cx, |view, cx| view.set_local_prefs(cx, session, cert_hash.as_deref(), prefs));
-        }))
-    };
-    let menu = {
-        let view = view.clone();
-        let prefs = prefs.clone();
-        let cert_hash = cert_hash.clone();
-        menu.item(PopupMenuItem::new("Local Ignore").disabled(disable_for_self).checked(prefs.local_ignore).on_click(move |_, _window, cx| {
-            let mut prefs = prefs.clone();
-            prefs.local_ignore = !prefs.local_ignore;
-            view.update(cx, |view, cx| view.set_local_prefs(cx, session, cert_hash.as_deref(), prefs));
-        }))
-    };
-    // STEP 8.1's own design note: a stub on purpose even though TTS doesn't exist at all yet (STEP 14,
-    // not STEP 11 like this menu's other stubs) — explicit user request, see PLAN.md's STEP 8.1 entry.
-    let menu = menu.item(PopupMenuItem::new("Local Ignore TTS").disabled(true));
-    let menu = {
-        let view = view.clone();
-        let prefs = prefs.clone();
-        let cert_hash = cert_hash.clone();
-        let name = name.clone();
-        menu.item(PopupMenuItem::new("Local Volume...").disabled(disable_for_self).on_click(move |_, window, cx| {
-            open_local_volume_dialog(window, cx, name.clone(), view.clone(), session, cert_hash.clone(), prefs.clone());
-        }))
-    };
-    let menu = {
-        let view = view.clone();
-        let prefs = prefs.clone();
-        let cert_hash = cert_hash.clone();
-        let name = name.clone();
-        menu.item(PopupMenuItem::new("Local Nickname...").disabled(disable_for_self).on_click(move |_, window, cx| {
-            open_local_nickname_dialog(window, cx, name.clone(), view.clone(), session, cert_hash.clone(), prefs.clone());
-        }))
-    };
-    let menu = menu.separator();
-
-    let menu = {
-        let view = view.clone();
-        let net = net.clone();
-        let name = name.clone();
-        menu.item(PopupMenuItem::new("Send Message...").disabled(disable_for_self).on_click(move |_, window, cx| {
+    let (name, channel_id, cert_hash) = (user.name.clone(), user.channel_id, user.cert_hash.clone());
+    let prefs = roster_view.effective_local_prefs(cx, session, cert_hash.as_deref());
+    match entry {
+        UserEntry::MuteMyself => PopupMenuItem::new("Mute")
+            .checked(roster_view.self_mute())
+            .on_click(move |_, _window, cx| {
+            view.update(cx, |view, cx| {
+                view.toggle_self_mute(cx);
+                cx.notify();
+            });
+        }),
+        UserEntry::DeafenMyself => PopupMenuItem::new("Deafen")
+            .checked(roster_view.self_deaf())
+            .on_click(move |_, _window, cx| {
+            view.update(cx, |view, cx| {
+                view.toggle_self_deaf(cx);
+                cx.notify();
+            });
+        }),
+        UserEntry::SendMessage => PopupMenuItem::new("Send message…").on_click(move |_, window, cx| {
             open_private_message_dialog(window, cx, name.clone(), view.clone(), net.clone(), session);
-        }))
+        }),
+        UserEntry::MuteForMe => PopupMenuItem::new("Mute for me").checked(prefs.local_mute).on_click(move |_, _window, cx| {
+            let prefs = LocalUserPrefs { local_mute: !prefs.local_mute, ..prefs.clone() };
+            view.update(cx, |view, cx| view.set_local_prefs(cx, session, cert_hash.as_deref(), prefs));
+        }),
+        UserEntry::IgnoreMessages => PopupMenuItem::new("Ignore messages").checked(prefs.local_ignore).on_click(move |_, _window, cx| {
+            let prefs = LocalUserPrefs { local_ignore: !prefs.local_ignore, ..prefs.clone() };
+            view.update(cx, |view, cx| view.set_local_prefs(cx, session, cert_hash.as_deref(), prefs));
+        }),
+        UserEntry::Volume => PopupMenuItem::new("Volume…").on_click(move |_, window, cx| {
+            open_local_volume_dialog(window, cx, name.clone(), view.clone(), session, cert_hash.clone(), prefs.clone());
+        }),
+        UserEntry::Nickname => PopupMenuItem::new("Nickname…").on_click(move |_, window, cx| {
+            open_local_nickname_dialog(window, cx, name.clone(), view.clone(), session, cert_hash.clone(), prefs.clone());
+        }),
+        UserEntry::JoinTheirChannel => {
+            PopupMenuItem::new("Join their channel").on_click(move |_, _window, _cx| net.move_to_channel(channel_id))
+        }
+        UserEntry::MoveToMyChannel => PopupMenuItem::new("Move to my channel").on_click(move |_, _window, cx| {
+            if let Some(mine) = view.read(cx).roster().my_channel_id() {
+                net.move_user_to_channel(session, mine);
+            }
+        }),
+        UserEntry::Moderate(entry) => moderation_item(entry, &view, &net, session, cx),
+    }
+}
+
+fn moderation_item(entry: ModerationEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge>, session: u32, cx: &App) -> PopupMenuItem {
+    let net = net.clone();
+    let Some(user) = view.read(cx).roster().users.get(&session) else {
+        return PopupMenuItem::label("This user has left");
     };
-    let menu = menu.separator();
-
-    // -- STEP 11 stubs: disabled, same position Qt has them, no tooltip/signal beyond the disabled state
-    // (explicit design decision — see PLAN.md's STEP 8.1 entry).
-    menu.item(PopupMenuItem::new("View Comment").disabled(true))
-        .item(PopupMenuItem::new("Reset Avatar").disabled(true))
-        .item(PopupMenuItem::new("User Information").disabled(true))
-        .separator()
-        .item(PopupMenuItem::new("Register").disabled(true))
-        .separator()
-        .item(PopupMenuItem::new("Add Friend").disabled(true))
-        .item(PopupMenuItem::new("Update Friend").disabled(true))
-        .item(PopupMenuItem::new("Remove Friend").disabled(true))
+    match entry {
+        ModerationEntry::ServerMute => {
+            let change = roster_menu::mute_change(user);
+            PopupMenuItem::new("Mute on the server")
+                .checked(user.mute || user.suppress)
+                .on_click(move |_, _window, _cx| net.set_user_mute(session, change))
+        }
+        ModerationEntry::ServerDeafen => {
+            let deaf = user.deaf;
+            PopupMenuItem::new("Deafen on the server").checked(deaf).on_click(move |_, _window, _cx| net.set_user_deaf(session, !deaf))
+        }
+        ModerationEntry::PrioritySpeaker => {
+            let enabled = user.priority_speaker;
+            PopupMenuItem::new("Priority speaker")
+                .checked(enabled)
+                .on_click(move |_, _window, _cx| net.set_priority_speaker(session, !enabled))
+        }
+        ModerationEntry::Kick => removal_item("Kick…", Removal::Kick, user.name.clone(), net, session),
+        ModerationEntry::Ban => removal_item("Ban…", Removal::Ban, user.name.clone(), net, session),
+    }
 }
 
-/// Everything a channel row's context menu needs, gathered once in `render_row`.
-pub(crate) struct ChannelMenuContext {
-    pub channel_id: u32,
-    pub name: String,
-    pub listening: bool,
-    pub hidden: bool,
-    pub pinned: bool,
+fn removal_item(label: &'static str, removal: Removal, name: String, net: Rc<NetworkBridge>, session: u32) -> PopupMenuItem {
+    PopupMenuItem::new(label).on_click(move |_, window, cx| open_reason_dialog(window, cx, &name, net.clone(), session, removal))
 }
 
+/// Builds the context menu of the channel `channel_id`; see [`user_menu`] for the permissions.
 pub(crate) fn channel_menu(
     menu: PopupMenu,
-    _window: &mut Window,
-    _cx: &mut Context<PopupMenu>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
     view: Entity<RosterView>,
     net: Rc<NetworkBridge>,
-    ctx: ChannelMenuContext,
+    channel_id: u32,
 ) -> PopupMenu {
-    let ChannelMenuContext { channel_id, name, listening, hidden, pinned } = ctx;
+    view.update(cx, |view, _| view.request_permissions(channel_id));
+    let groups = roster_menu::channel_menu(view.read(cx).roster(), channel_id);
+    let mut shown = groups.clone();
+    cx.subscribe_in(&view, window, {
+        let net = net.clone();
+        move |menu, view, _: &PermissionsChanged, window, cx| {
+            let groups = roster_menu::channel_menu(view.read(cx).roster(), channel_id);
+            if groups != shown {
+                shown = groups.clone();
+                menu.rebuild(window, cx, |menu, _window, cx| channel_items(menu, view, &net, channel_id, groups, cx));
+            }
+        }
+    })
+    .detach();
+    channel_items(menu, &view, &net, channel_id, groups, cx)
+}
 
-    let menu = {
-        let net = net.clone();
-        menu.item(PopupMenuItem::new("Join").on_click(move |_, _window, _cx| {
-            net.move_to_channel(channel_id);
-        }))
-    };
-    let menu = {
-        let net = net.clone();
-        menu.item(PopupMenuItem::new("Listen").checked(listening).on_click(move |_, _window, _cx| {
-            net.toggle_channel_listening(channel_id, !listening);
-        }))
-    };
-    let menu = menu.separator();
+fn channel_items(
+    mut menu: PopupMenu,
+    view: &Entity<RosterView>,
+    net: &Rc<NetworkBridge>,
+    channel_id: u32,
+    groups: Vec<Vec<ChannelEntry>>,
+    cx: &App,
+) -> PopupMenu {
+    for group in groups {
+        menu = menu.separator();
+        for entry in group {
+            menu = menu.item(channel_item(entry, view, net, channel_id, cx));
+        }
+    }
+    menu
+}
 
-    let menu = {
-        let name = name.clone();
-        menu.item(PopupMenuItem::new("Copy URL").on_click(move |_, _window, cx| {
-            let url = channel_url(channel_id, &name);
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
-        }))
-    };
-    let menu = {
-        let view = view.clone();
-        let net = net.clone();
-        let name = name.clone();
-        menu.item(PopupMenuItem::new("Send Message...").on_click(move |_, window, cx| {
+fn channel_item(entry: ChannelEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge>, channel_id: u32, cx: &App) -> PopupMenuItem {
+    let (view, net) = (view.clone(), net.clone());
+    let roster_view = view.read(cx);
+    let name = roster_view.roster().channel_display_name(channel_id).unwrap_or_default().to_string();
+    match entry {
+        ChannelEntry::Join => PopupMenuItem::new("Join").on_click(move |_, _window, _cx| net.move_to_channel(channel_id)),
+        ChannelEntry::Listen => {
+            let listening = roster_view.roster().is_listening_to(channel_id);
+            PopupMenuItem::new("Listen")
+                .checked(listening)
+                .on_click(move |_, _window, _cx| net.toggle_channel_listening(channel_id, !listening))
+        }
+        ChannelEntry::SendMessage => PopupMenuItem::new("Send message…").on_click(move |_, window, cx| {
             open_channel_message_dialog(window, cx, name.clone(), view.clone(), net.clone(), channel_id);
-        }))
-    };
-    let menu = menu.separator();
-
-    let menu = {
-        let view = view.clone();
-        menu.item(PopupMenuItem::new("Hide").checked(hidden).on_click(move |_, _window, cx| {
+        }),
+        ChannelEntry::CopyLink => PopupMenuItem::new("Copy link").on_click(move |_, _window, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(channel_url(channel_id, &name)));
+        }),
+        ChannelEntry::Pin => {
+            let pinned = roster_view.is_channel_pinned(channel_id);
+            PopupMenuItem::new("Pin").checked(pinned).on_click(move |_, _window, cx| {
+                view.update(cx, |view, cx| {
+                    view.set_channel_pinned(channel_id, !pinned);
+                    cx.notify();
+                });
+            })
+        }
+        ChannelEntry::Hide => PopupMenuItem::new("Hide").on_click(move |_, _window, cx| {
             view.update(cx, |view, cx| {
-                view.set_channel_hidden(channel_id, !hidden);
+                view.set_channel_hidden(channel_id, true);
                 cx.notify();
             });
-        }))
-    };
-    let menu = {
-        let view = view.clone();
-        menu.item(PopupMenuItem::new("Pin").checked(pinned).on_click(move |_, _window, cx| {
-            view.update(cx, |view, cx| {
-                view.set_channel_pinned(channel_id, !pinned);
-                cx.notify();
-            });
-        }))
-    };
-    let menu = menu.separator();
-
-    // -- STEP 11 stubs.
-    menu.item(PopupMenuItem::new("Add Channel").disabled(true))
-        .item(PopupMenuItem::new("ACL...").disabled(true))
-        .item(PopupMenuItem::new("Remove Channel").disabled(true))
-        .separator()
-        .item(PopupMenuItem::new("Link").disabled(true))
-        .item(PopupMenuItem::new("Unlink").disabled(true))
-        .item(PopupMenuItem::new("Unlink All").disabled(true))
+        }),
+    }
 }
 
 /// `mumble://` URL for `channel_id` — mirrors the original client's own `on_qaChannelCopyURL_triggered`
@@ -273,15 +261,21 @@ fn channel_url(channel_id: u32, name: &str) -> String {
 const CHANNEL_URL_ENCODE_SET: &percent_encoding::AsciiSet =
     &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
-/// A single-line reason prompt for Kick (`ban: false`) / Ban (`ban: true`) — the "simplified Ban" this
-/// STEP offers (reason only, no IP/duration/existing-ban-list management; that's the full `BanDialog`,
-/// deferred to STEP 11 per PLAN.md). An empty reason is allowed (mirrors Qt's own
-/// `QInputDialog::getText`, which accepts empty text on OK). A `bool` flag rather than a generic
-/// `impl Fn(&NetworkBridge, String)` callback: `AlertDialog::on_ok` requires `Fn` (not `FnMut`), and the
-/// outer dialog-content closure itself can be invoked more than once (every other dialog in this module
-/// re-clones its captures for exactly this reason) — a boxed/`Rc`-wrapped callback would work too, but
-/// two call sites don't justify that generality here.
-fn open_reason_dialog(window: &mut Window, cx: &mut App, title: String, ok_label: &'static str, net: Rc<NetworkBridge>, session: u32, ban: bool) {
+/// How a user is taken off the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    Kick,
+    Ban,
+}
+
+/// Asks for the reason of a kick or a ban; an empty one is allowed, as in the official client. The ban has no address
+/// or duration yet (WP-R04, wave 8).
+fn open_reason_dialog(window: &mut Window, cx: &mut App, name: &str, net: Rc<NetworkBridge>, session: u32, removal: Removal) {
+    let label = match removal {
+        Removal::Kick => "Kick",
+        Removal::Ban => "Ban",
+    };
+    let title = format!("{label} {name}");
     let reason_input = cx.new(|cx| InputState::new(window, cx).placeholder("Reason (optional)"));
     window.open_alert_dialog(cx, move |alert, _window, _cx| {
         let reason_input = reason_input.clone();
@@ -290,13 +284,12 @@ fn open_reason_dialog(window: &mut Window, cx: &mut App, title: String, ok_label
             .title(title.clone())
             .close_button(true)
             .child(v_flex().gap_1().child(Input::new(&reason_input)))
-            .button_props(DialogButtonProps::default().ok_text(ok_label).show_cancel(true))
+            .button_props(DialogButtonProps::default().ok_text(label).show_cancel(true))
             .on_ok(move |_, _window, cx| {
                 let reason = reason_input.read(cx).value().to_string();
-                if ban {
-                    net.ban_user(session, reason);
-                } else {
-                    net.kick_user(session, reason);
+                match removal {
+                    Removal::Kick => net.kick_user(session, reason),
+                    Removal::Ban => net.ban_user(session, reason),
                 }
                 true
             })
@@ -323,7 +316,7 @@ fn open_local_nickname_dialog(
         let cert_hash = cert_hash.clone();
         let prefs = prefs.clone();
         alert
-            .title(format!("Local nickname for {display_name}"))
+            .title(format!("Nickname for {display_name}"))
             .close_button(true)
             .child(v_flex().gap_1().child(Input::new(&name_input)))
             .button_props(DialogButtonProps::default().ok_text("Set").show_cancel(true))
@@ -364,7 +357,7 @@ fn open_local_volume_dialog(
         let cert_hash = cert_hash.clone();
         let prefs = prefs.clone();
         alert
-            .title(format!("Local volume for {display_name}"))
+            .title(format!("Volume for {display_name}"))
             .close_button(true)
             .child(
                 v_flex()

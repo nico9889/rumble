@@ -735,6 +735,10 @@ fn main() {
                         // also a chat log line (`RosterEvent::message`) — mirrors the original
                         // client's log widget, which always shows both together.
                         apply_roster_events(events, &mut sounds_to_play, &chat, cx);
+                        if synced && user_state.session == my_session {
+                            // Perhaps a move: the new channel has permissions of its own.
+                            roster.update(cx, |view, _cx| view.request_own_channel_permissions());
+                        }
                         // STEP 8.1: a `UserState` carrying a certificate `hash` is the earliest (and
                         // only) point this session learns which persisted Local Mute/Volume prefs
                         // apply to it — `drive_connection`'s own per-session state resets on every
@@ -767,6 +771,7 @@ fn main() {
                     }
                     NetEvent::InitialSyncComplete => {
                         initial_sync_done = true;
+                        roster.update(cx, |view, _cx| view.request_own_channel_permissions());
                     }
                     // STEP 5.7: no UI/state consumer yet — `net::bridge.rs` already logs `allow_html`
                     // at the point of receipt (`tracing::debug!("server config received", ...)`),
@@ -815,6 +820,13 @@ fn main() {
                             view.roster_mut().apply_talking(session, talking);
                             cx.notify();
                         });
+                    }
+                    NetEvent::PermissionsGranted { channel_id, permissions } => {
+                        let (channel_id, permissions) = (*channel_id, *permissions);
+                        roster.update(cx, |view, cx| view.apply_permissions(channel_id, permissions, cx));
+                    }
+                    NetEvent::PermissionsDropped => {
+                        roster.update(cx, |view, cx| view.drop_permissions(cx));
                     }
                     NetEvent::PermissionDenied(permission_denied) => {
                         sounds_to_play.push(SoundEvent::PermissionDenied);

@@ -1,7 +1,8 @@
 # WP-R04: parity with the official client, in waves
 
-**Status: Proposed** (2026-12-21), waiting for the owner's decisions in section 6. Wave 1 is specified enough to
-implement once they are taken; every later wave gets its own detailed plan and the owner's go before any code.
+**Status: Accepted** (owner, 2026-12-21): D-1 to D-5 as recommended. **Wave 1 implemented** as STEP 9.16
+(`STEP_9.16_context_menus_by_permission.md`). Every later wave gets its own detailed plan and the owner's go before any
+code.
 
 **Sources.** `upstream:` is `mumble-voip/mumble` `master`, `src/mumble/`, read on 2026-12-21. rumble is `origin/main`
 at `4633b87` plus documentation. `F..` findings are those of `reviews/2026-12_ui_ux_review.md`.
@@ -35,6 +36,7 @@ rumble: bridge, state, interface.
 | --- | --- | --- | --- |
 | B1 | Server "Mute" and "Deafen" always send `true`. A user muted by an administrator cannot be unmuted from rumble, and the entry shows no check mark. Upstream toggles, and lifts `suppress` too (`MainWindow.cpp`, `on_qaUserMute_triggered`). | `ui/roster_actions.rs`, `user_menu` | 1 |
 | B2 | Avatars of 128 bytes or more never appear: the server sends only `texture_hash`, and rumble does not ask for the image. That is nearly every real avatar. | `state/roster.rs`, `User::texture` | 3 |
+| B4 | A channel hidden with "Hide" cannot be shown again before the next connection: its row, and so its menu, are gone. Upstream hides channels only while its channel filter is on. Found during wave 1. | `ui/roster.rs`, `hidden_channels` | 2 |
 | B3 | "Hide" and "Pin" are offered on the root channel, where they make no sense (upstream: "hiding the root is nonsense"). | `channel_menu` | 1 |
 
 ## 3. The waves
@@ -52,10 +54,29 @@ rumble: bridge, state, interface.
 | 9 | 9.24 | **Access rules**: channel password, groups and ACL editor | none |
 | 10 | 9.25 | **Whisper and shout**, with their shortcuts | to be checked (voice targets) |
 | 11 | 9.26 | **Finding and being notified**: search, channel filter, desktop notifications, what each event does (message, sound, notification), system tray where the platform allows it | none |
+| 12 | after wave 6 | **Writing messages** (owner's request of 2026-12-21, see 3.1) | none |
+
+Wave 12 was added after the others were numbered. It comes between waves 6 and 7, with the features for everyone.
 
 **Why this order.** Wave 1 repairs what the owner sees every day and builds the permissions every administration entry
 needs. Wave 2 comes before the new windows, so they are designed once. Waves 3 to 6 serve everyone who uses rumble;
 7 to 9 serve administrators, who can use the official client meanwhile. Wave 10 needs its own design of targets.
+
+### 3.1 Writing messages (wave 12)
+
+The owner asked for a rich text editor, to send well-formatted messages, and for emoji suggestions while typing, like
+`:heart` in other applications. The list may be aligned to the message box instead of the text cursor, if that is
+simpler. Today the box takes Markdown and sends HTML (`chat/markdown.rs`), without any help or preview.
+
+To settle in the wave's plan:
+- **Kind of editor:** a formatting toolbar and shortcuts over the present Markdown, or an editor that shows the formatting
+  while typing. The second depends on what the text components of `gpui-component` can do.
+- **Same editor everywhere:** the main box, the private and channel message dialogs, and the comments of wave 4.
+- **Emoji:** the source of the names (a new dependency needs the owner's yes), keyboard use (arrows, Enter or Tab, Escape)
+  without taking Enter away from sending, and screen readers.
+- **Known limit:** on Fedora 43 and later the emoji themselves are not drawn until gpui draws COLRv1 fonts
+  (zed-industries/zed#66365, `STEP_5.6b_image_and_emoji_root_cause.md`). Suggestions would show names beside empty
+  pictures there, so this part is worth more once that is solved.
 
 **Not placed yet:** QoS marking, proxy, local-network discovery, public server list, `mumble://` links from the system,
 recording, text-to-speech, global shortcuts, idle actions, interface languages, Talking UI appearance. They stay in
