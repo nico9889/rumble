@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Entity, Global, IntoElement, Render, SharedString, Styled, Window, WindowBounds,
-    WindowDecorations, WindowHandle, WindowOptions,
+    div, prelude::*, px, size, App, Bounds, Context, Entity, IntoElement, Render, SharedString, Styled, Window, WindowBounds,
+    WindowDecorations, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
@@ -29,21 +29,14 @@ use crate::net::{ConnectParams, NetworkBridge};
 use crate::servers::{self, Favorite, FavoritesStore};
 use crate::state::SettingsStore;
 use crate::ui::connection_status::{self, ConnectTarget};
+use crate::ui::single_window::SingleWindow;
 
-#[derive(Default)]
-struct ServerListWindowState {
-    handle: Option<WindowHandle<Root>>,
-}
-
-impl Global for ServerListWindowState {}
+type ServerListWindowState = SingleWindow<ServerListWindow, Root>;
 
 /// Opens the Server List window, or brings it to the front if already open.
 pub fn open(net_bridge: Rc<NetworkBridge>, cx: &mut App) {
-    if let Some(handle) = cx.default_global::<ServerListWindowState>().handle {
-        if handle.update(cx, |_, window, _cx| window.activate_window()).is_ok() {
-            return;
-        }
-        cx.default_global::<ServerListWindowState>().handle = None;
+    if ServerListWindowState::is_opening(cx) || ServerListWindowState::update_open(cx, |_, window, _cx| window.activate_window()) {
+        return;
     }
 
     // 480px tall used to leave the add/edit dialog's own content cut off against the window's bottom
@@ -52,7 +45,8 @@ pub fn open(net_bridge: Rc<NetworkBridge>, cx: &mut App) {
     // practice; the window is still resizable (`WindowOptions::is_resizable` defaults `true`, unchanged
     // here) for anyone who wants it bigger still.
     let bounds = Bounds::centered(None, size(px(560.0), px(640.0)), cx);
-    let result = cx.open_window(
+    ServerListWindowState::open(
+        cx,
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitleBar::title_bar_options()),
@@ -64,18 +58,12 @@ pub fn open(net_bridge: Rc<NetworkBridge>, cx: &mut App) {
             cx.new(|cx| Root::new(server_list_window, window, cx))
         },
     );
-
-    if let Ok(handle) = result {
-        cx.default_global::<ServerListWindowState>().handle = Some(handle);
-    }
 }
 
 /// Closes the Server List window if it's open — `main.rs` calls this on `NetEvent::ServerConnected`
 /// (see this module's own doc for why).
 pub fn close_if_open(cx: &mut App) {
-    if let Some(handle) = cx.default_global::<ServerListWindowState>().handle.take() {
-        let _ = handle.update(cx, |_, window, _cx| window.remove_window());
-    }
+    ServerListWindowState::close(cx);
 }
 
 struct ServerListWindow {

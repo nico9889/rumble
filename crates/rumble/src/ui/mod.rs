@@ -15,6 +15,7 @@ mod roster;
 mod roster_actions;
 pub mod server_list;
 pub mod settings;
+mod single_window;
 pub mod talking_ui;
 pub mod vu_meter;
 

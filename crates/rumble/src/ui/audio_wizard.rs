@@ -183,7 +183,7 @@ pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<A
     let original_loopback_options = cx.global::<SettingsStore>().settings().loopback_options;
 
     let bounds = Bounds::centered(None, WINDOW_SIZE, cx);
-    let result = cx.open_window(
+    cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitleBar::title_bar_options()),
@@ -195,27 +195,23 @@ pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<A
             kind: WindowKind::Dialog,
             ..Default::default()
         },
-        {
-            let net_bridge = net_bridge.clone();
-            move |window, cx| {
-                let wizard = cx.new(|cx| AudioWizard::new(net_bridge.clone(), audio_controller.clone(), original_loopback_options, window, cx));
-                cx.new(|cx| Root::new(wizard, window, cx))
-            }
+        move |window, cx| {
+            let window_id = window.window_handle().window_id();
+            let wizard = cx.new(|cx| AudioWizard::new(net_bridge.clone(), audio_controller, original_loopback_options, window, cx));
+            cx.on_window_closed(move |cx, closed_window_id| {
+                if closed_window_id != window_id {
+                    return;
+                }
+                // Mirrors `main.cpp`'s own unconditional `audioWizardShown = true` right after `wizard->exec()`
+                // returns — see the module doc's opening quote. Runs regardless of *how* the window closed.
+                net_bridge.set_loopback_options(original_loopback_options);
+                cx.global_mut::<SettingsStore>().set_audio_wizard_shown(true);
+            })
+            .detach();
+            cx.new(|cx| Root::new(wizard, window, cx))
         },
-    );
-
-    let Ok(handle) = result else { return };
-    let window_id = gpui::AnyWindowHandle::from(handle).window_id();
-    cx.on_window_closed(move |cx, closed_window_id| {
-        if closed_window_id != window_id {
-            return;
-        }
-        // Mirrors `main.cpp`'s own unconditional `audioWizardShown = true` right after `wizard->exec()`
-        // returns — see the module doc's opening quote. Runs regardless of *how* the window closed.
-        net_bridge.set_loopback_options(original_loopback_options);
-        cx.global_mut::<SettingsStore>().set_audio_wizard_shown(true);
-    })
-    .detach();
+    )
+    .detach_and_log_err(cx);
 }
 
 struct AudioWizard {

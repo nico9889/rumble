@@ -100,12 +100,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Entity, Global, IntoElement, MouseButton, ParentElement, Pixels, Render, Styled,
-    Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
+    div, prelude::*, px, size, App, Bounds, Context, Entity, IntoElement, MouseButton, ParentElement, Pixels, Render, Styled,
+    Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
 };
 use gpui_component::{avatar::Avatar, button::Button, h_flex, v_flex, window_border, ActiveTheme, Icon, IconName, Sizable, Size};
 
 use crate::state::{Roster, User};
+use crate::ui::single_window::SingleWindow;
 use crate::ui::RosterView;
 
 /// Fixed content size (see module doc's "no resize-to-content" note) — tall enough for a handful of
@@ -117,12 +118,7 @@ const WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(260.), px(320.));
 /// `Window::start_window_move()` can never swallow the close button's own click).
 const TOP_BAR_HEIGHT: Pixels = px(28.);
 
-#[derive(Default)]
-struct TalkingUiState {
-    handle: Option<WindowHandle<TalkingUiWindow>>,
-}
-
-impl Global for TalkingUiState {}
+type TalkingUiState = SingleWindow<TalkingUiWindow>;
 
 /// Shows or hides the singleton Talking UI window — the one entry point `main.rs`'s `ToggleTalkingUi`
 /// action (and startup, restoring the persisted setting) calls into. `on_close` is invoked if/when the
@@ -138,17 +134,13 @@ pub fn set_visible(visible: bool, roster: Entity<RosterView>, on_close: Rc<dyn F
 }
 
 fn show(roster: Entity<RosterView>, on_close: Rc<dyn Fn(&mut App)>, cx: &mut App) {
-    if let Some(handle) = cx.default_global::<TalkingUiState>().handle {
-        if handle.update(cx, |_, _, _| ()).is_ok() {
-            return; // already open
-        }
-        // Dead handle (closed some other way than the menu toggle, if that ever becomes possible) —
-        // don't retry it forever, fall through to opening a fresh window.
-        cx.default_global::<TalkingUiState>().handle = None;
+    if TalkingUiState::is_opening(cx) || TalkingUiState::update_open(cx, |_, _, _| ()) {
+        return;
     }
 
     let bounds = Bounds::centered(None, WINDOW_SIZE, cx);
-    let result = cx.open_window(
+    TalkingUiState::open(
+        cx,
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
@@ -163,16 +155,10 @@ fn show(roster: Entity<RosterView>, on_close: Rc<dyn Fn(&mut App)>, cx: &mut App
         },
         move |_window, cx| cx.new(|cx| TalkingUiWindow::new(roster, on_close, cx)),
     );
-
-    if let Ok(handle) = result {
-        cx.default_global::<TalkingUiState>().handle = Some(handle);
-    }
 }
 
 fn hide(cx: &mut App) {
-    if let Some(handle) = cx.default_global::<TalkingUiState>().handle.take() {
-        let _ = handle.update(cx, |_, window, _cx| window.remove_window());
-    }
+    TalkingUiState::close(cx);
 }
 
 struct TalkingUiWindow {

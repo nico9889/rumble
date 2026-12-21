@@ -57,7 +57,8 @@ const WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(480.0), px(520.0));
 /// coalesce with.
 pub fn open(net_bridge: Rc<NetworkBridge>, prompt: CertificatePrompt, cx: &mut App) {
     let bounds = Bounds::centered(None, WINDOW_SIZE, cx);
-    let _ = cx.open_window(
+    // Detached: dropping the task would cancel the opening, and the user would never see the prompt.
+    cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitleBar::title_bar_options()),
@@ -77,7 +78,8 @@ pub fn open(net_bridge: Rc<NetworkBridge>, prompt: CertificatePrompt, cx: &mut A
             let view = cx.new(|cx| CertTrustWindow::new(net_bridge, prompt, cx));
             cx.new(|cx| Root::new(view, window, cx))
         },
-    );
+    )
+    .detach_and_log_err(cx);
 }
 
 /// The content of one `NetEvent::CertificateUntrusted` (see that variant for the fields).
