@@ -44,16 +44,16 @@ rumble: bridge, state, interface.
 | Wave | STEP | Content | librumble |
 | --- | --- | --- | --- |
 | 1 | 9.16 | **Context menus that fit the target**: permissions, no stubs, B1, B3 | shared `Permissions` type |
-| 2 | 9.17 | **Interface fixes**: what the owner reports, and B4 (see 5) | none |
-| 3 | 9.18 | **Seeing people and channels**: large avatars (B2), comments, channel descriptions, User information, a mark on channels one may not enter | none |
-| 4 | 9.19 | **Own profile and friends**: own comment and avatar, registering oneself, friends | none |
-| 5 | 9.20 | **Connecting**: ask again after a wrong password or name, "do not save the password", access tokens, automatic reconnection, users and latency in the server list, "add this server", server information | to be checked (server ping) |
-| 6 | 9.21 | **Listening and volume**: master output volume, push to mute, quieter others while someone talks, Ctrl and wheel on a user, listened channels in the tree with their volume | none |
-| 7 | 9.22 | **Channels**: add, edit (name, description, position, maximum users, temporary), remove, link and unlink | none |
-| 8 | 9.23 | **Moderation**: registering others, registered users, ban list, ban with address and duration, resetting comment and avatar | none |
-| 9 | 9.24 | **Access rules**: channel password, groups and ACL editor | none |
-| 10 | 9.25 | **Whisper and shout**, with their shortcuts | to be checked (voice targets) |
-| 11 | 9.26 | **Finding and being notified**: search, channel filter, desktop notifications, what each event does (message, sound, notification), system tray where the platform allows it | none |
+| 2 | 9.17, 9.18 | **Interface fixes**: what the owner reports, and B4 (see 5) | none |
+| 3 | 9.19 | **Seeing people and channels**: large avatars (B2), comments, channel descriptions, User information, a mark on channels one may not enter | none |
+| 4 | 9.20 | **Own profile and friends**: own comment and avatar, registering oneself, friends | none |
+| 5 | 9.21 | **Connecting**: ask again after a wrong password or name, "do not save the password", access tokens, automatic reconnection, users and latency in the server list, "add this server", server information | to be checked (server ping) |
+| 6 | 9.22 | **Listening and volume**: master output volume, push to mute, quieter others while someone talks, Ctrl and wheel on a user, listened channels in the tree with their volume | none |
+| 7 | 9.23 | **Channels**: add, edit (name, description, position, maximum users, temporary), remove, link and unlink | none |
+| 8 | 9.24 | **Moderation**: registering others, registered users, ban list, ban with address and duration, resetting comment and avatar | none |
+| 9 | 9.25 | **Access rules**: channel password, groups and ACL editor | none |
+| 10 | 9.26 | **Whisper and shout**, with their shortcuts | to be checked (voice targets) |
+| 11 | 9.27 | **Finding and being notified**: search, channel filter, desktop notifications, what each event does (message, sound, notification), system tray where the platform allows it | none |
 | 12 | after wave 6 | **Writing messages** (owner's request of 2026-12-21, see 3.1) | none |
 
 Wave 12 was added after the others were numbered. It comes between waves 6 and 7, with the features for everyone.
