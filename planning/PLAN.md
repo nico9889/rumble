@@ -1870,6 +1870,10 @@ the task cancels the opening (so `let _ = cx.open_window(..)` compiles and never
 Windows/Linux/Mac build and packaging, icons, hardening for release
 v1.
 
+### Parity with the official client — planned in waves, see `WP-R04-parity-waves.md`
+Owner request of 2026-12-21: a few features at a time, one wave per STEP from 9.16 on, with an interface review as the
+second wave. The plan is proposed and waits for the owner's decisions. Its waves replace item 11 below.
+
 ## STEP — post-v1 (priority order)
 
 Each of these requires a dedicated `/grill-me` session before
