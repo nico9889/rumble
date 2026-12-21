@@ -233,12 +233,15 @@ fn channel_item(entry: ChannelEntry, view: &Entity<RosterView>, net: &Rc<Network
                 });
             })
         }
-        ChannelEntry::Hide => PopupMenuItem::new("Hide").on_click(move |_, _window, cx| {
-            view.update(cx, |view, cx| {
-                view.set_channel_hidden(channel_id, true);
-                cx.notify();
-            });
-        }),
+        ChannelEntry::Hide => {
+            let hidden = roster_view.is_channel_hidden(channel_id);
+            PopupMenuItem::new("Hide").checked(hidden).on_click(move |_, _window, cx| {
+                view.update(cx, |view, cx| {
+                    view.set_channel_hidden(channel_id, !hidden);
+                    cx.notify();
+                });
+            })
+        }
     }
 }
 

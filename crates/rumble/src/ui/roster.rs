@@ -166,6 +166,9 @@ pub struct RosterView {
     /// (along with their users/sub-channels, same as `collapsed` — see `Roster::visible_rows`'s doc for
     /// why hidden reuses that same recursive skip). Purely a display filter, never sent to the server.
     hidden_channels: BTreeSet<u32>,
+    /// "Show hidden channels" in the Server menu: they are listed, dimmed, so that "Hide" can be undone. Kept across
+    /// connections, because the menu shows its state.
+    show_hidden_channels: bool,
     /// STEP 8.1: channel context menu's "Pin" — pinned channels sort before their unpinned siblings,
     /// otherwise keeping the normal name/position order (see `Roster::visible_rows`'s doc).
     pinned_channels: BTreeSet<u32>,
@@ -205,6 +208,7 @@ impl RosterView {
             chat: None,
             session_only_prefs: std::collections::BTreeMap::new(),
             hidden_channels: BTreeSet::new(),
+            show_hidden_channels: false,
             pinned_channels: BTreeSet::new(),
             list_focus: cx.focus_handle(),
             row_focus: cx.focus_handle(),
@@ -238,7 +242,9 @@ impl RosterView {
     }
 
     fn visible_rows(&self) -> Vec<crate::state::Row> {
-        self.roster.visible_rows(RowFilters { collapsed: &self.collapsed, hidden: &self.hidden_channels, pinned: &self.pinned_channels })
+        let none = BTreeSet::new();
+        let hidden = if self.show_hidden_channels { &none } else { &self.hidden_channels };
+        self.roster.visible_rows(RowFilters { collapsed: &self.collapsed, hidden, pinned: &self.pinned_channels })
     }
 
     /// F06: applies one navigation key — see [`roster_nav`].
@@ -301,6 +307,19 @@ impl RosterView {
 
     pub(crate) fn is_channel_pinned(&self, channel_id: u32) -> bool {
         self.pinned_channels.contains(&channel_id)
+    }
+
+    pub(crate) fn is_channel_hidden(&self, channel_id: u32) -> bool {
+        self.hidden_channels.contains(&channel_id)
+    }
+
+    pub(crate) fn shows_hidden_channels(&self) -> bool {
+        self.show_hidden_channels
+    }
+
+    pub(crate) fn toggle_hidden_channels(&mut self, cx: &mut Context<Self>) {
+        self.show_hidden_channels = !self.show_hidden_channels;
+        cx.notify();
     }
 
     /// STEP 8.1: channel context menu's "Hide" toggle — see `hidden_channels`'s own doc.
@@ -781,6 +800,18 @@ struct RowRenderState {
     row_focus: FocusHandle,
 }
 
+/// The accessible name of a channel row, with the states it shows.
+fn channel_row_label(name: &str, collapsed: bool, hidden: bool) -> String {
+    let mut label = format!("{name}, channel");
+    if collapsed {
+        label.push_str(", collapsed");
+    }
+    if hidden {
+        label.push_str(", hidden");
+    }
+    label
+}
+
 /// The accessible name of a user row (F06/F08): the name plus the states the row shows as icons or a
 /// ring, so a screen reader hears them too. The own row also says when voice goes through TCP, as its
 /// transport icon shows (WP-R02 part 2; since STEP 9.8 nothing is said over UDP, where no icon is shown
@@ -899,11 +930,14 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             let name = roster.channel_display_name(channel_id).unwrap_or_default().to_string();
             let has_children = channel_has_children(roster, channel_id);
             let collapsed = state.collapsed.contains(&channel_id);
+            // Only listed while "Show hidden channels" is on.
+            let hidden = view.read(cx).is_channel_hidden(channel_id);
+            let foreground = if hidden { cx.theme().muted_foreground } else { cx.theme().secondary_foreground };
             let list_item = ListItem::new(("roster-channel", channel_id as u64))
                 .w_full()
                 .selected(is_selected)
                 .pl(indent)
-                .accessibility_label(if has_children && collapsed { format!("{name}, channel, collapsed") } else { format!("{name}, channel") })
+                .accessibility_label(channel_row_label(&name, has_children && collapsed, hidden))
                 // Secondary background (STEP 5.2) on top of the bold name + icon (STEP 5.1) so channels
                 // read as distinct group headers rather than just slightly-bolder user rows.
                 .bg(cx.theme().secondary)
@@ -944,8 +978,14 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                         // STEP 5.5: a folder icon reads as a filesystem directory ("Cartella di utenti"),
                         // not a chat channel — a people/group icon carries the right meaning. Vendored
                         // (see `ui::assets`'s doc) since `gpui-component`'s `IconName` has no such icon.
-                        .child(Icon::empty().path("icons/rumble/users.svg").text_color(cx.theme().secondary_foreground))
-                        .child(div().font_weight(FontWeight::BOLD).text_color(cx.theme().secondary_foreground).child(name.clone())),
+                        .child(Icon::empty().path("icons/rumble/users.svg").text_color(foreground))
+                        .child(div().font_weight(FontWeight::BOLD).text_color(foreground).child(name.clone()))
+                        .children(hidden.then(|| {
+                            div()
+                                .id("hidden-channel")
+                                .child(Icon::new(IconName::EyeOff).text_color(foreground))
+                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Hidden").build(window, cx))
+                        })),
                 );
             // STEP 8.1: right-click context menu. `ListItem` doesn't implement `InteractiveElement` (the
             // git-pinned `gpui-component` revision's `ContextMenuExt` requires it, unlike the crates.io
@@ -1154,6 +1194,12 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_rows_accessible_name_includes_its_states() {
+        assert_eq!(channel_row_label("Lobby", false, false), "Lobby, channel");
+        assert_eq!(channel_row_label("Lobby", true, true), "Lobby, channel, collapsed, hidden");
+    }
+
+    #[test]
     fn a_user_rows_accessible_name_includes_its_states() {
         let roster = roster();
         let mut me = roster.users[&1].clone();
@@ -1341,6 +1387,19 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(repaints.get(), 1);
+
+        // STEP 9.18: a hidden channel comes back with "Show hidden channels", and stays once it is no longer hidden.
+        let lists_channel_1 = |view: &RosterView| view.visible_rows().iter().any(|row| row.kind == RowKind::Channel(1));
+        view.update(cx, |view, cx| {
+            assert!(lists_channel_1(view));
+            view.set_channel_hidden(1, true);
+            assert!(!lists_channel_1(view));
+            view.toggle_hidden_channels(cx);
+            assert!(lists_channel_1(view));
+            view.set_channel_hidden(1, false);
+            view.toggle_hidden_channels(cx);
+            assert!(lists_channel_1(view));
+        });
     }
 
     #[test]
