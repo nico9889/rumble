@@ -36,7 +36,7 @@ use gpui::{px, App, IntoElement, ParentElement, Styled};
 use gpui_component::ActiveTheme;
 
 use crate::chat::ImageMime;
-use crate::state::User;
+use crate::state::{LocalUserPrefs, User};
 
 /// A thin vertical separator for a toolbar row, e.g. `ui::roster`'s mute/deafen icons vs. its STEP 8
 /// disconnect button — `gpui-component`'s own `Divider` widget doesn't exist in the git revision this
@@ -71,6 +71,25 @@ pub(crate) fn user_status_icon_path(user: &User) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// An icon for something the local user set on another user, which only they see: `ear-off` and not the mute
+/// icons, so it doesn't read as a state everyone sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalPrefIcon {
+    pub path: &'static str,
+    /// The tooltip; in lower case, what a screen reader hears.
+    pub label: &'static str,
+}
+
+/// The icons for `prefs`, in the order they are shown. Shared by `ui::roster` and `ui::talking_ui`.
+pub(crate) fn local_pref_icons(prefs: &LocalUserPrefs) -> impl Iterator<Item = LocalPrefIcon> {
+    [
+        prefs.local_mute.then_some(LocalPrefIcon { path: "icons/rumble/ear-off.svg", label: "Muted for me" }),
+        prefs.local_ignore.then_some(LocalPrefIcon { path: "icons/rumble/message-square-off.svg", label: "Messages ignored" }),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// Decodes an avatar's raw bytes (STEP 5.2, `UserState.texture`) into a `gpui::Image`, sniffing the

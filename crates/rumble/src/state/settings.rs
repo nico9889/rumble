@@ -150,14 +150,15 @@ pub struct LocalUserPrefs {
     /// `net::bridge::ConnectionCommand::SetLocalMute`), independent of any server-side mute and of
     /// `local_volume` below (muted overrides whatever volume is set, rather than the two multiplying).
     pub local_mute: bool,
-    /// Hides this user's chat messages locally. Client-side filtering only, wired where `ui::chat`
-    /// renders incoming messages.
+    /// Drops this user's chat messages as they arrive (`main.rs`'s `NetEvent::TextMessage` handler); the ones
+    /// already in the log stay.
     pub local_ignore: bool,
     /// Stub (STEP 11, not STEP 8.1 — kept as a disabled menu entry per explicit design decision even
     /// though TTS itself doesn't exist yet, see PLAN.md's STEP 8.1 entry): would suppress
     /// text-to-speech readout of this user's messages once TTS exists (STEP 14).
     pub local_ignore_tts: bool,
-    /// A local display-name override for this user, shown instead of their real name in the roster/log.
+    /// A local name for this user, shown beside their real one in the roster and the Talking UI, as upstream does
+    /// by default. The chat keeps the real name.
     pub nickname: Option<String>,
     /// Local playback gain multiplier for this user's incoming voice (STEP 8.1's "Local Volume" menu
     /// item), `1.0` = unchanged. Independent of `local_mute` — see that field's doc. Wired the same way
