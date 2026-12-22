@@ -1,12 +1,13 @@
 # STEP 10.1: a Flatpak for Linux
 
 The first part of STEP 10, planned in `WP-R17-flatpak.md`. Built and tried on 2026-12-22; the release 1.0.0 waits for the owner's check on
-Fedora and the choice of the icon.
+Fedora.
 
 ## What there is now
 
 - `scripts/build-flatpak.sh` makes `rumble-<version>.flatpak` (16 MB) from the last commit.
 - `packaging/flatpak/`: the recipe and the list of the crates. `packaging/linux/`: menu entry, description, icon.
+- The icon is a headset around a lightning bolt, for voice and for the name, in flat colours. The owner chose it on 2026-12-22.
 - Every window carries `me.nico9889.rumble`, by which a desktop finds its name and icon.
 - `scripts/move-to-flatpak.sh` copies settings, identities and accepted certificates of an installation without Flatpak.
 - The version starts at 1.0.0 and is computed from the commits since the last tag by `scripts/next_version.py`. Builds that are not a
