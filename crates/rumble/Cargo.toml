@@ -69,6 +69,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # GNOME/Mutter) implement.
 arboard = "3.6"
 regex = "1"
+# STEP 9.23: the names of the emoji that the message box suggests (approved by the owner, WP-R10 D-3).
+emojis = "0.9.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 percent-encoding = "2"
 # Not used directly — forces Cargo's feature unification to enable `debug-embed` on the

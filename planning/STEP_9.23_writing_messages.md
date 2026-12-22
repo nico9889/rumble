@@ -1,7 +1,6 @@
 # STEP 9.23: Writing messages (WP-R10)
 
-Status: first build done on 2026-12-22; the second one (suggestions for emoji and users) follows. Wave 12 of
-`WP-R04-parity-waves.md`.
+Status: both builds done on 2026-12-22. Wave 12 of `WP-R04-parity-waves.md`.
 
 ## First build
 
@@ -28,3 +27,23 @@ long, both dialogs, a recipient who leaves. Tests cover dropped files, the histo
 From the last key to the last change on the screen it takes about 50 ms in the release build.
 
 **Not checked:** dropping files from a real file manager, Wayland, macOS and Windows.
+
+## Second build
+
+- **Suggestions while typing** (`chat::suggestions`, without interface): emoji after `:` and at least two characters, users
+  after `@`. The list stands along the top edge of the field, over the messages, with at most eight rows: names that begin
+  with the letters first, then the shorter ones.
+- **Keys.** Up and Down choose, Enter or Tab insert, Escape closes the list until the next name. Shift+Enter and Ctrl+Enter do
+  what they always do. A click inserts too, and the field keeps the keyboard.
+- **A complete name** such as `:rocket:` becomes its emoji when its last `:` is typed. Ctrl+Z gives the name back.
+- **What opens nothing:** `10:30`, `:30`, `https://`, email addresses, faces such as `:-p`, code.
+- **Users** are offered by their name on the server, not by a local nickname that others don't know. The local user is not
+  offered.
+- **New crate:** `emojis` 0.9.1 (D-3). Nothing else in `Cargo.lock` changed.
+- **Emoji that the system font cannot show** stay an empty space, without a workaround (D-4).
+
+**Checked live** with the official server 1.5: emoji and user from the list, `:rocket:`, a time in the text, sending. Tests cover
+Escape, Tab, going round the ends, the click and Ctrl+Z.
+
+**Not checked:** a real screen reader (the chosen row is reported as the active one), input methods, Fedora, Wayland, macOS
+and Windows.
