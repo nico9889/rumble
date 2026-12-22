@@ -1773,7 +1773,7 @@ fn render_image(id: u64, image: &ChatImage, max_size: f32) -> AnyElement {
             }
         })
         // STEP 5.8: right-click to save/copy, same menu as the fullscreen viewer (`ui::image_actions`).
-        .context_menu(move |menu, _window, _cx| image_actions::context_menu_items(menu, &image_for_menu))
+        .context_menu(move |menu, window, _cx| image_actions::context_menu_items(menu, &image_for_menu, window.window_handle()))
         .into_any_element()
 }
 

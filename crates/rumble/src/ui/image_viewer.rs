@@ -76,7 +76,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    actions, div, img, point, prelude::*, px, size, App, Bounds, Context, DisplayId, IntoElement, KeyBinding, MouseButton,
+    actions, div, img, point, prelude::*, px, size, AnyWindowHandle, App, Bounds, Context, DisplayId, IntoElement, KeyBinding, MouseButton,
     ParentElement, Pixels, Point, Render, ScrollDelta, Size, Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
     WindowOptions,
 };
@@ -111,6 +111,8 @@ type ImageViewerState = SingleWindow<ImageViewer>;
 
 struct ImageViewer {
     source: ChatImage,
+    /// The window the image was opened from, which shows the problems: the viewer has no dialogs.
+    opened_from: AnyWindowHandle,
     image: Arc<gpui::Image>,
     natural_size: (u32, u32),
     zoom: f32,
@@ -130,7 +132,10 @@ pub fn open(image: &ChatImage, window: &mut Window, cx: &mut App) {
     let display_id = display.as_ref().map(|d| d.id());
     let display_bounds = display.as_ref().map(|d| d.bounds());
 
+    let opened_from = window.window_handle();
+
     let updated = ImageViewerState::update_open(cx, |viewer, _window, cx| {
+        viewer.opened_from = opened_from;
         if reuse_action(&viewer.source, image) == ReuseAction::Update {
             viewer.set_image(image.clone(), cx);
         }
@@ -140,7 +145,7 @@ pub fn open(image: &ChatImage, window: &mut Window, cx: &mut App) {
     }
 
     // A viewer still opening for an earlier click is replaced: the last image clicked wins.
-    open_new_window(image.clone(), display_id, display_bounds, cx);
+    open_new_window(image.clone(), opened_from, display_id, display_bounds, cx);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +191,13 @@ fn restore_bounds(display_id: Option<DisplayId>, display_bounds: Option<Bounds<P
     Bounds::centered(display_id, restore_size, cx)
 }
 
-fn open_new_window(image: ChatImage, display_id: Option<DisplayId>, display_bounds: Option<Bounds<Pixels>>, cx: &mut App) {
+fn open_new_window(
+    image: ChatImage,
+    opened_from: AnyWindowHandle,
+    display_id: Option<DisplayId>,
+    display_bounds: Option<Bounds<Pixels>>,
+    cx: &mut App,
+) {
     let bounds = restore_bounds(display_id, display_bounds, cx);
 
     ImageViewerState::open(
@@ -203,7 +214,7 @@ fn open_new_window(image: ChatImage, display_id: Option<DisplayId>, display_boun
         },
         move |window, cx| {
             let focus_handle = cx.focus_handle();
-            let viewer = cx.new(|_| ImageViewer::new(image, focus_handle.clone()));
+            let viewer = cx.new(|_| ImageViewer::new(image, opened_from, focus_handle.clone()));
             focus_handle.focus(window, cx);
             viewer
         },
@@ -211,10 +222,10 @@ fn open_new_window(image: ChatImage, display_id: Option<DisplayId>, display_boun
 }
 
 impl ImageViewer {
-    fn new(source: ChatImage, focus_handle: gpui::FocusHandle) -> Self {
+    fn new(source: ChatImage, opened_from: AnyWindowHandle, focus_handle: gpui::FocusHandle) -> Self {
         let gpui_image = Arc::new(gpui::Image::from_bytes(source.mime.into(), source.bytes.to_vec()));
         let natural_size = (source.width.max(1), source.height.max(1));
-        Self { source, image: gpui_image, natural_size, zoom: 1.0, pan_delta: point(px(0.), px(0.)), dragging: None, focus_handle }
+        Self { source, opened_from, image: gpui_image, natural_size, zoom: 1.0, pan_delta: point(px(0.), px(0.)), dragging: None, focus_handle }
     }
 
     fn set_image(&mut self, source: ChatImage, cx: &mut Context<Self>) {
@@ -246,6 +257,7 @@ impl Render for ImageViewer {
         let is_maximized = window.is_maximized();
         let image_for_menu = self.source.clone();
         let image_for_save = self.source.clone();
+        let opened_from = self.opened_from;
 
         let content =
             div()
@@ -368,12 +380,12 @@ impl Render for ImageViewer {
                             .icon(Icon::empty().path("icons/rumble/download.svg"))
                             .tooltip("Save image")
                             .accessibility_label("Save image")
-                            .on_click(move |_, _window, cx| image_actions::save_image(image_for_save.clone(), cx)),
+                            .on_click(move |_, _window, cx| image_actions::save_image(image_for_save.clone(), opened_from, cx)),
                     ),
                 )
                 // `ContextMenu` only implements `ParentElement`/`Styled`, not `InteractiveElement` —
                 // must be the last call in the chain, after every `.on_*`/`.child` above.
-                .context_menu(move |menu, _window, _cx| image_actions::context_menu_items(menu, &image_for_menu));
+                .context_menu(move |menu, _window, _cx| image_actions::context_menu_items(menu, &image_for_menu, opened_from));
 
         // `window_border()`'s resize-edge hit-testing reads `Window::window_bounds().get_bounds()` —
         // which for `WindowBounds::Maximized` is documented (and verified) to return the *restore*
