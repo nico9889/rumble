@@ -532,9 +532,9 @@ mod tests {
 
     use super::*;
     use crate::chat;
+    use crate::event_loop::tell;
     use crate::net::VoiceOptions;
     use crate::state::{DesktopText, Notice};
-    use crate::tell;
 
     /// STEP 9: `CycleTransmitMode` must visit every mode and return to where it started — matches the
     /// order `ui::settings::transmit_mode_options` lists on the Voice page's dropdown.
