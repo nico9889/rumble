@@ -931,7 +931,7 @@ pub(crate) struct RosterEmptyState {
 pub(crate) fn roster_empty_state(status: &crate::ui::connection_status::ConnectionStatus) -> RosterEmptyState {
     use crate::ui::connection_status::Phase;
     let waiting = |title: String, detail| RosterEmptyState { title, detail, offer_connect: false };
-    match &status.phase {
+    match status.shown_phase() {
         // A failure keeps its reason in the title bar; here it is simply "not connected".
         Phase::Idle | Phase::ConnectFailed { .. } | Phase::ConnectionLost { .. } => RosterEmptyState {
             title: "Not connected".to_string(),
@@ -1125,7 +1125,7 @@ fn disconnect_button(connected: bool, net: Rc<NetworkBridge>) -> Button {
         .tooltip("Disconnect")
         .accessibility_label("Disconnect")
         .disabled(!connected)
-        .on_click(move |_, _, _cx| net.disconnect())
+        .on_click(move |_, _, cx| crate::ui::connecting::disconnect(&net, cx))
 }
 
 /// What the rows need to know about the whole tree, found once for all of them.

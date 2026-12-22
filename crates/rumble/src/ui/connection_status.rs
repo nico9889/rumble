@@ -29,11 +29,13 @@ pub struct ConnectTarget {
     pub remember: Option<bool>,
     /// The access tokens in use.
     pub tokens: AccessTokens,
+    /// The saved access tokens could not be read when connecting: there are others than the ones in use.
+    pub unread_tokens: bool,
 }
 
 impl ConnectTarget {
     pub fn new(server: NewFavorite) -> Self {
-        Self { server: Rc::new(server), remember: None, tokens: AccessTokens::default() }
+        Self { server: Rc::new(server), remember: None, tokens: AccessTokens::default(), unread_tokens: false }
     }
 
     /// A target for tests, saved as "id-" and its name.
@@ -71,11 +73,21 @@ pub enum Phase {
     ConnectionLost { reason: String },
 }
 
+/// Names one attempt that waits for the Keychain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preparation(u64);
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionStatus {
+    /// Of the connection that the network thread knows. What the user sees is [`Self::shown_phase`].
     pub phase: Phase,
     /// The last target the user connected to; kept after a failure so the error can name it.
     pub target: Option<ConnectTarget>,
+    /// The attempt that waits for the Keychain to give its password or identity. Until then `phase` and `target` are still
+    /// about the connection before it, if there is one.
+    preparing: Option<(Preparation, ConnectTarget)>,
+    /// Counts the attempts that waited.
+    prepared: u64,
 }
 
 impl Global for ConnectionStatus {}
@@ -85,6 +97,24 @@ impl ConnectionStatus {
     pub fn begin(&mut self, target: ConnectTarget) {
         self.target = Some(target);
         self.phase = Phase::Connecting;
+        self.preparing = None;
+    }
+
+    /// The phase to show: an attempt that waits for the Keychain is as much an attempt as one that waits for the server.
+    pub fn shown_phase(&self) -> &Phase {
+        if self.preparing.is_some() { &Phase::Connecting } else { &self.phase }
+    }
+
+    fn shown_target(&self) -> Option<&ConnectTarget> {
+        self.preparing.as_ref().map(|(_, target)| target).or(self.target.as_ref())
+    }
+
+    pub fn is_preparing(&self, preparation: Preparation) -> bool {
+        self.preparing.as_ref().is_some_and(|(present, _)| *present == preparation)
+    }
+
+    pub fn is_preparing_any(&self) -> bool {
+        self.preparing.is_some()
     }
 
     /// The user cancelled an attempt (or rejected a certificate): back to idle, no error.
@@ -154,19 +184,19 @@ impl ConnectionStatus {
     }
 
     fn target_label(&self) -> &str {
-        self.target.as_ref().map_or("the server", |t| t.server.name.as_str())
+        self.shown_target().map_or("the server", |t| t.server.name.as_str())
     }
 
     /// Whether the attempt for the favorite `favorite_id` is in progress (Server List row state).
     pub fn is_connecting_to(&self, favorite_id: &str) -> bool {
-        self.phase == Phase::Connecting && self.target.as_ref().and_then(|t| t.server.id.as_deref()) == Some(favorite_id)
+        *self.shown_phase() == Phase::Connecting && self.shown_target().and_then(|t| t.server.id.as_deref()) == Some(favorite_id)
     }
 
     /// One line for the main window's title bar, or `None` when there is nothing to say (idle).
     /// `channel` is the local user's current channel, if known.
     pub fn status_line(&self, channel: Option<&str>) -> Option<String> {
         let server = self.target_label();
-        match &self.phase {
+        match self.shown_phase() {
             Phase::Idle => None,
             Phase::Connecting => Some(format!("Connecting to {server}…")),
             Phase::AwaitingTrust => Some(format!("Waiting for you to trust the certificate of {server}")),
@@ -182,7 +212,7 @@ impl ConnectionStatus {
 
     /// The failure reason to show next to [`Self::status_line`], if the last attempt or connection failed.
     pub fn error(&self) -> Option<&str> {
-        match &self.phase {
+        match self.shown_phase() {
             Phase::ConnectFailed { reason } | Phase::ConnectionLost { reason } => Some(reason),
             Phase::Idle | Phase::Connecting | Phase::AwaitingTrust | Phase::Connected | Phase::Reconnecting { .. } => None,
         }
@@ -191,7 +221,7 @@ impl ConnectionStatus {
     /// While a lost connection is being made again, what happens next: "Next attempt in 5 s". `now` is a parameter for
     /// the tests.
     pub fn reconnection_line(&self, now: Instant) -> Option<String> {
-        let Phase::Reconnecting { next_attempt, .. } = &self.phase else { return None };
+        let Phase::Reconnecting { next_attempt, .. } = self.shown_phase() else { return None };
         Some(match next_attempt {
             // Rounded up, so that it never says 0 while still waiting.
             Some(at) => format!("Next attempt in {} s", at.saturating_duration_since(now).as_millis().div_ceil(1000).max(1)),
@@ -202,7 +232,7 @@ impl ConnectionStatus {
     /// The OS window title: names the channel and server while connected, so the task bar and window
     /// switcher show where you are.
     pub fn window_title(&self, channel: Option<&str>) -> String {
-        match (&self.phase, channel) {
+        match (self.shown_phase(), channel) {
             (Phase::Connected, Some(channel)) => format!("{channel} on {} - rumble", self.target_label()),
             (Phase::Connected, None) => format!("{} - rumble", self.target_label()),
             (Phase::Connecting, _) => format!("Connecting to {}… - rumble", self.target_label()),
@@ -226,11 +256,36 @@ pub fn begin_connecting(target: ConnectTarget, cx: &mut App) {
     cx.default_global::<ConnectionStatus>().begin(target);
 }
 
+/// The user started an attempt that waits for the Keychain first. It ends with [`begin_connecting`] or
+/// [`stop_preparing`], or when the user turns to another server.
+pub fn prepare(target: ConnectTarget, cx: &mut App) -> Preparation {
+    let status = cx.default_global::<ConnectionStatus>();
+    status.prepared += 1;
+    let preparation = Preparation(status.prepared);
+    status.preparing = Some((preparation, target));
+    preparation
+}
+
+/// Ends the attempt that waits for the Keychain, if there is one. Returns whether there was.
+pub fn stop_preparing(cx: &mut App) -> bool {
+    current(cx).is_preparing_any() && cx.default_global::<ConnectionStatus>().preparing.take().is_some()
+}
+
+/// The Keychain did not give what the attempt needs. With a connection that lasts, only the place where the user asked for
+/// the attempt can say so.
+pub fn preparation_failed(reason: String, cx: &mut App) {
+    let status = cx.default_global::<ConnectionStatus>();
+    if let Some((_, target)) = status.preparing.take().filter(|_| status.connected_target().is_none()) {
+        status.target = Some(target);
+        status.phase = Phase::ConnectFailed { reason };
+    }
+}
+
 /// Takes the correction that is to be saved now that the server accepted it. The entered password does not stay here.
 pub fn take_correction(cx: &mut App) -> Option<ConnectTarget> {
     let target = current(cx).target.filter(|target| target.remember.is_some() && target.server.id.is_some())?;
     let accepted = NewFavorite { password: None, ..NewFavorite::clone(&target.server) };
-    cx.default_global::<ConnectionStatus>().target = Some(ConnectTarget { tokens: target.tokens.clone(), ..ConnectTarget::new(accepted) });
+    cx.default_global::<ConnectionStatus>().target = Some(ConnectTarget { tokens: target.tokens.clone(), unread_tokens: target.unread_tokens, ..ConnectTarget::new(accepted) });
     target.remember.filter(|remember| *remember).map(|_| target)
 }
 
@@ -238,7 +293,7 @@ pub fn take_correction(cx: &mut App) -> Option<ConnectTarget> {
 pub fn saved_as(favorite: &Favorite, cx: &mut App) {
     if let Some(target) = &mut cx.default_global::<ConnectionStatus>().target {
         let saved = NewFavorite { id: Some(favorite.id.clone()), name: favorite.name.clone(), password: None, ..NewFavorite::clone(&target.server) };
-        *target = ConnectTarget { tokens: std::mem::take(&mut target.tokens), ..ConnectTarget::new(saved) };
+        *target = ConnectTarget { tokens: std::mem::take(&mut target.tokens), unread_tokens: target.unread_tokens, ..ConnectTarget::new(saved) };
     }
 }
 
@@ -246,6 +301,13 @@ pub fn saved_as(favorite: &Favorite, cx: &mut App) {
 pub fn set_tokens(tokens: AccessTokens, cx: &mut App) {
     if let Some(target) = &mut cx.default_global::<ConnectionStatus>().target {
         target.tokens = tokens;
+    }
+}
+
+/// The tokens in use are now all the saved ones.
+pub fn tokens_saved(cx: &mut App) {
+    if let Some(target) = &mut cx.default_global::<ConnectionStatus>().target {
+        target.unread_tokens = false;
     }
 }
 

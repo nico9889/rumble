@@ -11,18 +11,22 @@
 //! currently lives — the struct-field equivalent of `identity::store`'s file-extension trick, since
 //! there's no separate file per favorite to carry that information on. [`FavoritesStore`] holds only the
 //! Keychain backend and the current toggle state; the favorites *list* itself is data the caller reads
-//! from and writes back to `state::SettingsStore` — see [`FavoritesStore::migrate_all`]'s own doc for why
-//! it takes and hands back plain `Favorite` values instead of owning the list itself.
+//! from and writes back to `state::SettingsStore`.
+//!
+//! Every method of [`FavoritesStore`] may ask the Keychain and wait for the user, so they run in `crate::keychain`'s turns,
+//! except for favorites of which [`Favorite::has_keychain_secret`] and the like say that no Keychain is needed.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
 use serde::{Deserialize, Serialize};
 
-use crate::migration::Steps;
-use crate::secret_store::{KeyringSecretStore, SecretStore, SecretStoreError};
+use crate::migration::Staged;
+use crate::secret_store::{SecretStore, SecretStoreError};
+use crate::state::NotSaved;
 
 /// Where one of a [`Favorite`]'s secrets, its password or its access tokens, currently lives. Marks the format the
 /// same way `identity::store`'s `.p12`/`.cert` file extension does, just as a struct field instead (there's no
@@ -168,6 +172,23 @@ impl std::fmt::Debug for AccessTokens {
 }
 
 impl Favorite {
+    /// Whether reading or deleting its secrets asks the Keychain.
+    pub fn has_keychain_secret(&self) -> bool {
+        Secret::ALL.iter().any(|which| *which.of(self) == SavedSecret::Keychain)
+    }
+
+    /// Whether a secret of it is in the other place than `use_keychain` asks for.
+    pub fn has_secret_to_move(&self, use_keychain: bool) -> bool {
+        Secret::ALL.iter().any(|which| moves(which.of(self), use_keychain))
+    }
+
+    /// Takes over where the secrets of `other`, the same favorite, are.
+    pub fn take_secrets_of(&mut self, other: &Favorite) {
+        for which in Secret::ALL {
+            which.of_mut(self).clone_from(which.of(other));
+        }
+    }
+
     /// The favorite as a server to connect to or save, with `password`, which its own field may only point to.
     pub fn with_password(self, password: Option<Zeroizing<String>>) -> NewFavorite {
         NewFavorite {
@@ -290,17 +311,16 @@ impl From<SecretStoreError> for FavoritesError {
     }
 }
 
-/// The result of a whole [`FavoritesStore::migrate_all`] pass — a type alias over the same generic
-/// driver `identity::IdentityStore` uses, see `crate::migration`'s doc.
+/// The result of moving the secrets of all favorites, see `crate::migration`.
 pub type MigrationOutcome = crate::migration::MigrationOutcome<FavoritesError>;
 
 /// One favorite staged for a migration of its secrets — `original`/`migrated` are the full before/after
 /// `Favorite` values (never touched in `Settings` until commit), mirroring `identity::store::
 /// StagedMigration`'s "stage produces the new copy, doesn't touch the old one" shape, just as in-memory
 /// values instead of files.
-struct StagedFavoriteMigration {
-    original: Favorite,
-    migrated: Favorite,
+pub struct StagedFavoriteMigration {
+    pub original: Favorite,
+    pub migrated: Favorite,
 }
 
 /// Holds the Keychain backend and the current "new favorites' passwords go to the Keychain" toggle —
@@ -308,24 +328,20 @@ struct StagedFavoriteMigration {
 /// why). Mirrors `identity::IdentityStore`'s `secrets`/`use_keychain` shape exactly, one level removed
 /// from any actual list storage.
 pub struct FavoritesStore {
-    secrets: Box<dyn SecretStore>,
+    secrets: Arc<dyn SecretStore>,
     use_keychain: AtomicBool,
 }
 
 impl FavoritesStore {
-    /// The real Keychain backend, sharing the same "service" name `identity::IdentityStore` uses —
-    /// favorite ids and identity ids never collide (`favorite-<uuid>` vs `identity-<nanos>`), so one
-    /// shared service is fine, same as two unrelated apps sharing one Keychain "service" grouping would
-    /// be. `use_keychain` starts `false`, same as `IdentityStore::open` — callers must seed it from
-    /// `Settings::use_keychain_for_servers` explicitly (see that field's own doc).
-    pub fn open() -> Self {
-        let secrets = KeyringSecretStore::new(crate::app_identity::keychain_service_name());
-        Self { secrets: Box::new(secrets), use_keychain: AtomicBool::new(false) }
+    /// `secrets` is the one that `identity::IdentityStore` uses too: favorite ids and identity ids never collide
+    /// (`favorite-<uuid>` vs `identity-<nanos>`). `use_keychain` is `Settings::use_keychain_for_servers`.
+    pub fn new(secrets: Arc<dyn SecretStore>, use_keychain: bool) -> Self {
+        Self { secrets, use_keychain: AtomicBool::new(use_keychain) }
     }
 
     #[cfg(test)]
     pub(crate) fn at_with_secrets(secrets: crate::secret_store::MockSecretStore) -> Self {
-        Self { secrets: Box::new(secrets), use_keychain: AtomicBool::new(false) }
+        Self::new(Arc::new(secrets), false)
     }
 
     #[cfg(test)]
@@ -347,12 +363,21 @@ impl FavoritesStore {
         self.use_keychain.store(enabled, Ordering::Relaxed);
     }
 
+    /// Whether [`Self::stage`] with the same arguments, or what ends it, asks the Keychain.
+    pub fn stage_asks_keychain(&self, new: &NewFavorite, current: Option<&Favorite>, password: PasswordChange, tokens: Option<&AccessTokens>) -> bool {
+        let asks = |which: Secret, is_empty: bool| {
+            current.is_some_and(|favorite| *which.of(favorite) == SavedSecret::Keychain) || (!is_empty && self.use_keychain.load(Ordering::Relaxed))
+        };
+        (password == PasswordChange::Replace && asks(Secret::Password, new.password.is_none()))
+            || tokens.is_some_and(|tokens| asks(Secret::Tokens, tokens.is_empty()))
+    }
+
     /// Creates a favorite, or changes `current`, the saved one with the same id. A secret is stored according to whichever mode
     /// is currently active, and falls back to plaintext if the Keychain write fails, same "never let a save fail outright"
     /// precedent as `IdentityStore::save`.
     ///
-    /// The access tokens are not part of the form: the ones of `current` stay.
-    pub fn stage(&self, new: NewFavorite, current: Option<&Favorite>, password: PasswordChange) -> StagedChange {
+    /// Without new `tokens` the access tokens of `current` stay.
+    pub fn stage(&self, new: NewFavorite, current: Option<&Favorite>, password: PasswordChange, tokens: Option<&AccessTokens>) -> StagedChange {
         let id = new.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let favorite = Favorite {
             id,
@@ -369,13 +394,9 @@ impl FavoritesStore {
         if password == PasswordChange::Replace {
             self.replace(Secret::Password, &mut change, new.password);
         }
-        change
-    }
-
-    /// Replaces the access tokens of `favorite`, stored like its password.
-    pub fn stage_tokens(&self, favorite: Favorite, tokens: &AccessTokens) -> StagedChange {
-        let mut change = StagedChange { favorite, written: Vec::new(), obsolete: Vec::new() };
-        self.replace(Secret::Tokens, &mut change, Some(tokens.to_lines()));
+        if let Some(tokens) = tokens {
+            self.replace(Secret::Tokens, &mut change, Some(tokens.to_lines()));
+        }
         change
     }
 
@@ -471,46 +492,39 @@ impl FavoritesStore {
         }
     }
 
-    /// Moves every secret in `favorites` to the storage that `use_keychain` asks for, all or none (see
-    /// [`crate::migration::run`] for the order of the steps).
-    ///
-    /// `record` receives the changed favorites and must save them in the list, with the choice itself, before it returns: only
-    /// then are the old copies deleted. If it fails, or if one secret cannot be moved, everything stays as it was.
-    pub fn migrate_all(
-        &self,
-        favorites: &[Favorite],
-        use_keychain: bool,
-        record: impl FnOnce(&[Favorite]) -> std::io::Result<()>,
-    ) -> MigrationOutcome {
-        let candidates: Vec<Favorite> = favorites
-            .iter()
-            .filter(|f| Secret::ALL.iter().any(|which| moves(which.of(f), use_keychain)))
-            .cloned()
-            .collect();
+    /// Copies every secret in `favorites` to the storage that `use_keychain` asks for, all or none, as the first step of a
+    /// migration (see `crate::migration`). The next one is to save the migrated favorites in the list, with the choice itself.
+    pub fn stage_migration(&self, favorites: &[Favorite], use_keychain: bool) -> Result<Staged<StagedFavoriteMigration>, MigrationOutcome> {
+        let stage_one = |favorite: &&Favorite| {
+            let result = self.stage_migrate(favorite, use_keychain);
+            if let Err(e) = &result {
+                tracing::warn!("failed to stage the migration of the secrets of favorite '{}': {e}", favorite.name);
+            }
+            result
+        };
+        let candidates = favorites.iter().filter(|favorite| favorite.has_secret_to_move(use_keychain));
+        crate::migration::stage(candidates, stage_one, |staged| self.rollback_staged(staged))
+    }
 
-        let outcome = crate::migration::run(
-            candidates,
-            Steps {
-                stage: |f: &Favorite| {
-                    let result = self.stage_migrate(f, use_keychain);
-                    if let Err(e) = &result {
-                        tracing::warn!("failed to stage the migration of the secrets of favorite '{}': {e}", f.name);
-                    }
-                    result
-                },
-                describe: |s: &StagedFavoriteMigration| s.migrated.clone(),
-                delete_old: |s: &StagedFavoriteMigration| {
-                    self.delete_keychain_entries_only_in(&s.original, &s.migrated).map_err(FavoritesError::LeftInKeychain)
-                },
-                delete_new: |s: &StagedFavoriteMigration| self.rollback_staged(s),
-            },
-            |moved| record(moved).map_err(FavoritesError::Settings),
-        );
-
+    /// The last step of a migration to where `use_keychain` says, given whether the list is saved.
+    pub fn conclude_migration(&self, staged: Staged<StagedFavoriteMigration>, use_keychain: bool, recorded: Result<(), NotSaved>) -> MigrationOutcome {
+        let delete_old = |s: &StagedFavoriteMigration| self.delete_keychain_entries_only_in(&s.original, &s.migrated).map_err(FavoritesError::LeftInKeychain);
+        let outcome = crate::migration::conclude(staged, recorded, FavoritesError::Settings, delete_old, |s| self.rollback_staged(s));
         if outcome.all_succeeded() {
             self.set_use_keychain(use_keychain);
         }
         outcome
+    }
+
+    /// The whole migration, with `record` for the step in the middle.
+    #[cfg(test)]
+    fn migrate_all(&self, favorites: &[Favorite], use_keychain: bool, record: impl FnOnce(&[Favorite]) -> std::io::Result<()>) -> MigrationOutcome {
+        let staged = match self.stage_migration(favorites, use_keychain) {
+            Ok(staged) => staged,
+            Err(outcome) => return outcome,
+        };
+        let moved: Vec<Favorite> = staged.items().iter().map(|s| s.migrated.clone()).collect();
+        self.conclude_migration(staged, use_keychain, record(&moved).map_err(NotSaved::TakenBack))
     }
 
     /// Stages the move of one favorite's secrets: reads each plaintext (from the favorite itself, or from the
@@ -692,11 +706,11 @@ mod tests {
 
     /// Saves like `ui::connecting`, with a list that can be saved.
     fn save(store: &FavoritesStore, new: NewFavorite, current: Option<&Favorite>) -> Favorite {
-        store.commit(store.stage(new, current, PasswordChange::Replace))
+        store.commit(store.stage(new, current, PasswordChange::Replace, None))
     }
 
     fn save_tokens(store: &FavoritesStore, favorite: Favorite, tokens: &AccessTokens) -> Favorite {
-        store.commit(store.stage_tokens(favorite, tokens))
+        store.commit(store.stage(favorite.clone().with_password(None), Some(&favorite), PasswordChange::Keep, Some(tokens)))
     }
 
     /// Migrates with a list that can be saved. Returns also what it was told.
@@ -960,13 +974,13 @@ mod tests {
         // Another password, no password, and one that goes to the list because the switch is off.
         for (password, in_keychain) in [(Some("new"), true), (None, true), (Some("new"), false)] {
             store.set_use_keychain(in_keychain);
-            let change = store.stage(new_favorite(Some(saved.id.clone()), password.map(str::to_string)), Some(&saved), PasswordChange::Replace);
+            let change = store.stage(new_favorite(Some(saved.id.clone()), password.map(str::to_string)), Some(&saved), PasswordChange::Replace, None);
             store.undo(change);
             assert_eq!(store.resolve_password(&saved).unwrap(), saved_text("old"), "{password:?} {in_keychain}");
         }
 
         store.set_use_keychain(true);
-        let other = store.stage(new_favorite(None, Some("other".into())), None, PasswordChange::Replace);
+        let other = store.stage(new_favorite(None, Some("other".into())), None, PasswordChange::Replace, None);
         assert_eq!(mock.len(), 2);
         store.undo(other);
         assert_eq!(mock.len(), 1, "nothing refers to the entry of a favorite that was not added");
@@ -981,7 +995,7 @@ mod tests {
 
         mock.fail(crate::secret_store::Operation::ALL);
         let renamed = NewFavorite { name: "Renamed".into(), ..new_favorite(Some(saved.id.clone()), None) };
-        let renamed = store.commit(store.stage(renamed, Some(&saved), PasswordChange::Keep));
+        let renamed = store.commit(store.stage(renamed, Some(&saved), PasswordChange::Keep, None));
         mock.fail([]);
 
         assert_eq!(renamed.name, "Renamed");

@@ -326,6 +326,42 @@ impl std::fmt::Display for LoadProblem {
     }
 }
 
+/// Why a change that had to be on disk is not. Either way the settings are without it again.
+#[derive(Debug)]
+pub enum NotSaved {
+    /// The file does not have the change, and will not get it.
+    TakenBack(io::Error),
+    /// The file may have the change: nothing that it refers to may be deleted.
+    Unclear(io::Error),
+}
+
+/// Settings to write, away from the interface thread if wanted.
+#[must_use]
+pub struct PendingSave {
+    file: Arc<SettingsFile>,
+    revision: u64,
+    settings: Settings,
+}
+
+impl PendingSave {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn write(self) -> io::Result<()> {
+        self.file.write(self.revision, &self.settings)
+    }
+
+    /// Writes these settings, which are without the change of the revision `changed`, and sees to it that no write that is
+    /// still on its way brings the change to the file. Fails if the file has the change and cannot be written.
+    pub fn write_without(self, changed: u64) -> io::Result<()> {
+        self.file.oldest_wanted.fetch_max(self.revision, Ordering::AcqRel);
+        // This also waits for a write that had already begun.
+        let written = self.file.write(self.revision, &self.settings);
+        if self.file.saved.load(Ordering::Acquire) < changed { Ok(()) } else { written }
+    }
+}
+
 /// Where the settings are saved. Shared with the background task that writes them.
 struct SettingsFile {
     /// `None` if there is no home directory, or if the file there holds settings that could not be read.
@@ -334,15 +370,16 @@ struct SettingsFile {
     writing: Mutex<()>,
     /// The revision that is in the file. Changes only while `writing` is held.
     saved: AtomicU64,
+    /// Older revisions are not written any more: they have a change that was taken back.
+    oldest_wanted: AtomicU64,
 }
 
 impl SettingsFile {
-    /// Writes `settings` atomically, unless the file already has this revision or a later one: a write that was overtaken
-    /// must not bring old settings back.
+    /// Writes `settings` atomically, unless a later revision has overtaken this one: old settings must not come back.
     fn write(&self, revision: u64, settings: &Settings) -> io::Result<()> {
         // What the lock guards is in the file and in `saved`, both correct also after a panic.
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.saved.load(Ordering::Acquire) >= revision {
+        if self.saved.load(Ordering::Acquire) >= revision || self.oldest_wanted.load(Ordering::Acquire) > revision {
             return Ok(());
         }
         let Some(path) = self.path.as_deref() else {
@@ -360,7 +397,8 @@ impl SettingsFile {
 /// value instead of a session-only one. It is the only source of the settings: a view that needs one reads it here.
 ///
 /// A setter changes the settings at once. [`Self::install`] sees to it that they are saved shortly after, and when the
-/// program closes. What must be on disk before the next step uses [`Self::change_and_save`].
+/// program closes. What must be on disk before the next step uses [`Self::change_and_save`], or [`Self::change`] when the
+/// steps run away from the interface thread.
 pub struct SettingsStore {
     file: Arc<SettingsFile>,
     settings: Settings,
@@ -424,7 +462,7 @@ impl SettingsStore {
     }
 
     fn new(path: Option<PathBuf>, settings: Settings, file_existed: bool, load_problem: Option<LoadProblem>) -> Self {
-        let file = SettingsFile { path, writing: Mutex::new(()), saved: AtomicU64::new(0) };
+        let file = SettingsFile { path, writing: Mutex::new(()), saved: AtomicU64::new(0), oldest_wanted: AtomicU64::new(0) };
         Self { file: Arc::new(file), settings, revision: 0, file_existed, load_problem }
     }
 
@@ -461,15 +499,18 @@ impl SettingsStore {
         })
         .detach();
         cx.on_app_quit(|cx| {
-            let store = cx.global::<Self>();
-            if store.has_unsaved_changes() {
-                if let Err(e) = store.save_now() {
-                    tracing::warn!("failed to save settings while closing: {e}");
-                }
-            }
+            cx.global::<Self>().save_when_closing();
             async {}
         })
         .detach();
+    }
+
+    pub(crate) fn save_when_closing(&self) {
+        if self.has_unsaved_changes() {
+            if let Err(e) = self.save_now() {
+                tracing::warn!("failed to save settings while closing: {e}");
+            }
+        }
     }
 
     /// Whether there are changes that the file could have and does not.
@@ -502,6 +543,32 @@ impl SettingsStore {
             self.changed();
         }
         saved
+    }
+
+    /// Changes the settings now, and returns what is to be written before the next step. If writing it fails,
+    /// [`Self::take_back`] follows.
+    pub fn change(&mut self, change: impl FnOnce(&mut Settings)) -> PendingSave {
+        let before = self.settings.clone();
+        change(&mut self.settings);
+        if self.settings != before {
+            self.changed();
+        }
+        self.pending_save()
+    }
+
+    /// Undoes with `take_back` a change whose revision `changed` could not be written, and returns what is to be written to
+    /// settle it ([`PendingSave::write_without`]). `None` if the file has the change after all, by a later save.
+    pub fn take_back(&mut self, changed: u64, take_back: impl FnOnce(&mut Settings)) -> Option<PendingSave> {
+        if self.file.saved.load(Ordering::Acquire) >= changed {
+            return None;
+        }
+        take_back(&mut self.settings);
+        self.changed();
+        Some(self.pending_save())
+    }
+
+    fn pending_save(&self) -> PendingSave {
+        PendingSave { file: self.file.clone(), revision: self.revision, settings: self.settings.clone() }
     }
 
     /// Why the saved settings are not in use, if they are not.
@@ -1541,5 +1608,55 @@ mod tests {
         assert_eq!(settings.active_identity_path, Some(moved.new_path.clone()));
         assert_eq!(settings.favorites[0].identity_path, Some(moved.new_path));
         assert_eq!(settings.favorites[1].identity_path, Some("/i/identity-2.p12".into()));
+    }
+
+    /// Settings with a theme that could not be written, and what was to be written.
+    fn change_not_written(dir: &TestDir) -> (SettingsStore, PathBuf, PendingSave) {
+        let path = dir.0.join("settings.toml");
+        let mut store = SettingsStore::at(path.clone());
+        std::fs::create_dir_all(path.join("something")).unwrap();
+        let save = store.change(|settings| settings.theme_name = Some("Matrix".into()));
+        assert!(store.pending_save().write().is_err());
+        (store, path, save)
+    }
+
+    #[test]
+    fn a_change_that_was_taken_back_does_not_reach_the_file_later() {
+        let dir = TestDir::new();
+        let (mut store, path, late) = change_not_written(&dir);
+        let changed = late.revision();
+        let without = store.take_back(changed, |settings| settings.theme_name = None).unwrap();
+        assert!(without.write_without(changed).is_ok(), "the file does not have it");
+
+        std::fs::remove_dir_all(&path).unwrap();
+        late.write().unwrap();
+        assert!(!path.exists());
+        assert_eq!(store.settings().theme_name, None);
+        store.save_now().unwrap();
+        assert_eq!(SettingsStore::at(path).settings().theme_name, None);
+    }
+
+    #[test]
+    fn a_change_that_a_later_save_wrote_stays() {
+        let dir = TestDir::new();
+        let (mut store, path, save) = change_not_written(&dir);
+        std::fs::remove_dir_all(&path).unwrap();
+        store.save_now().unwrap();
+        assert!(store.take_back(save.revision(), |settings| settings.theme_name = None).is_none());
+        assert_eq!(store.settings().theme_name.as_deref(), Some("Matrix"));
+    }
+
+    #[test]
+    fn it_is_known_when_the_file_may_still_have_a_change() {
+        let dir = TestDir::new();
+        let (mut store, path, late) = change_not_written(&dir);
+        let changed = late.revision();
+        let without = store.take_back(changed, |settings| settings.theme_name = None).unwrap();
+        // A write that had begun before succeeds, and then the file cannot be written again.
+        std::fs::remove_dir_all(&path).unwrap();
+        late.write().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("something")).unwrap();
+        assert!(without.write_without(changed).is_err());
     }
 }
