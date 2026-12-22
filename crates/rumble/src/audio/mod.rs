@@ -81,6 +81,19 @@ pub struct VoiceEndpoints {
     /// hot-applied mid-connection (changing it requires reopening the capture stream itself, same
     /// "device/stream-level, not `VoiceOptions`" category as a device or backend change).
     pub capture_channels: usize,
+    /// Whether the echo test (`loopback`) uses both rings. A connection then leaves them alone: no microphone to the
+    /// server, no other user in the speakers. `net::bridge::command_loop` sets it.
+    pub echo_test: bool,
+}
+
+impl VoiceEndpoints {
+    /// How many milliseconds of audio wait in the two rings, on their way to the speakers and from the microphone.
+    pub fn buffered_ms(&self) -> f64 {
+        let ms = |samples: usize, channels: usize| samples as f64 * 1000.0 / (SAMPLE_RATE as usize * channels.max(1)) as f64;
+        // The slots of a producer are the free ones, those of a consumer the filled ones.
+        let to_play = self.playback.buffer().capacity() - self.playback.slots();
+        ms(to_play, self.playback_channels) + ms(self.capture.slots(), self.capture_channels)
+    }
 }
 
 /// STEP 7.1: owns the live `cpal::Stream`s *and* a handle to the ring endpoints shared with the network
@@ -238,6 +251,7 @@ impl AudioController {
                 playback_channels,
                 capture,
                 capture_channels: capture_info.channels,
+                echo_test: false,
             })),
             level_stats: std::sync::Arc::new(meter::LevelStats::default()),
             host_name,
@@ -272,21 +286,6 @@ impl AudioController {
     /// doc and this struct's own `level_stats` field doc.
     pub fn level_stats(&self) -> std::sync::Arc<meter::LevelStats> {
         self.level_stats.clone()
-    }
-
-    /// Not read anywhere yet — `ui::settings`'s audio-device page currently shows what's *persisted*
-    /// (`Settings::input_device`) rather than round-tripping through this controller, which happens to
-    /// stay in sync since `set_input_device` never partially fails. Kept as the natural steady-state
-    /// accessor for whenever something needs "what's actually open right now" specifically (e.g. a
-    /// future diagnostics view) — same precedent as `NetworkBridge::disconnect`.
-    #[allow(dead_code)]
-    pub fn input_device_name(&self) -> Option<&str> {
-        self.input_device_name.as_deref()
-    }
-
-    #[allow(dead_code)]
-    pub fn output_device_name(&self) -> Option<&str> {
-        self.output_device_name.as_deref()
     }
 
     /// Reopens only the input stream on `device_name` (`None` = system default) *on the currently
@@ -477,6 +476,21 @@ mod tests {
         let mut state = DirectionRecovery::new(recovery::StreamHealth::new());
         state.installed(recovery::StreamHealth::new(), now, on_fallback);
         state
+    }
+
+    #[test]
+    fn the_buffered_audio_is_counted_in_time_whatever_the_channels() {
+        let samples_20ms = FRAME_SAMPLES;
+        for (playback_channels, capture_channels) in [(1, 1), (2, 2), (2, 1), (1, 2)] {
+            let (playback, _speakers) = rtrb::RingBuffer::<f32>::new(samples_20ms * 10 * playback_channels);
+            let (mut microphone, capture) = rtrb::RingBuffer::<i16>::new(samples_20ms * 10 * capture_channels);
+            let mut endpoints = VoiceEndpoints { playback, playback_channels, capture, capture_channels, echo_test: false };
+            assert_eq!(endpoints.buffered_ms(), 0.0, "nothing waits in empty rings");
+            endpoints.playback.push_entire_slice(&vec![0.0; samples_20ms * playback_channels]).unwrap();
+            assert_eq!(endpoints.buffered_ms(), 20.0);
+            microphone.push_entire_slice(&vec![0; 2 * samples_20ms * capture_channels]).unwrap();
+            assert_eq!(endpoints.buffered_ms(), 60.0);
+        }
     }
 
     #[test]

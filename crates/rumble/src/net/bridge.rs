@@ -112,17 +112,28 @@ pub struct SelfAudioState {
     pub deaf: bool,
 }
 
+/// The keys held at the moment a connection starts. The interface tells only when one goes down or up, so a connection
+/// that starts in between has to be told.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct HeldKeys {
+    push_to_talk: bool,
+    push_to_mute: bool,
+    /// A whisper or shout key.
+    whisper: bool,
+}
+
 /// The choices [`NetworkBridge`] stamps into every connect.
 #[derive(Debug, Clone, Copy)]
 pub struct StartChoices {
     self_audio: SelfAudioState,
     force_tcp: bool,
     auto_reconnect: bool,
+    held: HeldKeys,
 }
 
 /// What one connection starts with and hands to the next when it drops (STEP 9.21): the voice/DSP options, the
 /// self-mute/deafen state, the voice transport's start (Force TCP, the server's remembered UDP mark and its memory
-/// key), whether to reconnect, and the channels the user was in and listened to.
+/// key), whether to reconnect, the channels the user was in and listened to, and the keys held.
 #[derive(Debug, Clone)]
 pub(super) struct Carried {
     options: VoiceOptions,
@@ -134,8 +145,7 @@ pub(super) struct Carried {
     tokens: AccessTokens,
     /// How the running connection is protected. Set anew by each one.
     encryption: Option<Encryption>,
-    /// A whisper or shout key is held.
-    whispering: bool,
+    held: HeldKeys,
 }
 
 impl Carried {
@@ -150,7 +160,7 @@ impl Carried {
             listened: Vec::new(),
             tokens: AccessTokens::default(),
             encryption: None,
-            whispering: false,
+            held: HeldKeys::default(),
         }
     }
 
@@ -163,11 +173,28 @@ impl Carried {
             ConnectionCommand::UpdateVoiceOptions(options) => self.options = *options,
             ConnectionCommand::SetAutoReconnect(enabled) => self.auto_reconnect = *enabled,
             ConnectionCommand::SetAccessTokens(tokens) => self.tokens = tokens.clone(),
-            ConnectionCommand::SetAudience(audience) => self.whispering = audience.is_some(),
+            ConnectionCommand::SetPushToTalk(held) => self.held.push_to_talk = *held,
+            ConnectionCommand::SetPushToMute(held) => self.held.push_to_mute = *held,
+            ConnectionCommand::SetAudience(audience) => self.held.whisper = audience.is_some(),
             _ => {}
         }
     }
+
+    /// Keeps the choices made while there was no connection, and drops the commands for the one before.
+    fn remember_waiting(&mut self, commands: &async_channel::Receiver<ConnectionCommand>) {
+        while let Ok(command) = commands.try_recv() {
+            self.remember(&command);
+        }
+    }
 }
+
+/// How many events may wait for the interface before a connection stops reading from the server. TCP then holds the server
+/// back. The channel itself has no limit: a full one would stop the voice and the pings, and for good if the interface was
+/// waiting for the network thread to end.
+const MAX_WAITING_EVENTS: usize = 256;
+
+/// How often a connection that stopped reading looks whether the interface has caught up.
+const CATCH_UP_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Where the voice for `audience` goes, and what the server must be told first.
 fn destination_for(audience: Option<Audience>, targets: &mut VoiceTargets) -> (Destination, Option<VoiceTarget>) {
@@ -197,11 +224,8 @@ pub enum NetCommand {
     /// consumers through a single send.
     UpdateVoiceOptions(VoiceOptions),
     /// STEP 7.2: updates the self-loopback ("echo test") settings — see `audio::loopback`'s module
-    /// doc. Handled entirely by `command_loop` itself (unlike every other `NetCommand`, this one needs
-    /// no active connection at all): it drives `command_loop`'s own loopback pump timer and, via
-    /// `NetworkBridge::set_loopback_options`'s dual send, also reaches the currently active connection
-    /// (if any) as `ConnectionCommand::SetLoopbackEnabled` so it can suspend its own capture/playback
-    /// while loopback owns both rings — see that variant's doc.
+    /// doc. Handled entirely by `command_loop`, which drives the loopback pump timer and tells every
+    /// connection, present or later, through [`crate::audio::VoiceEndpoints::echo_test`].
     SetLoopbackOptions(LoopbackOptions),
     /// Asks servers for users and latency until the receiver of `answers` is dropped. Needs no connection.
     WatchServers { servers: Vec<ServerAddress>, answers: async_channel::Sender<(ServerAddress, ServerStatus)> },
@@ -329,20 +353,6 @@ pub enum ConnectionCommand {
     /// hot-apply, see `NetCommand::UpdateVoiceOptions`'s doc for the other half. A no-op if
     /// disconnected or if no voice path is active (same as every other `ConnectionCommand`).
     UpdateVoiceOptions(VoiceOptions),
-    /// STEP 7.2: whether the self-loopback ("echo test") path is enabled — sent alongside
-    /// `NetCommand::SetLoopbackOptions` (see that variant's doc). While `true`, the pump tick in
-    /// `drive_connection` skips its own capture-drain/send *and* its own incoming-audio mixer render:
-    /// both this connection's `VoicePath` and `audio::loopback::LoopbackController` (owned by
-    /// `command_loop`) would otherwise fight over the same single-consumer capture ring and
-    /// single-producer playback ring (`audio::VoiceEndpoints`, only one of each exists). **Accepted
-    /// trade-off**: while an echo test is running, you won't hear other speakers on this connection
-    /// (their audio still arrives and queues in this connection's own jitter buffer, just unrendered,
-    /// same "queue caps, then drops" behavior as being self-deafened) and toggling loopback while
-    /// connected has a brief (bounded by channel latency, not a fixed delay) window where this flag
-    /// and `command_loop`'s own loopback state haven't both settled yet — cosmetic at worst (a
-    /// momentary audio glitch), not a correctness issue, since both sides only ever touch the shared
-    /// rings behind their existing `Mutex` guard.
-    SetLoopbackEnabled(bool),
     /// STEP 8.1: kicks `session` off the server with `reason` (`UserRemove`, `ban: Some(false)`). The
     /// server, not this client, enforces the `Kick|Ban|Write` ACL permission this requires — no local
     /// permission-tracking exists yet (PLAN.md's STEP 8.1 entry: "no-silent-degradation," a rejected
@@ -681,6 +691,8 @@ pub struct NetworkBridge {
     force_tcp: std::cell::Cell<bool>,
     /// The "Reconnect automatically" setting, stamped into every connect like `self_audio`.
     auto_reconnect: std::cell::Cell<bool>,
+    /// The keys held now, stamped into every connect like `self_audio`.
+    held: std::cell::Cell<HeldKeys>,
     output: OutputVolume,
 }
 
@@ -744,6 +756,7 @@ impl NetworkBridge {
                 self_audio: std::cell::Cell::new(SelfAudioState::default()),
                 force_tcp: std::cell::Cell::new(false),
                 auto_reconnect: std::cell::Cell::new(false),
+                held: std::cell::Cell::default(),
                 output,
             },
             event_rx,
@@ -767,7 +780,12 @@ impl NetworkBridge {
     }
 
     fn start_choices(&self) -> StartChoices {
-        StartChoices { self_audio: self.self_audio.get(), force_tcp: self.force_tcp.get(), auto_reconnect: self.auto_reconnect.get() }
+        StartChoices {
+            self_audio: self.self_audio.get(),
+            force_tcp: self.force_tcp.get(),
+            auto_reconnect: self.auto_reconnect.get(),
+            held: self.held.get(),
+        }
     }
 
     /// The "Reconnect automatically" setting changed: applied to the running connection and to later ones.
@@ -877,19 +895,22 @@ impl NetworkBridge {
         let _ = self.connection_commands.try_send(ConnectionCommand::SendTextMessage { channel_id, html });
     }
 
-    /// Asks the active connection to start/stop transmitting captured audio. A no-op if disconnected
-    /// or if no capture device was opened at startup — see `ConnectionCommand::SetPushToTalk`.
+    /// Tells the active connection to start/stop transmitting captured audio — see
+    /// `ConnectionCommand::SetPushToTalk` — and the next one whether the key is held.
     pub fn set_push_to_talk(&self, down: bool) {
+        self.held.set(HeldKeys { push_to_talk: down, ..self.held.get() });
         let _ = self.connection_commands.try_send(ConnectionCommand::SetPushToTalk(down));
     }
 
     /// Silences the microphone while the push-to-mute key is held.
     pub fn set_push_to_mute(&self, held: bool) {
+        self.held.set(HeldKeys { push_to_mute: held, ..self.held.get() });
         let _ = self.connection_commands.try_send(ConnectionCommand::SetPushToMute(held));
     }
 
     /// Sends the voice to `audience` while a whisper or shout key is held, `None` for the own channel again.
     pub fn set_audience(&self, audience: Option<Audience>) {
+        self.held.set(HeldKeys { whisper: audience.is_some(), ..self.held.get() });
         let _ = self.connection_commands.try_send(ConnectionCommand::SetAudience(audience));
     }
 
@@ -908,14 +929,9 @@ impl NetworkBridge {
     }
 
     /// STEP 7.2: enables/reconfigures the self-loopback ("echo test") path — see `audio::loopback`'s
-    /// module doc. Same dual-send shape as `set_voice_options`: `NetCommand::SetLoopbackOptions`
-    /// reaches `command_loop`'s own loopback pump (the connection-independent half — this works with
-    /// no active connection at all), `ConnectionCommand::SetLoopbackEnabled` reaches whatever
-    /// connection is active right now, if any, so it can suspend its own capture/playback while
-    /// loopback owns both rings.
+    /// module doc. Works with and without a connection; while on, no connection sends the microphone.
     pub fn set_loopback_options(&self, options: LoopbackOptions) {
         let _ = self.commands.try_send(NetCommand::SetLoopbackOptions(options));
-        let _ = self.connection_commands.try_send(ConnectionCommand::SetLoopbackEnabled(options.enabled));
     }
 
     /// STEP 8.1: kicks `session` off the server. A no-op if disconnected; the server enforces whether
@@ -1120,6 +1136,14 @@ async fn command_loop(
 
     loop {
         tokio::select! {
+            // The end of the connection first: `Disconnect` then finds a task only while there is something to end.
+            biased;
+            end = async { active.as_mut().expect("polled only while there is a task").await }, if active.is_some() => {
+                active = None;
+                if let Some(event) = unannounced_end(end) {
+                    let _ = events.send(event).await;
+                }
+            }
             command = commands.recv() => {
                 let Ok(command) = command else { break };
                 match command {
@@ -1157,9 +1181,22 @@ async fn command_loop(
                         }
                     }
                     NetCommand::SetLoopbackOptions(options) => {
+                        if options.enabled && !loopback_options.enabled {
+                            // Nobody waited for the timer until now: the ticks it missed must not come all at once.
+                            loopback_pump_timer.reset();
+                        }
                         loopback_options = options;
                         if !options.enabled {
                             loopback = None;
+                        }
+                        if let Some(endpoints) = audio.endpoints.as_ref() {
+                            let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if guard.echo_test && !options.enabled {
+                                // Said to the echo test, not to the server.
+                                let channels = guard.capture_channels;
+                                crate::audio::capture::discard_buffered(&mut guard.capture, channels);
+                            }
+                            guard.echo_test = options.enabled;
                         }
                     }
                 }
@@ -1179,12 +1216,21 @@ async fn command_loop(
     }
 }
 
+/// What the interface must hear about a connection task that ended: nothing, unless a panic kept the task from telling. It
+/// is not started again by itself: its state is lost, and the same data from the server would probably end it the same way.
+fn unannounced_end(end: Result<(), tokio::task::JoinError>) -> Option<NetEvent> {
+    let error = end.err().filter(tokio::task::JoinError::is_panic)?;
+    tracing::error!("the connection task panicked: {error}");
+    let cause = DisconnectCause::LocalProblem("The connection ended because of an internal error.".to_string());
+    Some(NetEvent::ServerDisconnected { cause, retry_in: None })
+}
+
 /// What the first connection to a server starts with: the current voice options, the stamped choices, and the
 /// server's remembered UDP mark with its memory key.
 fn first_choices(params: &ConnectParams, options: VoiceOptions, choices: StartChoices) -> Carried {
-    let StartChoices { self_audio, force_tcp, auto_reconnect } = choices;
+    let StartChoices { self_audio, force_tcp, auto_reconnect, held } = choices;
     let transport = TransportStart { server: params.server_key(), force_tcp, udp_known_broken: params.udp_known_broken };
-    Carried { options, self_audio, transport, auto_reconnect, channel: None, listened: Vec::new(), tokens: params.tokens.clone(), encryption: None, whispering: false }
+    Carried { options, self_audio, transport, auto_reconnect, channel: None, listened: Vec::new(), tokens: params.tokens.clone(), encryption: None, held }
 }
 
 /// Aborts whichever connection task `previous` names (if any) and its stale `ConnectionCommand`
@@ -1447,11 +1493,20 @@ async fn connect_once_with_deadline(
 
     carried.encryption = Encryption::of(stream.get_ref().1);
     let established = Connection::establish(stream, &client_info, &credentials, ConnectionOptions::default(), &timeouts).await;
-    let (connection, outcome) = match established {
+    let (mut connection, outcome) = match established {
         Ok(result) => result,
         Err(e) => return failed(e.into()),
     };
     tracing::debug!("handshake complete, session {}", outcome.session);
+
+    let logged_in_with = carried.tokens.clone();
+    carried.remember_waiting(&connection_commands);
+    if carried.tokens != logged_in_with {
+        // A failed send also ends the connection just below, which reports it.
+        if let Err(e) = connection.send_access_tokens(carried.tokens.as_slice()).await {
+            tracing::warn!("failed to send the changed access tokens: {e}");
+        }
+    }
 
     let voice_setup = VoiceSetup { peer };
     let connected_at = ClockInstant::now();
@@ -1540,7 +1595,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     carried: &mut Carried,
     audio: AudioHandles,
 ) -> DisconnectCause {
-    let Carried { options: voice_options, self_audio, transport: transport_start, whispering, .. } = carried.clone();
+    let Carried { options: voice_options, self_audio, transport: transport_start, held, .. } = carried.clone();
     // STEP 9.21: where the previous connection to this server left the user, if this one replaces it.
     let return_to = carried.channel.take();
     let listen_to = std::mem::take(&mut carried.listened);
@@ -1620,7 +1675,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // dropped, so nothing recorded before this connection (or while muted) is ever transmitted.
     if let Some(path) = voice_path.as_mut() {
         path.set_self_mute(self_audio.mute || self_audio.deaf);
-        if whispering {
+        path.set_push_to_mute(held.push_to_mute);
+        if held.whisper {
             // The users have new sessions. What was meant for a few must not reach the channel until the key's audience
             // is known again.
             path.start_with_nobody();
@@ -1661,11 +1717,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut far_end_scratch: Vec<i16> = Vec::new();
     // The packets one pump tick captured, reused across ticks (CLAUDE.md hot-path rule).
     let mut outgoing = voice::OutgoingFrames::default();
-    let mut ptt_down = false;
+    let mut ptt_down = held.push_to_talk;
     let mut self_deaf = self_audio.deaf;
-    // STEP 7.2: `true` while the self-loopback ("echo test") path owns the shared capture/playback
-    // rings instead of this connection — see `ConnectionCommand::SetLoopbackEnabled`'s doc.
-    let mut loopback_active = false;
     // STEP 6c: the local user's last-reported `NetEvent::TalkingChanged` value, so the pump tick
     // below only sends on an actual edge — mirrors how the jitter buffer only reports remote
     // speakers' talk-spurt *boundaries*, not their steady-state per tick.
@@ -1743,6 +1796,11 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     voice_pump_timer.tick().await;
 
     let reason = 'connection: loop {
+        let interface_is_behind = events.len() >= MAX_WAITING_EVENTS;
+        if interface_is_behind {
+            // A pong could be among what is not read now: its absence says nothing about the server.
+            keepalive.on_pong();
+        }
         // `biased;`: the arms are polled in the order written, not at random. The two periodic voice
         // timers come first: each is ready at most once per period, so they cannot starve the others,
         // and a busy TCP stream can no longer delay the 20 ms voice pump. `next_event` comes before the
@@ -1762,16 +1820,18 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 // skipping a render when the ring is already full enough makes this pump's refill rate
                 // converge on the device rate by itself (see `net::voice`'s and `audio::playback`'s
                 // module docs).
-                // STEP 7.2: while loopback owns the shared rings (`loopback_active`), this connection's
-                // own capture-drain/send *and* incoming-audio render both stand down entirely — see
-                // `ConnectionCommand::SetLoopbackEnabled`'s doc for why (one physical ring pair, one
-                // writer at a time) and its accepted trade-offs.
+                // STEP 7.2: while the echo test uses the rings, this connection's own capture-drain/send
+                // *and* incoming-audio render both stand down (one physical ring pair, one user at a time).
                 outgoing.clear();
-                if let (false, Some(endpoints)) = (loopback_active, audio.endpoints.as_ref()) {
+                if let Some(endpoints) = audio.endpoints.as_ref() {
                     let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    path.drain_capture(&mut guard.capture, ptt_down, ClockInstant::now().into_std(), &mut outgoing);
+                    if guard.echo_test {
+                        path.stop_speaking(&mut outgoing);
+                    } else {
+                        path.drain_capture(&mut guard.capture, ptt_down, ClockInstant::now().into_std(), &mut outgoing);
+                    }
 
-                    if let Some(mixer) = mixer.as_mut() {
+                    if let Some(mixer) = mixer.as_mut().filter(|_| !guard.echo_test) {
                         let block_len = guard.playback_channels * crate::audio::FRAME_SAMPLES;
                         if guard.playback.slots() >= block_len {
                             let i_talk_first = carried.options.lower_others_with_priority && path.is_transmitting() && levels.has_priority(my_session);
@@ -1799,18 +1859,12 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
                                 // Delay estimate: `sonora`'s own doc defines this as
                                 // `(t_render - t_analyze) + (t_process - t_capture)`, approximated
-                                // here from each ring's current fill level (how much buffered audio
-                                // still separates "decided" from "device") plus a fixed margin for
+                                // here by how much audio waits in the two rings plus a fixed margin for
                                 // device I/O latency neither ring accounts for. Recomputed every tick
                                 // -- it's not a constant, it tracks the actual buffered depth, which
                                 // drifts with device/scheduling jitter.
                                 const DEVICE_IO_MARGIN_MS: f64 = 20.0;
-                                let playback_fill_ms = guard.playback.slots() as f64
-                                    / (crate::audio::SAMPLE_RATE as f64 * guard.playback_channels as f64)
-                                    * 1000.0;
-                                let capture_fill_ms = guard.capture.slots() as f64 / crate::audio::SAMPLE_RATE as f64 * 1000.0;
-                                let delay_ms = (playback_fill_ms + capture_fill_ms + DEVICE_IO_MARGIN_MS).round() as i32;
-                                path.set_echo_delay_ms(delay_ms);
+                                path.set_echo_delay_ms((guard.buffered_ms() + DEVICE_IO_MARGIN_MS).round() as i32);
                             }
                         }
                     }
@@ -1893,11 +1947,15 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 // Remote speakers' talk-spurt boundaries -- accumulated by `JitterBuffer::push`
                 // independently of whether a render happened to run this tick (see its own doc), so
                 // this drains every tick regardless of the `voice_endpoints`/`mixer` branch above.
-                for (session, talking) in path.jitter_mut().take_talking_changes() {
-                    let _ = events.send(NetEvent::TalkingChanged { session, talking }).await;
+                // They wait there while the interface is behind.
+                if !interface_is_behind {
+                    for (session, talking) in path.jitter_mut().take_talking_changes() {
+                        let _ = events.send(NetEvent::TalkingChanged { session, talking }).await;
+                    }
                 }
             }
-            event = connection.next_event() => match event {
+            () = tokio::time::sleep(CATCH_UP_POLL), if interface_is_behind => {}
+            event = connection.next_event(), if !interface_is_behind => match event {
                 Ok(Event::Message(message)) => match *message {
                     Message::ChannelState(channel_state) => {
                         own_channels.channel_state(&channel_state);
@@ -2003,7 +2061,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             ban_questions.refused();
                         }
                         if permission_denied.permission == Some(Permissions::WRITE.bits()) {
-                            rules_questions.refused();
+                            rules_questions.refused(permission_denied.channel_id);
                         }
                         let _ = events.send(NetEvent::PermissionDenied(permission_denied)).await;
                     }
@@ -2256,10 +2314,6 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             path.update_options(options.within_bandwidth(server_facts.max_bandwidth()));
                             report_voice_limit(&options, server_facts.max_bandwidth(), &mut reported_limit, events).await;
                         }
-                        Ok(())
-                    }
-                    ConnectionCommand::SetLoopbackEnabled(enabled) => {
-                        loopback_active = enabled;
                         Ok(())
                     }
                     ConnectionCommand::KickUser { session, reason } => {
@@ -3872,9 +3926,9 @@ mod tests {
 
         let mut carried = Carried::test();
         carried.remember(&ConnectionCommand::SetAudience(Some(anna)));
-        assert!(carried.whispering, "the next connection starts silent");
+        assert!(carried.held.whisper, "the next connection starts silent");
         carried.remember(&ConnectionCommand::SetAudience(None));
-        assert!(!carried.whispering);
+        assert!(!carried.held.whisper);
     }
 
     #[tokio::test]
@@ -3945,6 +3999,37 @@ mod tests {
             let (_, cause, _) = return_to(channel(0, "Root"), me.clone(), Some(kick)).await;
             assert_eq!(cause, expected);
         }
+    }
+
+    /// A key let go of while there is no connection, or while one is being made, is not held for the next one.
+    #[test]
+    fn the_keys_held_now_are_the_ones_the_next_connection_starts_with() {
+        let all = HeldKeys { push_to_talk: true, push_to_mute: true, whisper: true };
+        let (bridge, _events) = NetworkBridge::spawn(None, VoiceOptions::default(), None);
+        bridge.set_push_to_talk(true);
+        bridge.set_push_to_mute(true);
+        bridge.set_audience(Some(Audience::default()));
+        assert_eq!(bridge.start_choices().held, all);
+
+        let mut carried = Carried::test();
+        let (waiting_tx, waiting) = test_connection_commands();
+        waiting_tx.try_send(ConnectionCommand::SetPushToTalk(true)).unwrap();
+        waiting_tx.try_send(ConnectionCommand::SetPushToMute(true)).unwrap();
+        waiting_tx.try_send(ConnectionCommand::SetAudience(Some(Audience::default()))).unwrap();
+        waiting_tx.try_send(ConnectionCommand::MoveToChannel(3)).unwrap();
+        carried.remember_waiting(&waiting);
+        assert_eq!(carried.held, all);
+        assert!(waiting.is_empty(), "the channel ids are those of the last connection");
+
+        bridge.set_push_to_talk(false);
+        bridge.set_push_to_mute(false);
+        bridge.set_audience(None);
+        assert_eq!(bridge.start_choices().held, HeldKeys::default());
+        waiting_tx.try_send(ConnectionCommand::SetPushToTalk(false)).unwrap();
+        waiting_tx.try_send(ConnectionCommand::SetPushToMute(false)).unwrap();
+        waiting_tx.try_send(ConnectionCommand::SetAudience(None)).unwrap();
+        carried.remember_waiting(&waiting);
+        assert_eq!(carried.held, HeldKeys::default());
     }
 
     #[test]
@@ -4080,7 +4165,7 @@ mod tests {
         assert!(!bridge.force_tcp.get());
 
         let params = ConnectParams { host: "voice.example.org".into(), port: 64738, username: "u".into(), password: None, identity: None, udp_known_broken: true, tokens: AccessTokens::default() };
-        let local = first_choices(&params, VoiceOptions::default(), StartChoices { self_audio: SelfAudioState::default(), force_tcp: true, auto_reconnect: false });
+        let local = first_choices(&params, VoiceOptions::default(), StartChoices { self_audio: SelfAudioState::default(), force_tcp: true, auto_reconnect: false, held: HeldKeys::default() });
         assert_eq!(local.transport, TransportStart { server: "voice.example.org:64738".into(), force_tcp: true, udp_known_broken: true });
     }
 
@@ -4507,6 +4592,9 @@ mod tests {
         legacy_server: bool,
         /// When 100 ms of speech is captured (Continuous transmission).
         speech_at: Vec<std::time::Duration>,
+        transmit_mode: TransmitMode,
+        held: HeldKeys,
+        echo_test: bool,
         commands: Vec<(std::time::Duration, ConnectionCommand)>,
     }
 
@@ -4519,6 +4607,9 @@ mod tests {
                 udp_known_broken: false,
                 legacy_server: false,
                 speech_at: Vec::new(),
+                transmit_mode: TransmitMode::Continuous,
+                held: HeldKeys::default(),
+                echo_test: false,
                 commands: Vec::new(),
             }
         }
@@ -4644,14 +4735,15 @@ mod tests {
         let (commands_tx, commands_rx) = test_connection_commands();
         let (mut capture, capture_rx) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 64);
         let (playback, _playback_rx) = rtrb::RingBuffer::<f32>::new(crate::audio::FRAME_SAMPLES * 8);
-        let endpoints = crate::audio::VoiceEndpoints { playback, playback_channels: 1, capture: capture_rx, capture_channels: 1 };
+        let endpoints = crate::audio::VoiceEndpoints { playback, playback_channels: 1, capture: capture_rx, capture_channels: 1, echo_test: rig.echo_test };
         let audio = AudioHandles {
             endpoints: Some(std::sync::Arc::new(std::sync::Mutex::new(endpoints))),
             level_stats: std::sync::Arc::default(),
             output: OutputVolume::default(),
         };
         let local = Carried {
-            options: VoiceOptions { transmit_mode: TransmitMode::Continuous, aec_enabled: false, ..Default::default() },
+            options: VoiceOptions { transmit_mode: rig.transmit_mode, aec_enabled: false, ..Default::default() },
+            held: rig.held,
             self_audio: SelfAudioState::default(),
             transport: TransportStart { server: "rig:64738".into(), force_tcp: rig.force_tcp, udp_known_broken: rig.udp_known_broken },
             auto_reconnect: false,
@@ -4696,6 +4788,140 @@ mod tests {
         let mut seen = server.await.unwrap();
         seen.transport_events = collector.await.unwrap();
         seen
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_starts_with_the_keys_held_and_silent_during_an_echo_test() {
+        let talk = HeldKeys { push_to_talk: true, ..Default::default() };
+        let mute = HeldKeys { push_to_mute: true, ..Default::default() };
+        for (transmit_mode, held, echo_test, is_heard) in [
+            (TransmitMode::Ptt, talk, false, true),
+            (TransmitMode::Ptt, HeldKeys::default(), false, false),
+            (TransmitMode::Continuous, HeldKeys::default(), false, true),
+            (TransmitMode::Continuous, mute, false, false),
+            (TransmitMode::Continuous, HeldKeys::default(), true, false),
+            (TransmitMode::Ptt, talk, true, false),
+        ] {
+            let second = std::time::Duration::from_secs(1);
+            let rig = TransportRig { end: 2 * second, speech_at: vec![second], transmit_mode, held, echo_test, ..Default::default() };
+            let seen = run_transport_rig(rig).await;
+            assert_eq!(!seen.udp_audio.is_empty(), is_heard, "{transmit_mode:?} {held:?} echo test: {echo_test}");
+        }
+    }
+
+    /// The two rings of a sound card that nobody reads or writes, in the shape `command_loop` gets them.
+    fn silent_audio() -> (AudioHandles, rtrb::Producer<i16>, rtrb::Consumer<f32>) {
+        let (microphone, capture) = rtrb::RingBuffer::new(crate::audio::FRAME_SAMPLES * 8);
+        let (playback, speakers) = rtrb::RingBuffer::new(crate::audio::FRAME_SAMPLES * 64);
+        let endpoints = crate::audio::VoiceEndpoints { playback, playback_channels: 1, capture, capture_channels: 1, echo_test: false };
+        let audio = AudioHandles { endpoints: Some(Arc::new(std::sync::Mutex::new(endpoints))), ..no_audio() };
+        (audio, microphone, speakers)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_echo_test_starts_at_its_own_pace_and_leaves_nothing_recorded() {
+        let (audio, mut microphone, speakers) = silent_audio();
+        let endpoints = audio.endpoints.clone().unwrap();
+        let echo_test = || endpoints.lock().unwrap().echo_test;
+        let (commands, commands_rx) = async_channel::unbounded();
+        let (events_tx, _events) = async_channel::unbounded();
+        let (_connection_commands, connection_commands_rx) = test_connection_commands();
+        let running = tokio::spawn(command_loop(commands_rx, events_tx, connection_commands_rx, audio, VoiceOptions::default()));
+        let switch = |enabled| commands.try_send(NetCommand::SetLoopbackOptions(LoopbackOptions { enabled, ..Default::default() })).unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        switch(true);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(echo_test());
+        assert_eq!(speakers.slots() / crate::audio::FRAME_SAMPLES, 2, "one block for each 20 ms that the test has run");
+
+        microphone.push_entire_slice(&[7; 100]).unwrap();
+        switch(false);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert!(!echo_test());
+        assert!(endpoints.lock().unwrap().capture.is_empty(), "a connection would send it");
+        drop(commands);
+        running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_by_itself_is_told_once() {
+        // Bound and never listening: the attempt is refused at once.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let params = ConnectParams { host: "127.0.0.1".into(), port, username: "u".into(), password: None, identity: None, udp_known_broken: false, tokens: AccessTokens::default() };
+        let choices = StartChoices { self_audio: SelfAudioState::default(), force_tcp: false, auto_reconnect: false, held: HeldKeys::default() };
+
+        let (commands, commands_rx) = async_channel::unbounded();
+        let (events_tx, events) = async_channel::unbounded();
+        let (_connection_commands, connection_commands_rx) = test_connection_commands();
+        let running = tokio::spawn(command_loop(commands_rx, events_tx, connection_commands_rx, no_audio(), VoiceOptions::default()));
+        commands.try_send(NetCommand::Connect { params, choices }).unwrap();
+        let first = events.recv().await.unwrap();
+        assert!(matches!(&first, NetEvent::ServerDisconnected { cause: DisconnectCause::Unreachable(_), retry_in: None }), "{first:?}");
+        commands.try_send(NetCommand::Disconnect).unwrap();
+        drop(commands);
+        running.await.unwrap();
+        assert!(events.is_empty(), "there was nothing left to disconnect: {:?}", events.try_recv());
+    }
+
+    #[tokio::test]
+    async fn a_panicked_connection_is_reported_and_others_are_not() {
+        let panicked = tokio::spawn(async { panic!("simulated") }).await;
+        match unannounced_end(panicked) {
+            Some(NetEvent::ServerDisconnected { cause: DisconnectCause::LocalProblem(_), retry_in: None }) => {}
+            other => panic!("expected the disconnection, got {other:?}"),
+        }
+        assert_eq!(unannounced_end(tokio::spawn(async {}).await), None);
+        let aborted = tokio::spawn(std::future::pending::<()>());
+        aborted.abort();
+        assert_eq!(unannounced_end(aborted.await), None);
+    }
+
+    /// While the interface does nothing, the server is held back and the connection stays up, however long it takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_interface_holds_the_server_back_and_loses_nothing() {
+        const SENT: u32 = 2_000;
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            let sync = mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() };
+            mumble_client::message::write_message(&mut server_io, MessageType::ServerSync, &sync).await.unwrap();
+            let (mut from_client, mut to_client) = tokio::io::split(server_io);
+            let read = tokio::spawn(async move {
+                let mut pings = 0;
+                while let Ok(frame) = mumble_client::tcp::read_frame(&mut from_client).await {
+                    pings += u32::from(frame.type_id == MessageType::Ping as u16);
+                }
+                pings
+            });
+            for id in 0..SENT {
+                let user = UserState { session: Some(100 + id), ..Default::default() };
+                mumble_client::message::write_message(&mut to_client, MessageType::UserState, &user).await.unwrap();
+            }
+            tokio::io::AsyncWriteExt::shutdown(&mut to_client).await.unwrap();
+            read.await.unwrap()
+        });
+        let (connection, outcome) = Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        let (events_tx, events) = async_channel::unbounded();
+        let (_commands, commands_rx) = test_connection_commands();
+        let interface = async {
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            assert_eq!(events.len(), MAX_WAITING_EVENTS);
+            let mut users = 0;
+            while !matches!(events.recv().await.unwrap(), NetEvent::ServerDisconnected { .. }) {
+                users += 1;
+                assert!(events.len() <= MAX_WAITING_EVENTS);
+            }
+            users - 2 // `ServerConnected` and `InitialSyncComplete`
+        };
+        let connected = drive_connection(connection, outcome, &events_tx, commands_rx, None, test_carried(), no_audio());
+        let ((), users) = tokio::join!(connected, interface);
+        assert_eq!(users, SENT);
+        let pings = server.await.unwrap();
+        assert!(pings >= 23, "one every 5 s of the 120 s: {pings}");
     }
 
     /// The UDP ping goes with the TCP keep-alive ping: one right before each TCP ping, every 5 s, and

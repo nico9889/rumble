@@ -1,55 +1,63 @@
-//! STEP 8: the atomic "stage everything, then commit only if every single one staged cleanly" shape
-//! that `identity::IdentityStore::migrate_all` (STEP 7.7) proved out first, generalized once
-//! `servers::FavoritesStore` needed the exact same all-or-nothing invariant for a second, differently-
-//! shaped kind of migration (favorite passwords move between plaintext and the Keychain, not files on
-//! disk). This module owns only the shared invariant — stage every candidate, roll back all of them if
-//! even one fails, otherwise commit all of them — never the actual stage/commit/rollback mechanics,
-//! which differ per storage medium and stay with each caller.
+//! Moving a batch of secrets from one place to another without a moment in which the only copy of one could be lost:
+//! `identity::IdentityStore::migrate_all` (key files and Keychain entries) and `servers::FavoritesStore::migrate_all`
+//! (`settings.toml` and Keychain entries). This module owns the order of the steps, and each store the steps themselves.
 
-/// The result of a whole [`run`] pass: either `migrated` holds every candidate that needed to move (and
-/// `failures` is empty), or nothing changed at all and `failures` explains why. There is no partial-
-/// success shape — see [`run`]'s own doc.
-pub(crate) struct MigrationOutcome<T, E> {
-    pub migrated: Vec<T>,
+/// The result of a whole [`run`] pass: either everything that needed to move did, or nothing changed at all and `failures`
+/// explains why. There is no partial success.
+pub(crate) struct MigrationOutcome<E> {
     pub failures: Vec<E>,
+    /// The old copies that could not be deleted after a successful migration.
+    pub leftovers: Vec<E>,
 }
 
-impl<T, E> MigrationOutcome<T, E> {
+impl<E> MigrationOutcome<E> {
     pub fn all_succeeded(&self) -> bool {
         self.failures.is_empty()
     }
 }
 
-/// Runs a two-phase atomic migration over `candidates`. First, every candidate is staged via `stage` —
-/// a staging failure for one doesn't stop the rest from being staged too, so every problem is discovered
-/// in one pass. Then: if every candidate staged cleanly, `commit` runs for each staged item (producing
-/// this migration's reported `migrated` value) and the whole batch is done; if *any* staging failed,
-/// every already-staged item is undone via `rollback` instead, and nothing commits — the caller's own
-/// "did this migration happen at all" flag (e.g. `IdentityStore::use_keychain`/`FavoritesStore::
-/// use_keychain`) must likewise only flip once [`MigrationOutcome::all_succeeded`] is true.
+/// The steps of a migration, each for one item, in the order in which [`run`] does them.
+pub(crate) struct Steps<Stage, Describe, DeleteOld, DeleteNew> {
+    /// Writes and verifies the new copy, and leaves the old one alone. Cleans up after itself if it fails.
+    pub stage: Stage,
+    /// What a staged item becomes.
+    pub describe: Describe,
+    /// Deletes the old copy.
+    pub delete_old: DeleteOld,
+    /// Deletes the new copy, to take the migration back.
+    pub delete_new: DeleteNew,
+}
+
+/// Migrates `candidates`:
+/// 1. every candidate is staged, also after a failure, so that every problem is found in one pass;
+/// 2. `record` saves where the secrets are now. It must return only once that is on disk;
+/// 3. the old copies are deleted.
+///
+/// If a step before the third fails, the new copies are deleted instead, and the old ones are as they were. If the
+/// program ends at any point, each secret still has the copy that the last saved record points to.
 pub(crate) fn run<C, S, T, E>(
     candidates: impl IntoIterator<Item = C>,
-    stage: impl Fn(&C) -> Result<S, E>,
-    commit: impl Fn(&S) -> T,
-    rollback: impl Fn(&S),
-) -> MigrationOutcome<T, E> {
+    steps: Steps<impl Fn(&C) -> Result<S, E>, impl Fn(&S) -> T, impl Fn(&S) -> Result<(), E>, impl Fn(&S)>,
+    record: impl FnOnce(&[T]) -> Result<(), E>,
+) -> MigrationOutcome<E> {
     let mut staged = Vec::new();
     let mut failures = Vec::new();
-
     for candidate in candidates {
-        match stage(&candidate) {
+        match (steps.stage)(&candidate) {
             Ok(s) => staged.push(s),
             Err(e) => failures.push(e),
         }
     }
 
+    if failures.is_empty() {
+        let migrated: Vec<T> = staged.iter().map(steps.describe).collect();
+        failures.extend(record(&migrated).err());
+    }
     if !failures.is_empty() {
-        for s in &staged {
-            rollback(s);
-        }
-        return MigrationOutcome { migrated: Vec::new(), failures };
+        staged.iter().for_each(steps.delete_new);
+        return MigrationOutcome { failures, leftovers: Vec::new() };
     }
 
-    let migrated = staged.iter().map(&commit).collect();
-    MigrationOutcome { migrated, failures: Vec::new() }
+    let leftovers = staged.iter().filter_map(|s| (steps.delete_old)(s).err()).collect();
+    MigrationOutcome { failures, leftovers }
 }

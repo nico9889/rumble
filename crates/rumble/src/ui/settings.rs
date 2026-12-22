@@ -17,7 +17,7 @@
 //! predate that realization and had to build their own).
 //!
 //! **Hot-apply, not "restart to take effect"**: every field's `set_value` closure updates
-//! `state::SettingsStore` (persisted immediately, same pattern as `set_show_talking_ui`) *and* pushes
+//! `state::SettingsStore` (which saves it shortly after) *and* pushes
 //! the change live — `net::NetworkBridge::set_voice_options` for the "Voice" page,
 //! `audio::AudioController::set_input_device`/`set_output_device` for the "Audio Devices" page. See
 //! PLAN.md's STEP 7.1 entry for why this doesn't need `Arc<Mutex<_>>` anywhere. **Exceptions**: the
@@ -38,7 +38,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
-use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_component::input::{Input, InputState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings as SettingsView};
@@ -47,14 +47,17 @@ use gpui_component::{
     h_flex, v_flex, ActiveTheme, AxisExt, Disableable, Icon, IconName, Root, Sizable, Theme, ThemeRegistry, TitleBar, WindowExt,
 };
 
+use zeroize::Zeroizing;
+
 use crate::audio::capture::CaptureChannels;
 use crate::audio::dsp::NsLevel;
 use crate::audio::levels::MAX_VOLUME;
 use crate::audio::loopback::LoopbackOptions;
 use crate::audio::{self, AudioController};
-use crate::identity::{self, IdentityStore, StoredIdentity};
+use crate::identity::{self, IdentityError, IdentityStore, MigratedIdentity, MigrationOutcome, StoredIdentity};
 use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::{Favorite, FavoritesStore};
+use crate::ui::number_field::{as_written, NumberField};
 use crate::state::{KeyCombo, KeyOwner, NoticeKind, NoticeSettings, ShortcutAction, SettingsStore, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
@@ -97,12 +100,9 @@ struct SettingsWindow {
     /// STEP 8 fix: the "Use system Keychain for saved passwords" toggle used to live in
     /// `ui::server_list` itself, the one place that also let a user pick which favorite to connect to —
     /// moved here to match every other storage-location toggle (`use_keychain_for_identities` above),
-    /// none of which live next to the thing they protect either. `favorites_store`/`favorites` exist on
-    /// this window purely to drive that toggle's migration, same shape as `identity_store`/`identities`
-    /// above; `ui::server_list::ServerListWindow` keeps its own separate `FavoritesStore` for actually
-    /// saving/connecting/resolving passwords.
+    /// none of which live next to the thing they protect either. The saved servers themselves are read from
+    /// `SettingsStore` when they are needed: the server list can change them while this window is open.
     favorites_store: FavoritesStore,
-    favorites: Vec<Favorite>,
     /// A dedicated error slot for the "Servers" page's Keychain toggle — kept separate from
     /// `last_error` (identity/audio) so a failed favorites migration never shows up mislabeled on an
     /// unrelated page.
@@ -143,43 +143,29 @@ impl SettingsWindow {
         // page without needing to restart the app — see `load_user_themes`'s own doc.
         load_user_themes(cx);
 
-        let identity_store = IdentityStore::open().ok();
-        // STEP 7.7: seeds `identity_store`'s `use_keychain` flag from the persisted toggle (`open()`
-        // itself always starts `false` — see `IdentityStore::open`'s doc) and, in the same call,
-        // opportunistically finishes migrating any identity left in the "wrong" format by an
-        // interrupted previous migration or a toggle flipped in an earlier session — see
-        // `IdentityStore::migrate_all`'s own doc for why this is the "at first access" half of STEP
-        // 7.7's design (the other half being the explicit toggle flip below).
+        Self::with_stores(IdentityStore::open().ok(), FavoritesStore::open(), net_bridge, audio_controller, roster, window, cx)
+    }
+
+    fn with_stores(
+        identity_store: Option<IdentityStore>,
+        favorites_store: FavoritesStore,
+        net_bridge: Rc<NetworkBridge>,
+        audio_controller: Option<Rc<RefCell<AudioController>>>,
+        roster: Entity<RosterView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut last_error = None;
-        if let Some(store) = identity_store.as_ref() {
-            let use_keychain = cx.global::<SettingsStore>().settings().use_keychain_for_identities;
-            match store.migrate_all(use_keychain) {
-                Ok(outcome) => {
-                    reconcile_active_identity_path(&outcome.migrated, cx);
-                    if !outcome.all_succeeded() {
-                        last_error = Some(migration_failure_message(&outcome, "identity", "identities"));
-                    }
-                }
-                Err(e) => last_error = Some(format!("Unable to migrate identities: {e}")),
-            }
+        let mut servers_error = None;
+        // Seeds the stores with the saved choices, and finishes a move that was interrupted. Not with the default choices of a
+        // session whose settings could not be loaded: they would move the secrets where the user does not want them.
+        if cx.global::<SettingsStore>().load_problem().is_none() {
+            let settings = cx.global::<SettingsStore>().settings();
+            let (identities_in_keychain, servers_in_keychain) = (settings.use_keychain_for_identities, settings.use_keychain_for_servers);
+            last_error = identity_store.as_ref().and_then(|store| finish_moving_identities(store, identities_in_keychain, cx).err());
+            servers_error = move_servers(&favorites_store, servers_in_keychain, cx).err();
         }
         let identities = identity_store.as_ref().and_then(|s| s.list().ok()).unwrap_or_default();
-
-        // STEP 8 fix: same "at first access" self-heal as the identity migration above, now that the
-        // Keychain toggle for favorites lives here too instead of `ui::server_list`.
-        let favorites_store = FavoritesStore::open();
-        let use_keychain_for_servers = cx.global::<SettingsStore>().settings().use_keychain_for_servers;
-        let mut favorites = cx.global::<SettingsStore>().settings().favorites.clone();
-        let mut servers_error = None;
-        let outcome = favorites_store.migrate_all(&favorites, use_keychain_for_servers);
-        if outcome.all_succeeded() {
-            if !outcome.migrated.is_empty() {
-                favorites = merge_migrated_favorites(&favorites, outcome.migrated);
-                cx.global_mut::<SettingsStore>().set_favorites(favorites.clone());
-            }
-        } else {
-            servers_error = Some(migration_failure_message(&outcome, "server", "servers"));
-        }
 
         let entity = cx.entity();
         let shortcut_captures = ShortcutAction::ALL
@@ -220,7 +206,6 @@ impl SettingsWindow {
             identity_store,
             identities,
             favorites_store,
-            favorites,
             servers_error,
             shortcut_captures,
             vu_meter,
@@ -239,16 +224,34 @@ impl SettingsWindow {
     /// if it pointed there.
     fn delete_identity(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         if let Some(store) = self.identity_store.as_ref() {
-            if let Err(e) = store.delete(path) {
-                self.last_error = Some(format!("Unable to delete identity: {e}"));
-            } else {
-                if cx.global::<SettingsStore>().settings().active_identity_path.as_deref() == Some(path) {
-                    cx.global_mut::<SettingsStore>().set_active_identity_path(None);
-                }
-                self.last_error = None;
+            let deleted = store.delete(path);
+            let is_active = cx.global::<SettingsStore>().settings().active_identity_path.as_deref() == Some(path);
+            // Also when only its key could not be deleted: the identity is gone.
+            if is_active && !path.exists() {
+                cx.global_mut::<SettingsStore>().set_active_identity_path(None);
             }
+            self.last_error = deleted.err().map(|e| match e {
+                IdentityError::KeyLeftInKeychain(_) => format!("The identity was deleted, but {e}"),
+                _ => format!("Unable to delete identity: {e}"),
+            });
         }
         self.refresh_identities();
+        cx.notify();
+    }
+
+    /// "Use system Keychain" for the identities. If it fails nothing changed, and the switch, which shows the setting, goes
+    /// back.
+    fn keep_identities_in_keychain(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(store) = self.identity_store.as_ref() {
+            self.last_error = move_identities(store, enabled, cx).err();
+        }
+        self.refresh_identities();
+        cx.notify();
+    }
+
+    /// The same for the passwords and access tokens of the saved servers.
+    fn keep_servers_in_keychain(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.servers_error = move_servers(&self.favorites_store, enabled, cx).err();
         cx.notify();
     }
 
@@ -329,14 +332,49 @@ impl Render for SettingsWindow {
     }
 }
 
-/// STEP 7.7: after a migration renames identity files (`.p12` <-> `.cert`), repoints
-/// `Settings::active_identity_path` at the new path if it was pointing at whichever one just moved —
-/// otherwise the "(active)" marker in `identity_page`'s listing (and, eventually, STEP 8/9's connect
-/// flow) would silently point at a file that no longer exists.
-fn reconcile_active_identity_path(migrated: &[identity::MigratedIdentity], cx: &mut App) {
-    let Some(active) = cx.global::<SettingsStore>().settings().active_identity_path.clone() else { return };
-    if let Some(m) = migrated.iter().find(|m| m.old_path == active) {
-        cx.global_mut::<SettingsStore>().set_active_identity_path(Some(m.new_path.clone()));
+/// Moves the identities to where `use_keychain` says and saves that choice with their new paths, or changes nothing. The
+/// error is for the user.
+fn move_identities(store: &IdentityStore, use_keychain: bool, cx: &mut App) -> Result<(), String> {
+    identities_result(store.migrate_all(use_keychain, |moved| record_identities(use_keychain, moved, cx)))
+}
+
+/// Finishes a move of the identities that was interrupted.
+fn finish_moving_identities(store: &IdentityStore, use_keychain: bool, cx: &mut App) -> Result<(), String> {
+    identities_result(store.finish_migration(use_keychain, |moved| record_identities(use_keychain, moved, cx)))
+}
+
+fn record_identities(use_keychain: bool, moved: &[MigratedIdentity], cx: &mut App) -> std::io::Result<()> {
+    cx.global_mut::<SettingsStore>().change_and_save(|settings| {
+        settings.use_keychain_for_identities = use_keychain;
+        settings.identities_moved(moved);
+    })
+}
+
+fn identities_result(outcome: Result<MigrationOutcome, IdentityError>) -> Result<(), String> {
+    migration_result(&outcome.map_err(|e| format!("Unable to migrate identities: {e}"))?, "identity", "identities")
+}
+
+/// Moves the secrets of the servers saved now to where `use_keychain` says and saves that choice, or changes nothing. The
+/// error is for the user.
+fn move_servers(store: &FavoritesStore, use_keychain: bool, cx: &mut App) -> Result<(), String> {
+    let favorites = cx.global::<SettingsStore>().settings().favorites.clone();
+    let outcome = store.migrate_all(&favorites, use_keychain, |moved| {
+        cx.global_mut::<SettingsStore>().change_and_save(|settings| {
+            settings.use_keychain_for_servers = use_keychain;
+            put_migrated_favorites(&mut settings.favorites, moved);
+        })
+    });
+    migration_result(&outcome, "server", "servers")
+}
+
+/// `outcome` in words for the user, unless all went well.
+fn migration_result<E: std::fmt::Display>(outcome: &crate::migration::MigrationOutcome<E>, singular: &str, plural: &str) -> Result<(), String> {
+    if !outcome.all_succeeded() {
+        return Err(migration_failure_message(outcome, singular, plural));
+    }
+    match outcome.leftovers.first() {
+        Some(leftover) => Err(format!("The {plural} were moved, but {leftover}")),
+        None => Ok(()),
     }
 }
 
@@ -345,8 +383,8 @@ fn reconcile_active_identity_path(migrated: &[identity::MigratedIdentity], cx: &
 /// is atomic in both cases, so a non-empty `failures` list means nothing at all was changed, not just
 /// "some were skipped"; the message says so explicitly rather than leaving the user to guess what moved.
 /// `singular`/`plural` name whatever's being migrated ("identity"/"identities", "server"/"servers").
-fn migration_failure_message<T, E: std::fmt::Display>(
-    outcome: &crate::migration::MigrationOutcome<T, E>,
+fn migration_failure_message<E: std::fmt::Display>(
+    outcome: &crate::migration::MigrationOutcome<E>,
     singular: &str,
     plural: &str,
 ) -> String {
@@ -395,26 +433,7 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
             SettingField::switch(
                 |cx: &App| cx.global::<SettingsStore>().settings().use_keychain_for_identities,
                 move |enabled: bool, cx: &mut App| {
-                    entity_for_keychain_toggle.update(cx, |this, cx| {
-                        if let Some(store) = this.identity_store.as_ref() {
-                            match store.migrate_all(enabled) {
-                                Ok(outcome) if outcome.all_succeeded() => {
-                                    reconcile_active_identity_path(&outcome.migrated, cx);
-                                    cx.global_mut::<SettingsStore>().set_use_keychain_for_identities(enabled);
-                                    this.last_error = None;
-                                }
-                                // `migrate_all` is atomic (see its own doc): on failure nothing on disk,
-                                // in the Keychain, or in `IdentityStore`'s own internal flag changed —
-                                // not persisting the toggle here is enough to "un-flip" the switch back
-                                // to its previous position, since it always reads its displayed value
-                                // straight from `SettingsStore` on every render.
-                                Ok(outcome) => this.last_error = Some(migration_failure_message(&outcome, "identity", "identities")),
-                                Err(e) => this.last_error = Some(format!("Unable to migrate identities: {e}")),
-                            }
-                        }
-                        this.refresh_identities();
-                        cx.notify();
-                    });
+                    entity_for_keychain_toggle.update(cx, |this, cx| this.keep_identities_in_keychain(enabled, cx));
                 },
             ),
         )
@@ -684,20 +703,7 @@ fn servers_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, _cx: &App
             SettingField::switch(
                 |cx: &App| cx.global::<SettingsStore>().settings().use_keychain_for_servers,
                 move |enabled: bool, cx: &mut App| {
-                    entity_for_keychain_toggle.update(cx, |this, cx| {
-                        let outcome = this.favorites_store.migrate_all(&this.favorites, enabled);
-                        if outcome.all_succeeded() {
-                            this.favorites = merge_migrated_favorites(&this.favorites, outcome.migrated);
-                            cx.global_mut::<SettingsStore>().set_favorites(this.favorites.clone());
-                            cx.global_mut::<SettingsStore>().set_use_keychain_for_servers(enabled);
-                            this.servers_error = None;
-                        } else {
-                            // Same atomicity reasoning as `identity_page`'s own toggle: on failure nothing
-                            // changed anywhere, so not persisting is enough to un-flip the switch.
-                            this.servers_error = Some(migration_failure_message(&outcome, "server", "servers"));
-                        }
-                        cx.notify();
-                    });
+                    entity_for_keychain_toggle.update(cx, |this, cx| this.keep_servers_in_keychain(enabled, cx));
                 },
             ),
         )
@@ -720,12 +726,13 @@ fn servers_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, _cx: &App
     SettingPage::new("Servers").icon(IconName::Globe).group(storage_group).group(group)
 }
 
-/// Replaces every entry in `favorites` that also appears (matched by `id`) in `migrated`, leaving every
-/// other entry untouched — same reasoning as `identity_page`'s `reconcile_active_identity_path`, one
-/// level removed: `FavoritesStore::migrate_all` never owns the list itself (see that method's own doc),
-/// so it returns only the favorites that moved, not the whole list.
-fn merge_migrated_favorites(favorites: &[Favorite], migrated: Vec<Favorite>) -> Vec<Favorite> {
-    favorites.iter().map(|f| migrated.iter().find(|m| m.id == f.id).cloned().unwrap_or_else(|| f.clone())).collect()
+/// Puts each favorite of `migrated` in the place of the one with the same id.
+fn put_migrated_favorites(favorites: &mut [Favorite], migrated: &[Favorite]) {
+    for favorite in favorites {
+        if let Some(moved) = migrated.iter().find(|moved| moved.id == favorite.id) {
+            favorite.clone_from(moved);
+        }
+    }
 }
 
 /// Cheap, dependency-free "unique enough for a default label" stamp — this project has no `chrono`
@@ -822,7 +829,7 @@ async fn import_from_picked_file(entity: Entity<SettingsWindow>, path: std::path
                 )
                 .button_props(DialogButtonProps::default().ok_text("Import").show_cancel(true))
                 .on_ok(move |_, _window, cx| {
-                    let password = password_input.read(cx).value().to_string();
+                    let password = Zeroizing::new(password_input.read(cx).value().to_string());
                     entity.update(cx, |this, cx| {
                         if let Some(store) = this.identity_store.as_ref() {
                             match identity::import_official_backup(store, &path, &password, &label) {
@@ -1210,7 +1217,7 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
                     0.0,
                     90.0,
                     1.0,
-                    |cx: &App| cx.global::<SettingsStore>().settings().voice_options.agc_max_gain_db as f64,
+                    |cx: &App| as_written(cx.global::<SettingsStore>().settings().voice_options.agc_max_gain_db),
                     {
                         let net_bridge = net_bridge.clone();
                         move |value: f64, cx: &mut App| {
@@ -1717,58 +1724,7 @@ pub(crate) fn update_voice_options(net_bridge: &Rc<NetworkBridge>, cx: &mut App,
     net_bridge.set_voice_options(options);
 }
 
-/// Backing entity for [`number_field`]'s hand-rolled `InputState` — mirrors `gpui_component::setting::
-/// fields::number::NumberField`'s own private `State` (vendored source read directly), minus the
-/// `NumberInputEvent::Step` subscription that field's bug lives in (see [`number_field`]'s own doc).
-struct NumberFieldState {
-    input: Entity<InputState>,
-    initial_value: f64,
-    _subscription: Subscription,
-}
-
-/// Replaces `SettingField::number_input`/`NumberFieldOptions` for every numeric field on this page — a
-/// real bug found investigating this STEP (PLAN.md's STEP 7.6 entry): `gpui_component::setting::fields::
-/// number::NumberField::render` builds its own `InputState` via `InputState::new(window, cx).
-/// default_value(...)` and never calls `.step()/.min()/.max()` on it (vendored source read directly, not
-/// assumed). `InputState`'s own default (`number_step: Some(NumberStep::Fixed(1.0))`, no `number_min`/
-/// `number_max`) then wins: the widget's +/- buttons (and Up/Down keys) step the *displayed* text by a
-/// raw, unclamped 1.0 entirely inside `InputState::on_number_input_step`, which only falls through to
-/// `NumberField`'s real clamp/persist subscription (`NumberInputEvent::Step`) when `number_step` is
-/// explicitly `None` — never the case here. Typed edits are unaffected (`InputEvent::Change` isn't gated
-/// by any of this), so every one of these fields visibly "works" until someone actually clicks +/-, which
-/// silently changes the displayed number without ever touching the persisted `VoiceOptions`/
-/// `LoopbackOptions`.
-///
-/// The fix: build the `InputState` ourselves with `.step(step).min(min).max(max)` set correctly, which
-/// makes `InputState`'s *own* internal stepping do the right clamped math directly — verified reading
-/// `on_number_input_step`/`step_value` in the vendored `number_input.rs`, not just assumed: `step_value`
-/// already clamps against `number_min`/`number_max` when they're set. It still emits `InputEvent::Change`
-/// for a stepped edit exactly like a typed one — `replace_text_in_range_silent`'s "silent" only suppresses
-/// the completion-trigger UI (`state.rs`'s own `if !self.silent_replace_text { self.handle_completion_
-/// trigger(..) }`), never the `cx.emit(InputEvent::Change)` call right below it, which isn't gated on the
-/// silent flag at all. So one `Change` subscription below catches both typed and stepped edits.
-/// Otherwise mirrors `NumberField::render`'s own technique exactly (`window.use_keyed_state`, keyed so the
-/// same field keeps its `InputState`/focus/cursor across re-renders instead of losing it every frame) —
-/// this is the fix `ui::audio_wizard`'s hand-built VAD threshold field already stumbled onto half of
-/// (missing only the `.step()/.min()/.max()` calls themselves, see that module's own STEP 7.6 fix).
-/// Builds an `InputState` configured for numeric `.step()/.min()/.max()` self-clamping (STEP 7.6 Bug 2's
-/// fix — see [`number_field`]'s own doc for the full investigation), with its initial text materialized
-/// *eagerly* via `set_value` rather than the builder's own `.default_value(...)` (STEP 7.6 hotfix — see
-/// [`number_field`]'s doc for why `.default_value(...)`'s materialization is deferred and unreliable for
-/// a freshly-constructed widget with no guaranteed follow-up repaint). `pub(crate)` so `ui::audio_wizard`'s
-/// hand-built VAD threshold field shares this exact construction instead of re-deriving it — that field
-/// used to build its `InputState` with the same `.step()/.min()/.max()` calls but still through
-/// `.default_value(...)`, latent to the same blank-on-first-paint bug this fixes, just not yet observed
-/// there because a `VuMeter`'s poll loop happens to always be running nearby and papers over it with an
-/// incidental follow-up repaint (see that module's own construction site).
-pub(crate) fn build_number_input_state(window: &mut Window, cx: &mut App, min: f64, max: f64, step: f64, initial_value: f64) -> Entity<InputState> {
-    let input = cx.new(|cx| InputState::new(window, cx).step(step).min(min).max(max));
-    input.update(cx, |input, cx| {
-        input.set_value(SharedString::from(initial_value.to_string()), window, cx);
-    });
-    input
-}
-
+/// A row's [`NumberField`]. `key` names it: the field keeps its focus and an unfinished number when the page is drawn again.
 fn number_field(
     key: &'static str,
     min: f64,
@@ -1778,53 +1734,14 @@ fn number_field(
     set_value: impl Fn(f64, &mut App) + Clone + 'static,
 ) -> SettingField<SharedString> {
     SettingField::render(move |options, window, cx| {
-        let current = value(cx);
-        let init_value = value.clone();
-        let subscription_set_value = set_value.clone();
-        let state = window.use_keyed_state(SharedString::from(key), cx, move |window, cx| {
-            // STEP 7.6 hotfix: see `build_number_input_state`'s own doc for why this goes through
-            // `set_value` (via that shared helper) rather than the more obvious `.default_value(...)` --
-            // deliberate, not an oversight, and load-bearing for every field on this page below the fold.
-            let initial = init_value(cx);
-            let input = build_number_input_state(window, cx, min, max, step, initial);
-            let subscription = cx.subscribe_in(&input, window, move |state: &mut NumberFieldState, input, event: &InputEvent, window, cx| {
-                let InputEvent::Change = event else { return };
-                let Ok(typed) = input.read(cx).value().parse::<f64>() else { return };
-                let clamped = typed.clamp(min, max);
-                if clamped == state.initial_value {
-                    return;
-                }
-                subscription_set_value(clamped, cx);
-                state.initial_value = clamped;
-                if clamped != typed {
-                    input.update(cx, |input, cx| {
-                        input.set_value(SharedString::from(clamped.to_string()), window, cx);
-                    });
-                }
-            });
-            NumberFieldState { input, initial_value: init_value(cx), _subscription: subscription }
+        let field = window.use_keyed_state(SharedString::from(key), cx, |window, cx| {
+            NumberField::new(min..=max, step, value.clone(), set_value.clone(), window, cx)
         });
+        field.update(cx, |field, _| field.set_disabled(options.is_disabled()));
 
-        // Sync the displayed value when the underlying setting changed externally — same reasoning as
-        // `NumberField::render`'s own equivalent step.
-        state.update(cx, |state, cx| {
-            if state.initial_value != current {
-                state.initial_value = current;
-                state.input.update(cx, |input, cx| {
-                    input.set_value(SharedString::from(current.to_string()), window, cx);
-                });
-            }
-        });
-
-        // Bugfix (user-reported, screenshots): correct at a narrow window width, but the field
-        // collapsed to near-invisible at a wide one. Root cause (`gpui_component::setting::
-        // SettingItem::render_item`, read directly): the row is `h_flex().justify_between()` with the
-        // title column capped at `.max_w_3_5()` (60%) and the field column (`div#field`, the direct
-        // parent of whatever this closure returns) given *no* explicit width at all — `NumberInput`'s
-        // own `.w_full()` alone just means "fill whatever `div#field` turns out to be", which a wider
-        // window's flex-shrink apparently squeezes down rather than growing. `min_w` on this wrapper
-        // is a hard floor a flex item can't shrink below regardless of that outer computation.
-        div().min_w(px(140.)).child(NumberInput::new(&state.read(cx).input).disabled(options.is_disabled()).w_full())
+        // The row gives this column no width of its own (`gpui_component::setting::SettingItem::render_item`), and a wide window
+        // would shrink it to almost nothing: a flex item does not go below its `min_w`.
+        div().min_w(px(140.)).child(field)
     })
 }
 
@@ -1856,14 +1773,6 @@ pub(crate) fn transmit_mode_from_key(key: &str) -> TransmitMode {
         "continuous" => TransmitMode::Continuous,
         _ => TransmitMode::Ptt,
     }
-}
-
-/// Clamps a raw typed VAD threshold into its valid range — the same `[0.0, 1.0]` bounds
-/// [`vad_threshold_field`] passes to [`number_field`] below (which clamps internally via `InputState`'s
-/// own `min`/`max`), pulled out as a named constant-bounds helper for `ui::audio_wizard`'s hand-built
-/// equivalent field, which doesn't go through `number_field` and so has to clamp explicitly.
-pub(crate) fn clamp_vad_threshold(value: f64) -> f32 {
-    value.clamp(0.0, 1.0) as f32
 }
 
 fn transmit_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
@@ -1909,26 +1818,33 @@ fn jitter_buffer_margin_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
     .description("Starting playback delay before adapting to real jitter. Takes effect on the next connection, not the current call.")
 }
 
-/// STEP 7.6 (Bug 1 fix): unconditionally reads/writes `VoiceOptions::vad_threshold` — no mode guard
-/// needed anymore, so this field is now genuinely always editable, matching how it already always
-/// *renders* regardless of mode ("significant only under Voice mode" per its own description text below,
-/// which stays true). Before this fix, the setter's `if let TransmitMode::Voice(_) = ..` guard silently
-/// discarded every edit made while any other mode was active — since `Ptt` is this app's default
-/// transmit mode, a user who tried to set a threshold before ever switching into Voice activation mode
-/// had every edit thrown away with no error, no feedback: exactly "not editable". See `net::voice::
-/// TransmitMode`'s own doc for the full fix.
+const VAD_THRESHOLDS: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+const VAD_THRESHOLD_STEP: f64 = 0.05;
+
+fn saved_vad_threshold(cx: &App) -> f64 {
+    as_written(cx.global::<SettingsStore>().settings().voice_options.vad_threshold)
+}
+
+fn set_vad_threshold(net_bridge: &Rc<NetworkBridge>, value: f64, cx: &mut App) {
+    update_voice_options(net_bridge, cx, |o| o.vad_threshold = value as f32);
+}
+
+/// The field of the voice activation threshold for `ui::audio_wizard`, without the row of the Settings window.
+pub(crate) fn vad_threshold_input(net_bridge: Rc<NetworkBridge>, window: &mut Window, cx: &mut Context<NumberField>) -> NumberField {
+    NumberField::new(VAD_THRESHOLDS, VAD_THRESHOLD_STEP, saved_vad_threshold, move |value, cx| set_vad_threshold(&net_bridge, value, cx), window, cx)
+}
+
+/// Editable in every transmit mode, although it only matters in "Voice activation" mode.
 fn vad_threshold_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
     SettingItem::new(
         "Voice activation threshold",
         number_field(
             "vad-threshold",
-            0.0,
-            1.0,
-            0.05,
-            |cx: &App| cx.global::<SettingsStore>().settings().voice_options.vad_threshold as f64,
-            move |value: f64, cx: &mut App| {
-                update_voice_options(&net_bridge, cx, |o| o.vad_threshold = value as f32);
-            },
+            *VAD_THRESHOLDS.start(),
+            *VAD_THRESHOLDS.end(),
+            VAD_THRESHOLD_STEP,
+            saved_vad_threshold,
+            move |value: f64, cx: &mut App| set_vad_threshold(&net_bridge, value, cx),
         ),
     )
     .description("Minimum probability (0-1) for speech to be transmitted. Only in \"Voice activation\" mode.")
@@ -2071,7 +1987,7 @@ fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_vad_threshold, default_label_for_path, delete_identity_copy, file_name_for, identity_details,
+        default_label_for_path, delete_identity_copy, file_name_for, identity_details,
         load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options,
     };
     use crate::net::TransmitMode;
@@ -2236,19 +2152,6 @@ mod tests {
     }
 
     #[test]
-    fn clamp_vad_threshold_passes_through_in_range_values() {
-        assert_eq!(clamp_vad_threshold(0.0), 0.0);
-        assert_eq!(clamp_vad_threshold(0.5), 0.5);
-        assert_eq!(clamp_vad_threshold(1.0), 1.0);
-    }
-
-    #[test]
-    fn clamp_vad_threshold_clamps_out_of_range_values() {
-        assert_eq!(clamp_vad_threshold(-1.0), 0.0);
-        assert_eq!(clamp_vad_threshold(5.0), 1.0);
-    }
-
-    #[test]
     fn default_label_for_path_falls_back_when_there_is_no_file_name_at_all() {
         assert_eq!(default_label_for_path(Path::new("/")), "imported-identity");
     }
@@ -2258,5 +2161,81 @@ mod tests {
         // `Path::file_stem` treats a leading-dot name with no other `.` as having no extension —
         // the whole name is the stem (e.g. ".p12" itself, not "" or "p12").
         assert_eq!(default_label_for_path(Path::new(".p12")), "imported-.p12");
+    }
+
+    /// The Settings window, not drawn, with stores of its own, and the folder that holds them.
+    fn settings_window(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::SettingsWindow>, crate::secret_store::MockSecretStore, TestThemesDir, gpui::AnyWindowHandle) {
+        use super::*;
+        let dir = TestThemesDir::new();
+        let secrets = crate::secret_store::MockSecretStore::new();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(BundledThemeNames(Default::default()));
+            cx.set_global(SettingsStore::at(dir.0.join("settings.toml")));
+        });
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let settings = window.update(cx, |_, window, cx| {
+            let (net, _events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+            let net = Rc::new(net);
+            let identities = IdentityStore::at_with_secrets(dir.0.clone(), Box::new(secrets.clone()));
+            let favorites = FavoritesStore::at_with_secrets(secrets.clone());
+            let roster = cx.new(|cx| RosterView::new(net.clone(), Rc::new(None), false, false, cx));
+            cx.new(|cx| SettingsWindow::with_stores(Some(identities), favorites, net, None, roster, window, cx))
+        });
+        (settings.unwrap(), secrets, dir, window.into())
+    }
+
+    fn server(name: &str, identity_path: Option<std::path::PathBuf>) -> crate::servers::Favorite {
+        crate::servers::Favorite {
+            id: name.into(),
+            name: name.into(),
+            host: "h.example".into(),
+            port: 64738,
+            username: "me".into(),
+            password: crate::servers::SavedSecret::Plaintext(format!("password of {name}")),
+            url: None,
+            identity_path,
+            tokens: crate::servers::SavedSecret::None,
+        }
+    }
+
+    /// The server list can change while the Settings window is open.
+    #[gpui::test]
+    fn the_keychain_switch_moves_the_servers_saved_now(cx: &mut gpui::TestAppContext) {
+        use crate::servers::SavedSecret;
+        use crate::state::SettingsStore;
+        let (window, secrets, _dir, _handle) = settings_window(cx);
+        cx.update(|cx| {
+            let list = |names: &[&str]| names.iter().map(|name| server(name, None)).collect::<Vec<_>>();
+            cx.global_mut::<SettingsStore>().change_and_save(|settings| settings.favorites = list(&["a", "b"])).unwrap();
+            window.update(cx, |window, cx| window.keep_servers_in_keychain(true, cx));
+
+            let settings = cx.global::<SettingsStore>().settings();
+            assert!(settings.use_keychain_for_servers);
+            assert_eq!(settings.favorites.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+            assert!(settings.favorites.iter().all(|f| f.password == SavedSecret::Keychain));
+            assert_eq!(secrets.len(), 2);
+        });
+    }
+
+    /// Servers with an identity of their own keep it when the identities move.
+    #[gpui::test]
+    fn the_keychain_switch_of_the_identities_updates_the_servers(cx: &mut gpui::TestAppContext) {
+        use crate::state::SettingsStore;
+        let (window, _secrets, dir, _handle) = settings_window(cx);
+        cx.update(|cx| {
+            window.update(cx, |window, cx| {
+                let store = window.identity_store.as_ref().unwrap();
+                let path = store.generate("mine", Default::default()).unwrap().path;
+                cx.global_mut::<SettingsStore>().change_and_save(|settings| settings.favorites = vec![server("a", Some(path))]).unwrap();
+                window.keep_identities_in_keychain(true, cx);
+
+                let saved = SettingsStore::at(dir.0.join("settings.toml"));
+                let path = saved.settings().favorites[0].identity_path.clone().unwrap();
+                assert!(saved.settings().use_keychain_for_identities && path.is_file());
+                assert_eq!(window.identities[0].path, path);
+                assert!(window.identity_store.as_ref().unwrap().load(&path).is_ok());
+            });
+        });
     }
 }

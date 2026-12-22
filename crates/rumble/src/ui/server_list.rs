@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 
 use crate::identity::StoredIdentity;
 use crate::net::{NetworkBridge, ServerAddress, ServerStatus};
-use crate::servers::{self, AccessTokens, Favorite, NewFavorite};
+use crate::servers::{self, AccessTokens, Favorite, NewFavorite, PasswordChange};
 use crate::state::{Settings, SettingsStore};
 use crate::ui::connecting;
 use crate::ui::connection_status::{self, ConnectTarget};
@@ -157,16 +157,7 @@ fn connect_favorite(favorite: &Favorite, net_bridge: &NetworkBridge, cx: &mut Ap
         AccessTokens::default()
     });
     let server = favorite.clone().with_password(None);
-    connecting::connect(ConnectTarget { tokens, ..ConnectTarget::new(server) }, password.map(Zeroizing::new), net_bridge, cx)
-}
-
-fn remove_favorite(id: &str, cx: &mut App) {
-    let mut favorites = cx.global::<SettingsStore>().settings().favorites.clone();
-    if let Some(pos) = favorites.iter().position(|f| f.id == id) {
-        let removed = favorites.remove(pos);
-        connecting::favorites_store(cx).remove(&removed);
-        cx.global_mut::<SettingsStore>().set_favorites(favorites);
-    }
+    connecting::connect(ConnectTarget { tokens, ..ConnectTarget::new(server) }, password, net_bridge, cx)
 }
 
 impl Render for ServerListWindow {
@@ -239,6 +230,7 @@ fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bo
     let id_for_remove = favorite.id.clone();
     let favorite_for_edit = favorite.clone();
     let entity_for_connect = entity.clone();
+    let entity_for_remove = entity.clone();
     let name = favorite.name.clone();
 
     h_flex()
@@ -297,6 +289,7 @@ fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bo
                 .child(Button::new(format!("remove-{id_for_remove}")).small().danger().label("Remove").on_click(move |_, window, cx| {
                     let id_for_remove = id_for_remove.clone();
                     let name = name.clone();
+                    let entity_for_remove = entity_for_remove.clone();
                     window.open_alert_dialog(cx, move |alert, _, _| {
                         alert
                             .title("Remove favorite?")
@@ -304,8 +297,13 @@ fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bo
                             .show_cancel(true)
                             .on_ok({
                                 let id_for_remove = id_for_remove.clone();
+                                let entity_for_remove = entity_for_remove.clone();
                                 move |_, _, cx| {
-                                    remove_favorite(&id_for_remove, cx);
+                                    let removed = connecting::remove_favorite(&id_for_remove, cx);
+                                    entity_for_remove.update(cx, |this, cx| {
+                                        this.last_error = removed.err();
+                                        cx.notify();
+                                    });
                                     true
                                 }
                             })
@@ -366,6 +364,8 @@ struct FavoriteForm {
     port_input: Entity<InputState>,
     username_input: Entity<InputState>,
     password_input: Entity<InputState>,
+    /// The saved password exists and could not be read: an empty field does not mean that it should go.
+    password_unreadable: bool,
     /// STEP 9.5 (review F15): why the last Add/Save was refused, shown under the field it is about.
     error: Option<FormError>,
 }
@@ -412,7 +412,7 @@ fn validate_favorite(name: &str, host: &str, port: &str) -> Result<(String, Stri
 
 impl FavoriteForm {
     /// `initial` fills the fields; `None` for an empty form.
-    fn new(identities: Vec<StoredIdentity>, initial: Option<NewFavorite>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(identities: Vec<StoredIdentity>, initial: Option<NewFavorite>, password_unreadable: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let host_input = cx.new(|cx| InputState::new(window, cx).placeholder("Host"));
         let port_input = cx.new(|cx| InputState::new(window, cx).placeholder("Port"));
@@ -441,6 +441,7 @@ impl FavoriteForm {
             port_input,
             username_input,
             password_input,
+            password_unreadable,
             error: None,
         }
     }
@@ -462,6 +463,11 @@ impl FavoriteForm {
             url: self.url.clone(),
             identity_path: self.selected_identity.clone(),
         })
+    }
+
+    /// What saving `server`, from this form, does with the saved password.
+    fn password_change(&self, server: &NewFavorite) -> PasswordChange {
+        if self.password_unreadable && server.password.is_none() { PasswordChange::Keep } else { PasswordChange::Replace }
     }
 
     /// Runs `submit` with a valid form. Returns whether the dialog may close; if not, the form says what to fix.
@@ -538,7 +544,7 @@ impl Render for FavoriteForm {
                                             this.username_input.update(cx, |i, cx| i.set_value(SharedString::from(username.clone()), window, cx));
                                         }
                                         if let Some(password) = &parsed.password {
-                                            this.password_input.update(cx, |i, cx| i.set_value(SharedString::from(password.clone()), window, cx));
+                                            this.password_input.update(cx, |i, cx| i.set_value(SharedString::from(password.to_string()), window, cx));
                                         }
                                         if let Some(name) = &parsed.name {
                                             this.name_input.update(cx, |i, cx| i.set_value(SharedString::from(name.clone()), window, cx));
@@ -577,7 +583,13 @@ impl Render for FavoriteForm {
             )
             .child(v_flex().gap_1().child(div().text_sm().child("Username")).child(Input::new(&self.username_input)))
             // UX-05 (STEP 9.5): GPUI Kit's own eye toggle, named "Show password"/"Hide password".
-            .child(v_flex().gap_1().child(div().text_sm().child("Password")).child(Input::new(&self.password_input).mask_toggle()));
+            .child(v_flex().gap_1().child(div().text_sm().child("Password")).child(Input::new(&self.password_input).mask_toggle()).when(
+                self.password_unreadable,
+                |this| {
+                    let warning = "The saved password cannot be read from the system Keychain. It stays saved unless you enter another one.";
+                    this.child(div().text_sm().text_color(crate::ui::colors::status_text(cx.theme().danger, cx)).child(warning))
+                },
+            ));
 
         let choose = move |path: Option<PathBuf>, cx: &mut App| {
             entity.update(cx, |form, cx| {
@@ -607,18 +619,20 @@ pub(crate) fn open_favorite_dialog(purpose: FavoriteDialog, net_bridge: Rc<Netwo
     // An empty form can also connect without saving, and looks for a link on the clipboard.
     let is_new = matches!(purpose, FavoriteDialog::Add);
     let keeps_current = matches!(purpose, FavoriteDialog::Keep(_));
+    let mut password_unreadable = false;
     let initial = match purpose {
         FavoriteDialog::Add => None,
         FavoriteDialog::Edit(favorite) => {
             let password = connecting::favorites_store(cx).resolve_password(&favorite).unwrap_or_else(|e| {
                 tracing::warn!("failed to resolve saved password while opening the edit dialog: {e}");
+                password_unreadable = true;
                 None
             });
             Some(favorite.with_password(password))
         }
         FavoriteDialog::Keep(server) => Some(NewFavorite::clone(&server)),
     };
-    let form = cx.new(|cx| FavoriteForm::new(identities, initial, window, cx));
+    let form = cx.new(|cx| FavoriteForm::new(identities, initial, password_unreadable, window, cx));
 
     // STEP 8 fix: the clipboard check used to run synchronously inside `FavoriteForm::new`, i.e. before
     // "Add Favorite..." could open the dialog at all. `gpui_linux`'s Wayland clipboard read
@@ -653,13 +667,18 @@ pub(crate) fn open_favorite_dialog(purpose: FavoriteDialog, net_bridge: Rc<Netwo
             // STEP 9.5 (F15): an invalid form keeps the dialog open and says what to fix.
             move |cx: &mut App| {
                 FavoriteForm::submit(&form, cx, |server, cx| {
-                    let favorite = connecting::save_favorite(server, cx);
+                    let password = form.read(cx).password_change(&server);
+                    let favorite = connecting::save_favorite(server, password, cx)?;
                     if keeps_current {
-                        connection_status::saved_as(&favorite, cx);
                         let tokens = connection_status::current(cx).target.map(|target| target.tokens).unwrap_or_default();
                         if !tokens.is_empty() {
-                            connecting::save_tokens(favorite, &tokens, cx);
+                            if let Err(error) = connecting::save_tokens(favorite.clone(), &tokens, cx) {
+                                // The form stays open, and saving it again adds the server again.
+                                let _ = connecting::remove_favorite(&favorite.id, cx);
+                                return Err(error);
+                            }
                         }
+                        connection_status::saved_as(&favorite, cx);
                     }
                     Ok(())
                 })

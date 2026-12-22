@@ -90,7 +90,8 @@ pub(crate) fn prepare_image(
         .detach();
 }
 
-fn report(window: &mut Window, cx: &mut App, title: &'static str, problem: String) {
+/// Shows a problem in a dialog.
+pub(crate) fn report(window: &mut Window, cx: &mut App, title: &'static str, problem: String) {
     window.open_alert_dialog(cx, move |alert, _window, _cx| alert.title(title).description(problem.clone()));
 }
 

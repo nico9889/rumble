@@ -641,6 +641,8 @@ pub struct VoicePath {
     /// the terminator frame on release (`AudioInput.cpp:1160`'s own last-frame-of-a-spurt flag).
     /// Under [`TransmitMode::Voice`] this is the VAD gate's decision, not the raw PTT key state.
     was_talking: bool,
+    /// Whether the present speech has taken any audio, so that the others must hear about its end.
+    spoke: bool,
     /// When [`Self::drain_capture`] last got a capture frame (or, before the first one, when it was
     /// first called) — see [`CAPTURE_STALL_TIMEOUT`].
     last_capture_at: Option<Instant>,
@@ -777,6 +779,7 @@ impl VoicePath {
                 channels,
                 dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db),
                 was_talking: false,
+                spoke: false,
                 last_capture_at: None,
                 transmit_mode,
                 vad_threshold: options.vad_threshold,
@@ -955,9 +958,11 @@ impl VoicePath {
     /// multiple of it (Low: 60ms, three 20ms chunks merge into one packet) or a whole divisor of it
     /// (Ultra: 10ms, one 20ms chunk splits into two packets). On PTT release, whatever's left in
     /// `capture_drain`'s own <20ms tail is zero-padded to a full 20ms chunk exactly as before, DSP'd,
-    /// and appended to `packet_acc` too; if anything at all remains in `packet_acc` at that point it's
+    /// and appended to `packet_acc` too; whatever remains in `packet_acc` at that point is
     /// zero-padded up to `packet_samples` and sent as the one terminator packet — so the terminator is
-    /// always exactly one packet at this connection's own duration, never a stray partial one.
+    /// always exactly one packet at this connection's own duration, never a stray partial one. Every
+    /// speech that took any audio ends with one, silent if nothing remains, as in the official client:
+    /// the others would otherwise wait for more.
     ///
     /// **Capture stall** (port of upstream Mumble PR #7134's talking-indicator part): if no capture
     /// frame has arrived for [`CAPTURE_STALL_TIMEOUT`] (`now` is the caller's clock), the device is
@@ -972,13 +977,16 @@ impl VoicePath {
         // borrowed alongside `&mut self` methods, and put back at the end with its capacity intact.
         let mut scratch = std::mem::take(&mut self.capture_scratch);
         self.packet_target = self.destination.number();
-        let mut transmitting = match (self.destination, self.transmit_mode) {
-            (Destination::Audience { .. }, _) => true,
-            (Destination::Nobody, _) => false,
-            (Destination::Channel, TransmitMode::Ptt) => ptt_down,
-            (Destination::Channel, TransmitMode::Continuous) => true,
-            (Destination::Channel, TransmitMode::Voice) => self.was_talking,
-        };
+        let muted = self.self_mute || self.push_to_mute;
+        // Stands if no frame is complete yet.
+        let mut transmitting = !muted
+            && match (self.destination, self.transmit_mode) {
+                (Destination::Audience { .. }, _) => true,
+                (Destination::Nobody, _) => false,
+                (Destination::Channel, TransmitMode::Ptt) => ptt_down,
+                (Destination::Channel, TransmitMode::Continuous) => true,
+                (Destination::Channel, TransmitMode::Voice) => self.was_talking,
+            };
         let mut got_frame = false;
         while self.capture_drain.next_frame(ring, &mut scratch) {
             got_frame = true;
@@ -1002,7 +1010,7 @@ impl VoicePath {
             // `should_transmit` itself (and its `set_vad` publish) is skipped entirely while muted, not
             // just its result discarded, so the VAD reading simply freezes rather than tracking mic
             // input nobody's decision depends on anymore.
-            transmitting = !self.self_mute && !self.push_to_mute && {
+            transmitting = !muted && {
                 // Asked also when a key decides, so that the voice activation keeps following the microphone.
                 let mode_allows = self.should_transmit(&scratch, ptt_down);
                 match self.destination {
@@ -1012,6 +1020,7 @@ impl VoicePath {
                 }
             };
             if transmitting {
+                self.spoke = true;
                 self.dsp.apply_gain(&mut scratch);
                 self.packet_acc.append(&mut scratch);
                 // STEP 7.5: `packet_samples` is a per-channel (time-based) sample count — the actual
@@ -1036,21 +1045,42 @@ impl VoicePath {
         }
         // Voice recorded for one destination must not reach the next one, so the speech ends in between.
         let leaving = self.next_destination != self.destination;
-        if (self.was_talking && !transmitting) || (transmitting && leaving) {
+        if ((self.was_talking || self.spoke) && !transmitting) || (transmitting && leaving) {
             if self.capture_drain.flush_padded(&mut scratch) {
                 self.dsp.suppress_noise(&mut scratch);
                 self.dsp.apply_gain(&mut scratch);
                 self.packet_acc.append(&mut scratch);
             }
-            if !self.packet_acc.is_empty() || stalled {
-                self.packet_acc.resize(self.packet_samples * self.channels, 0);
-                frames.push(&self.packet_acc, true);
-                self.packet_acc.clear();
+            if !self.packet_acc.is_empty() || self.spoke {
+                self.push_terminator(frames);
             }
         }
         self.was_talking = transmitting && !leaving;
         self.destination = self.next_destination;
         self.capture_scratch = scratch;
+    }
+
+    /// Fills the last packet of a speech up with silence.
+    fn push_terminator(&mut self, frames: &mut OutgoingFrames) {
+        self.packet_acc.resize(self.packet_samples * self.channels, 0);
+        frames.push(&self.packet_acc, true);
+        self.packet_acc.clear();
+        self.spoke = false;
+    }
+
+    /// Takes the place of [`Self::drain_capture`] while something else uses the microphone: ends the present speech, with
+    /// silence instead of what was recorded and not sent yet. `frames` (cleared first) gets the last packet, if there was
+    /// any speech.
+    pub fn stop_speaking(&mut self, frames: &mut OutgoingFrames) {
+        frames.clear();
+        self.packet_target = self.destination.number();
+        self.capture_drain.clear();
+        self.packet_acc.clear();
+        if self.spoke {
+            self.push_terminator(frames);
+        }
+        self.was_talking = false;
+        self.destination = self.next_destination;
     }
 
     /// Whether this tick is actually transmitting — `false` until the first frame is evaluated by
@@ -1750,6 +1780,74 @@ mod tests {
         // `drain_capture`'s doc), so its samples aren't exactly "9 then zero-padding" anymore; only
         // the length is still exact-match testable.
         assert_eq!(pcm.len(), crate::audio::FRAME_SAMPLES);
+    }
+
+    /// The others wait for the end of a speech, also when it falls on the end of a packet.
+    #[test]
+    fn a_speech_that_ends_with_a_full_packet_is_ended_once() {
+        let packets = [(SAMPLES_PER_10MS, 1, 6), (crate::audio::FRAME_SAMPLES, 2, 3), (crate::audio::FRAME_SAMPLES * 3, 6, 1)];
+        for (packet_samples, step, full_packets) in packets {
+            let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+            let mut path = test_voice_path_with_packetization(packet_samples, step, 1);
+            producer.push_entire_slice(&[5; crate::audio::FRAME_SAMPLES * 3]).unwrap();
+            assert_eq!(drain(&mut path, &mut consumer, true, Instant::now()).len(), full_packets);
+
+            let frames = drain(&mut path, &mut consumer, false, Instant::now());
+            assert_eq!(frames, [(vec![0; packet_samples], true)]);
+            assert!(!path.is_transmitting());
+            assert!(drain(&mut path, &mut consumer, false, Instant::now()).is_empty(), "and only once");
+        }
+    }
+
+    /// A whisper that ends with a full packet is ended for those who heard it, before the channel hears anything.
+    #[test]
+    fn a_whisper_that_ends_with_a_full_packet_is_ended_at_its_audience() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        let mut path = test_voice_path();
+        path.set_destination(WHISPER);
+        drain(&mut path, &mut consumer, false, Instant::now());
+        producer.push_entire_slice(&[5; crate::audio::FRAME_SAMPLES]).unwrap();
+        assert_eq!(drain(&mut path, &mut consumer, false, Instant::now()).len(), 1);
+        path.set_destination(Destination::Channel);
+        assert_eq!(drain(&mut path, &mut consumer, false, Instant::now()), [(vec![0; crate::audio::FRAME_SAMPLES], true)]);
+        assert_eq!(target_of(&mut path), 4);
+        assert!(drain(&mut path, &mut consumer, false, Instant::now()).is_empty());
+    }
+
+    /// The microphone delivers its audio in pieces that are no whole frames.
+    #[test]
+    fn a_muted_user_sends_nothing_between_two_frames_either() {
+        for (mode, by_key) in [(TransmitMode::Continuous, false), (TransmitMode::Continuous, true), (TransmitMode::Ptt, false), (TransmitMode::Ptt, true)] {
+            let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+            let mut path = test_voice_path();
+            path.transmit_mode = mode;
+            path.set_self_mute(!by_key);
+            path.set_push_to_mute(by_key);
+            for recorded in [0, crate::audio::FRAME_SAMPLES * 3 / 2, 0, crate::audio::FRAME_SAMPLES] {
+                producer.push_entire_slice(&vec![9_000; recorded]).unwrap();
+                assert!(drain(&mut path, &mut consumer, true, Instant::now()).is_empty(), "{mode:?}");
+                assert!(!path.is_transmitting(), "{mode:?}");
+            }
+        }
+    }
+
+    /// Nothing recorded before leaves once something else has the microphone, only the end of the speech.
+    #[test]
+    fn stopping_ends_the_speech_without_its_unsent_audio() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        let mut path = test_voice_path();
+        let mut frames = OutgoingFrames::default();
+        path.stop_speaking(&mut frames);
+        assert_eq!(frames.iter().count(), 0, "nobody spoke");
+
+        producer.push_entire_slice(&[9_000; crate::audio::FRAME_SAMPLES * 3 / 2]).unwrap();
+        assert_eq!(drain(&mut path, &mut consumer, true, Instant::now()).len(), 1);
+        path.stop_speaking(&mut frames);
+        assert_eq!(frames.iter().collect::<Vec<_>>(), [(&[0; crate::audio::FRAME_SAMPLES][..], true)]);
+        assert!(!path.is_transmitting());
+        path.stop_speaking(&mut frames);
+        assert_eq!(frames.iter().count(), 0, "only once");
+        assert!(drain(&mut path, &mut consumer, false, Instant::now()).is_empty(), "the rest is forgotten");
     }
 
     /// A1 (upstream PR #7134): capture that stops mid-spurt (device unplugged) must end the spurt
@@ -2877,6 +2975,7 @@ mod tests {
             channels,
             dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, false, NsLevel::High, true, 50.0),
             was_talking: false,
+            spoke: false,
             last_capture_at: None,
             transmit_mode: TransmitMode::Ptt,
             vad_threshold: 0.5,

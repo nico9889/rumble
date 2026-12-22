@@ -182,18 +182,13 @@ impl MultiChannelDsp {
         Self { stages, left: Vec::new(), right: Vec::new() }
     }
 
-    /// Not read by production code yet — `net::voice::VoicePath`/`audio::loopback::LoopbackController`
-    /// both already keep their own `channels`/`capture_channels` field (the value this was built from),
-    /// so nothing needs to ask `self.dsp` for it back. Kept as the natural accessor for this type's own
-    /// tests (`multi_channel_dsp_*` below), same "not read anywhere yet" precedent as `AudioController::
-    /// input_device_name`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn channels(&self) -> usize {
         self.stages.len()
     }
 
-    /// In-place noise suppression over one interleaved 20ms frame (`FRAME_SAMPLES * channels()` `i16`
-    /// samples) — see [`DspStage::suppress_noise`]'s doc for the "run on every frame, unconditionally"
+    /// In-place noise suppression over one interleaved 20ms frame (`FRAME_SAMPLES` `i16` samples for each
+    /// channel) — see [`DspStage::suppress_noise`]'s doc for the "run on every frame, unconditionally"
     /// contract, which applies per-channel here exactly the same way.
     pub fn suppress_noise(&mut self, interleaved: &mut [i16]) {
         self.for_each_channel(interleaved, DspStage::suppress_noise);
@@ -315,14 +310,10 @@ mod tests {
         }
     }
 
-    /// User-reported live symptom: a periodic audible tone even with the OS-level mic input volume at
-    /// zero (Linux reports no real input at all). Probes whether repeatedly calling `apply_gain` on
-    /// pure digital silence (and, separately, on ADC-self-noise-scale quantization noise, +-1..+-3)
-    /// ever produces audible non-zero output on its own -- if so, that's the AGC's adaptive digital
-    /// gain (up to `max_gain_db: 50.0` by default, i.e. up to ~316x) amplifying near-nothing into
-    /// something, independent of any real microphone signal.
+    /// The adaptive gain (up to `max_gain_db`, about 316 times at the default 50 dB) must not turn the
+    /// silence of a microphone without input, or the noise of its converter, into something audible.
     #[test]
-    fn apply_gain_on_repeated_true_silence_and_quantization_noise() {
+    fn apply_gain_keeps_silence_silent_and_converter_noise_faint() {
         let mut on_true_silence = DspStage::new(crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
         let mut max_abs_on_silence: i16 = 0;
         for _ in 0..300 {
@@ -330,7 +321,7 @@ mod tests {
             on_true_silence.apply_gain(&mut frame);
             max_abs_on_silence = max_abs_on_silence.max(frame.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0) as i16);
         }
-        eprintln!("apply_gain on 300 frames of pure digital silence: max |sample| seen = {max_abs_on_silence}");
+        assert_eq!(max_abs_on_silence, 0);
 
         let mut on_quantization_noise = DspStage::new(crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
         let mut seed: u32 = 55;
@@ -348,9 +339,8 @@ mod tests {
             let sum_sq: f64 = frame.iter().map(|&s| (s as f64) * (s as f64)).sum();
             max_rms_on_noise = max_rms_on_noise.max((sum_sq / frame.len() as f64).sqrt());
         }
-        eprintln!(
-            "apply_gain on 300 frames of +-3 quantization noise: max |sample| seen = {max_abs_on_noise}, max rms seen = {max_rms_on_noise:.1}"
-        );
+        let audible = f64::from(i16::MAX) / 316.0; // -50 dB of full scale
+        assert!(max_rms_on_noise < audible, "+-3 became {max_rms_on_noise:.1} rms, at most {max_abs_on_noise}");
     }
 
     #[test]
@@ -403,13 +393,10 @@ mod tests {
         );
     }
 
-    /// User-reported live symptom: over a session lasting minutes (not seconds), the VAD gate
-    /// sometimes stays open for long stretches with no real speech. Runs the *real* pipeline
+    /// The VAD gate must not stay open with no real speech over a session lasting minutes. Runs the *real* pipeline
     /// (`suppress_noise` -> `Vad::analyze_20ms_frame` -> `VadGate::update` -> `apply_gain` only while
     /// open), exactly as `VoicePath::drain_capture` wires them, against ~2 minutes of synthetic
-    /// ADC-self-noise-scale quiet background (+-3), and reports the longest unbroken run of "open"
-    /// frames -- a real stuck-open plateau would show up as a long run here even on pure background
-    /// noise with no synthetic "speech" ever injected.
+    /// ADC-self-noise-scale quiet background (+-3) with no "speech" in it.
     #[test]
     fn realistic_pipeline_over_two_minutes_of_quiet_background_does_not_stay_stuck_open() {
         use std::time::{Duration, Instant};
@@ -450,10 +437,9 @@ mod tests {
             }
         }
 
-        eprintln!(
-            "2 minutes of quiet background: {total_open_frames}/{TOTAL_FRAMES} frames open, longest unbroken open run = {longest_open_run} frames ({} ms)",
-            longest_open_run * 20
-        );
+        // A click may open the gate, but not for longer than its own hangover and a little more.
+        assert!(longest_open_run * 20 <= 1_000, "open for {} ms without a break", longest_open_run * 20);
+        assert!(total_open_frames <= TOTAL_FRAMES / 100, "open for {total_open_frames} of {TOTAL_FRAMES} frames");
     }
 
     fn interleave(left: &[i16], right: &[i16]) -> Vec<i16> {

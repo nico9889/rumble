@@ -1,9 +1,9 @@
 //! Shared per-user TOML config file helpers — `state::settings::SettingsStore` and
 //! `net::trust_store::TrustStore` used to each hand-roll an identical copy of "resolve a path under
-//! `directories::ProjectDirs`" and "best-effort serialize-and-write, warn and give up on any error"
+//! `directories::ProjectDirs`" and "serialize and write"
 //! (found duplicated verbatim during a `/simplify` pass). Neither store shares an on-disk *format*
 //! (`Settings` vs a plain `BTreeMap<String, String>`) or lifecycle with the other — only this
-//! resolve-path/save-best-effort shape is common, so that's all this module holds.
+//! resolve-path/write shape is common, so that's all this module holds.
 
 use std::path::{Path, PathBuf};
 
@@ -20,9 +20,10 @@ pub fn default_path(filename: &str) -> Option<PathBuf> {
 /// Serializes `value` as pretty TOML and writes it through [`crate::secure_fs::write_private`]
 /// (atomic, 0600 file, missing directories 0700). When `path` lies directly in rumble's own config
 /// directory, that directory is also tightened to 0700 (older versions created it with the umask
-/// default). Errors are returned, for callers that must not lose data silently (the TLS pin store).
+/// default). Errors are returned, for callers that must not lose data silently.
 pub fn write_pretty_toml<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    let contents = toml::to_string_pretty(value).map_err(std::io::Error::other)?;
+    // The settings can hold passwords.
+    let contents = zeroize::Zeroizing::new(toml::to_string_pretty(value).map_err(std::io::Error::other)?);
     crate::secure_fs::write_private(path, contents.as_bytes())?;
     if let Some(parent) = path.parent() {
         if default_dir().as_deref() == Some(parent) {
@@ -32,17 +33,6 @@ pub fn write_pretty_toml<T: Serialize>(path: &Path, value: &T) -> std::io::Resul
         }
     }
     Ok(())
-}
-
-/// Best-effort save over [`write_pretty_toml`]: any failure (read-only filesystem, serialization
-/// error) is logged and swallowed, never surfaced to the caller. `what` names the file for the warning
-/// message (e.g. `"settings"`). A `None` path (home directory couldn't be resolved) is a silent no-op,
-/// matching the "never block on a missing home directory" precedent shared by every per-user store.
-pub fn save_pretty_toml<T: Serialize>(path: Option<&Path>, value: &T, what: &str) {
-    let Some(path) = path else { return };
-    if let Err(e) = write_pretty_toml(path, value) {
-        tracing::warn!("failed to save {what}: {e}");
-    }
 }
 
 /// rumble's own per-user config directory, if a home directory can be resolved.

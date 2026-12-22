@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
-use rtrb::{Consumer, RingBuffer};
+use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::device::{self, AudioError};
@@ -91,6 +91,15 @@ pub fn ring_samples_for_frame(frame: &[f32], device_channels: usize, mode: Captu
     }
 }
 
+/// Puts one frame into the ring, or drops it whole when it does not fit: half of a stereo frame would swap the two sides
+/// of everything after it.
+fn push_frame(producer: &mut Producer<i16>, frame: RingFrame) {
+    let _ = match frame {
+        RingFrame::Mono(sample) => producer.push_entire_slice(&[sample]),
+        RingFrame::Stereo(left, right) => producer.push_entire_slice(&[left, right]),
+    };
+}
+
 /// What a freshly opened capture stream reports back to `audio::AudioController` — how many raw `i16`
 /// items the ring actually carries per audio sample (`mode.count()`, restated here so a caller doesn't
 /// need to keep `mode` around separately) and whether `Stereo` had to fall back to duplicating a mono
@@ -131,15 +140,7 @@ pub fn build_input_stream_on(
                 move |data: &[f32], _info: &cpal::InputCallbackInfo| {
                     health.note_callback();
                     for frame in data.chunks_exact(device_channels) {
-                        match ring_samples_for_frame(frame, device_channels, mode) {
-                            RingFrame::Mono(sample) => {
-                                let _ = producer.push(sample); // full ring: drop (overrun)
-                            }
-                            RingFrame::Stereo(left, right) => {
-                                let _ = producer.push(left);
-                                let _ = producer.push(right);
-                            }
-                        }
+                        push_frame(&mut producer, ring_samples_for_frame(frame, device_channels, mode));
                     }
                 }
             },
@@ -191,6 +192,11 @@ impl CaptureDrain {
         true
     }
 
+    /// Forgets the partial frame.
+    pub fn clear(&mut self) {
+        self.partial.clear();
+    }
+
     /// Zero-pads whatever partial samples are currently buffered up to a full frame — used to emit a
     /// PTT-release terminator immediately instead of waiting for the next frame boundary. Returns
     /// `false` (leaving `frame` untouched) if nothing at all is buffered.
@@ -237,6 +243,17 @@ mod tests {
         assert_eq!(discard_buffered(&mut consumer, 1), 0);
         producer.push(1).unwrap();
         assert_eq!(discard_buffered(&mut consumer, 1), 1);
+        assert!(consumer.is_empty());
+    }
+
+    #[test]
+    fn a_stereo_frame_that_does_not_fit_is_dropped_whole() {
+        let (mut producer, mut consumer) = RingBuffer::<i16>::new(3);
+        push_frame(&mut producer, RingFrame::Stereo(1, -1));
+        push_frame(&mut producer, RingFrame::Stereo(2, -2));
+        assert_eq!((consumer.pop(), consumer.pop()), (Ok(1), Ok(-1)));
+        push_frame(&mut producer, RingFrame::Stereo(3, -3));
+        assert_eq!((consumer.pop(), consumer.pop()), (Ok(3), Ok(-3)), "left stays left");
         assert!(consumer.is_empty());
     }
 

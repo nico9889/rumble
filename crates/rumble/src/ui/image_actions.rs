@@ -2,20 +2,22 @@
 //! `ui::chat`'s inline thumbnail and `ui::image_viewer`'s fullscreen view, via
 //! [`context_menu_items`], so right-clicking an image behaves identically in either spot.
 
-use gpui::App;
+use gpui::{AnyWindowHandle, App};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::{Icon, IconName};
 
 use crate::chat::Image as ChatImage;
+use crate::ui::pick_image::report;
 
-/// Appends "Save image" and "Copy image" to a context menu being built for `image`.
-pub(crate) fn context_menu_items(menu: PopupMenu, image: &ChatImage) -> PopupMenu {
+/// Appends "Save image" and "Copy image" to a context menu being built for `image`. A problem is shown in
+/// `report_in`, as for [`save_image`].
+pub(crate) fn context_menu_items(menu: PopupMenu, image: &ChatImage, report_in: AnyWindowHandle) -> PopupMenu {
     let image_for_save = image.clone();
     let image_for_copy = image.clone();
     menu.item(
         PopupMenuItem::new("Save image")
             .icon(Icon::empty().path("icons/rumble/download.svg"))
-            .on_click(move |_, _window, cx| save_image(image_for_save.clone(), cx)),
+            .on_click(move |_, _window, cx| save_image(image_for_save.clone(), report_in, cx)),
     )
     .item(PopupMenuItem::new("Copy image").icon(IconName::Copy).on_click(move |_, _window, cx| {
         copy_image_to_clipboard(&image_for_copy, cx);
@@ -24,8 +26,9 @@ pub(crate) fn context_menu_items(menu: PopupMenu, image: &ChatImage) -> PopupMen
 
 /// Writes `image`'s already-decoded/size-checked bytes (see `chat::sanitize`'s module doc — never
 /// re-encoded, saved exactly as received) to a user-chosen path, defaulting to `image.<ext>` in the
-/// Pictures directory (`data:` images arrive with no filename of their own).
-pub(crate) fn save_image(image: ChatImage, cx: &mut App) {
+/// Pictures directory (`data:` images arrive with no filename of their own). A problem is shown in a dialog of
+/// `report_in`, which must be a window that has dialogs: the image viewer has none.
+pub(crate) fn save_image(image: ChatImage, report_in: AnyWindowHandle, cx: &mut App) {
     let start_dir = directories::UserDirs::new()
         .and_then(|dirs| dirs.picture_dir().map(|p| p.to_path_buf()))
         .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
@@ -33,11 +36,24 @@ pub(crate) fn save_image(image: ChatImage, cx: &mut App) {
     let suggested_name = format!("image.{}", image.mime.extension());
 
     let rx = cx.prompt_for_new_path(&start_dir, Some(&suggested_name));
-    cx.spawn(async move |_cx| {
-        let Ok(Ok(Some(path))) = rx.await else { return };
-        if let Err(e) = std::fs::write(&path, image.bytes.as_ref()) {
-            tracing::warn!(path = ?path, "failed to save image: {e}");
-        }
+    cx.spawn(async move |cx| {
+        let problem = match rx.await {
+            Ok(Ok(Some(path))) => {
+                let written = cx.background_executor().spawn(async move { std::fs::write(&path, image.bytes.as_ref()) }).await;
+                written.err().map(|e| format!("Unable to write the file: {e}."))
+            }
+            Ok(Err(e)) => Some(format!("Unable to open the file chooser: {e}.")),
+            // Cancelled.
+            Ok(Ok(None)) | Err(_) => None,
+        };
+        let Some(problem) = problem else { return };
+        tracing::warn!("failed to save an image: {problem}");
+        // The window may be gone by now.
+        let _ = report_in.update(cx, |_, window, cx| {
+            // The image viewer may be in front of it.
+            window.activate_window();
+            report(window, cx, "Unable to save the image", problem);
+        });
     })
     .detach();
 }
@@ -60,5 +76,46 @@ pub(crate) fn copy_image_to_clipboard(image: &ChatImage, _cx: &mut App) {
     match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(clipboard_image)) {
         Ok(()) => {}
         Err(e) => tracing::warn!("failed to copy image to clipboard: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::model::ImageMime;
+    use gpui::{div, prelude::*, Context, Render, TestAppContext, Window};
+    use gpui_component::{Root, WindowExt};
+
+    struct Empty;
+
+    impl Render for Empty {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    async fn an_image_that_cannot_be_saved_is_reported(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        // The file is written in the background, on a real disk.
+        cx.executor().allow_parking();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Empty);
+            Root::new(view, window, cx)
+        });
+        let folder = std::env::temp_dir().join(format!("rumble-save-image-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let png = crate::state::avatar_test_support::png(4, 4);
+        let image = ChatImage { mime: ImageMime::Png, bytes: png.clone().into(), width: 4, height: 4, link: None };
+        let mut save_to = |path: std::path::PathBuf| {
+            cx.update(|window, cx| save_image(image.clone(), window.window_handle(), cx));
+            cx.simulate_new_path_selection(move |_| Some(path));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.has_active_dialog(cx))
+        };
+        assert!(!save_to(folder.join("image.png")));
+        assert_eq!(std::fs::read(folder.join("image.png")).unwrap(), png);
+        assert!(save_to(folder.join("missing").join("image.png")), "the folder does not exist");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

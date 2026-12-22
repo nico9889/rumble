@@ -25,7 +25,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, Selectable, Sizable, The
 
 use crate::chat::model::{Image, Rgb};
 use crate::chat::rich_text::{image_bytes_for, Edit, Fidelity, Format, HtmlLength, RichText, RichTextBuffer, Toggle, IMAGE_CHARACTER};
-use crate::chat::sanitize::check_image;
+use crate::chat::sanitize::{check_image, CheckedImage};
 use crate::state::{ServerLimits, TooLong};
 use crate::ui::chat::DocumentView;
 use crate::ui::colors;
@@ -404,7 +404,7 @@ impl RichTextEditor {
     }
 
     fn insert_image(&mut self, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((mime, width, height)) = check_image(&bytes) else {
+        let Some(CheckedImage { mime, width, height, .. }) = check_image(&bytes) else {
             tracing::warn!("an image rumble wrote itself is not one it can read");
             return;
         };

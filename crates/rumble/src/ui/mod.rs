@@ -25,6 +25,7 @@ pub mod image_viewer;
 pub mod keystroke_capture;
 mod message_box;
 mod message_dialog;
+mod number_field;
 mod pick_image;
 mod records_table;
 mod registered_users;

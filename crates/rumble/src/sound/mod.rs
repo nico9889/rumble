@@ -86,10 +86,8 @@ impl SoundEvent {
         }
     }
 
-    /// Every variant, for exhaustive testing (asset decoding) and any future settings UI that needs to
-    /// list them all. Only exercised by this module's own test so far — not dead code, just untriggered
-    /// outside `#[cfg(test)]` builds.
-    #[allow(dead_code)]
+    /// Every variant, so that a test can decode each of their files.
+    #[cfg(test)]
     pub const ALL: &'static [SoundEvent] = &[
         SoundEvent::ServerConnected,
         SoundEvent::ServerDisconnected,

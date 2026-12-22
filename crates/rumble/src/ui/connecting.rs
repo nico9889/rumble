@@ -13,9 +13,9 @@ use gpui_component::{v_flex, ActiveTheme, Selectable, Sizable, WindowExt};
 use mumble_client::handshake::RejectKind;
 use zeroize::Zeroizing;
 
-use crate::identity::{IdentityStore, StoredIdentity};
+use crate::identity::{self, IdentityStore, StoredIdentity};
 use crate::net::{ConnectParams, NetworkBridge};
-use crate::servers::{AccessTokens, Favorite, FavoritesStore, NewFavorite, SavedSecret};
+use crate::servers::{AccessTokens, Favorite, FavoritesStore, NewFavorite, PasswordChange, SavedSecret, StagedChange};
 use crate::state::SettingsStore;
 use crate::ui::colors;
 use crate::ui::connection_status::{self, ConnectTarget};
@@ -54,18 +54,58 @@ pub(crate) fn favorites_store(cx: &App) -> FavoritesStore {
     store
 }
 
-/// Adds a favorite, or replaces the one with the same id, whose access tokens stay.
-pub(crate) fn save_favorite(new: NewFavorite, cx: &mut App) -> Favorite {
-    let tokens = saved_server(new.id.as_ref(), cx).map(|favorite| favorite.tokens.clone()).unwrap_or_default();
-    let saved = favorites_store(cx).save(new, tokens);
-    put_favorite(saved.clone(), cx);
-    saved
+/// Adds a favorite, or replaces the one with the same id, whose access tokens stay. Says why it could not be saved: then
+/// nothing changed.
+pub(crate) fn save_favorite(new: NewFavorite, password: PasswordChange, cx: &mut App) -> Result<Favorite, String> {
+    save_favorite_in(&favorites_store(cx), new, password, cx)
 }
 
-/// Saves the access tokens of `favorite`.
-pub(crate) fn save_tokens(favorite: Favorite, tokens: &AccessTokens, cx: &mut App) {
-    let saved = favorites_store(cx).save_tokens(favorite, tokens);
-    put_favorite(saved, cx);
+fn save_favorite_in(store: &FavoritesStore, mut new: NewFavorite, password: PasswordChange, cx: &mut App) -> Result<Favorite, String> {
+    // The form may have been open while the identities moved.
+    new.identity_path = new.identity_path.as_deref().map(identity::current_path);
+    let current = saved_server(new.id.as_ref(), cx);
+    let change = store.stage(new, current, password);
+    finish(store, change, cx)
+}
+
+/// Saves the access tokens of `favorite`, or says why they could not be saved: then nothing changed.
+pub(crate) fn save_tokens(favorite: Favorite, tokens: &AccessTokens, cx: &mut App) -> Result<(), String> {
+    let store = favorites_store(cx);
+    let change = store.stage_tokens(favorite, tokens);
+    finish(&store, change, cx).map(|_| ())
+}
+
+/// Puts the changed favorite in the saved list, and only then lets go of what the old one needed.
+fn finish(store: &FavoritesStore, change: StagedChange, cx: &mut App) -> Result<Favorite, String> {
+    let saved = change.favorite.clone();
+    let listed = cx.global_mut::<SettingsStore>().change_and_save(|settings| {
+        match settings.favorites.iter_mut().find(|favorite| favorite.id == saved.id) {
+            Some(favorite) => *favorite = saved,
+            None => settings.favorites.push(saved),
+        }
+    });
+    match listed {
+        Ok(()) => Ok(store.commit(change)),
+        Err(e) => {
+            store.undo(change);
+            Err(format!("The settings could not be saved: {e}"))
+        }
+    }
+}
+
+/// Removes a favorite with its secrets, or says why it could not be removed: then nothing changed.
+pub(crate) fn remove_favorite(id: &str, cx: &mut App) -> Result<(), String> {
+    remove_favorite_in(&favorites_store(cx), id, cx)
+}
+
+fn remove_favorite_in(store: &FavoritesStore, id: &str, cx: &mut App) -> Result<(), String> {
+    let Some(removed) = saved_server(Some(&id.to_string()), cx).cloned() else { return Ok(()) };
+    let settings = cx.global_mut::<SettingsStore>();
+    settings
+        .change_and_save(|settings| settings.favorites.retain(|favorite| favorite.id != id))
+        .map_err(|e| format!("Unable to remove {}. The settings could not be saved: {e}", removed.name))?;
+    store.remove(&removed);
+    Ok(())
 }
 
 /// The favorite with this id.
@@ -73,40 +113,21 @@ pub(crate) fn saved_server<'a>(id: Option<&String>, cx: &'a App) -> Option<&'a F
     cx.global::<SettingsStore>().settings().favorites.iter().find(|favorite| Some(&favorite.id) == id)
 }
 
-fn put_favorite(saved: Favorite, cx: &mut App) {
-    let mut favorites = cx.global::<SettingsStore>().settings().favorites.clone();
-    match favorites.iter_mut().find(|favorite| favorite.id == saved.id) {
-        Some(favorite) => *favorite = saved,
-        None => favorites.push(saved),
-    }
-    cx.global_mut::<SettingsStore>().set_favorites(favorites);
-}
-
 /// The server accepted the connection: saves the correction the user asked to remember, if any.
 pub fn remember_accepted(cx: &mut App) {
     let Some(target) = connection_status::take_correction(cx) else { return };
     // Removed meanwhile, or never saved: nothing to correct.
     let Some(favorite) = saved_server(target.server.id.as_ref(), cx).cloned() else { return };
-    let password = match &target.server.password {
-        Some(password) => Some(password.clone()),
-        // Not asked again: the saved one stays. If it cannot be read, saving would lose it.
-        None => match favorites_store(cx).resolve_password(&favorite) {
-            Ok(password) => password.map(Zeroizing::new),
-            Err(e) => {
-                tracing::warn!("the correction was not saved, the favorite's password cannot be read: {e}");
-                return;
-            }
-        },
+    // A password that was not asked again stays as it is saved.
+    let password = if target.server.password.is_some() { PasswordChange::Replace } else { PasswordChange::Keep };
+    let corrected = NewFavorite {
+        username: target.server.username.clone(),
+        identity_path: target.server.identity_path.clone(),
+        ..favorite.with_password(target.server.password.clone())
     };
-    save_favorite(
-        NewFavorite {
-            username: target.server.username.clone(),
-            password,
-            identity_path: target.server.identity_path.clone(),
-            ..favorite.with_password(None)
-        },
-        cx,
-    );
+    if let Err(e) = save_favorite(corrected, password, cx) {
+        tracing::warn!("the correction was not saved: {e}");
+    }
 }
 
 /// What to ask again after a refusal.
@@ -349,5 +370,54 @@ mod tests {
     fn a_missing_password_is_not_called_wrong() {
         assert_eq!(texts(RejectKind::WrongServerPassword, "Home", "me", false).0, "Password needed");
         assert_eq!(texts(RejectKind::WrongServerPassword, "Home", "me", true).0, "Wrong password");
+    }
+
+    /// Settings whose file cannot be written while `path`, a folder with something in it, is in its place.
+    fn unwritable_settings(cx: &mut gpui::TestAppContext) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("rumble-connecting-test-{}", uuid::Uuid::new_v4())).join("settings.toml");
+        cx.update(|cx| cx.set_global(SettingsStore::at(path.clone())));
+        std::fs::create_dir_all(path.join("something")).unwrap();
+        path
+    }
+
+    #[gpui::test]
+    fn a_server_and_its_secrets_change_only_together(cx: &mut gpui::TestAppContext) {
+        let path = unwritable_settings(cx);
+        let secrets = crate::secret_store::MockSecretStore::new();
+        let store = FavoritesStore::at_with_secrets(secrets.clone());
+        store.set_use_keychain(true);
+        let home = |id: Option<String>, password: &str| NewFavorite {
+            id,
+            name: "Home".into(),
+            host: "h.example".into(),
+            port: 64738,
+            username: "me".into(),
+            password: Some(Zeroizing::new(password.to_string())),
+            url: None,
+            identity_path: None,
+        };
+        let listed = |cx: &App| cx.global::<SettingsStore>().settings().favorites.clone();
+
+        cx.update(|cx| {
+            assert!(save_favorite_in(&store, home(None, "old"), PasswordChange::Replace, cx).is_err());
+            assert!(listed(cx).is_empty() && secrets.len() == 0);
+
+            std::fs::remove_dir_all(&path).unwrap();
+            let saved = save_favorite_in(&store, home(None, "old"), PasswordChange::Replace, cx).unwrap();
+            assert_eq!(listed(cx), std::slice::from_ref(&saved));
+
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir_all(path.join("something")).unwrap();
+            let edited = NewFavorite { username: "you".into(), ..home(Some(saved.id.clone()), "new") };
+            assert!(save_favorite_in(&store, edited, PasswordChange::Replace, cx).is_err());
+            assert!(remove_favorite_in(&store, &saved.id, cx).is_err());
+            assert_eq!(listed(cx), std::slice::from_ref(&saved));
+            assert_eq!(store.resolve_password(&saved).unwrap().unwrap().as_str(), "old");
+
+            std::fs::remove_dir_all(&path).unwrap();
+            remove_favorite_in(&store, &saved.id, cx).unwrap();
+            assert!(listed(cx).is_empty() && secrets.len() == 0);
+        });
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
