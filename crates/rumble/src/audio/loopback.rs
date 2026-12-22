@@ -30,7 +30,8 @@
 //! `net::voice::VoicePath` pump want the *same* physical capture ring (one `rtrb` consumer) and
 //! playback ring (one producer) — running both at once would split a single stream of mic samples
 //! between two independent consumers, corrupting both. `net::bridge` treats them as mutually
-//! exclusive instead — see `ConnectionCommand::SetLoopbackEnabled`'s doc for the accepted trade-off.
+//! exclusive instead: while the test runs ([`crate::audio::VoiceEndpoints::echo_test`]), a connection sends
+//! nothing of the microphone and plays nobody, whose audio waits in its own jitter buffer.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,6 +62,8 @@ const LOOPBACK_SESSION: u32 = 0;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoopbackOptions {
+    /// Not saved: a test forgotten on would silence the user in the next session.
+    #[serde(skip)]
     pub enabled: bool,
     /// `0.0` (never drop) ..= `1.0` (always drop) — the settings UI shows this as a 0-100% slider.
     pub packet_loss: f32,

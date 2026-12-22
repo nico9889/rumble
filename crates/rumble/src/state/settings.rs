@@ -1052,7 +1052,12 @@ mod tests {
         store.set_loopback_options(LoopbackOptions { enabled: true, packet_loss: 0.25, max_delay_ms: 150 });
 
         let reopened = SettingsStore::at(path);
-        assert_eq!(reopened.settings().loopback_options, LoopbackOptions { enabled: true, packet_loss: 0.25, max_delay_ms: 150 });
+        assert_eq!(reopened.settings().loopback_options, LoopbackOptions { enabled: false, packet_loss: 0.25, max_delay_ms: 150 }, "the test itself is off again");
+
+        // Older versions saved the switch too.
+        let path = dir.0.join("older.toml");
+        std::fs::write(&path, "[loopback_options]\nenabled = true\npacket_loss = 0.25\nmax_delay_ms = 150\n").unwrap();
+        assert_eq!(SettingsStore::at(path).settings().loopback_options, reopened.settings().loopback_options);
     }
 
     /// The crux of the container-level `#[serde(default)]` choice (see `Settings`'s own doc): a
