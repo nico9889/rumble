@@ -192,6 +192,11 @@ impl CaptureDrain {
         true
     }
 
+    /// Forgets the partial frame.
+    pub fn clear(&mut self) {
+        self.partial.clear();
+    }
+
     /// Zero-pads whatever partial samples are currently buffered up to a full frame — used to emit a
     /// PTT-release terminator immediately instead of waiting for the next frame boundary. Returns
     /// `false` (leaving `frame` untouched) if nothing at all is buffered.
@@ -242,11 +247,6 @@ mod tests {
     }
 
     #[test]
-    fn two_and_a_half_frames_in_yields_two_frames_out_with_the_tail_retained() {
-        let (mut producer, mut consumer) = RingBuffer::<i16>::new(FRAME_SAMPLES * 4);
-        let samples: Vec<i16> = (0..(FRAME_SAMPLES * 2 + FRAME_SAMPLES / 2) as i16).collect();
-        for s in &samples {
-    #[test]
     fn a_stereo_frame_that_does_not_fit_is_dropped_whole() {
         let (mut producer, mut consumer) = RingBuffer::<i16>::new(3);
         push_frame(&mut producer, RingFrame::Stereo(1, -1));
@@ -257,6 +257,11 @@ mod tests {
         assert!(consumer.is_empty());
     }
 
+    #[test]
+    fn two_and_a_half_frames_in_yields_two_frames_out_with_the_tail_retained() {
+        let (mut producer, mut consumer) = RingBuffer::<i16>::new(FRAME_SAMPLES * 4);
+        let samples: Vec<i16> = (0..(FRAME_SAMPLES * 2 + FRAME_SAMPLES / 2) as i16).collect();
+        for s in &samples {
             producer.push(*s).unwrap();
         }
 

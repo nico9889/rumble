@@ -35,6 +35,14 @@ fn max_gap_frames(config: &JitterConfig) -> u64 {
     (config.drop_samples / SAMPLES_PER_10MS) as u64
 }
 
+/// How long a speaker's audio waits for [`JitterConfig::target_samples`]: speech that ends earlier, and whose end marker
+/// got lost, plays anyway. The original client gives up after 20 missing frames of 10 ms (`iMissCount`,
+/// `AudioOutputSpeech.cpp`).
+const MAX_BUFFERING: Duration = Duration::from_millis(200);
+
+/// How many changes wait for [`JitterBuffer::take_talking_changes`] before only the last one of each speaker is kept.
+const MAX_TALKING_CHANGES: usize = 256;
+
 /// How many emptied PCM buffers [`JitterBuffer`] keeps for reuse (STEP 9.6). A steady stream needs
 /// about one per queued frame plus one being decoded; a buffer returned while this many are already
 /// kept is freed. Bounds the memory held after a burst (each buffer holds up to 120 ms of PCM, about
@@ -82,7 +90,8 @@ impl Default for JitterConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpeakerState {
-    /// Withholding output until enough audio has queued up (`target_samples`).
+    /// Withholding output until enough audio has queued up (`target_samples`), the speech has ended, or
+    /// [`MAX_BUFFERING`] is over.
     Buffering,
     Playing,
 }
@@ -109,6 +118,7 @@ struct SpeakerStream {
     /// from whichever packet happened to arrive first.
     next_frame_number: Option<u64>,
     target_samples: usize,
+    first_arrival: Instant,
     last_arrival: Instant,
     /// A terminator was seen (real `is_terminator`, or a timed-out spurt) — finish once queue and
     /// residual both drain, instead of treating "nothing queued" as an underrun.
@@ -130,12 +140,20 @@ impl SpeakerStream {
             level: PacketLevel::default(),
             next_frame_number: None,
             target_samples: config.target_samples,
+            first_arrival: now,
             last_arrival: now,
             terminated: false,
             late: 0,
             dropped: 0,
             underruns: 0,
         }
+    }
+
+    fn is_waiting(&self, now: Instant) -> bool {
+        self.state == SpeakerState::Buffering
+            && !self.terminated
+            && self.queued_samples + self.residual.len() < self.target_samples
+            && now.duration_since(self.first_arrival) < MAX_BUFFERING
     }
 
     /// Queues one frame. Every PCM buffer this drops or replaces goes back to `spare`.
@@ -372,7 +390,7 @@ impl JitterBuffer {
         let speaker = self.speakers.entry(sender_session).or_insert_with(|| SpeakerStream::new(now, &config));
         speaker.heard = self.heard;
         if is_new {
-            self.talking_changes.push((sender_session, Some(HeardAs::default())));
+            note_talking(&mut self.talking_changes, sender_session, Some(HeardAs::default()));
         }
         speaker.push(frame_number, pcm, is_terminator, now, &config, &mut self.spare_pcm);
     }
@@ -385,7 +403,7 @@ impl JitterBuffer {
                 match self.talking_changes.last_mut() {
                     // The packet that has just made them begin.
                     Some((session, Some(heard_as))) if *session == sender_session => *heard_as = level.heard_as,
-                    _ => self.talking_changes.push((sender_session, Some(level.heard_as))),
+                    _ => note_talking(&mut self.talking_changes, sender_session, Some(level.heard_as)),
                 }
             }
             speaker.level = level;
@@ -413,28 +431,25 @@ impl JitterBuffer {
                 speaker.terminated = true;
             }
 
-            let status = match speaker.state {
-                SpeakerState::Buffering if speaker.queued_samples + speaker.residual.len() < speaker.target_samples => {
-                    RenderStatus::Silent
-                }
-                _ => {
-                    speaker.state = SpeakerState::Playing;
-                    speaker.fill_residual(out.len(), &mut self.config, &mut self.spare_pcm);
+            let status = if speaker.is_waiting(now) {
+                RenderStatus::Silent
+            } else {
+                speaker.state = SpeakerState::Playing;
+                speaker.fill_residual(out.len(), &mut self.config, &mut self.spare_pcm);
 
-                    let took = speaker.residual.len().min(out.len());
-                    let gain = levels.gain(session, speaker.level, lowered);
-                    let mut ramp = Ramp::new(speaker.gain.replace(gain), gain, took);
-                    for (slot, sample) in out.iter_mut().zip(speaker.residual.drain(..took)) {
-                        *slot += crate::audio::convert::i16_to_f32(sample) * ramp.next_gain();
-                    }
-                    if took > 0 && !levels.is_silent(session, speaker.level.heard_as) {
-                        contributors += 1;
-                    }
-                    if speaker.terminated && speaker.queue.is_empty() && speaker.residual.is_empty() {
-                        RenderStatus::Finished
-                    } else {
-                        RenderStatus::Contributed
-                    }
+                let took = speaker.residual.len().min(out.len());
+                let gain = levels.gain(session, speaker.level, lowered);
+                let mut ramp = Ramp::new(speaker.gain.replace(gain), gain, took);
+                for (slot, sample) in out.iter_mut().zip(speaker.residual.drain(..took)) {
+                    *slot += crate::audio::convert::i16_to_f32(sample) * ramp.next_gain();
+                }
+                if took > 0 && !levels.is_silent(session, speaker.level.heard_as) {
+                    contributors += 1;
+                }
+                if speaker.terminated && speaker.queue.is_empty() && speaker.residual.is_empty() {
+                    RenderStatus::Finished
+                } else {
+                    RenderStatus::Contributed
                 }
             };
 
@@ -445,7 +460,7 @@ impl JitterBuffer {
 
         for session in finished {
             self.speakers.remove(&session);
-            self.talking_changes.push((session, None));
+            note_talking(&mut self.talking_changes, session, None);
         }
 
         contributors
@@ -473,8 +488,18 @@ impl JitterBuffer {
             for pcm in speaker.queue.into_values() {
                 recycle(&mut self.spare_pcm, pcm);
             }
-            self.talking_changes.push((session, None));
+            note_talking(&mut self.talking_changes, session, None);
         }
+    }
+}
+
+/// Adds to the changes nobody has taken yet. Beyond [`MAX_TALKING_CHANGES`], the new one takes the place of an older one of
+/// the same speaker.
+fn note_talking(changes: &mut Vec<(u32, Option<HeardAs>)>, session: u32, talking: Option<HeardAs>) {
+    let older = if changes.len() < MAX_TALKING_CHANGES { None } else { changes.iter_mut().rfind(|(speaker, _)| *speaker == session) };
+    match older {
+        Some((_, older)) => *older = talking,
+        None => changes.push((session, talking)),
     }
 }
 
@@ -505,6 +530,42 @@ mod tests {
         let mut out = vec![0.0f32; n];
         buffer.render_into(&mut out, now, &VoiceLevels::default());
         out
+    }
+
+    /// Speech shorter than the target plays: at once when its end is known, a little later when the end marker got lost.
+    #[test]
+    fn short_speech_is_played_and_ends() {
+        for has_terminator in [true, false] {
+            let mut buffer = JitterBuffer::new(JitterConfig::default()); // waits for 40 ms
+            let t0 = Instant::now();
+            buffer.push(7, 0, frame(2, 1000), has_terminator, t0);
+            let mut heard_at = None;
+            for ms in (0..1000).step_by(20) {
+                let out = render(&mut buffer, 2 * SAMPLES_PER_10MS, t0 + Duration::from_millis(ms));
+                if out.iter().any(|&sample| sample != 0.0) {
+                    assert_eq!(heard_at.replace(ms), None, "20 ms are played once");
+                    assert!(out.iter().all(|&sample| sample == norm(1000)));
+                }
+            }
+            assert_eq!(heard_at, Some(if has_terminator { 0 } else { MAX_BUFFERING.as_millis() as u64 }));
+            assert_eq!(buffer.take_talking_changes(), [(7, Some(HeardAs::Speech)), (7, None)]);
+            assert_eq!(buffer.speaker_count(), 0, "nothing is left to play before the next speech");
+        }
+    }
+
+    #[test]
+    fn changes_nobody_takes_do_not_pile_up() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        for i in 0..10_000 {
+            buffer.push(i % 3, u64::from(i), frame(1, 1), false, t0);
+            buffer.remove_speaker(i % 3);
+        }
+        buffer.push(1, 0, frame(1, 1), false, t0);
+        let changes = buffer.take_talking_changes();
+        assert!(changes.len() <= MAX_TALKING_CHANGES + 3, "{} changes", changes.len());
+        let last = |session| changes.iter().rfind(|(speaker, _)| *speaker == session).map(|(_, talking)| *talking);
+        assert_eq!([last(0), last(1), last(2)], [Some(None), Some(Some(HeardAs::Speech)), Some(None)], "the last word of each is kept");
     }
 
     /// STEP 9.6: a rendered frame's buffer comes back from `take_pcm_buffer`, emptied, with its
