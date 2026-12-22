@@ -28,7 +28,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dialog::{DialogButtonProps, DialogFooter};
 use gpui_component::input::{Input, InputState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Root, Sizable, TitleBar, WindowExt};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Root, Sizable, TitleBar, WindowExt};
 
 use zeroize::Zeroizing;
 
@@ -254,7 +254,8 @@ fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bo
                         .gap_3()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("{}:{}", favorite.host, favorite.port))
+                        // The icon of the "Servers" page in the settings.
+                        .child(h_flex().gap_1().child(Icon::new(IconName::Globe).xsmall()).child(format!("{}:{}", favorite.host, favorite.port)))
                         .children(answer.map(|answer| server_status(&favorite.id, answer))),
                 ),
         )
