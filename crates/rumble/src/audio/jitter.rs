@@ -19,7 +19,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crate::audio::SAMPLES_PER_10MS;
-use crate::audio::levels::VoiceLevels;
+use crate::audio::levels::{PacketLevel, VoiceLevels};
 
 /// A gap this large between the next expected `frame_number` and one just received is treated as
 /// upstream's `iFrameCounter` reset after 500 silent 10ms frames (`AudioInput.cpp:1004`) — a restart,
@@ -100,6 +100,8 @@ struct SpeakerStream {
     heard: u64,
     /// How loud the latest block ended; `None` before the first one.
     gain: Option<f32>,
+    /// What this speaker's latest packet says about how to play it.
+    level: PacketLevel,
     /// The `frame_number` the next contiguous sample belongs to — the render cursor. `None` until the
     /// first sample has actually been consumed: a brand-new speaker's very first packets can arrive in
     /// any order (there's nothing yet to be "late" relative to), so the cursor is seeded from whichever
@@ -125,6 +127,7 @@ impl SpeakerStream {
             state: SpeakerState::Buffering,
             heard: 0,
             gain: None,
+            level: PacketLevel::default(),
             next_frame_number: None,
             target_samples: config.target_samples,
             last_arrival: now,
@@ -374,6 +377,14 @@ impl JitterBuffer {
         speaker.push(frame_number, pcm, is_terminator, now, &config, &mut self.spare_pcm);
     }
 
+    /// How to play `sender_session` from the next block on. A change comes a few blocks early, because older packets still
+    /// wait in the queue; between a speech and a whisper there is a pause anyway.
+    pub fn set_level(&mut self, sender_session: u32, level: PacketLevel) {
+        if let Some(speaker) = self.speakers.get_mut(&sender_session) {
+            speaker.level = level;
+        }
+    }
+
     /// Accumulates every currently-playing speaker's next `out.len()` samples into `out` (added, not
     /// overwritten — the caller zeroes it first; normalized via `convert::i16_to_f32`, so `1.0 ==
     /// i16::MAX` as `audio::mixer`'s doc promises), applying the spurt timeout and removing any
@@ -388,7 +399,7 @@ impl JitterBuffer {
         let mut contributors = 0;
         let mut finished = Vec::new();
         let playing = self.speakers.iter().filter(|(_, speaker)| speaker.state == SpeakerState::Playing);
-        let others_lowered = levels.lowers_others(playing.map(|(&session, _)| session));
+        let lowered = levels.lowered(playing.map(|(&session, speaker)| (session, speaker.level.heard_as)));
 
         for (&session, speaker) in self.speakers.iter_mut() {
             if !speaker.terminated && speaker.queue.is_empty() && now.duration_since(speaker.last_arrival) > self.config.spurt_timeout {
@@ -404,7 +415,7 @@ impl JitterBuffer {
                     speaker.fill_residual(out.len(), &mut self.config, &mut self.spare_pcm);
 
                     let took = speaker.residual.len().min(out.len());
-                    let gain = levels.gain(session, others_lowered);
+                    let gain = levels.gain(session, speaker.level, lowered);
                     let mut ramp = Ramp::new(speaker.gain.replace(gain), gain, took);
                     for (slot, sample) in out.iter_mut().zip(speaker.residual.drain(..took)) {
                         *slot += crate::audio::convert::i16_to_f32(sample) * ramp.next_gain();

@@ -27,6 +27,7 @@ use mumble_client::mumble_proto::tcp::{ChannelState, UserRemove, UserState};
 use mumble_client::permissions::Permissions;
 
 use crate::net::VoiceTransportState;
+use crate::net::listening::apply_listening;
 use crate::sound::SoundEvent;
 use crate::state::{Avatar, Blob, KnownPermissions, ServerLimits};
 
@@ -69,7 +70,7 @@ fn shared_text(content: &[u8]) -> Option<Arc<str>> {
     std::str::from_utf8(content).ok().map(Arc::from)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct User {
     pub session: u32,
     pub name: String,
@@ -80,7 +81,9 @@ pub struct User {
     pub self_mute: bool,
     pub self_deaf: bool,
     pub priority_speaker: bool,
-    pub listening_channels: BTreeSet<u32>,
+    /// The channels this user listens to without being there, with the volume of each. The server says the volume only
+    /// of the local user's own.
+    pub listening_channels: BTreeMap<u32, f32>,
     /// The user's picture (`UserState.texture`), shown in place of the generic icon.
     pub avatar: Blob<Avatar>,
     /// What the user says about themselves, as untrusted HTML.
@@ -116,7 +119,7 @@ impl User {
             self_mute: false,
             self_deaf: false,
             priority_speaker: false,
-            listening_channels: BTreeSet::new(),
+            listening_channels: BTreeMap::new(),
             avatar: Blob::default(),
             comment: Blob::default(),
             talking: false,
@@ -130,6 +133,18 @@ impl User {
 pub enum RowKind {
     Channel(u32),
     User(u32),
+    /// The user `session`, who listens to `channel_id`.
+    Listener { session: u32, channel_id: u32 },
+}
+
+impl RowKind {
+    /// The user the row is about.
+    pub fn session(self) -> Option<u32> {
+        match self {
+            Self::User(session) | Self::Listener { session, .. } => Some(session),
+            Self::Channel(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +180,7 @@ pub struct RosterEvent {
 /// until `NetEvent::ServerConnected` arrives — used both to tell "this is me" apart from other users
 /// (self-vs-other sound triage) and as the initial-sync guard (mirroring `pSelf == nullptr` in the
 /// original, see the module doc).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Roster {
     pub my_session: Option<u32>,
     pub channels: BTreeMap<u32, Channel>,
@@ -209,7 +224,23 @@ impl Roster {
 
     /// Whether the local user listens to `channel_id` without being in it.
     pub fn is_listening_to(&self, channel_id: u32) -> bool {
-        self.my_session.and_then(|session| self.users.get(&session)).is_some_and(|user| user.listening_channels.contains(&channel_id))
+        self.my_listening_volume(channel_id).is_some()
+    }
+
+    /// The volume of `channel_id`, if the local user listens to it.
+    pub fn my_listening_volume(&self, channel_id: u32) -> Option<f32> {
+        self.me()?.listening_channels.get(&channel_id).copied()
+    }
+
+    /// Whether `session` listens to `channel_id`.
+    pub fn is_listener(&self, session: u32, channel_id: u32) -> bool {
+        self.users.get(&session).is_some_and(|user| user.listening_channels.contains_key(&channel_id))
+    }
+
+    /// Whether the server can play a listened channel louder or quieter: from Mumble 1.5, whose servers are also the only
+    /// ones that have a voice transport to report.
+    pub fn has_listening_volumes(&self) -> bool {
+        self.voice_transport.is_some()
     }
 
     /// The local user's permissions in `channel_id`, `None` while the server has not said.
@@ -301,7 +332,7 @@ impl Roster {
             self.channels.remove(id);
         }
         for user in self.users.values_mut() {
-            user.listening_channels.retain(|id| !subtree.contains(id));
+            user.listening_channels.retain(|id, _| !subtree.contains(id));
         }
         self.permissions.forget(&subtree);
         Some(subtree)
@@ -375,12 +406,7 @@ impl Roster {
         let (avatar, comment) = (user.avatar.known(), user.comment.known());
         user.avatar.apply(BlobUpdate::texture(us, avatar), Avatar::from_bytes);
         user.comment.apply(BlobUpdate::comment(us, comment), shared_text);
-        for added in &us.listening_channel_add {
-            user.listening_channels.insert(*added);
-        }
-        for removed in &us.listening_channel_remove {
-            user.listening_channels.remove(removed);
-        }
+        apply_listening(&mut user.listening_channels, us);
     }
 
     pub fn apply_user_remove(&mut self, session: u32) {
@@ -535,7 +561,7 @@ impl Roster {
         // equality, unlike the mute/deaf family below — the original doesn't expand this to linked
         // channels). `add` dedupes against the pre-fold listening set, matching the original's
         // `isListening` check; `remove` has no equivalent dedupe in the original.
-        let was_listening = |channel_id: u32| before.as_ref().is_some_and(|u| u.listening_channels.contains(&channel_id));
+        let was_listening = |channel_id: u32| before.as_ref().is_some_and(|u| u.listening_channels.contains_key(&channel_id));
         for channel_id in &us.listening_channel_add {
             if was_listening(*channel_id) {
                 continue;
@@ -758,7 +784,7 @@ impl Roster {
     }
 
     /// Flattens the channel tree into depth-tagged rows for the UI (STEP 4's custom row renderer — see
-    /// `ui::roster`), depth-first, each channel's users listed before its sub-channels (mirrors the
+    /// `ui::roster`), depth-first, each channel's listeners and then its users listed before its sub-channels (mirrors the
     /// original's default `bUserTop = true`, `mumble/src/mumble/Settings.h:245`). `collapsed`/`hidden`/
     /// `pinned` are all UI-owned state (not part of `Roster` itself, so they survive a `set_items`-style
     /// roster refresh): `collapsed` hides a channel's *contents* but keeps its own row; `hidden` (STEP
@@ -796,6 +822,12 @@ impl Roster {
             rows.push(Row { depth, kind: RowKind::Channel(channel_id) });
             if filters.collapsed.contains(&channel_id) {
                 continue;
+            }
+
+            let mut listeners: Vec<&User> = self.users.values().filter(|u| u.listening_channels.contains_key(&channel_id)).collect();
+            listeners.sort_by_cached_key(|u| user_order_key(u));
+            for user in listeners {
+                rows.push(Row { depth: depth + 1, kind: RowKind::Listener { session: user.session, channel_id } });
             }
 
             let mut users: Vec<&User> = self.users.values().filter(|u| u.channel_id == channel_id).collect();
@@ -840,7 +872,7 @@ pub fn forget_channels(removed: &BTreeSet<u32>, sets: &mut [&mut BTreeSet<u32>],
     for set in sets.iter_mut() {
         set.retain(|id| !removed.contains(id));
     }
-    if matches!(selected, Some(RowKind::Channel(id)) if removed.contains(id)) {
+    if matches!(selected, Some(RowKind::Channel(id) | RowKind::Listener { channel_id: id, .. }) if removed.contains(id)) {
         *selected = None;
     }
 }
@@ -850,7 +882,7 @@ pub fn forget_channels(removed: &BTreeSet<u32>, sets: &mut [&mut BTreeSet<u32>],
 /// the next user the server hands the recycled session id doesn't inherit either.
 pub fn forget_session<T>(session: u32, per_session: &mut BTreeMap<u32, T>, selected: &mut Option<RowKind>) {
     per_session.remove(&session);
-    if *selected == Some(RowKind::User(session)) {
+    if selected.and_then(RowKind::session) == Some(session) {
         *selected = None;
     }
 }
@@ -1045,7 +1077,7 @@ mod tests {
         assert_eq!(roster.apply_channel_remove(5), Some(BTreeSet::from([5])));
         roster.apply_channel_state(&ChannelState { channel_id: Some(5), parent: Some(0), temporary: Some(true), ..Default::default() });
 
-        assert_eq!(roster.users[&1].listening_channels, BTreeSet::from([1]), "only the unrelated listener survives");
+        assert_eq!(roster.users[&1].listening_channels, BTreeMap::from([(1, 1.0)]), "only the unrelated listener survives");
     }
 
     #[test]
@@ -1182,7 +1214,7 @@ mod tests {
         let pinned = BTreeSet::from([1]);
         let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &BTreeSet::new(), pinned: &pinned });
         let channel_rows: Vec<u32> =
-            rows.into_iter().filter_map(|r| match r.kind { RowKind::Channel(id) => Some(id), RowKind::User(_) => None }).collect();
+            rows.into_iter().filter_map(|r| match r.kind { RowKind::Channel(id) => Some(id), _ => None }).collect();
         assert_eq!(channel_rows, vec![0, 1, 2], "pinned channel 1 must sort before unpinned channel 2 despite alphabetical order");
     }
 
@@ -1197,7 +1229,7 @@ mod tests {
             .into_iter()
             .filter_map(|r| match r.kind {
                 RowKind::User(session) => Some(session),
-                RowKind::Channel(_) => None,
+                _ => None,
             })
             .collect();
         assert_eq!(user_rows, vec![3, 2, 1]); // Alice, Bob, me
@@ -1765,6 +1797,28 @@ mod tests {
         // change` above) — both the move and the suppress produce their own event/message.
         let events = roster.apply_user_state_with_events(&UserState { channel_id: Some(1), suppress: Some(true), ..user_state(1) });
         assert_eq!(messages_of(&events), vec!["You were moved to Other by the server.", "You were suppressed."]);
+    }
+
+    #[test]
+    fn listeners_come_before_the_users_of_a_channel_and_are_gone_with_either() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { name: Some("bob".into()), channel_id: Some(1), ..user_state(2) });
+        roster.apply_user_state(&UserState { listening_channel_add: vec![1], ..user_state(1) });
+        let none = BTreeSet::new();
+        let filters = RowFilters { collapsed: &none, hidden: &none, pinned: &none };
+        let listener = RowKind::Listener { session: 1, channel_id: 1 };
+        let rows: Vec<RowKind> = roster.visible_rows(filters).iter().map(|row| row.kind).collect();
+        let at = rows.iter().position(|row| *row == listener).expect("the listener has a row");
+        assert_eq!((rows[at - 1], rows[at + 1]), (RowKind::Channel(1), RowKind::User(2)));
+
+        for forget in [
+            (|selected| forget_channels(&BTreeSet::from([1]), &mut [], selected)) as fn(&mut Option<RowKind>),
+            |selected| forget_session(1, &mut BTreeMap::<u32, ()>::new(), selected),
+        ] {
+            let mut selected = Some(listener);
+            forget(&mut selected);
+            assert_eq!(selected, None);
+        }
     }
 
     #[test]

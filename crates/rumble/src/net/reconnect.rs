@@ -4,16 +4,17 @@
 //! left to the user. The delays are librumble's `Backoff`; they keep the number of attempts below what the official
 //! server bans an address for (10 in 120 seconds).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::time::Duration;
 
 use mumble_client::backoff::Backoff;
 use mumble_client::handshake::RejectKind;
-use mumble_client::mumble_proto::tcp::ChannelState;
+use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
 use tokio::time::Instant;
 
 use crate::net::bridge::{Carried, ConnectParams, ConnectionCommand, NetEvent};
+use crate::net::listening::{apply_listening, listening_volume};
 
 /// Why a connection ended, or an attempt to make one failed.
 #[derive(Debug, Clone, PartialEq)]
@@ -142,12 +143,21 @@ pub(super) struct LastChannel {
     pub(super) name: String,
 }
 
-/// Follows which channel the local user is in, as far as going back there needs it.
+/// A channel the user listened to when the connection dropped, with its volume.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ListenedChannel {
+    pub(super) channel: LastChannel,
+    pub(super) volume: f32,
+}
+
+/// Follows which channels the local user is in and listens to, as far as going back there needs it.
 #[derive(Debug, Default)]
-pub(super) struct OwnChannel {
+pub(super) struct OwnChannels {
     channels: HashMap<u32, ChannelFacts>,
     /// The root until the server says otherwise, as in the protocol.
     current: u32,
+    /// With the volume of each.
+    listening: BTreeMap<u32, f32>,
 }
 
 #[derive(Debug, Default)]
@@ -156,7 +166,7 @@ struct ChannelFacts {
     closed: bool,
 }
 
-impl OwnChannel {
+impl OwnChannels {
     pub(super) fn channel_state(&mut self, state: &ChannelState) {
         let Some(id) = state.channel_id else { return };
         let facts = self.channels.entry(id).or_default();
@@ -170,10 +180,15 @@ impl OwnChannel {
 
     pub(super) fn channel_removed(&mut self, id: u32) {
         self.channels.remove(&id);
+        self.listening.remove(&id);
     }
 
-    pub(super) fn moved_to(&mut self, id: u32) {
-        self.current = id;
+    /// Takes over a change of the local user.
+    pub(super) fn user_state(&mut self, state: &UserState) {
+        if let Some(id) = state.channel_id {
+            self.current = id;
+        }
+        apply_listening(&mut self.listening, state);
     }
 
     /// Whether to ask the server for `last`: it is still there, open to the user, and not where they already are.
@@ -182,8 +197,34 @@ impl OwnChannel {
     }
 
     pub(super) fn last(&self) -> Option<LastChannel> {
-        let channel = self.channels.get(&self.current)?;
-        Some(LastChannel { id: self.current, name: channel.name.clone() })
+        self.named(self.current)
+    }
+
+    /// The channels the user listens to, for the next connection.
+    pub(super) fn listened(&self) -> Vec<ListenedChannel> {
+        let listened = self.listening.iter().filter_map(|(&id, &volume)| Some(ListenedChannel { channel: self.named(id)?, volume }));
+        listened.collect()
+    }
+
+    /// What to ask the server to listen again to `last`, `None` if there is nothing to ask. A server remembers the
+    /// channels of registered users by itself; what it says about those stays.
+    pub(super) fn listen_again(&self, last: &[ListenedChannel]) -> Option<UserState> {
+        let missing = last.iter().filter(|listened| {
+            let LastChannel { id, name } = &listened.channel;
+            !self.listening.contains_key(id) && self.channels.get(id).is_some_and(|channel| channel.name == *name)
+        });
+        let mut state = UserState::default();
+        for ListenedChannel { channel, volume } in missing {
+            state.listening_channel_add.push(channel.id);
+            if *volume != 1.0 {
+                state.listening_volume_adjustment.push(listening_volume(channel.id, *volume));
+            }
+        }
+        (!state.listening_channel_add.is_empty()).then_some(state)
+    }
+
+    fn named(&self, id: u32) -> Option<LastChannel> {
+        Some(LastChannel { id, name: self.channels.get(&id)?.name.clone() })
     }
 }
 
@@ -264,6 +305,35 @@ mod tests {
             let within = starts.iter().filter(|at| *at >= from && **at < *from + Duration::from_secs(120)).count();
             assert!(within <= 9, "{within} attempts in 120 s");
         }
+    }
+
+    #[test]
+    fn a_new_connection_listens_again_to_what_the_server_does_not_remember() {
+        let channels = |names: &[(u32, &str)]| {
+            let mut own = OwnChannels::default();
+            for (id, name) in names {
+                own.channel_state(&ChannelState { channel_id: Some(*id), name: Some((*name).into()), ..Default::default() });
+            }
+            own
+        };
+        let mut before = channels(&[(1, "Music"), (2, "Staff"), (3, "Games"), (4, "News"), (5, "Gone")]);
+        before.user_state(&UserState {
+            listening_channel_add: vec![1, 2, 3, 4, 5],
+            listening_volume_adjustment: vec![listening_volume(1, 0.5), listening_volume(4, 0.25)],
+            ..Default::default()
+        });
+        before.channel_removed(5);
+        let listened = before.listened();
+        assert_eq!(listened.len(), 4);
+
+        let mut after = channels(&[(1, "Music"), (2, "Staff"), (3, "Renamed"), (4, "News")]);
+        after.user_state(&UserState { listening_channel_add: vec![4], ..Default::default() });
+        let asked = after.listen_again(&listened).expect("two channels are missing");
+        assert_eq!(asked.listening_channel_add, [1, 2], "not the renamed one, nor the one the server remembers");
+        assert_eq!(asked.listening_volume_adjustment, [listening_volume(1, 0.5)], "only what differs");
+
+        after.user_state(&asked);
+        assert_eq!(after.listen_again(&listened), None);
     }
 
     #[tokio::test(start_paused = true)]

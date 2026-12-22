@@ -37,6 +37,7 @@ use crate::audio::capture::CaptureDrain;
 use crate::audio::convert;
 use crate::audio::dsp::{MultiChannelDsp, NsLevel};
 use crate::audio::jitter::{JitterBuffer, JitterConfig};
+use crate::audio::levels::{HeardAs, PacketLevel};
 use crate::audio::meter::{peak_amplitude, LevelStats};
 use crate::audio::vad::{Vad, VadGate};
 use crate::audio::{SAMPLE_RATE, SAMPLES_PER_10MS};
@@ -282,6 +283,9 @@ pub struct VoiceOptions {
     /// priority speaker.
     #[serde(default)]
     pub lower_others_with_priority: bool,
+    /// Whether listened channels play lower while somebody is heard without listening.
+    #[serde(default)]
+    pub lower_listened_channels: bool,
 }
 
 impl VoiceOptions {
@@ -371,6 +375,7 @@ impl Default for VoiceOptions {
             custom_frame_duration_ms: 20,
             low_delay_mode: true,
             lower_others_with_priority: false,
+            lower_listened_channels: false,
         }
     }
 }
@@ -1172,8 +1177,9 @@ impl VoicePath {
             {
                 IncomingOutcome::UnknownSender { sender_session }
             }
-            Ok(DecodedVoice::Audio { sender_session, frame_number, pcm_len, is_terminator, .. }) => {
+            Ok(DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, pcm_len, is_terminator }) => {
                 self.jitter.push(sender_session, frame_number, pcm, is_terminator, now.into_std());
+                self.jitter.set_level(sender_session, PacketLevel { heard_as: HeardAs::from_context(context), volume: volume_adjustment });
                 return IncomingOutcome::Audio { sender_session, frame_number, samples: pcm_len, is_terminator };
             }
             Ok(DecodedVoice::Ping { timestamp }) => IncomingOutcome::Ping { timestamp },
@@ -2547,6 +2553,48 @@ mod tests {
             self.total += n;
             self.worst = self.worst.max(n);
         }
+    }
+
+    #[test]
+    fn a_listened_channel_plays_at_the_volume_the_server_sends() {
+        let peak = |context: u32, volume_adjustment: f32, lower_listened: bool| {
+            let (mut path, _server) = relay_rig();
+            let mut encoder = Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap();
+            let mut levels = crate::audio::levels::VoiceLevels::default();
+            levels.set_lower_listened(lower_listened);
+            // Somebody else is heard meanwhile, but silent.
+            let voices = [(11, context, volume_adjustment, alloc_sine(0.05)), (12, 0, 0.0, vec![0; crate::audio::FRAME_SAMPLES])];
+            let now = Instant::now();
+            for (session, context, volume_adjustment, pcm) in voices {
+                path.add_known_session(session);
+                for frame in 0..5 {
+                    let mut opus_data = vec![0; 1000];
+                    let len = encoder.encode_i16(&pcm, &mut opus_data).unwrap();
+                    opus_data.truncate(len);
+                    let packet = mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Audio(mumble_client::mumble_proto::udp::Audio {
+                        header: Some(mumble_client::mumble_proto::udp::audio::Header::Context(context)),
+                        sender_session: session,
+                        frame_number: frame * FRAME_NUMBER_STEP,
+                        opus_data,
+                        volume_adjustment,
+                        ..Default::default()
+                    }));
+                    path.handle_incoming(&packet, Transport::Tunnel, ClockInstant::from_std(now));
+                }
+            }
+            // The last of these blocks: the first ones still change the gain.
+            let mut block = vec![0.0; crate::audio::FRAME_SAMPLES];
+            for _ in 0..4 {
+                block.fill(0.0);
+                path.jitter_mut().render_into(&mut block, now, &levels);
+            }
+            block.iter().fold(0.0_f32, |loudest, sample| loudest.max(sample.abs()))
+        };
+        let full = peak(3, 0.0, false);
+        assert!(full > 0.05, "{full}");
+        assert!((peak(3, 0.5, false) / full - 0.5).abs() < 0.01);
+        assert!((peak(0, 0.0, true) / full - 1.0).abs() < 0.01, "speech is not lowered");
+        assert!((peak(3, 0.0, true) / full - 0.126).abs() < 0.05, "a listened channel is");
     }
 
     /// Network to jitter buffer to mixer, the way `drive_connection` runs it: every received packet

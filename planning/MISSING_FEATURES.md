@@ -20,8 +20,7 @@ shortcut:
 - **Whisper/Shout** (original: `Whisper_Shout`, configurable `ShortcutTarget` — speak towards a
   specific target, e.g. a channel or a group of users, instead of the current channel). Not
   implemented.
-- **Listen to Channel** (linked listening to a channel other than the one you have joined).
-  Not implemented.
+- **Listen to Channel**: **done**, with its volume, in STEP 9.22. Upstream's shortcut that listens while held is left for wave 10.
 - **Sending preset text messages** (original: `SendTextMessage`/`SendTextMessageClipboard`,
   text and target configured in advance, sent with a shortcut). Not implemented — today
   the only way to send a message in `rumble` is to compose it by hand in `ui::chat`.

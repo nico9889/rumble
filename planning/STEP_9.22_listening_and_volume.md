@@ -1,6 +1,6 @@
 # STEP 9.22: Listening and volume (WP-R09)
 
-Status: first build done on 2026-12-22, second one to do. Wave 6 of `WP-R04-parity-waves.md`.
+Status: both builds done on 2026-12-22. Wave 6 of `WP-R04-parity-waves.md`.
 
 ## First build
 
@@ -29,5 +29,31 @@ after a shortcut.
 **Not checked:** how anything sounds (no sound card here; the levels are measured in tests), the wheel on Wayland, macOS and
 Windows.
 
-**Left for the second build:** a whisper should not be lowered by a priority speaker. The context of a voice packet reaches
-the jitter buffer together with its volume there.
+## Library
+
+librumble moved to `ca290f8` (WP-L11: the volume adjustment of received audio). librumble-bot follows it since WP-B10.
+
+## Second build
+
+- **Listeners in the tree.** Under a listened channel there is a row for everyone who listens to it, before the users who are
+  there, as upstream. It has a headphones icon (owner, 2026-12-22, instead of an ear) and a muted name. `RowKind::Listener`
+  holds the session and the channel, because one user can have several such rows.
+  - One's own row has "Volume…" and "Stop listening"; the others' rows have the menu of the user.
+  - When a selected listener stops listening, the selection moves to the channel.
+- **Volume of a listened channel**, 5 to 200%. The server keeps it and sends it with the voices; the tree shows the value
+  the server confirms. The server reads 0 as "unchanged", hence the 5%.
+- **What a packet says** (`PacketLevel`): why the voice is heard (speech, whisper, listened channel) and the volume the server
+  asks for, limited to 200%. The latest packet of a speaker counts for the whole stream.
+- **A whisper is no longer lowered** by a priority speaker, as upstream.
+- **"Lower listened channels while mine talks"** in the Voice settings, off by default: 18 dB lower while anybody is heard
+  without listening. Voices that a priority speaker lowers already are not lowered twice; upstream multiplies the two.
+- **After an automatic reconnection** rumble listens again to the same channels with the same volume, if they still have the
+  same name. What the server remembers by itself, for registered users, wins.
+
+**Differs from the plan:** with servers before Mumble 1.5, "Volume…" is not offered. Those servers know no such volume, and
+rumble cannot talk there anyway. The amount of the lowering is fixed, not chosen.
+
+**Checked live** with the official server 1.5: rows of oneself and of another user, menu, volume, stopping, and the return of
+channel and volume after a restart of the server that had forgotten them.
+
+**Not checked:** how it sounds. The levels are measured in tests, from the packet to the mixed block.

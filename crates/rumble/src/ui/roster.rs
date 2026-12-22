@@ -284,6 +284,7 @@ impl RosterView {
             |kind| match kind {
                 RowKind::Channel(id) => self.roster.channels.get(&id).and_then(|c| c.parent),
                 RowKind::User(session) => self.roster.users.get(&session).map(|u| u.channel_id),
+                RowKind::Listener { channel_id, .. } => Some(channel_id),
             },
         );
         match outcome {
@@ -306,7 +307,7 @@ impl RosterView {
     fn activate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.selected {
             Some(RowKind::Channel(channel_id)) => self.net.move_to_channel(channel_id),
-            Some(RowKind::User(session)) if self.roster.my_session != Some(session) => {
+            Some(RowKind::User(session) | RowKind::Listener { session, .. }) if self.roster.my_session != Some(session) => {
                 let Some(name) = self.roster.users.get(&session).map(|u| u.name.clone()) else { return };
                 let (view, net) = (cx.entity(), self.net.clone());
                 window.defer(cx, move |window, cx| roster_actions::open_private_message_dialog(window, cx, name, view, net, session));
@@ -482,9 +483,20 @@ impl RosterView {
         let channel_id = match kind {
             RowKind::Channel(id) => Some(id),
             RowKind::User(session) => self.roster.users.get(&session).map(|user| user.channel_id),
+            RowKind::Listener { channel_id, .. } => Some(channel_id),
         };
         if let Some(channel_id) = channel_id {
             self.request_permissions(channel_id);
+        }
+    }
+
+    /// Moves the selection from the row of somebody who has stopped listening to the channel, so that the tree keeps a row
+    /// the keyboard can reach.
+    fn leave_ended_listening(&mut self) {
+        if let Some(RowKind::Listener { session, channel_id }) = self.selected {
+            if !self.roster.is_listener(session, channel_id) {
+                self.selected = Some(RowKind::Channel(channel_id));
+            }
         }
     }
 
@@ -532,7 +544,7 @@ impl RosterView {
         let loaded = |users: &BTreeMap<u32, User>| users.values().filter_map(|user| user.avatar.value()).map(crate::state::Avatar::decoded_size).sum::<usize>();
         if loaded(&self.roster.users) > limit {
             for (session, user) in &mut self.roster.users {
-                let in_use = self.visible_users.contains(session) || user.talking || self.selected == Some(RowKind::User(*session));
+                let in_use = self.visible_users.contains(session) || user.talking || self.selected.and_then(RowKind::session) == Some(*session);
                 if !in_use {
                     user.avatar.unload();
                 }
@@ -681,6 +693,7 @@ fn wheel_steps(rest: &mut f32, delta: &gpui::ScrollDelta) -> f32 {
 impl Render for RosterView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.trim_avatars(AVATAR_MEMORY, cx);
+        self.leave_ended_listening();
         let rows = self.visible_rows();
         let state = Rc::new(RowRenderState {
             roster: self.roster.clone(),
@@ -741,7 +754,8 @@ impl Render for RosterView {
                 uniform_list("roster-rows", rows.len(), move |range, _window, cx| {
                     let users = rows[range.clone()].iter().filter_map(|row| match row.kind {
                         RowKind::User(session) => Some(session),
-                        RowKind::Channel(_) => None,
+                        // A listener's row has no avatar.
+                        RowKind::Channel(_) | RowKind::Listener { .. } => None,
                     });
                     let users = users.collect();
                     view.update(cx, |view, _| view.show_users(users));
@@ -945,9 +959,9 @@ fn disconnect_button(connected: bool, net: Rc<NetworkBridge>) -> Button {
         .on_click(move |_, _, _cx| net.disconnect())
 }
 
-/// Whether `channel_id` has users or sub-channels — i.e. whether collapsing it hides anything (F26).
+/// Whether `channel_id` has users, listeners or sub-channels — i.e. whether collapsing it hides anything (F26).
 fn channel_has_children(roster: &Roster, channel_id: u32) -> bool {
-    roster.users.values().any(|u| u.channel_id == channel_id) || roster.channels.values().any(|c| c.parent == Some(channel_id))
+    roster.users.values().any(|u| u.channel_id == channel_id || u.listening_channels.contains_key(&channel_id)) || roster.channels.values().any(|c| c.parent == Some(channel_id))
 }
 
 /// Everything `render_row` reads from `RosterView`, snapshotted once per render (shared by every row of
@@ -1095,6 +1109,7 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
     let row_focus = is_selected.then(|| state.row_focus.clone());
 
     match row_kind {
+        RowKind::Listener { session, channel_id } => render_listener((session, channel_id), indent, state, view, net, cx),
         RowKind::Channel(channel_id) => {
             let name = roster.channel_display_name(channel_id).unwrap_or_default().to_string();
             let has_children = channel_has_children(roster, channel_id);
@@ -1280,6 +1295,74 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
     }
 }
 
+/// The row of `session` under `channel_id`, which they listen to without being there. It looks unlike the row of a user
+/// who is there, because the same user has one of those too.
+fn render_listener(
+    (session, channel_id): (u32, u32),
+    indent: gpui::Pixels,
+    state: &RowRenderState,
+    view: Entity<RosterView>,
+    net: Rc<NetworkBridge>,
+    cx: &mut App,
+) -> AnyElement {
+    let kind = RowKind::Listener { session, channel_id };
+    let is_selected = state.selected == Some(kind);
+    let is_self = state.roster.my_session == Some(session);
+    let name = state.roster.user_display_name(session).unwrap_or_default().to_string();
+    let channel = state.roster.channel_display_name(channel_id).unwrap_or_default();
+    // The server tells the volume of one's own listening only.
+    let volume = state.roster.my_listening_volume(channel_id).filter(|volume| is_self && *volume != 1.0);
+    let foreground = cx.theme().muted_foreground;
+    let id = gpui::ElementId::Name(format!("roster-listener-{channel_id}-{session}").into());
+    let list_item = ListItem::new(id.clone())
+        .w_full()
+        .selected(is_selected)
+        .pl(indent)
+        .accessibility_label(listener_row_label(&name, is_self, channel, volume))
+        .on_click({
+            let view = view.clone();
+            move |_event, _window, cx| {
+                view.update(cx, |view, cx| {
+                    view.select(kind);
+                    cx.notify();
+                });
+            }
+        })
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .text_color(foreground)
+                .child(
+                    // As wide as the avatar of a user's row, so that the names are aligned.
+                    h_flex()
+                        .id("listening")
+                        .size_6()
+                        .flex_none()
+                        .justify_center()
+                        .child(Icon::empty().path("icons/rumble/headphones.svg").text_color(foreground))
+                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Listens to this channel").build(window, cx)),
+                )
+                .child(div().italic().child(name))
+                .children(volume.map(|volume| super::volume_tag(volume, "Volume of this channel for me", cx))),
+        );
+    let row_focus = is_selected.then(|| state.row_focus.clone());
+    wrap_with_context_menu((id, "menu"), list_item, row_focus, move |menu, window, cx| {
+        if is_self {
+            roster_actions::listener_menu(menu, view.read(cx), &net, channel_id)
+        } else {
+            roster_actions::user_menu(menu, window, cx, view.clone(), net.clone(), session)
+        }
+    })
+}
+
+/// The accessible name of a listener's row.
+fn listener_row_label(name: &str, is_self: bool, channel: &str, volume: Option<f32>) -> String {
+    let you = if is_self { " (you)" } else { "" };
+    let volume = volume.map(|volume| format!(", volume {}", super::percent_text(volume))).unwrap_or_default();
+    format!("{name}{you}, listening to {channel}{volume}")
+}
+
 /// The `div().id(...).w_full().context_menu(menu_fn).child(list_item)` shell both branches of
 /// `render_row` need — `ListItem` doesn't implement `InteractiveElement` (see either branch's own
 /// comment for why), so the menu has to attach to a wrapping `div()` instead of chaining
@@ -1370,6 +1453,7 @@ mod tests {
         roster_nav(&rows, selected, key, collapsed, |id| channel_has_children(roster, id), |kind| match kind {
             RowKind::Channel(id) => roster.channels.get(&id).and_then(|c| c.parent),
             RowKind::User(session) => roster.users.get(&session).map(|u| u.channel_id),
+            RowKind::Listener { channel_id, .. } => Some(channel_id),
         })
     }
 
