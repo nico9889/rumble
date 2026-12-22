@@ -133,7 +133,8 @@ fn show_sender_on_click(window: WindowHandle<Root>, roster: Entity<RosterView>, 
     );
 }
 
-/// What opens over the main window at start: the audio wizard the first time, and the server list.
+/// What opens over the main window at start: the server list, the first time after the audio wizard. Not both at once: the
+/// server list is the larger one and would hide the wizard, and upstream shows them one after the other too.
 fn open_first_windows(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, cx: &mut App) {
     // STEP 7.2: forced first-run audio setup wizard, mirroring the original client's own
     // unconditional `if (!Global::get().s.audioWizardShown) { wizard->exec(); ... }` in `main.cpp`
@@ -144,7 +145,8 @@ fn open_first_windows(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc
     // `mw->showRaiseWindow()` before `wizard->exec()`.
     let settings_store = cx.global::<state::SettingsStore>();
     if !settings_store.had_existing_config() && !settings_store.settings().audio_wizard_shown {
-        ui::audio_wizard::open(net_bridge.clone(), audio_controller, cx);
+        ui::audio_wizard::open(net_bridge.clone(), audio_controller, move |cx| ui::server_list::open(net_bridge.clone(), cx), cx);
+        return;
     }
 
     // STEP 8 fix: opens the Server List automatically right after the main window (and after the
@@ -269,5 +271,25 @@ mod tests {
                 "expected more than the 2 built-in defaults after loading every BUILTIN_THEME_JSONS entry"
             );
         });
+    }
+
+    #[gpui::test]
+    fn the_first_start_shows_the_server_list_after_the_audio_wizard(cx: &mut gpui::TestAppContext) {
+        let settings_dir = ui::main_window::test_support::TestSettingsDir::new();
+        let path = settings_dir.path.join("settings.toml");
+        let net_bridge = Rc::new(NetworkBridge::spawn(None, net::VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(state::SettingsStore::at(path));
+            open_first_windows(net_bridge, None, cx);
+        });
+        cx.run_until_parked();
+
+        let [wizard] = cx.windows()[..] else { panic!("only the wizard is open, not {} windows", cx.windows().len()) };
+        assert!(cx.update(ui::server_list::window).is_none());
+
+        wizard.update(cx, |_, window, _| window.remove_window()).expect("the wizard is open");
+        cx.run_until_parked();
+        assert!(cx.update(ui::server_list::window).is_some());
     }
 }

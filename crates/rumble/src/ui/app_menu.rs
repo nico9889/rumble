@@ -112,7 +112,7 @@ pub fn init(
         let net_bridge = net_bridge.clone();
         let audio_controller = audio_controller.clone();
         move |_: &OpenAudioWizard, cx: &mut App| {
-            audio_wizard::open(net_bridge.clone(), audio_controller.clone(), cx);
+            audio_wizard::open(net_bridge.clone(), audio_controller.clone(), |_| {}, cx);
         }
     });
 

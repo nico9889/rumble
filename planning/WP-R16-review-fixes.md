@@ -39,4 +39,9 @@ it answers. Corrected after that: buttons outside the row of a server while conn
 | 3A Connection | BR-25: `drive_connection` becomes a type with a method for each branch | `net/bridge.rs` and new modules under `net/` |
 | 3B Events | BR-25: the event loop of `main` becomes a type of its own | `main.rs` and a new module |
 
+**Done** on 2026-12-22 (1016 tests). `net/bridge.rs` is divided into the modules of `net/`, with `RunningConnection` in
+`net/connection/`; the event loop is `EventLoop` in `event_loop.rs`, and `main.rs` went from 1895 to about 280 lines. Both were compared
+branch by branch with the code they replace. The live check found an older defect, corrected too: at the first start the server list
+covered the audio wizard. The whole work package is described in `STEP_9.29_review_fixes.md`.
+
 Round 3 changes no behaviour. The limit of 1000 messages is the review's proposal; the message log is not saved, so older ones are gone.

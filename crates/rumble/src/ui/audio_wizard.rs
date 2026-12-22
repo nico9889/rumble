@@ -156,7 +156,14 @@ impl WizardScreen {
 /// kind" doc section) already blocks the main window's input — including the menu item that would
 /// trigger a second call — while one instance is open, so a real double-open from the menu can't
 /// actually happen in practice.
-pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, cx: &mut App) {
+///
+/// `on_closed` runs once the window is closed, whether the wizard was finished or not.
+pub fn open(
+    net_bridge: Rc<NetworkBridge>,
+    audio_controller: Option<Rc<RefCell<AudioController>>>,
+    on_closed: impl Fn(&mut App) + 'static,
+    cx: &mut App,
+) {
     let bounds = Bounds::centered(None, WINDOW_SIZE, cx);
     cx.open_window(
         WindowOptions {
@@ -181,6 +188,7 @@ pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<A
                 // returns — see the module doc's opening quote. Runs regardless of *how* the window closed.
                 net_bridge.set_loopback_options(cx.global::<SettingsStore>().settings().loopback_options);
                 cx.global_mut::<SettingsStore>().set_audio_wizard_shown(true);
+                on_closed(cx);
             })
             .detach();
             cx.new(|cx| Root::new(wizard, window, cx))
