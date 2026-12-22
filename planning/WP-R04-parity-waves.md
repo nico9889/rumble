@@ -47,7 +47,7 @@ rumble: bridge, state, interface.
 | 2 | 9.17, 9.18 | **Interface fixes**: what the owner reports, and B4 (see 5) | none |
 | 3 | 9.19 | **Seeing people and channels**: large avatars (B2), comments, channel descriptions, User information, a mark on channels one may not enter. Plan: `WP-R05-seeing-people-and-channels.md`. Done | the blob rule (`WP-L09`) |
 | 4 | 9.20 (done) | **Own profile and friends**: own comment and avatar, registering oneself, friends. Plan: `WP-R06-own-profile-and-friends.md`, editor of the comment: `WP-R07-rich-text-editor.md` | none |
-| 5 | 9.21 | **Connecting**: ask again after a wrong password or name, "do not save the password", access tokens, automatic reconnection, users and latency in the server list, "add this server", server information | to be checked (server ping) |
+| 5 | 9.21 | **Connecting**: ask again after a wrong password or name, "do not save the password", access tokens, automatic reconnection, users and latency in the server list, "add this server", server information. Plan: `WP-R08-connecting.md` (proposed) | server ping, retry delays, token update (`WP-L10`) |
 | 6 | 9.22 | **Listening and volume**: master output volume, push to mute, quieter others while someone talks, Ctrl and wheel on a user, listened channels in the tree with their volume | none |
 | 7 | 9.23 | **Channels**: add, edit (name, description, position, maximum users, temporary), remove, link and unlink | none |
 | 8 | 9.24 | **Moderation**: registering others, registered users, ban list, ban with address and duration, resetting comment and avatar | none |
