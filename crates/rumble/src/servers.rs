@@ -17,6 +17,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use zeroize::Zeroizing;
+
 use serde::{Deserialize, Serialize};
 
 use crate::secret_store::{KeyringSecretStore, SecretStore, SecretStoreError};
@@ -68,37 +70,66 @@ pub struct Favorite {
     /// The identity (`identity::StoredIdentity::path`) to present when connecting to this favorite,
     /// overriding the globally active one — `None` falls back to whichever identity is currently active
     /// (`state::Settings::active_identity_path`), same as the original client's own single global
-    /// certificate (see [`Favorite::effective_identity_path`]'s own doc for why). A rumble-only addition:
+    /// certificate (see [`NewFavorite::effective_identity_path`]'s own doc for why). A rumble-only addition:
     /// the original client has no per-server identity concept at all (see this module's own doc).
     pub identity_path: Option<PathBuf>,
 }
 
 impl Favorite {
-    /// The identity this favorite will actually present at connect time: its own explicit
-    /// `identity_path` if set, otherwise `active` (the caller's current `Settings::
-    /// active_identity_path`) — the original client always uses one single global certificate for every
-    /// connection (verified reading `ServerHandler.cpp`'s own `qtsSock->setLocalCertificate(...)` call
-    /// site), so a favorite with no identity explicitly assigned falls back to matching that instead of
-    /// connecting anonymously outright. Centralized here (not just inlined in `ServerListWindow::
-    /// connect_to`) so anywhere else that needs to know which identity a favorite will actually use —
-    /// today just connecting, potentially a future "which identity will this use" indicator on the
-    /// favorite's own row — resolves it the same way.
-    pub fn effective_identity_path(&self, active: Option<&std::path::Path>) -> Option<PathBuf> {
-        self.identity_path.clone().or_else(|| active.map(std::path::Path::to_path_buf))
+    /// The favorite as a server to connect to or save, with `password`, which its own field may only point to.
+    pub fn with_password(self, password: Option<String>) -> NewFavorite {
+        NewFavorite {
+            id: Some(self.id),
+            name: self.name,
+            host: self.host,
+            port: self.port,
+            username: self.username,
+            password: password.map(Zeroizing::new),
+            url: self.url,
+            identity_path: self.identity_path,
+        }
     }
 }
 
 /// The fields [`FavoritesStore::save`] needs — grouped into one struct rather than an 8-argument method
 /// (clippy's `too_many_arguments`), since it's a plain data bundle with no behavior of its own.
+///
+/// Also a server to connect to, saved (`id` is its favorite's) or not.
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewFavorite {
     pub id: Option<String>,
     pub name: String,
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub password: Option<String>,
+    pub password: Option<Zeroizing<String>>,
     pub url: Option<String>,
     pub identity_path: Option<PathBuf>,
+}
+
+impl NewFavorite {
+    /// The identity to present when connecting: this server's own if it has one, otherwise `active`, the globally
+    /// active one. The original client has only the global one, so falling back to it, and not to an anonymous
+    /// connection, does what its users expect.
+    pub fn effective_identity_path(&self, active: Option<&std::path::Path>) -> Option<PathBuf> {
+        self.identity_path.clone().or_else(|| active.map(std::path::Path::to_path_buf))
+    }
+}
+
+/// Hand-written to redact the password (CLAUDE.md rule).
+impl std::fmt::Debug for NewFavorite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewFavorite")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("url", &self.url)
+            .field("identity_path", &self.identity_path)
+            .finish()
+    }
 }
 
 /// Errors from [`FavoritesStore`]'s Keychain operations. Deliberately narrower than `identity::
@@ -211,7 +242,7 @@ impl FavoritesStore {
         Favorite { id, name: new.name, host: new.host, port: new.port, username: new.username, password, url: new.url, identity_path: new.identity_path }
     }
 
-    fn store_password(&self, id: &str, password: Option<String>) -> FavoritePassword {
+    fn store_password(&self, id: &str, password: Option<Zeroizing<String>>) -> FavoritePassword {
         let Some(password) = password.filter(|p| !p.is_empty()) else { return FavoritePassword::None };
         if self.use_keychain.load(Ordering::Relaxed) {
             match self.secrets.set_secret(&Self::keychain_id(id), password.as_bytes()) {
@@ -221,7 +252,7 @@ impl FavoritesStore {
                 }
             }
         }
-        FavoritePassword::Plaintext(password)
+        FavoritePassword::Plaintext(password.to_string())
     }
 
     /// Deletes a favorite's Keychain entry, if it has one — best-effort, same "the primary record lives
@@ -453,7 +484,7 @@ mod tests {
     use super::*;
 
     fn new_favorite(id: Option<String>, password: Option<String>) -> NewFavorite {
-        NewFavorite { id, name: "Home".into(), host: "h.example".into(), port: 64738, username: "me".into(), password, url: None, identity_path: None }
+        NewFavorite { id, name: "Home".into(), host: "h.example".into(), port: 64738, username: "me".into(), password: password.map(Zeroizing::new), url: None, identity_path: None }
     }
 
     fn favorite_named(name: &str) -> Favorite {

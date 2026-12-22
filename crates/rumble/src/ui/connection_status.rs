@@ -11,16 +11,43 @@
 //! show it call [`observe`] so they re-render when it changes. The fold itself ([`ConnectionStatus::apply`])
 //! is plain data, tested without gpui.
 
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
 use gpui::{App, Context, Global, Subscription};
 
-use crate::net::NetEvent;
+use crate::net::{DisconnectCause, NetEvent};
+use crate::servers::{Favorite, NewFavorite};
 
-/// What the connection is for: the label shown to the user (a favorite's name, or `host:port`) and, when
-/// it came from the Server List, the favorite's id so that window can mark the right row.
+/// What the connection is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectTarget {
-    pub label: String,
-    pub favorite_id: Option<String>,
+    /// The server as this attempt uses it. `id` is the favorite's, `None` for a server that is not saved. `password` is
+    /// there only if it is not the saved one: a server that is not saved, or a correction.
+    pub server: Rc<NewFavorite>,
+    /// Whether a correction of a favorite is saved once the server accepts it; `None` without a correction.
+    pub remember: Option<bool>,
+}
+
+impl ConnectTarget {
+    pub fn new(server: NewFavorite) -> Self {
+        Self { server: Rc::new(server), remember: None }
+    }
+
+    /// A target for tests, saved as "id-" and its name.
+    #[cfg(test)]
+    pub fn test(name: &str) -> Self {
+        Self::new(NewFavorite {
+            id: Some(format!("id-{name}")),
+            name: name.to_string(),
+            host: "h.example".to_string(),
+            port: 64738,
+            username: "me".to_string(),
+            password: None,
+            url: None,
+            identity_path: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,7 +62,10 @@ pub enum Phase {
     Connected,
     /// The attempt failed before `ServerConnected` (wrong password, unreachable host, timeout, ...).
     ConnectFailed { reason: String },
-    /// An established connection ended with a reason (kicked, server gone, ping timeout, ...).
+    /// An established connection dropped and the network thread is getting it back. `next_attempt` is `None` while an
+    /// attempt runs.
+    Reconnecting { reason: String, next_attempt: Option<Instant> },
+    /// An established connection ended with a reason (kicked, server gone, ping timeout, ...) and stays so.
     ConnectionLost { reason: String },
 }
 
@@ -64,13 +94,23 @@ impl ConnectionStatus {
     pub fn apply(&mut self, event: &NetEvent) {
         match event {
             NetEvent::ServerConnected { .. } => self.phase = Phase::Connected,
-            NetEvent::ServerDisconnected { reason: None } => self.phase = Phase::Idle,
-            NetEvent::ServerDisconnected { reason: Some(reason) } => {
-                let reason = reason.clone();
-                self.phase = match self.phase {
-                    Phase::Connected => Phase::ConnectionLost { reason },
-                    _ => Phase::ConnectFailed { reason },
+            NetEvent::ServerDisconnected { cause: DisconnectCause::ByUser, .. } => self.phase = Phase::Idle,
+            NetEvent::ServerDisconnected { cause, retry_in } => {
+                let reason = cause.text().unwrap_or_default();
+                self.phase = match (&self.phase, retry_in) {
+                    (Phase::Connected | Phase::Reconnecting { .. }, Some(delay)) => {
+                        Phase::Reconnecting { reason, next_attempt: Some(Instant::now() + *delay) }
+                    }
+                    // From the connection that the attempt the user just started replaced.
+                    (_, Some(_)) => return,
+                    (Phase::Connected | Phase::Reconnecting { .. }, None) => Phase::ConnectionLost { reason },
+                    (_, None) => Phase::ConnectFailed { reason },
                 };
+            }
+            NetEvent::Reconnecting => {
+                if let Phase::Reconnecting { next_attempt, .. } = &mut self.phase {
+                    *next_attempt = None;
+                }
             }
             NetEvent::CertificateUntrusted { .. } => self.phase = Phase::AwaitingTrust,
             NetEvent::ChannelState(_)
@@ -91,13 +131,23 @@ impl ConnectionStatus {
         }
     }
 
+    pub fn is_reconnecting(&self) -> bool {
+        matches!(self.phase, Phase::Reconnecting { .. })
+    }
+
+    /// The server to offer for saving: connected, and not a favorite.
+    pub fn unsaved_server(&self) -> Option<&Rc<NewFavorite>> {
+        let connected = matches!(self.phase, Phase::Connected | Phase::Reconnecting { .. });
+        self.target.as_ref().map(|target| &target.server).filter(|server| connected && server.id.is_none())
+    }
+
     fn target_label(&self) -> &str {
-        self.target.as_ref().map_or("the server", |t| t.label.as_str())
+        self.target.as_ref().map_or("the server", |t| t.server.name.as_str())
     }
 
     /// Whether the attempt for the favorite `favorite_id` is in progress (Server List row state).
     pub fn is_connecting_to(&self, favorite_id: &str) -> bool {
-        self.phase == Phase::Connecting && self.target.as_ref().and_then(|t| t.favorite_id.as_deref()) == Some(favorite_id)
+        self.phase == Phase::Connecting && self.target.as_ref().and_then(|t| t.server.id.as_deref()) == Some(favorite_id)
     }
 
     /// One line for the main window's title bar, or `None` when there is nothing to say (idle).
@@ -113,6 +163,7 @@ impl ConnectionStatus {
                 None => format!("Connected to {server}"),
             }),
             Phase::ConnectFailed { .. } => Some(format!("Couldn't connect to {server}")),
+            Phase::Reconnecting { .. } => Some("Connection lost".to_string()),
             Phase::ConnectionLost { .. } => Some(format!("Disconnected from {server}")),
         }
     }
@@ -121,8 +172,19 @@ impl ConnectionStatus {
     pub fn error(&self) -> Option<&str> {
         match &self.phase {
             Phase::ConnectFailed { reason } | Phase::ConnectionLost { reason } => Some(reason),
-            Phase::Idle | Phase::Connecting | Phase::AwaitingTrust | Phase::Connected => None,
+            Phase::Idle | Phase::Connecting | Phase::AwaitingTrust | Phase::Connected | Phase::Reconnecting { .. } => None,
         }
+    }
+
+    /// While a lost connection is being made again, what happens next: "Next attempt in 5 s". `now` is a parameter for
+    /// the tests.
+    pub fn reconnection_line(&self, now: Instant) -> Option<String> {
+        let Phase::Reconnecting { next_attempt, .. } = &self.phase else { return None };
+        Some(match next_attempt {
+            // Rounded up, so that it never says 0 while still waiting.
+            Some(at) => format!("Next attempt in {} s", at.saturating_duration_since(now).as_millis().div_ceil(1000).max(1)),
+            None => "Reconnecting…".to_string(),
+        })
     }
 
     /// The OS window title: names the channel and server while connected, so the task bar and window
@@ -146,6 +208,22 @@ pub fn begin_connecting(target: ConnectTarget, cx: &mut App) {
     cx.default_global::<ConnectionStatus>().begin(target);
 }
 
+/// Takes the correction that is to be saved now that the server accepted it. The entered password does not stay here.
+pub fn take_correction(cx: &mut App) -> Option<ConnectTarget> {
+    let target = current(cx).target.filter(|target| target.remember.is_some() && target.server.id.is_some())?;
+    let accepted = NewFavorite { password: None, ..NewFavorite::clone(&target.server) };
+    cx.default_global::<ConnectionStatus>().target = Some(ConnectTarget::new(accepted));
+    target.remember.filter(|remember| *remember).map(|_| target)
+}
+
+/// The server connected to was saved as `favorite`.
+pub fn saved_as(favorite: &Favorite, cx: &mut App) {
+    if let Some(target) = &mut cx.default_global::<ConnectionStatus>().target {
+        let saved = NewFavorite { id: Some(favorite.id.clone()), name: favorite.name.clone(), password: None, ..NewFavorite::clone(&target.server) };
+        *target = ConnectTarget::new(saved);
+    }
+}
+
 pub fn cancel(cx: &mut App) {
     cx.default_global::<ConnectionStatus>().cancel();
 }
@@ -155,8 +233,31 @@ pub fn apply_event(event: &NetEvent, cx: &mut App) {
     let mut next = current(cx);
     next.apply(event);
     if next != current(cx) {
+        let waiting = matches!(next.phase, Phase::Reconnecting { next_attempt: Some(_), .. });
         cx.set_global(next);
+        if waiting {
+            count_down(cx);
+        }
     }
+}
+
+/// Notifies the observers every second for as long as the current wait for the next attempt lasts.
+fn count_down(cx: &mut App) {
+    let phase = current(cx).phase;
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(Duration::from_secs(1)).await;
+        let still_waiting = cx.update(|cx| {
+            let same = current(cx).phase == phase;
+            if same {
+                cx.refresh_windows();
+            }
+            same
+        });
+        if !still_waiting {
+            break;
+        }
+    })
+    .detach();
 }
 
 /// Re-renders the view whenever the status changes. Keep the returned `Subscription` alive.
@@ -169,7 +270,7 @@ mod tests {
     use super::*;
 
     fn target(label: &str) -> ConnectTarget {
-        ConnectTarget { label: label.to_string(), favorite_id: Some(format!("id-{label}")) }
+        ConnectTarget::test(label)
     }
 
     #[test]
@@ -191,7 +292,7 @@ mod tests {
     fn a_failure_while_connecting_is_a_connect_failure_with_the_reason() {
         let mut status = ConnectionStatus::default();
         status.begin(target("Home"));
-        status.apply(&NetEvent::ServerDisconnected { reason: Some("Wrong password.".into()) });
+        status.apply(&NetEvent::ServerDisconnected { cause: DisconnectCause::Unreachable("Wrong password.".into()), retry_in: None });
         assert_eq!(status.phase, Phase::ConnectFailed { reason: "Wrong password.".into() });
         assert_eq!(status.status_line(None).as_deref(), Some("Couldn't connect to Home"));
         assert_eq!(status.error(), Some("Wrong password."));
@@ -203,16 +304,53 @@ mod tests {
         let mut status = ConnectionStatus::default();
         status.begin(target("Home"));
         status.apply(&NetEvent::ServerConnected { session: 1 });
-        status.apply(&NetEvent::ServerDisconnected { reason: Some("Kicked.".into()) });
+        status.apply(&NetEvent::ServerDisconnected { cause: DisconnectCause::Lost(Some("Kicked.".into())), retry_in: None });
         assert_eq!(status.phase, Phase::ConnectionLost { reason: "Kicked.".into() });
         assert_eq!(status.status_line(None).as_deref(), Some("Disconnected from Home"));
+    }
+
+    #[test]
+    fn a_lost_connection_counts_down_to_the_next_attempt() {
+        let lost = |retry_in| NetEvent::ServerDisconnected { cause: DisconnectCause::Lost(None), retry_in };
+        let mut status = ConnectionStatus::default();
+        status.begin(ConnectTarget::test("Home"));
+        status.apply(&lost(Some(Duration::from_secs(4))));
+        assert_eq!(status.phase, Phase::Connecting, "that is about the connection this attempt replaced");
+
+        status.apply(&NetEvent::ServerConnected { session: 1 });
+        status.apply(&lost(Some(Duration::from_secs(4))));
+        assert!(status.is_reconnecting());
+        assert_eq!(status.status_line(None).as_deref(), Some("Connection lost"));
+        let Phase::Reconnecting { next_attempt: Some(at), .. } = status.phase else { panic!("{:?}", status.phase) };
+        assert_eq!(status.reconnection_line(at - Duration::from_millis(3100)).as_deref(), Some("Next attempt in 4 s"));
+        assert_eq!(status.reconnection_line(at + Duration::from_secs(1)).as_deref(), Some("Next attempt in 1 s"), "never 0");
+
+        status.apply(&NetEvent::Reconnecting);
+        assert_eq!(status.reconnection_line(at).as_deref(), Some("Reconnecting…"));
+        status.apply(&lost(None));
+        assert_eq!(status.phase, Phase::ConnectionLost { reason: "The server closed the connection.".into() });
+        assert_eq!(status.reconnection_line(at), None);
+    }
+
+    #[test]
+    fn only_an_unsaved_server_that_is_connected_can_be_added() {
+        let mut status = ConnectionStatus::default();
+        let saved = ConnectTarget::test("Home");
+        let unsaved = ConnectTarget::new(NewFavorite { id: None, ..NewFavorite::clone(&saved.server) });
+        status.begin(unsaved);
+        assert!(status.unsaved_server().is_none(), "not connected yet");
+        status.apply(&NetEvent::ServerConnected { session: 1 });
+        assert!(status.unsaved_server().is_some());
+        status.begin(saved);
+        status.apply(&NetEvent::ServerConnected { session: 1 });
+        assert!(status.unsaved_server().is_none());
     }
 
     #[test]
     fn a_clean_disconnect_or_cancel_clears_the_status() {
         let mut status = ConnectionStatus::default();
         status.begin(target("Home"));
-        status.apply(&NetEvent::ServerDisconnected { reason: None });
+        status.apply(&NetEvent::ServerDisconnected { cause: DisconnectCause::ByUser, retry_in: None });
         assert_eq!(status.phase, Phase::Idle);
         assert_eq!(status.status_line(None), None);
 

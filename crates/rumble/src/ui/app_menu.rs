@@ -44,9 +44,10 @@ use gpui_component::{menu::AppMenuBar, GlobalState};
 use crate::audio::AudioController;
 use crate::net::NetworkBridge;
 use crate::state::SettingsStore;
+use crate::ui::connection_status::{self, ConnectionStatus};
 use crate::ui::{audio_wizard, server_list, settings, talking_ui, RosterView};
 
-actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, ToggleHiddenChannels]);
+actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, ToggleHiddenChannels]);
 
 /// Builds the menu bar and wires the actions it dispatches. Returns the `Entity` to place in
 /// `RumbleWindow`'s `TitleBar`. Deliberately does **not** apply the persisted Talking UI visibility —
@@ -65,6 +66,11 @@ pub fn init(
     let app_menu_bar = AppMenuBar::new(cx);
     update_menu(&app_menu_bar, &roster, cx);
     let on_close = build_on_close(app_menu_bar.clone(), roster.clone());
+    cx.observe_global::<ConnectionStatus>({
+        let (app_menu_bar, roster) = (app_menu_bar.clone(), roster.clone());
+        move |cx| update_menu(&app_menu_bar, &roster, cx)
+    })
+    .detach();
 
     cx.on_action({
         let app_menu_bar = app_menu_bar.clone();
@@ -159,6 +165,8 @@ fn build_menus(show_hidden_channels: bool, cx: &App) -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Connect...", OpenServerList),
                 MenuItem::action("Disconnect", Disconnect),
+                // Handled by the main window, which the dialog opens in.
+                MenuItem::action("Add this server…", AddThisServer).disabled(connection_status::current(cx).unsaved_server().is_none()),
                 MenuItem::separator(),
                 MenuItem::action("Show hidden channels", ToggleHiddenChannels).checked(show_hidden_channels),
             ],

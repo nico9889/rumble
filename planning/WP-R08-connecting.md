@@ -1,6 +1,6 @@
 # WP-R08: connecting (wave 5, STEP 9.21)
 
-**Status: proposed** (2026-12-22). No code before the owner's answers to section 6.
+**Status: accepted** (2026-12-22, section 6). Two builds; the first is done (`STEP_9.21_connecting.md`).
 
 Wave 5 of `WP-R04-parity-waves.md`: asking again after a refused name or password, access tokens, automatic reconnection,
 users and latency in the server list, "add this server", server information.
@@ -73,7 +73,7 @@ section 1 was also tried against the official server 1.5.517.
   asks for another name.
 - **Pinging** runs only while the server list is open: every 5 seconds for each favorite, average of the last answers. The
   timestamp is masked with a random number and the sender's address is checked, so that nobody else can fake an answer.
-  With "Force TCP mode" on, nothing is sent.
+  With "Force TCP mode" on, or with the setting of D-4 off, nothing is sent.
 - **Tokens are secrets**: wiping buffers, redacted `Debug`, stored as D-3 says.
 - **Latency and encryption** are known to the network task (`VoicePath::ping_stats`, rustls). It hands them over every 5
   seconds only while the information dialog is open.
@@ -109,6 +109,14 @@ the official client.
 - **The server's Registered users and Ban list**: wave 8.
 
 ## 6. Decisions of the owner
+
+**Answers (2026-12-22):**
+- **D-1, D-2, D-3, D-5, D-6, D-7:** the first.
+- **D-4:** the second, a setting to turn it off, so that one's public address is not shown. It is only ever about saved
+  servers: if a public list comes one day, its servers are not asked without a decision of their own. Checked in upstream
+  afterwards: its consent question and its network setting are about the public list, while favorites are always asked.
+
+The options as they were proposed:
 
 **D-1. When rumble reconnects by itself.**
 1. **(recommended)** Only after a connection that was up. A first attempt that fails says why and stops there: often the

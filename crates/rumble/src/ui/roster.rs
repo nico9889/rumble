@@ -558,13 +558,19 @@ impl RosterView {
     /// leaves `self_mute`/`self_deaf` alone — those are a standing local preference, not connection state
     /// (the original re-applies the same mute/deafen state to every new connection too).
     pub fn reset(&mut self) {
-        self.roster = Roster::default();
+        self.reset_for_reconnection();
         self.collapsed.clear();
+        self.hidden_channels.clear();
+        self.pinned_channels.clear();
+    }
+
+    /// Clears what belongs to a dropped connection that is being made again: the server sends its channels and users
+    /// anew, and every user has a new session. Which channels are collapsed, hidden or pinned stays (STEP 9.21).
+    pub fn reset_for_reconnection(&mut self) {
+        self.roster = Roster::default();
         self.selected = None;
         self.last_channel_click = None;
         self.session_only_prefs.clear();
-        self.hidden_channels.clear();
-        self.pinned_channels.clear();
     }
 
     fn play(&self, event: SoundEvent) {
@@ -735,6 +741,9 @@ pub(crate) fn roster_empty_state(status: &crate::ui::connection_status::Connecti
         },
         Phase::Connecting | Phase::AwaitingTrust => {
             waiting(status.status_line(None).unwrap_or_default(), "Channels and users appear here once you're connected.")
+        }
+        Phase::Reconnecting { .. } => {
+            waiting(status.status_line(None).unwrap_or_default(), "Channels and users come back once you're connected again.")
         }
         // `ServerConnected` comes before the channel list.
         Phase::Connected => waiting("Joining the server…".to_string(), "Channels and users appear here in a moment."),
@@ -1450,7 +1459,7 @@ mod tests {
         let mut status = ConnectionStatus::default();
         assert_eq!(roster_empty_state(&status), not_connected);
 
-        status.begin(ConnectTarget { label: "Home".to_string(), favorite_id: None });
+        status.begin(ConnectTarget::test("Home"));
         assert_eq!(
             roster_empty_state(&status),
             RosterEmptyState {

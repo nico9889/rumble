@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
 use crate::net::client_cert_tls;
+use crate::net::reconnect::{keep_connected, Attempt, DisconnectCause, LastChannel, OwnChannel};
 use crate::net::root_store;
 use crate::net::trust_store::TrustStoreLocation;
 use crate::net::user_stats::UserStats;
@@ -97,14 +98,49 @@ pub struct SelfAudioState {
     pub deaf: bool,
 }
 
-/// What the local user chose for a connection's voice: the voice/DSP options, the starting
-/// self-mute/deafen state and the voice transport's start (Force TCP, the server's remembered UDP mark
-/// and its memory key). Grouped only to keep the connection functions' argument lists short.
-#[derive(Debug, Clone)]
-struct LocalVoice {
-    options: VoiceOptions,
+/// The choices [`NetworkBridge`] stamps into every connect.
+#[derive(Debug, Clone, Copy)]
+pub struct StartChoices {
     self_audio: SelfAudioState,
+    force_tcp: bool,
+    auto_reconnect: bool,
+}
+
+/// What one connection starts with and hands to the next when it drops (STEP 9.21): the voice/DSP options, the
+/// self-mute/deafen state, the voice transport's start (Force TCP, the server's remembered UDP mark and its memory
+/// key), whether to reconnect, and the channel the user was in.
+#[derive(Debug, Clone)]
+pub(super) struct Carried {
+    options: VoiceOptions,
+    pub(super) self_audio: SelfAudioState,
     transport: TransportStart,
+    pub(super) auto_reconnect: bool,
+    channel: Option<LastChannel>,
+}
+
+impl Carried {
+    #[cfg(test)]
+    pub(super) fn test() -> Self {
+        Self {
+            options: VoiceOptions { aec_enabled: false, ..Default::default() },
+            self_audio: SelfAudioState::default(),
+            transport: TransportStart::default(),
+            auto_reconnect: true,
+            channel: None,
+        }
+    }
+
+    /// Keeps the choice a command makes, so that the next connection starts with it.
+    pub(super) fn remember(&mut self, command: &ConnectionCommand) {
+        match command {
+            ConnectionCommand::SetSelfMute(mute) => self.self_audio.mute = *mute,
+            ConnectionCommand::SetSelfDeaf(deaf) => self.self_audio.deaf = *deaf,
+            ConnectionCommand::SetForceTcp(force_tcp) => self.transport.force_tcp = *force_tcp,
+            ConnectionCommand::UpdateVoiceOptions(options) => self.options = *options,
+            ConnectionCommand::SetAutoReconnect(enabled) => self.auto_reconnect = *enabled,
+            _ => {}
+        }
+    }
 }
 
 /// Commands the UI side sends into the network thread, addressed to the bridge itself (as opposed to
@@ -113,7 +149,7 @@ struct LocalVoice {
 pub enum NetCommand {
     /// `force_tcp`: the Force TCP setting at the moment of the connect, stamped by `NetworkBridge` like
     /// `self_audio` (WP-R02 part 2).
-    Connect { params: ConnectParams, self_audio: SelfAudioState, force_tcp: bool },
+    Connect { params: ConnectParams, choices: StartChoices },
     Disconnect,
     /// STEP 7.1: updates the `VoiceOptions` `command_loop` hands to *future* connections — the
     /// "settings survive a reconnect" half of hot-apply. The "already-connected" half is
@@ -138,8 +174,7 @@ pub enum NetCommand {
     AcceptCertificateAndConnect {
         decision: TrustDecision,
         params: ConnectParams,
-        self_audio: SelfAudioState,
-        force_tcp: bool,
+        choices: StartChoices,
     },
 }
 
@@ -297,6 +332,10 @@ pub enum ConnectionCommand {
     /// connection's voice transport (librumble `TransportPolicy::set_mode`): on, voice moves to the tunnel
     /// and UDP pings stop; off, the UDP probe restarts. A no-op without a voice path.
     SetForceTcp(bool),
+    /// The "Reconnect automatically" setting changed. Off, it also ends a reconnection in progress.
+    SetAutoReconnect(bool),
+    /// Makes the next attempt of a reconnection at once. Does nothing while connected.
+    ReconnectNow,
 }
 
 /// Events the network thread reports back to the UI side, meant to be read from a `cx.spawn` task on
@@ -318,7 +357,12 @@ pub enum NetEvent {
     /// `session` is the local user's own session ID (`HandshakeOutcome::session`), needed by the state
     /// layer to tell "this is me" apart from other users in the roster.
     ServerConnected { session: u32 },
-    ServerDisconnected { reason: Option<String> },
+    /// The connection ended, or an attempt failed. `retry_in` says when the network thread tries again on its own;
+    /// `None` when it does not.
+    ServerDisconnected { cause: DisconnectCause, retry_in: Option<std::time::Duration> },
+    /// An attempt to get a lost connection back is running. Ends in [`Self::ServerConnected`],
+    /// [`Self::ServerDisconnected`] or [`Self::CertificateUntrusted`].
+    Reconnecting,
     ChannelState(ChannelState),
     ChannelRemove(ChannelRemove),
     UserState(UserState),
@@ -540,6 +584,8 @@ pub struct NetworkBridge {
     self_audio: std::cell::Cell<SelfAudioState>,
     /// The Force TCP setting (WP-R02 part 2), stamped into every connect like `self_audio`.
     force_tcp: std::cell::Cell<bool>,
+    /// The "Reconnect automatically" setting, stamped into every connect like `self_audio`.
+    auto_reconnect: std::cell::Cell<bool>,
 }
 
 /// Bundles the two live audio-thread handles every connection-level function below needs — both always
@@ -599,13 +645,14 @@ impl NetworkBridge {
                 thread: Some(thread),
                 self_audio: std::cell::Cell::new(SelfAudioState::default()),
                 force_tcp: std::cell::Cell::new(false),
+                auto_reconnect: std::cell::Cell::new(false),
             },
             event_rx,
         )
     }
 
     pub fn connect(&self, params: ConnectParams) {
-        let _ = self.commands.try_send(NetCommand::Connect { params, self_audio: self.self_audio.get(), force_tcp: self.force_tcp.get() });
+        let _ = self.commands.try_send(NetCommand::Connect { params, choices: self.start_choices() });
     }
 
     /// STEP 8.3: called from `ui::cert_trust`'s Accept button — see `NetCommand::
@@ -616,9 +663,28 @@ impl NetworkBridge {
             .try_send(NetCommand::AcceptCertificateAndConnect {
                 decision,
                 params,
-                self_audio: self.self_audio.get(),
-                force_tcp: self.force_tcp.get(),
+                choices: self.start_choices(),
             });
+    }
+
+    fn start_choices(&self) -> StartChoices {
+        StartChoices { self_audio: self.self_audio.get(), force_tcp: self.force_tcp.get(), auto_reconnect: self.auto_reconnect.get() }
+    }
+
+    /// The "Reconnect automatically" setting changed: applied to the running connection and to later ones.
+    pub fn set_auto_reconnect(&self, enabled: bool) {
+        self.auto_reconnect.set(enabled);
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetAutoReconnect(enabled));
+    }
+
+    /// Seeds the "Reconnect automatically" setting (the persisted one, at startup) without sending anything.
+    pub fn seed_auto_reconnect(&self, enabled: bool) {
+        self.auto_reconnect.set(enabled);
+    }
+
+    /// While waiting to reconnect, tries now instead of at the end of the delay.
+    pub fn reconnect_now(&self) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::ReconnectNow);
     }
 
     /// STEP 8: called from `ui::server_list`'s Disconnect action and `ui::roster`'s toolbar button —
@@ -850,21 +916,21 @@ async fn command_loop(
             command = commands.recv() => {
                 let Ok(command) = command else { break };
                 match command {
-                    NetCommand::Connect { params, self_audio, force_tcp } => {
-                        let local = local_voice(&params, voice_options, self_audio, force_tcp);
-                        active = Some(spawn_connection((params, local, None), active.take(), &connection_commands, events.clone(), audio.clone()));
+                    NetCommand::Connect { params, choices } => {
+                        let carried = first_choices(&params, voice_options, choices);
+                        active = Some(spawn_connection((params, carried, None), active.take(), &connection_commands, events.clone(), audio.clone()));
                     }
-                    NetCommand::AcceptCertificateAndConnect { decision, params, self_audio, force_tcp } => {
+                    NetCommand::AcceptCertificateAndConnect { decision, params, choices } => {
                         // Not persisted here: the attempt applies the decision in memory and saves it only
                         // after its TLS handshake has proven the server's key (see `TrustDecision`).
-                        let local = local_voice(&params, voice_options, self_audio, force_tcp);
-                        let connection = (params, local, Some(decision));
+                        let carried = first_choices(&params, voice_options, choices);
+                        let connection = (params, carried, Some(decision));
                         active = Some(spawn_connection(connection, active.take(), &connection_commands, events.clone(), audio.clone()));
                     }
                     NetCommand::Disconnect => {
                         if let Some(handle) = active.take() {
                             handle.abort();
-                            let _ = events.send(NetEvent::ServerDisconnected { reason: None }).await;
+                            let _ = events.send(NetEvent::ServerDisconnected { cause: DisconnectCause::ByUser, retry_in: None }).await;
                         }
                     }
                     // STEP 7.1: only remembered here, for whatever connection starts *next* — reaching
@@ -901,18 +967,19 @@ async fn command_loop(
     }
 }
 
-/// The local voice choices of one connect: the current voice options, the stamped self-mute/deafen
-/// state and Force TCP, and the server's remembered UDP mark with its memory key.
-fn local_voice(params: &ConnectParams, options: VoiceOptions, self_audio: SelfAudioState, force_tcp: bool) -> LocalVoice {
+/// What the first connection to a server starts with: the current voice options, the stamped choices, and the
+/// server's remembered UDP mark with its memory key.
+fn first_choices(params: &ConnectParams, options: VoiceOptions, choices: StartChoices) -> Carried {
+    let StartChoices { self_audio, force_tcp, auto_reconnect } = choices;
     let transport = TransportStart { server: params.server_key(), force_tcp, udp_known_broken: params.udp_known_broken };
-    LocalVoice { options, self_audio, transport }
+    Carried { options, self_audio, transport, auto_reconnect, channel: None }
 }
 
 /// Aborts whichever connection task `previous` names (if any) and its stale `ConnectionCommand`
 /// backlog, then spawns a fresh one — the shared shape `NetCommand::Connect` and
 /// `AcceptCertificateAndConnect` both need, factored out since it's identical either way.
 fn spawn_connection(
-    (params, local, pending): (ConnectParams, LocalVoice, Option<TrustDecision>),
+    (params, carried, pending): (ConnectParams, Carried, Option<TrustDecision>),
     previous: Option<tokio::task::JoinHandle<()>>,
     connection_commands: &async_channel::Receiver<ConnectionCommand>,
     events: async_channel::Sender<NetEvent>,
@@ -927,15 +994,7 @@ fn spawn_connection(
     // records it). A `warn` span so the fields are there under the default `warn` filter too.
     let span = tracing::warn_span!("connection", server = %format!("{}:{}", params.host, params.port), peer = tracing::field::Empty);
     tokio::task::spawn(
-        run_connection(
-            params,
-            local,
-            pending,
-            events,
-            connection_commands.clone(),
-            audio,
-        )
-        .instrument(span),
+        run_connection(params, carried, pending, events, connection_commands.clone(), audio).instrument(span),
     )
 }
 
@@ -968,17 +1027,40 @@ fn describe_connect_error(host: &str, port: u16, error: &ConnectError, overall: 
     }
 }
 
-/// Connects over TCP+TLS and runs the handshake — the one part of this module that talks to a real
-/// socket and therefore is only partly covered by `cargo test` (the timeout path is; see
-/// `drive_connection`'s tests for the rest). Mirrors `mumble-client`'s own `live_compat` example.
+/// Connects, and connects again if the connection drops ([`keep_connected`]). Ends when it gives up; a user's
+/// Disconnect, or a new connection, aborts it.
 async fn run_connection(
     params: ConnectParams,
-    local: LocalVoice,
-    pending: Option<TrustDecision>,
+    carried: Carried,
+    mut pending: Option<TrustDecision>,
     events: async_channel::Sender<NetEvent>,
     connection_commands: async_channel::Receiver<ConnectionCommand>,
     audio: AudioHandles,
 ) {
+    let (params, events, commands) = (&params, &events, &connection_commands);
+    keep_connected(carried, events, commands, |mut carried| {
+        // A decision about the certificate belongs to the first attempt, which stores it.
+        let pending = pending.take();
+        let audio = audio.clone();
+        async move {
+            let attempt = connect_once(params, &mut carried, pending, events, commands.clone(), audio).await;
+            (carried, attempt)
+        }
+    })
+    .await;
+}
+
+/// Connects over TCP+TLS and runs the handshake — the one part of this module that talks to a real
+/// socket and therefore is only partly covered by `cargo test` (the timeout path is; see
+/// `drive_connection`'s tests for the rest). Mirrors `mumble-client`'s own `live_compat` example.
+async fn connect_once(
+    params: &ConnectParams,
+    carried: &mut Carried,
+    pending: Option<TrustDecision>,
+    events: &async_channel::Sender<NetEvent>,
+    connection_commands: async_channel::Receiver<ConnectionCommand>,
+    audio: AudioHandles,
+) -> Attempt {
     // 30 s, the original client's `Settings::iConnectionTimeoutDurationMsec` default, used here as one
     // overall deadline (STEP 9.2's promise), see `run_connection_with_deadline`.
     // STEP 9.10: the real per-user pin store and the operating system's roots (loaded once per process).
@@ -987,19 +1069,10 @@ async fn run_connection(
         roots: root_store::process_roots().await,
         pending,
     };
-    run_connection_with_deadline(
-        params,
-        local,
-        trust,
-        events,
-        connection_commands,
-        audio,
-        connect::CONNECT_TIMEOUT,
-    )
-    .await;
+    connect_once_with_deadline(params, carried, trust, events, connection_commands, audio, connect::CONNECT_TIMEOUT).await
 }
 
-/// [`run_connection`] with the overall connect deadline as a parameter, so a test can use a short one.
+/// [`connect_once`] with the overall connect deadline as a parameter, so a test can use a short one.
 ///
 /// The time rules are librumble's (WP-L03): `connect_host` gives each resolved address 30 s for TCP
 /// connect plus TLS handshake (upstream's connect timer covers both) and moves on to the next address
@@ -1012,21 +1085,26 @@ async fn run_connection(
 /// [`client_cert_tls::server_trust_config`] installs from the pins of `trust.store` and `trust.roots`: a
 /// refusal becomes `NetEvent::CertificateUntrusted` before any Mumble message (no password sent) and before
 /// the client certificate is presented.
-async fn run_connection_with_deadline(
-    params: ConnectParams,
-    local: LocalVoice,
+async fn connect_once_with_deadline(
+    params: &ConnectParams,
+    carried: &mut Carried,
     trust: TrustInputs,
-    events: async_channel::Sender<NetEvent>,
+    events: &async_channel::Sender<NetEvent>,
     connection_commands: async_channel::Receiver<ConnectionCommand>,
     audio: AudioHandles,
     overall: std::time::Duration,
-) {
+) -> Attempt {
     let timeouts = Timeouts::default().with_deadline(tokio::time::Instant::now() + overall);
-    let (target_host, target_port) = (params.host.clone(), params.port);
     let failed = |error: ConnectError| {
-        let reason = describe_connect_error(&target_host, target_port, &error, overall);
-        tracing::warn!("{reason}");
-        NetEvent::ServerDisconnected { reason: Some(reason) }
+        let text = describe_connect_error(&params.host, params.port, &error, overall);
+        tracing::warn!("{text}");
+        Attempt::Failed(match error {
+            ConnectError::Handshake(HandshakeError::Rejected(reject)) => {
+                DisconnectCause::Refused { kind: reject.kind, text, retry: Box::new(params.clone()) }
+            }
+            ConnectError::InvalidServerName(_) => DisconnectCause::LocalProblem(text),
+            _ => DisconnectCause::Unreachable(text),
+        })
     };
 
     tracing::debug!(
@@ -1041,23 +1119,17 @@ async fn run_connection_with_deadline(
     // be read is never treated as empty, which would show a changed certificate as "first time seen".
     let failure = |reason: String| {
         tracing::warn!("{reason}");
-        NetEvent::ServerDisconnected {
-            reason: Some(reason),
-        }
+        Attempt::Failed(DisconnectCause::LocalProblem(reason))
     };
     let pins = match trust.store.open() {
         Ok(store) => store.pins_for(&params.host, params.port),
         Err(e) => {
-            let _ = events.send(failure(e.to_string())).await;
-            return;
+            return failure(e.to_string());
         }
     };
     if let Some(decision) = &trust.pending {
         if decision.previous() != pins.first() {
-            let _ = events
-                .send(failure(stale_decision_reason(&params.host, params.port)))
-                .await;
-            return;
+            return failure(stale_decision_reason(&params.host, params.port));
         }
     }
 
@@ -1084,8 +1156,7 @@ async fn run_connection_with_deadline(
     let tls_config = match config {
         Ok(config) => Arc::new(config),
         Err(e) => {
-            let _ = events.send(failure(e.to_string())).await;
-            return;
+            return failure(e.to_string());
         }
     };
 
@@ -1095,12 +1166,9 @@ async fn run_connection_with_deadline(
         match connect::connect_host(&params.host, params.port, tls_config, &timeouts).await {
             Ok(connected) => connected,
             Err(e) => {
-                let event = match e.pin_mismatch() {
-                    Some(mismatch) => untrusted_event(mismatch, pins, trust.roots.as_ref(), params),
-                    None => failed(e),
-                };
-                let _ = events.send(event).await;
-                return;
+                let Some(mismatch) = e.pin_mismatch() else { return failed(e) };
+                let _ = events.send(untrusted_event(mismatch, pins, trust.roots.as_ref(), params.clone())).await;
+                return Attempt::AwaitingTrust;
             }
         };
     tracing::Span::current().record("peer", tracing::field::display(peer));
@@ -1115,15 +1183,11 @@ async fn run_connection_with_deadline(
         match saved {
             Ok(true) => stored = Some(pin.clone()),
             Ok(false) => {
-                let _ = events
-                    .send(failure(stale_decision_reason(&params.host, params.port)))
-                    .await;
-                return;
+                return failure(stale_decision_reason(&params.host, params.port));
             }
             // Review M4: a pin that cannot be saved would ask again on every reconnect, forever.
             Err(e) => {
-                let _ = events.send(failure(e.to_string())).await;
-                return;
+                return failure(e.to_string());
             }
         }
     }
@@ -1164,23 +1228,22 @@ async fn run_connection_with_deadline(
         os_version: std::env::consts::ARCH.to_string(),
         ..Default::default()
     };
-    let mut credentials = handshake::Credentials::new(params.username);
-    if let Some(password) = params.password {
+    let mut credentials = handshake::Credentials::new(params.username.clone());
+    if let Some(password) = params.password.clone() {
         credentials = credentials.with_password(password);
     }
 
     let established = Connection::establish(stream, &client_info, &credentials, ConnectionOptions::default(), &timeouts).await;
     let (connection, outcome) = match established {
         Ok(result) => result,
-        Err(e) => {
-            let _ = events.send(failed(e.into())).await;
-            return;
-        }
+        Err(e) => return failed(e.into()),
     };
     tracing::debug!("handshake complete, session {}", outcome.session);
 
     let voice_setup = VoiceSetup { peer };
-    drive_connection(connection, outcome, &events, connection_commands, Some(voice_setup), local, audio).await;
+    let connected_at = ClockInstant::now();
+    let cause = drive_connection(connection, outcome, events, connection_commands, Some(voice_setup), carried, audio).await;
+    Attempt::Ended { cause, uptime: connected_at.elapsed() }
 }
 
 /// The prompt event of a refusal inside the TLS handshake (WP-R03 §1.7.3 step 3). `pins` are the ones read
@@ -1261,10 +1324,15 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     events: &async_channel::Sender<NetEvent>,
     connection_commands: async_channel::Receiver<ConnectionCommand>,
     voice_setup: Option<VoiceSetup>,
-    local: LocalVoice,
+    carried: &mut Carried,
     audio: AudioHandles,
-) {
-    let LocalVoice { options: voice_options, self_audio, transport: transport_start } = local;
+) -> DisconnectCause {
+    let Carried { options: voice_options, self_audio, transport: transport_start, .. } = carried.clone();
+    // STEP 9.21: where the previous connection to this server left the user, if this one replaces it.
+    let return_to = carried.channel.take();
+    let mut own_channel = OwnChannel::default();
+    // Set by a kick or ban, which the server follows by closing the connection.
+    let mut removed: Option<DisconnectCause> = None;
     let my_session = outcome.session;
     let _ = events.send(NetEvent::ServerConnected { session: my_session }).await;
     // Bugfix: `HandshakeOutcome::welcome_text` was already decoded by `librumble` (`ServerSync.
@@ -1394,6 +1462,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     for channel_state in outcome.channel_states {
+        own_channel.channel_state(&channel_state);
         let _ = events.send(NetEvent::ChannelState(channel_state)).await;
     }
     // STEP 9.9 (WP-R03 D-5): the users the handshake announced are the sessions whose voice plays.
@@ -1407,9 +1476,20 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     for user_state in outcome.user_states {
+        if let (Some(session), Some(channel_id)) = (user_state.session, user_state.channel_id) {
+            if session == my_session {
+                own_channel.moved_to(channel_id);
+            }
+        }
         let _ = events.send(NetEvent::UserState(user_state)).await;
     }
     let _ = events.send(NetEvent::InitialSyncComplete).await;
+    if let Some(last) = return_to.filter(|last| own_channel.should_return_to(last)) {
+        let user_state = UserState { session: Some(my_session), channel_id: Some(last.id), ..Default::default() };
+        if let Err(e) = connection.send_raw(MessageType::UserState, &user_state).await {
+            tracing::warn!("failed to ask for the previous channel: {e}");
+        }
+    }
 
     // Keep-alive and dead-connection detection, librumble's `ping::KeepAlive` (WP-L03): a TCP `Ping`
     // every 5 s, the first one 5 s from now; a tick that finds 4 unanswered (`ping::MAX_IN_FLIGHT_PINGS`,
@@ -1583,12 +1663,19 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
             event = connection.next_event() => match event {
                 Ok(Event::Message(message)) => match *message {
                     Message::ChannelState(channel_state) => {
+                        own_channel.channel_state(&channel_state);
                         let _ = events.send(NetEvent::ChannelState(channel_state)).await;
                     }
                     Message::ChannelRemove(channel_remove) => {
+                        own_channel.channel_removed(channel_remove.channel_id);
                         let _ = events.send(NetEvent::ChannelRemove(channel_remove)).await;
                     }
                     Message::UserState(user_state) => {
+                        if let (Some(session), Some(channel_id)) = (user_state.session, user_state.channel_id) {
+                            if session == my_session {
+                                own_channel.moved_to(channel_id);
+                            }
+                        }
                         // STEP 9.9 (WP-R03 D-5): a user the server announces (new or updated) is a
                         // session whose voice plays; `UserRemove` below forgets it again.
                         if let (Some(path), Some(session)) = (voice_path.as_mut(), user_state.session) {
@@ -1597,6 +1684,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         let _ = events.send(NetEvent::UserState(user_state)).await;
                     }
                     Message::UserRemove(user_remove) => {
+                        if user_remove.session == my_session {
+                            removed = Some(DisconnectCause::Removed { ban: user_remove.ban() });
+                        }
                         // A departed user's `session` is exactly the `sender_session` their voice
                         // packets carried — drop their jitter buffer now instead of waiting out
                         // `SPURT_TIMEOUT` on a stream that will never receive its terminator.
@@ -1690,6 +1780,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                     break Some(e.to_string());
                                 }
                             }
+                            if let Some(broken) = transition.and_then(TransportTransition::memory_update) {
+                                carried.transport.udp_known_broken = broken;
+                            }
                             report_transport(path.transport_state(), &mut reported_transport, transition, &server, events).await;
                         }
                     }
@@ -1767,7 +1860,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
             }
             command = connection_commands.recv() => {
                 let Ok(command) = command else { continue };
+                carried.remember(&command);
                 let result = match command {
+                    ConnectionCommand::SetAutoReconnect(_) | ConnectionCommand::ReconnectNow => Ok(()),
                     ConnectionCommand::MoveToChannel(channel_id) => {
                         let user_state =
                             UserState { session: Some(my_session), channel_id: Some(channel_id), ..Default::default() };
@@ -1922,7 +2017,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     tracing::debug!("disconnected: {}", reason.as_deref().unwrap_or("clean disconnect"));
-    let _ = events.send(NetEvent::ServerDisconnected { reason }).await;
+    carried.channel = own_channel.last();
+    removed.unwrap_or(DisconnectCause::Lost(reason))
 }
 
 /// STEP 8.1's Local Mute (sessions whose incoming voice `Mixer::render` skips) and Local Volume
@@ -2224,8 +2320,42 @@ mod tests {
         async_channel::unbounded()
     }
 
-    fn test_local_voice() -> LocalVoice {
-        LocalVoice { options: VoiceOptions::default(), self_audio: SelfAudioState::default(), transport: TransportStart::default() }
+    fn disconnected(cause: DisconnectCause) -> NetEvent {
+        NetEvent::ServerDisconnected { cause, retry_in: None }
+    }
+
+    /// One connection as [`keep_connected`] runs it without reconnection: the cause as the last event.
+    async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
+        connection: Connection<S>,
+        outcome: HandshakeOutcome,
+        events: &async_channel::Sender<NetEvent>,
+        commands: async_channel::Receiver<ConnectionCommand>,
+        voice_setup: Option<VoiceSetup>,
+        mut carried: Carried,
+        audio: AudioHandles,
+    ) {
+        let cause = super::drive_connection(connection, outcome, events, commands, voice_setup, &mut carried, audio).await;
+        events.send(disconnected(cause)).await.unwrap();
+    }
+
+    /// One attempt as the user starts it, its failure as an event.
+    async fn attempt_with_deadline(
+        params: ConnectParams,
+        mut carried: Carried,
+        trust: TrustInputs,
+        events: async_channel::Sender<NetEvent>,
+        commands: async_channel::Receiver<ConnectionCommand>,
+        audio: AudioHandles,
+        overall: std::time::Duration,
+    ) {
+        let attempt = connect_once_with_deadline(&params, &mut carried, trust, &events, commands, audio, overall).await;
+        if let Attempt::Failed(cause) | Attempt::Ended { cause, .. } = attempt {
+            events.send(disconnected(cause)).await.unwrap();
+        }
+    }
+
+    fn test_carried() -> Carried {
+        Carried { options: VoiceOptions::default(), self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }
     }
 
     fn no_audio() -> AudioHandles {
@@ -2282,9 +2412,9 @@ mod tests {
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
         let started = Instant::now();
-        run_connection_with_deadline(
+        attempt_with_deadline(
             params,
-            test_local_voice(),
+            test_carried(),
             temp_trust.inputs(None),
             events_tx,
             commands_rx,
@@ -2295,7 +2425,7 @@ mod tests {
 
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "must give up at the deadline, not hang");
         match events_rx.recv().await.unwrap() {
-            NetEvent::ServerDisconnected { reason: Some(reason) } => {
+            NetEvent::ServerDisconnected { cause: DisconnectCause::Unreachable(reason), .. } => {
                 assert!(reason.contains("timed out"), "{reason}");
                 assert!(reason.contains("TLS handshake"), "{reason}");
             }
@@ -2316,9 +2446,9 @@ mod tests {
         let temp_trust = TempTrust::new();
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        run_connection_with_deadline(
+        attempt_with_deadline(
             params,
-            test_local_voice(),
+            test_carried(),
             temp_trust.inputs(None),
             events_tx,
             commands_rx,
@@ -2327,7 +2457,7 @@ mod tests {
         )
         .await;
         match events_rx.recv().await.unwrap() {
-            NetEvent::ServerDisconnected { reason: Some(reason) } => {
+            NetEvent::ServerDisconnected { cause: DisconnectCause::Unreachable(reason), .. } => {
                 assert!(reason.starts_with(&format!("TCP connect to 127.0.0.1:{port} failed: ")), "{reason}");
             }
             other => panic!("expected a ServerDisconnected with a reason, got {other:?}"),
@@ -2406,13 +2536,13 @@ mod tests {
             Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, no_audio()).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, no_audio()).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
         assert_eq!(
             events_rx.recv().await.unwrap(),
-            NetEvent::ServerDisconnected { reason: Some("Server is not responding to TCP pings.".to_string()) }
+            disconnected(DisconnectCause::Lost(Some("Server is not responding to TCP pings.".to_string())))
         );
         assert_eq!(server.await.unwrap(), ping::MAX_IN_FLIGHT_PINGS);
     }
@@ -2456,12 +2586,12 @@ mod tests {
             Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, no_audio()).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, no_audio()).await;
 
         assert_eq!(server.await.unwrap(), 12);
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     #[tokio::test]
@@ -2527,7 +2657,7 @@ mod tests {
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
         let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
-        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2537,7 +2667,7 @@ mod tests {
             NetEvent::VoiceTransportChanged { server: String::new(), state: VoiceTransportState::Udp { confirmed: false }, transition: None }
         );
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// STEP 9.9 (WP-R03 D-5), end to end through `drive_connection`: voice plays only from sessions the
@@ -2644,7 +2774,7 @@ mod tests {
         let voice_setup = VoiceSetup {
             peer: "127.0.0.1:9".parse().unwrap(),
         };
-        let mut local = test_local_voice();
+        let mut local = test_carried();
         local.options.aec_enabled = false;
         local.transport.force_tcp = true;
         drive_connection(
@@ -2712,11 +2842,11 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// Bugfix: `ServerSync.welcome_text` (already decoded by `librumble` into `HandshakeOutcome`, never
@@ -2749,12 +2879,12 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::WelcomeText("<b>hi</b>".to_string()));
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// An empty (but present, `Some("")`) welcome text must not produce a `NetEvent::WelcomeText` at
@@ -2782,12 +2912,12 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         // No WelcomeText in between — straight to InitialSyncComplete.
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// `ServerConfig.welcome_text` (arriving over the ongoing connection, not just the handshake) must
@@ -2821,7 +2951,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2831,7 +2961,7 @@ mod tests {
             NetEvent::ServerConfig(config) => assert_eq!(config.welcome_text.as_deref(), Some("hello")),
             other => panic!("expected ServerConfig, got {other:?}"),
         }
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     #[tokio::test]
@@ -2865,7 +2995,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(
             events_rx.recv().await.unwrap(),
@@ -2876,7 +3006,7 @@ mod tests {
             NetEvent::InitialSyncComplete
         );
         match events_rx.recv().await.unwrap() {
-            NetEvent::ServerDisconnected { reason: Some(_) } => {}
+            NetEvent::ServerDisconnected { cause: DisconnectCause::Lost(Some(_)), .. } => {}
             other => panic!("expected ServerDisconnected with a reason, got {other:?}"),
         }
     }
@@ -2926,7 +3056,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         match events_rx.recv().await.unwrap() {
@@ -2938,7 +3068,7 @@ mod tests {
             other => panic!("expected UserState, got {other:?}"),
         }
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     #[tokio::test]
@@ -2992,7 +3122,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
@@ -3012,7 +3142,7 @@ mod tests {
             NetEvent::PermissionDenied(pd) => assert_eq!(pd.reason.as_deref(), Some("no")),
             other => panic!("expected PermissionDenied, got {other:?}"),
         }
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     enum ServerAnswer {
@@ -3056,10 +3186,12 @@ mod tests {
         for command in commands {
             commands_tx.send(command).await.unwrap();
         }
-        let local = LocalVoice {
+        let local = Carried {
             options: VoiceOptions { aec_enabled: false, ..Default::default() },
             self_audio: SelfAudioState::default(),
             transport: TransportStart::default(),
+            auto_reconnect: false,
+            channel: None,
         };
         let audio = AudioHandles { endpoints: None, level_stats: std::sync::Arc::default() };
         drive_connection(connection, outcome, &events_tx, commands_rx, None, local, audio).await;
@@ -3142,9 +3274,94 @@ mod tests {
                 granted(3, Permissions::ENTER),
                 NetEvent::PermissionsDropped,
                 granted(3, Permissions::ENTER | Permissions::TEXT_MESSAGE),
-                NetEvent::ServerDisconnected { reason: None },
+                disconnected(DisconnectCause::Lost(None)),
             ]
         );
+    }
+
+    /// A server that sends `channels` and `me` during the handshake; then `after`, and hangs up. Returns what the
+    /// client sent after the handshake, how the connection ended, and what it left for the next one.
+    async fn return_to(last: LastChannel, me: UserState, after: Option<UserRemove>) -> (Vec<Message>, DisconnectCause, Carried) {
+        use mumble_client::mumble_proto::tcp::ServerSync;
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            for (id, name, can_enter) in [(0, "Root", true), (3, "Lounge", true), (4, "Staff", false)] {
+                let channel = ChannelState { channel_id: Some(id), name: Some(name.into()), can_enter: Some(can_enter), ..Default::default() };
+                mumble_client::message::write_message(&mut server_io, MessageType::ChannelState, &channel).await.unwrap();
+            }
+            mumble_client::message::write_message(&mut server_io, MessageType::UserState, &me).await.unwrap();
+            let sync = ServerSync { session: Some(7), ..Default::default() };
+            mumble_client::message::write_message(&mut server_io, MessageType::ServerSync, &sync).await.unwrap();
+            if let Some(remove) = after {
+                mumble_client::message::write_message(&mut server_io, MessageType::UserRemove, &remove).await.unwrap();
+            }
+            let read = tokio::time::timeout(std::time::Duration::from_millis(200), mumble_client::message::read_message(&mut server_io)).await;
+            read.into_iter().map(Result::unwrap).collect::<Vec<_>>()
+        });
+        let (connection, outcome) = Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        let (events_tx, _events_rx) = async_channel::unbounded();
+        let (_commands_tx, commands_rx) = test_connection_commands();
+        let mut carried = Carried { channel: Some(last), ..Carried::test() };
+        let cause = super::drive_connection(connection, outcome, &events_tx, commands_rx, None, &mut carried, no_audio()).await;
+        (server.await.unwrap(), cause, carried)
+    }
+
+    fn channel(id: u32, name: &str) -> LastChannel {
+        LastChannel { id, name: name.into() }
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_goes_back_to_the_last_channel_if_it_can() {
+        let me = UserState { session: Some(7), name: Some("me".into()), channel_id: Some(0), ..Default::default() };
+        let (sent, cause, carried) = return_to(channel(3, "Lounge"), me.clone(), None).await;
+        match &sent[..] {
+            [Message::UserState(state)] => assert_eq!((state.session, state.channel_id), (Some(7), Some(3))),
+            other => panic!("expected one move, got {other:?}"),
+        }
+        assert_eq!(cause, DisconnectCause::Lost(None));
+        assert_eq!(carried.channel, Some(channel(0, "Root")), "the server never confirmed the move");
+
+        let there = UserState { channel_id: Some(3), ..me.clone() };
+        let (sent, _, carried) = return_to(channel(3, "Lounge"), there, None).await;
+        assert!(sent.is_empty(), "already there: {sent:?}");
+        assert_eq!(carried.channel, Some(channel(3, "Lounge")));
+
+        for last in [channel(4, "Staff"), channel(3, "Renamed"), channel(9, "Gone")] {
+            let (sent, _, _) = return_to(last.clone(), me.clone(), None).await;
+            assert!(sent.is_empty(), "{last:?}: {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kick_is_told_from_a_lost_connection() {
+        let me = UserState { session: Some(7), channel_id: Some(0), ..Default::default() };
+        for (session, ban, expected) in [
+            (7, Some(false), DisconnectCause::Removed { ban: false }),
+            (7, Some(true), DisconnectCause::Removed { ban: true }),
+            (8, Some(true), DisconnectCause::Lost(None)),
+        ] {
+            let kick = UserRemove { session, ban, ..Default::default() };
+            let (_, cause, _) = return_to(channel(0, "Root"), me.clone(), Some(kick)).await;
+            assert_eq!(cause, expected);
+        }
+    }
+
+    #[test]
+    fn the_next_connection_starts_with_the_choices_made_during_this_one() {
+        let mut carried = Carried::test();
+        for command in [
+            ConnectionCommand::SetSelfMute(true),
+            ConnectionCommand::SetSelfDeaf(true),
+            ConnectionCommand::SetForceTcp(true),
+            ConnectionCommand::SetAutoReconnect(false),
+        ] {
+            carried.remember(&command);
+        }
+        assert_eq!(carried.self_audio, SelfAudioState { mute: true, deaf: true });
+        assert!(carried.transport.force_tcp);
+        assert!(!carried.auto_reconnect);
     }
 
     /// B1 of WP-R04: a mute can be lifted, and only what silences the user is sent.
@@ -3198,12 +3415,12 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::MoveToChannel(12)).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// Review M9: a self-muted (or deafened) user's state reaches the server right after `ServerSync`,
@@ -3238,7 +3455,7 @@ mod tests {
         let (events_tx, _events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = async_channel::unbounded();
         let self_audio = SelfAudioState { mute: false, deaf: true };
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio, transport: TransportStart::default() }, no_audio()).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio, transport: TransportStart::default(), auto_reconnect: false, channel: None }, no_audio()).await;
         server.await.unwrap();
     }
 
@@ -3264,7 +3481,7 @@ mod tests {
         assert!(!bridge.force_tcp.get());
 
         let params = ConnectParams { host: "voice.example.org".into(), port: 64738, username: "u".into(), password: None, identity: None, udp_known_broken: true };
-        let local = local_voice(&params, VoiceOptions::default(), SelfAudioState::default(), true);
+        let local = first_choices(&params, VoiceOptions::default(), StartChoices { self_audio: SelfAudioState::default(), force_tcp: true, auto_reconnect: false });
         assert_eq!(local.transport, TransportStart { server: "voice.example.org:64738".into(), force_tcp: true, udp_known_broken: true });
     }
 
@@ -3301,12 +3518,12 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SendTextMessage { channel_id: 3, html: "<b>hi</b>".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// STEP 8.1: `ConnectionCommand::KickUser` is sent as a `UserRemove` with `ban: Some(false)`.
@@ -3344,12 +3561,12 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::KickUser { session: 9, reason: "spamming".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// STEP 8.1: `ConnectionCommand::MoveUserToChannel` targets the given `session`, distinct from
@@ -3387,12 +3604,12 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::MoveUserToChannel { session: 9, channel_id: 0 }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// STEP 8.1: `ConnectionCommand::BanUser` is the same wire shape as `KickUser` with `ban: Some(true)`.
@@ -3429,12 +3646,12 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::BanUser { session: 9, reason: "abuse".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// STEP 8.1: `ConnectionCommand::SetUserMute` targets the given `session`, never `my_session` —
@@ -3473,12 +3690,12 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SetUserMute { session: 9, change: MuteChange::Mute }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// STEP 8.1: `ConnectionCommand::ToggleChannelListening` always targets the local user's own
@@ -3517,12 +3734,12 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::ToggleChannelListening { channel_id: 12, listening: true }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// STEP 8.1: `ConnectionCommand::SendPrivateMessage` populates `TextMessage.session`, never
@@ -3561,12 +3778,12 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SendPrivateMessage { sessions: vec![9], html: "hi there".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// STEP 8.1: `ConnectionCommand::SendChannelMessage { recursive: true, .. }` populates `tree_id`
@@ -3607,12 +3824,12 @@ mod tests {
             .await
             .unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, LocalVoice { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { options: VoiceOptions { aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     /// STEP 7.1: `ConnectionCommand::UpdateVoiceOptions` reaching a connection that actually has a live
@@ -3660,7 +3877,7 @@ mod tests {
             .unwrap();
 
         let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
-        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), LocalVoice { options: VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), Carried { options: VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, self_audio: SelfAudioState::default(), transport: TransportStart::default(), auto_reconnect: false, channel: None }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3670,7 +3887,7 @@ mod tests {
             NetEvent::VoiceTransportChanged { server: String::new(), state: VoiceTransportState::Udp { confirmed: false }, transition: None }
         );
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
-        assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerDisconnected { reason: None });
+        assert_eq!(events_rx.recv().await.unwrap(), disconnected(DisconnectCause::Lost(None)));
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -3833,10 +4050,12 @@ mod tests {
             endpoints: Some(std::sync::Arc::new(std::sync::Mutex::new(endpoints))),
             level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()),
         };
-        let local = LocalVoice {
+        let local = Carried {
             options: VoiceOptions { transmit_mode: TransmitMode::Continuous, aec_enabled: false, ..Default::default() },
             self_audio: SelfAudioState::default(),
             transport: TransportStart { server: "rig:64738".into(), force_tcp: rig.force_tcp, udp_known_broken: rig.udp_known_broken },
+            auto_reconnect: false,
+            channel: None,
         };
 
         let collector = tokio::spawn(async move {
@@ -4350,9 +4569,7 @@ mod tests {
 
         fn disconnect_reason(events: &[NetEvent]) -> &str {
             match events {
-                [NetEvent::ServerDisconnected {
-                    reason: Some(reason),
-                }] => reason,
+                [NetEvent::ServerDisconnected { cause: DisconnectCause::LocalProblem(reason) | DisconnectCause::Unreachable(reason), .. }] => reason,
                 other => panic!("expected one ServerDisconnected with a reason, got {other:?}"),
             }
         }
@@ -4372,9 +4589,9 @@ mod tests {
         async fn attempt(params: ConnectParams, trust: TrustInputs) -> Vec<NetEvent> {
             let (events_tx, events_rx) = async_channel::unbounded();
             let (_commands_tx, commands_rx) = test_connection_commands();
-            run_connection_with_deadline(
+            attempt_with_deadline(
                 params,
-                test_local_voice(),
+                test_carried(),
                 trust,
                 events_tx,
                 commands_rx,
@@ -4648,9 +4865,7 @@ mod tests {
 
             let events = attempt(params("127.0.0.1", port), trust.inputs(None)).await;
             match events.as_slice() {
-                [NetEvent::ServerDisconnected {
-                    reason: Some(reason),
-                }] => assert!(reason.contains("was damaged"), "{reason}"),
+                [NetEvent::ServerDisconnected { cause: DisconnectCause::LocalProblem(reason) | DisconnectCause::Unreachable(reason), .. }] => assert!(reason.contains("was damaged"), "{reason}"),
                 other => panic!("expected the store message, got {other:?}"),
             }
             let accepted =
