@@ -79,14 +79,14 @@ pub(crate) fn open_access_rules(channel_id: u32, roster: Entity<RosterView>, net
     editor.update(cx, |editor, _| editor.id = Some(id));
 }
 
-/// What the user can choose a rule to be for. The last three are completed by a text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the user can choose a rule to be for. The last four are completed in a second field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Everyone,
     Registered,
     InChannel,
     InSubChannels,
-    Group(String),
+    Group,
     User,
     Token,
     Other,
@@ -99,7 +99,7 @@ impl Choice {
             Subject::Registered => Self::Registered,
             Subject::InChannel => Self::InChannel,
             Subject::InSubChannels => Self::InSubChannels,
-            Subject::Group(name) => Self::Group(name.clone()),
+            Subject::Group(_) => Self::Group,
             Subject::User(_) => Self::User,
             Subject::Token(_) => Self::Token,
             Subject::Other(_) => Self::Other,
@@ -112,22 +112,21 @@ impl Choice {
             Self::Registered => "Registered users".into(),
             Self::InChannel => "Users in the channel".into(),
             Self::InSubChannels => "Users in the sub-channels".into(),
-            Self::Group(name) => format!("Group {name}").into(),
+            Self::Group => "A group".into(),
             Self::User => "A user".into(),
             Self::Token => "Who has an access token".into(),
             Self::Other => "Other".into(),
         }
     }
 
-    /// The whole answer, if no text has to complete it.
+    /// The whole answer, if no second field has to complete it.
     fn subject(&self) -> Option<Subject> {
         Some(match self {
             Self::Everyone => Subject::Everyone,
             Self::Registered => Subject::Registered,
             Self::InChannel => Subject::InChannel,
             Self::InSubChannels => Subject::InSubChannels,
-            Self::Group(name) => Subject::Group(name.clone()),
-            Self::User | Self::Token | Self::Other => return None,
+            Self::Group | Self::User | Self::Token | Self::Other => return None,
         })
     }
 }
@@ -155,6 +154,7 @@ struct Draft {
 impl Draft {
     fn problem(&self) -> SharedString {
         match self.choice {
+            Choice::Group => "Choose a group.",
             Choice::User if self.text.is_empty() => "Write the name of a registered user.",
             Choice::User if self.is_unknown => return format!("There is no registered user called {}.", self.text).into(),
             Choice::User => "Looking for this user…",
@@ -176,8 +176,10 @@ struct Row {
 /// The fields that say who the selected rule is for.
 struct WhoFields {
     choice: Entity<SelectState<SearchableVec<Choice>>>,
+    /// The groups to choose from, for [`Choice::Group`].
+    group: Entity<SelectState<SearchableVec<SharedString>>>,
     text: Entity<InputState>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -443,25 +445,41 @@ impl RulesEditor {
         self.selected = key;
         self.who = self.selected_row().map(|row| {
             match &row.draft {
-                Some(draft) => (draft.choice.clone(), draft.text.clone()),
+                Some(draft) => (draft.choice, draft.text.clone()),
                 None => (Choice::of(&row.rule.subject), self.subject_text(&row.rule.subject)),
             }
         }).map(|(chosen, text)| {
-            let mut choices = vec![Choice::Everyone, Choice::Registered, Choice::InChannel, Choice::InSubChannels];
-            choices.extend(self.groups.iter().map(|group| Choice::Group(group.name.clone())));
-            // The rule can name a group that is gone.
-            if !choices.contains(&chosen) && matches!(chosen, Choice::Group(_)) {
-                choices.push(chosen.clone());
-            }
-            choices.extend([Choice::User, Choice::Token, Choice::Other]);
+            let choices = vec![
+                Choice::Everyone,
+                Choice::Registered,
+                Choice::InChannel,
+                Choice::InSubChannels,
+                Choice::Group,
+                Choice::User,
+                Choice::Token,
+                Choice::Other,
+            ];
             let at = choices.iter().position(|choice| *choice == chosen).map(|row| IndexPath::default().row(row));
             let choice = cx.new(|cx| SelectState::new(SearchableVec::new(choices), at, window, cx).searchable(true));
+            let mut groups: Vec<SharedString> = self.groups.iter().map(|group| group.name.clone().into()).collect();
+            // The rule can name a group that is gone.
+            if chosen == Choice::Group && !text.is_empty() && !groups.contains(&text) {
+                groups.push(text.clone());
+            }
+            let at = groups.iter().position(|group| chosen == Choice::Group && *group == text).map(|row| IndexPath::default().row(row));
+            let group = cx.new(|cx| SelectState::new(SearchableVec::new(groups), at, window, cx).searchable(true));
             let text = cx.new(|cx| InputState::new(window, cx).default_value(text));
             let subscriptions = [
                 cx.subscribe_in(&choice, window, |editor, _, event: &SelectEvent<SearchableVec<Choice>>, window, cx| {
                     let SelectEvent::Confirm(chosen) = event;
-                    if let Some(chosen) = chosen.clone() {
+                    if let Some(chosen) = *chosen {
                         editor.choose(chosen, window, cx);
+                    }
+                }),
+                cx.subscribe(&group, |editor, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                    let SelectEvent::Confirm(chosen) = event;
+                    if let Some(name) = chosen {
+                        editor.choose_group(name, cx);
                     }
                 }),
                 cx.subscribe(&text, |editor, _, event: &InputEvent, cx| {
@@ -470,13 +488,14 @@ impl RulesEditor {
                     }
                 }),
             ];
-            WhoFields { choice, text, _subscriptions: subscriptions }
+            WhoFields { choice, group, text, _subscriptions: subscriptions }
         });
         cx.notify();
     }
 
     fn subject_text(&self, subject: &Subject) -> SharedString {
         match subject {
+            Subject::Group(name) => SharedString::from(name.clone()),
             Subject::User(id) => self.user_name(*id),
             Subject::Token(token) => SharedString::from(token.as_str().to_string()),
             Subject::Other(text) => SharedString::from(text.clone()),
@@ -493,21 +512,33 @@ impl RulesEditor {
             }
             None => {
                 row.draft = Some(Draft { choice, text: SharedString::default(), is_unknown: false });
-                if let Some(who) = &self.who {
-                    who.text.update(cx, |text, cx| {
+                match &self.who {
+                    Some(who) if choice == Choice::Group => who.group.update(cx, |group, cx| {
+                        group.set_selected_index(None, window, cx);
+                        group.focus(window, cx);
+                    }),
+                    Some(who) => who.text.update(cx, |text, cx| {
                         text.set_value("", window, cx);
                         text.focus(window, cx);
-                    });
+                    }),
+                    None => {}
                 }
             }
         }
         self.changed(cx);
     }
 
+    fn choose_group(&mut self, name: &SharedString, cx: &mut Context<Self>) {
+        let Some(row) = self.selected_mut() else { return };
+        row.rule.subject = Subject::Group(name.to_string());
+        row.draft = None;
+        self.changed(cx);
+    }
+
     fn on_who_text(&mut self, cx: &mut Context<Self>) {
         let Some(who) = &self.who else { return };
         let text = who.text.read(cx).value();
-        let Some(choice) = who.choice.read(cx).selected_value().cloned() else { return };
+        let Some(choice) = who.choice.read(cx).selected_value().copied() else { return };
         let subject = match choice {
             Choice::User => self.user_called(&text).map(Subject::User),
             Choice::Token => Token::new(&text).map(Subject::Token),
@@ -640,6 +671,7 @@ impl RulesEditor {
             (Some(draft), _) if draft.text.is_empty() => (choice_icon(&draft.choice), draft.choice.title()),
             (Some(draft), _) => (choice_icon(&draft.choice), draft.text.clone()),
             (None, subject @ (Subject::User(_) | Subject::Other(_))) => (choice_icon(&Choice::of(subject)), self.subject_text(subject)),
+            (None, Subject::Group(name)) => (choice_icon(&Choice::Group), format!("Group {name}").into()),
             (None, Subject::Token(token)) => (choice_icon(&Choice::Token), format!("Token {}", token.as_str()).into()),
             (None, subject) => (choice_icon(&Choice::of(subject)), Choice::of(subject).title()),
         };
@@ -701,7 +733,7 @@ impl RulesEditor {
             return div().flex_1().min_w_0().text_sm().text_color(cx.theme().muted_foreground).child(text).into_any_element();
         };
         let fixed = row.rule.inherited;
-        let needs_text = who.choice.read(cx).selected_value().is_some_and(|choice| choice.subject().is_none());
+        let chosen = who.choice.read(cx).selected_value().copied();
         let applies = |id: &'static str, label: &'static str, checked: bool| Checkbox::new(id).label(label).checked(checked).disabled(fixed);
         let place = h_flex()
             .gap_4()
@@ -720,7 +752,14 @@ impl RulesEditor {
             })));
         let who_label = "Who the rule is for";
         let choice = Select::new(&who.choice).accessibility_label(who_label).search_placeholder("Search").disabled(fixed);
-        let text = needs_text.then(|| Input::new(&who.text).aria_label("Name").disabled(fixed));
+        let second = match chosen {
+            Some(Choice::Group) => {
+                let groups = Select::new(&who.group).accessibility_label("Group").placeholder("Choose a group").search_placeholder("Search");
+                Some(groups.disabled(fixed).into_any_element())
+            }
+            Some(choice) if choice.subject().is_none() => Some(Input::new(&who.text).aria_label("Name").disabled(fixed).into_any_element()),
+            _ => None,
+        };
         let mut permissions: Vec<AnyElement> = IN_CHANNEL.iter().map(|description| self.permission(row, description, cx)).collect();
         if self.is_root() {
             permissions.push(heading("On the whole server", cx).into_any_element());
@@ -732,7 +771,7 @@ impl RulesEditor {
             .gap_3()
             .child(
                 v_flex().gap_1().child(div().text_sm().child(who_label)).child(
-                    h_flex().gap_2().child(div().flex_1().min_w_0().child(choice)).children(text.map(|text| div().flex_1().min_w_0().child(text))),
+                    h_flex().gap_2().child(div().flex_1().min_w_0().child(choice)).children(second.map(|field| div().flex_1().min_w_0().child(field))),
                 ),
             )
             .child(v_flex().gap_1().child(div().text_sm().child("Where it applies")).child(place))
@@ -1042,6 +1081,29 @@ mod tests {
         editor.read_with(cx, |editor, _| assert_eq!(subjects(editor)[1], Subject::parse("#word")));
         write_who(&editor, Choice::Other, "~sub,0,1", cx);
         editor.read_with(cx, |editor, _| assert_eq!(subjects(editor)[1], Subject::Other("~sub,0,1".into())));
+    }
+
+    #[gpui::test]
+    async fn a_group_is_chosen_in_a_field_of_its_own(cx: &mut gpui::TestAppContext) {
+        let (editor, roster, cx) = editor(cx);
+        answer(&roster, RulesAnswer::Present(rules()), cx);
+        let group = |cx: &mut gpui::VisualTestContext| {
+            editor.read_with(cx, |editor, cx| editor.who.as_ref().and_then(|who| who.group.read(cx).selected_value().cloned()))
+        };
+        editor.update_in(cx, |editor, window, cx| editor.choose(Choice::Group, window, cx));
+        assert_eq!(state(&editor, cx).1.as_deref(), Some("Choose a group."));
+        assert_eq!(group(cx), None);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.choose_group(&"staff".into(), cx);
+            assert_eq!(subjects(editor)[1], Subject::Group("staff".into()));
+            editor.select(editor.selected, window, cx);
+        });
+        assert_eq!(group(cx).as_deref(), Some("staff"));
+        assert_eq!(state(&editor, cx), (true, None));
+
+        // The channel has no group "admin" any more, but the rule still names it.
+        editor.update_in(cx, |editor, window, cx| editor.select(Some(editor.rows[0].key), window, cx));
+        assert_eq!(group(cx).as_deref(), Some("admin"));
     }
 
     #[gpui::test]

@@ -12,6 +12,9 @@ Wave 9 of `WP-R04-parity-waves.md`, planned in `WP-R13-access-rules.md`. Done on
   something without a word, the window says so and shows what the server has.
 - The rules of the channels above are shown grey and cannot be changed there.
 
+- A rule for a group is chosen in two steps, as for a user: "A group", then which one in a second field (owner's remark after the
+  first build, which listed every group among the kinds).
+
 ## How
 
 - `net/access_rules.rs`: the rules as rumble's own types. What rumble does not understand goes back to the server as it came.
@@ -27,7 +30,7 @@ Wave 9 of `WP-R04-parity-waves.md`, planned in `WP-R13-access-rules.md`. Done on
 
 ## Checks
 
-- 873 tests; clippy with only the known `enum_variant_names`.
+- 874 tests; clippy with only the known `enum_variant_names`.
 - On the official server 1.5.517, with its database read after each step: a password set, changed, refused and removed; the padlock
   for another user; a group with a member and a rule that lets it in, seen by that member; the question when another user changed
   the rules, and replacing theirs; a name that nobody has; the menu for a user who may change one channel only; the root's own
