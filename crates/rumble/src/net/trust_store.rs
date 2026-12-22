@@ -2,7 +2,7 @@
 //! certificate the user accepted, the SHA-256 pin of that leaf certificate, as a
 //! [`mumble_client::tls::CertificatePin`].
 //!
-//! **The rule (WP-R03 §1.7.3, owner decision D-2 (E)).** `net::bridge::run_connection` reads the pins of the
+//! **The rule (WP-R03 §1.7.3, owner decision D-2 (E)).** `net::connect::run_connection` reads the pins of the
 //! server before the TCP connect and installs them in the TLS verifier:
 //! - a server **with** a stored pin is accepted only when its leaf matches the pin; any other certificate,
 //!   publicly valid or not, stops the handshake and asks ("Certificate changed");

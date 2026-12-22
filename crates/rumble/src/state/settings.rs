@@ -170,7 +170,7 @@ pub struct Settings {
 #[serde(default)]
 pub struct LocalUserPrefs {
     /// Silences this user's incoming voice locally (STEP 8.1's "real" Local Mute — see
-    /// `net::bridge::ConnectionCommand::SetLocalMute`), independent of any server-side mute and of
+    /// `net::command::ConnectionCommand::SetLocalMute`), independent of any server-side mute and of
     /// `local_volume` below (muted overrides whatever volume is set, rather than the two multiplying).
     pub local_mute: bool,
     /// Drops this user's chat messages as they arrive (`main.rs`'s `NetEvent::TextMessage` handler); the ones
@@ -187,7 +187,7 @@ pub struct LocalUserPrefs {
     pub friend_name: Option<String>,
     /// Local playback gain multiplier for this user's incoming voice (STEP 8.1's "Local Volume" menu
     /// item), `1.0` = unchanged. Independent of `local_mute` — see that field's doc. Wired the same way
-    /// as Local Mute: `net::bridge::ConnectionCommand::SetLocalVolume` updates a plain `HashMap<u32,
+    /// as Local Mute: `net::command::ConnectionCommand::SetLocalVolume` updates a plain `HashMap<u32,
     /// f32>` inside `drive_connection`, consulted by `Mixer::render`/`JitterBuffer::render_into`.
     pub local_volume: f32,
 }

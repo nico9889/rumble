@@ -24,7 +24,7 @@
 //!
 //! **Single writer per field at any given time, by construction, not by anything in this module**: a
 //! live connection's `VoicePath` and the connection-independent `LoopbackController` both hold an
-//! `Arc<LevelStats>` reachable from the same `AudioController`, but `net::bridge`'s own mutual-exclusion
+//! `Arc<LevelStats>` reachable from the same `AudioController`, but the network thread's own mutual-exclusion
 //! between the two (`ConnectionCommand::SetLoopbackEnabled`'s doc — they already can't run at once, both
 //! wanting the same physical capture ring) means this module never has two producers racing the same
 //! field. `Relaxed` would tolerate that anyway (each field is independently just "last write wins", no

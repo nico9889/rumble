@@ -1,14 +1,13 @@
 //! The voice transport glue (STEP 6b): owns the `tokio::net::UdpSocket` and `mumble_client::voice::
 //! VoiceSession`, plus librumble's sans-IO transport policy and resync rule (`transport::
 //! TransportPolicy`, `voice::ResyncRule`; WP-L05, WP-R02 part 2), and the outgoing `frame_number`
-//! sequence. Driven entirely from `bridge::drive_connection`'s `select!` loop — this
-//! module has no event loop of its own, mirroring `bridge.rs`'s own precedent of keeping policy at the
-//! call site rather than inside the library type.
+//! sequence. Driven entirely from the `select!` loop of `net::connection` — this module has no event loop
+//! of its own.
 //!
 //! **Phase 1** proved the crypto/UDP wiring against a real server before any audio device was
 //! touched (outgoing audio was a synthetic test tone; incoming was only logged). **Phase 2** added
 //! real jitter-buffered playback: incoming `VoiceEvent::Audio` feeds a per-connection [`JitterBuffer`],
-//! rendered by `bridge.rs`'s pump tick through a `Mixer` into the playback ring. **Phase 3** replaces
+//! rendered by `net::connection`'s pump tick through a `Mixer` into the playback ring. **Phase 3** replaces
 //! the synthetic tone with real microphone capture, gated by push-to-talk: [`VoicePath::drain_capture`]
 //! is synchronous on purpose (see its own doc) so the caller can run it while holding the
 //! `VoiceEndpoints` mutex guard, then encode+send the frames it returns via [`VoicePath::encode_frame`]
@@ -42,7 +41,7 @@ use crate::audio::meter::{peak_amplitude, LevelStats};
 use crate::audio::vad::{Vad, VadGate};
 use crate::audio::{SAMPLE_RATE, SAMPLES_PER_10MS};
 
-/// Re-exported so `bridge.rs` can write `voice::build_resync_request()` against this module (which it
+/// Re-exported so `net::connection` can write `voice::build_resync_request()` against this module (which it
 /// already imports for `VoicePath`/`VoiceSetup`/`Transport`) instead of also importing
 /// `mumble_client::voice` under a distinct name.
 pub use mumble_client::voice::{build_resync_request, MAX_UDP_PACKET_SIZE};
@@ -214,7 +213,7 @@ fn default_vad_threshold() -> f32 {
 /// -> `command_loop` -> `run_connection` -> `drive_connection` -> `VoicePath::start`) — keeps that
 /// chain's parameter count from growing every time a new toggle is added. STEP 7.1: no longer read
 /// once from env vars at startup — persisted in `state::settings::Settings` and hot-applied to a live
-/// `VoicePath` via [`VoicePath::update_options`] (see `net::bridge`'s `ConnectionCommand::
+/// `VoicePath` via [`VoicePath::update_options`] (see `ConnectionCommand::
 /// UpdateVoiceOptions`), so this type deliberately stays a plain `Copy` value passed over the existing
 /// command channels rather than wrapped in `Arc<Mutex<_>>` — nothing here needs shared *mutable* state,
 /// only a fresh value delivered to whoever is listening.
@@ -494,7 +493,7 @@ fn transport_mode(force_tcp: bool) -> TransportMode {
     if force_tcp { TransportMode::ForceTcp } else { TransportMode::Auto }
 }
 
-/// One received voice event, classified enough for `drive_connection` to log/act on without reaching
+/// One received voice event, classified enough for `net::connection` to log/act on without reaching
 /// back into `VoiceSession`/`JitterBuffer` itself. `Audio`'s `pcm` is deliberately not carried here —
 /// `handle_incoming` already fed it to the jitter buffer, so this is just enough to log.
 #[derive(Debug)]
@@ -576,9 +575,8 @@ impl Destination {
 }
 
 /// The per-connection voice pipeline: one `VoiceSession`, librumble's transport policy and resync rule
-/// (WP-L05, ADR-0052), and outgoing `frame_number` sequencing. Does not own the `UdpSocket` — `drive_connection` does, exactly like it
-/// already owns the TCP `Connection` — so this stays a plain value `drive_connection`'s `select!` can
-/// borrow disjointly from the socket.
+/// (WP-L05, ADR-0052), and outgoing `frame_number` sequencing. Does not
+/// own the `UdpSocket`, which `net::connection` keeps next to it — so its `select!` can wait on the socket.
 pub struct VoicePath {
     session: VoiceSession,
     /// When a UDP datagram that does not decrypt asks for a crypt resync (upstream's rule: more than
@@ -647,7 +645,7 @@ pub struct VoicePath {
     /// [`Self::should_transmit`] — `ui::vu_meter` polls the same `Arc` from the gpui thread.
     level_stats: Arc<LevelStats>,
     /// Bugfix (user-reported, live-tested): server-side self-mute used to only ever reach the server
-    /// (`UserState.self_mute`, `net::bridge::ConnectionCommand::SetSelfMute`) — nothing in this pipeline
+    /// (`UserState.self_mute`, `net::command::ConnectionCommand::SetSelfMute`) — nothing in this pipeline
     /// knew about it, so a self-muted user kept transmitting real audio and kept lighting up the
     /// "talking" indicator. Mirrors the original client's own gate exactly (`AudioInput.cpp:993-997`:
     /// `bMute` forces `bIsSpeech = false`, unconditionally, regardless of PTT/VAD/Continuous): set via
@@ -787,7 +785,7 @@ impl VoicePath {
 
     /// Bugfix: applies the local user's self-mute state — see [`Self::self_mute`]'s doc for why this
     /// needs to reach `VoicePath` at all (it used to only ever reach the server). Called from
-    /// `drive_connection`'s `ConnectionCommand::SetSelfMute` handler, the same command that already
+    /// `net::connection`'s `ConnectionCommand::SetSelfMute` handler, the same command that already
     /// sends the `UserState` delta to the server.
     pub fn set_self_mute(&mut self, muted: bool) {
         self.self_mute = muted;
@@ -811,7 +809,7 @@ impl VoicePath {
 
     /// STEP 7.1: applies a new [`VoiceOptions`] to this already-running connection — the hot-apply half
     /// of the settings page (the other half, a fresh connection picking up the latest options at
-    /// `start` time, is `net::bridge::command_loop`'s job). Rebuilds `dsp` from scratch (cheap — no
+    /// `start` time, is `net::command_loop`'s job). Rebuilds `dsp` from scratch (cheap — no
     /// device I/O, see `DspStage`'s doc) and the VAD/gate pair if the transmit mode changed; a `Voice`
     /// mode change that only adjusts the threshold also rebuilds them, discarding the gate's hangover
     /// state — an acceptable cost for an infrequent settings change, not a hot path.
@@ -885,7 +883,7 @@ impl VoicePath {
         }
     }
 
-    /// The jitter buffer every remote speaker's incoming audio feeds — rendered by `bridge.rs`'s pump
+    /// The jitter buffer every remote speaker's incoming audio feeds — rendered by `net::connection`'s pump
     /// tick through a `Mixer` into the playback ring, and by `Message::UserRemove` handling to drop a
     /// departed user's stream immediately instead of waiting for the spurt timeout.
     pub fn jitter_mut(&mut self) -> &mut JitterBuffer {
@@ -1088,14 +1086,14 @@ impl VoicePath {
 
     /// STEP 6c phase 3: feeds the mixed far-end (playback) signal to the DSP's render-side pipeline
     /// — see `audio::dsp::DspStage::process_render`'s doc for why this doesn't change what's actually
-    /// played. `bridge.rs`'s pump tick calls this only when a rendered block was actually pushed to
+    /// played. `net::connection`'s pump tick calls this only when a rendered block was actually pushed to
     /// the playback device (not when self-deafened and discarded — feeding a reference for audio that
     /// was never really played would misinform the echo model).
     pub fn process_render(&mut self, far_end_mono: &[i16]) {
         self.dsp.process_render(far_end_mono);
     }
 
-    /// STEP 6c phase 3: sets the AEC delay estimate — see `net::bridge`'s pump tick for how it's
+    /// STEP 6c phase 3: sets the AEC delay estimate — see `net::connection`'s pump tick for how it's
     /// derived from the capture/playback ring fill levels.
     pub fn set_echo_delay_ms(&mut self, delay_ms: i32) {
         self.dsp.set_delay_ms(delay_ms);
@@ -1137,7 +1135,7 @@ impl VoicePath {
     /// [`Self::encode_tunnel_frame`] instead: the tunnel carries the plaintext packet, not these bytes. Bugfix: this used to always send straight over the `UdpSocket`
     /// unconditionally, so voice stopped working entirely whenever UDP was lost, even though a TCP
     /// fallback (`Connection::send_udp_tunnel`) has existed since §5.1 for exactly this case — nothing
-    /// ever routed through it. Pure encoding + no I/O now, so `drive_connection` (the only place that
+    /// ever routed through it. Pure encoding + no I/O now, so `net::connection` (the only place that
     /// holds both the `UdpSocket` and the TCP `Connection`) can decide which transport to use per
     /// [`Self::route`] and send the result itself. The returned slice borrows a
     /// scratch buffer that the next encode overwrites (STEP 9.6: no allocation per packet).
@@ -1283,7 +1281,7 @@ impl VoicePath {
     }
 
     /// Routes a `Message::CryptSetup` arriving over the *ongoing* connection (§6.1 point 4 shapes
-    /// 2/3). Returns the classified shape so `drive_connection` can react to `UnexpectedShape` by
+    /// 2/3). Returns the classified shape so `net::connection` can react to `UnexpectedShape` by
     /// sending `voice::build_decrypt_iv_reply` back over TCP.
     pub fn apply_crypt_setup_update(
         &mut self,

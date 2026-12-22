@@ -13,8 +13,10 @@ use mumble_client::handshake::RejectKind;
 use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
 use tokio::time::Instant;
 
-use crate::net::bridge::{Carried, ConnectParams, ConnectionCommand, NetEvent};
+use crate::net::command::ConnectionCommand;
+use crate::net::event::NetEvent;
 use crate::net::listening::{apply_listening, listening_volume};
+use crate::net::start::{Carried, ConnectParams};
 
 /// Why a connection ended, or an attempt to make one failed.
 #[derive(Debug, Clone, PartialEq)]
