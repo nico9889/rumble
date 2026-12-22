@@ -50,7 +50,7 @@ use crate::ui::roster::PermissionsChanged;
 use crate::ui::roster_menu::{may_administer, ROOT_CHANNEL};
 use crate::ui::{audio_wizard, server_list, settings, talking_ui, RosterView};
 
-actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, EditAccessTokens, ShowServerInformation, ShowBanList, ShowRegisteredUsers, ToggleHiddenChannels]);
+actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, EditAccessTokens, ShowServerInformation, ShowBanList, ShowRegisteredUsers, ToggleHiddenChannels, ToggleEmptyChannels, FindInTree]);
 
 /// Builds the menu bar and wires the actions it dispatches. Returns the `Entity` to place in
 /// `RumbleWindow`'s `TitleBar`. Deliberately does **not** apply the persisted Talking UI visibility —
@@ -85,6 +85,14 @@ pub fn init(
         let roster = roster.clone();
         move |_: &ToggleHiddenChannels, cx: &mut App| {
             roster.update(cx, |view, cx| view.toggle_hidden_channels(cx));
+            update_menu(&app_menu_bar, &roster, cx);
+        }
+    });
+
+    cx.on_action({
+        let (app_menu_bar, roster) = (app_menu_bar.clone(), roster.clone());
+        move |_: &ToggleEmptyChannels, cx: &mut App| {
+            roster.update(cx, |view, cx| view.toggle_empty_channels(cx));
             update_menu(&app_menu_bar, &roster, cx);
         }
     });
@@ -170,8 +178,7 @@ fn build_menus(roster: &RosterView, cx: &App) -> Vec<Menu> {
     let connected = status.connected_target().is_some();
     vec![
         // STEP 8: mirrors the original client's own "Server" menu (`MainWindow.ui`'s `menuServer`) —
-        // placed first, same position as upstream. Besides "Connect..."/"Disconnect" it holds "Show hidden channels" (STEP 9.18); the
-        // original's Search entry belongs to a later STEP.
+        // placed first, same position as upstream.
         Menu {
             name: "Server".into(),
             items: vec![
@@ -186,7 +193,9 @@ fn build_menus(roster: &RosterView, cx: &App) -> Vec<Menu> {
                 MenuItem::action("Registered users", ShowRegisteredUsers).disabled(!(connected && may(Permissions::REGISTER))),
                 MenuItem::action("Ban list", ShowBanList).disabled(!(connected && may(Permissions::BAN))),
                 MenuItem::separator(),
+                MenuItem::action("Find…", FindInTree).disabled(!connected),
                 MenuItem::action("Show hidden channels", ToggleHiddenChannels).checked(show_hidden_channels),
+                MenuItem::action("Hide empty channels", ToggleEmptyChannels).checked(roster.hides_empty_channels()),
             ],
             disabled: false,
         },

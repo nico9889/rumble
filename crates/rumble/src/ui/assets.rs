@@ -46,6 +46,8 @@
 //!
 //! STEP 9.26 adds `user.svg` and `key.svg` (who an access rule is for), `slash.svg` (a permission that is not set),
 //! `arrow-up.svg` and `arrow-down.svg` (the order of the rules), from the same source.
+//!
+//! STEP 9.28 adds `bell.svg` (the "Notifications" settings page), from the same source.
 
 use std::borrow::Cow;
 
@@ -68,6 +70,7 @@ const ARROW_DOWN: &[u8] = include_bytes!("../../assets/icons/rumble/arrow-down.s
 const DOWNLOAD: &[u8] = include_bytes!("../../assets/icons/rumble/download.svg");
 const KEYBOARD: &[u8] = include_bytes!("../../assets/icons/rumble/keyboard.svg");
 const LOG_OUT: &[u8] = include_bytes!("../../assets/icons/rumble/log-out.svg");
+const BELL: &[u8] = include_bytes!("../../assets/icons/rumble/bell.svg");
 const CABLE: &[u8] = include_bytes!("../../assets/icons/rumble/cable.svg");
 const MAIL: &[u8] = include_bytes!("../../assets/icons/rumble/mail.svg");
 const CALENDAR: &[u8] = include_bytes!("../../assets/icons/rumble/calendar.svg");
@@ -114,6 +117,7 @@ impl AssetSource for Assets {
             "icons/rumble/download.svg" => Some(DOWNLOAD),
             "icons/rumble/keyboard.svg" => Some(KEYBOARD),
             "icons/rumble/log-out.svg" => Some(LOG_OUT),
+            "icons/rumble/bell.svg" => Some(BELL),
             "icons/rumble/cable.svg" => Some(CABLE),
             "icons/rumble/mail.svg" => Some(MAIL),
             "icons/rumble/calendar.svg" => Some(CALENDAR),
@@ -165,6 +169,7 @@ impl AssetSource for Assets {
             "icons/rumble/download.svg",
             "icons/rumble/keyboard.svg",
             "icons/rumble/log-out.svg",
+            "icons/rumble/bell.svg",
             "icons/rumble/cable.svg",
             "icons/rumble/mail.svg",
             "icons/rumble/calendar.svg",

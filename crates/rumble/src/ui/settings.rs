@@ -42,6 +42,7 @@ use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings as SettingsView};
+use gpui_component::switch::Switch;
 use gpui_component::{
     h_flex, v_flex, ActiveTheme, AxisExt, Disableable, Icon, IconName, Root, Sizable, Theme, ThemeRegistry, TitleBar, WindowExt,
 };
@@ -54,7 +55,7 @@ use crate::audio::{self, AudioController};
 use crate::identity::{self, IdentityStore, StoredIdentity};
 use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::{Favorite, FavoritesStore};
-use crate::state::{KeyCombo, KeyOwner, ShortcutAction, SettingsStore};
+use crate::state::{KeyCombo, KeyOwner, NoticeKind, NoticeSettings, ShortcutAction, SettingsStore, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
 use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
@@ -320,6 +321,7 @@ impl Render for SettingsWindow {
                         .page(audio_devices_page(self, entity.clone(), cx))
                         .page(voice_page(self, entity.clone(), cx))
                         .page(shortcuts_page(self, entity.clone(), cx))
+                        .page(notifications_page())
                         .page(network_page(self))
                         .page(appearance_page(self, entity, cx)),
                 ),
@@ -1023,26 +1025,43 @@ struct VolumeSlider {
 
 /// Applied while the slider moves, saved when it stops.
 fn output_volume_field(net_bridge: Rc<NetworkBridge>) -> SettingField<SharedString> {
+    volume_field(
+        "Output volume",
+        MAX_VOLUME,
+        |cx| cx.global::<SettingsStore>().settings().output_volume,
+        move |volume, _| net_bridge.output_volume().set(volume),
+        |volume, cx| cx.global_mut::<SettingsStore>().set_output_volume(volume),
+    )
+}
+
+/// A slider for a volume up to `max`. `apply` is called while it moves, `save` when it stops.
+fn volume_field(
+    name: &'static str,
+    max: f32,
+    saved: impl Fn(&App) -> f32 + 'static,
+    apply: impl Fn(f32, &mut App) + Clone + 'static,
+    save: impl Fn(f32, &mut App) + Clone + 'static,
+) -> SettingField<SharedString> {
     SettingField::render(move |_, window, cx| {
-        let current = cx.global::<SettingsStore>().settings().output_volume;
-        let net_bridge = net_bridge.clone();
-        let state = window.use_keyed_state("output-volume", cx, move |_, cx| {
-            let slider = cx.new(|_| SliderState::new().min(0.0).max(MAX_VOLUME * 100.0).step(5.0).default_value(current * 100.0));
+        let current = saved(cx);
+        let (apply, save) = (apply.clone(), save.clone());
+        let state = window.use_keyed_state(name, cx, move |_, cx| {
+            let slider = cx.new(|_| SliderState::new().min(0.0).max(max * 100.0).step(5.0).default_value(current * 100.0));
             let subscription = cx.subscribe(&slider, move |state: &mut VolumeSlider, _, event: &SliderEvent, cx| {
                 let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
                 state.volume = value.end() / 100.0;
-                net_bridge.output_volume().set(state.volume);
+                apply(state.volume, cx);
                 if matches!(event, SliderEvent::Release(_)) {
-                    cx.global_mut::<SettingsStore>().set_output_volume(state.volume);
+                    save(state.volume, cx);
                 }
                 cx.notify();
             });
             VolumeSlider { slider, volume: current, _subscription: subscription }
         });
-        // The volume shortcuts change it too, but not while the slider moves: what it shows isn't saved yet.
-        let saved = window.use_keyed_state("output-volume-saved", cx, |_, _| current);
-        if *saved.read(cx) != current {
-            saved.update(cx, |saved, _| *saved = current);
+        // The volume can change elsewhere too, by a shortcut, but not while the slider moves: what it shows isn't saved yet.
+        let last_saved = window.use_keyed_state(SharedString::from(format!("{name} saved")), cx, |_, _| current);
+        if *last_saved.read(cx) != current {
+            last_saved.update(cx, |saved, _| *saved = current);
             state.update(cx, |state, cx| {
                 state.volume = current;
                 state.slider.update(cx, |slider, cx| slider.set_value(current * 100.0, window, cx));
@@ -1052,7 +1071,7 @@ fn output_volume_field(net_bridge: Rc<NetworkBridge>) -> SettingField<SharedStri
         h_flex()
             .gap_3()
             .w(px(260.))
-            .child(Slider::new(&slider).accessibility_label("Output volume"))
+            .child(Slider::new(&slider).accessibility_label(name))
             .child(div().w(px(44.)).flex_none().text_sm().text_right().child(crate::ui::percent_text(volume)))
     })
 }
@@ -1383,6 +1402,73 @@ const FORCE_TCP_DESCRIPTION: &str =
 
 const PING_DESCRIPTION: &str =
     "While the server list is open, asks your saved servers for them. Each server sees your IP address. Force TCP mode turns this off.";
+
+fn notices(cx: &App) -> &NoticeSettings {
+    &cx.global::<SettingsStore>().settings().notices
+}
+
+fn change_notices(cx: &mut App, change: impl FnOnce(&mut NoticeSettings)) {
+    cx.global_mut::<SettingsStore>().change_notices(change);
+}
+
+/// What rumble tells about, and how.
+fn notifications_page() -> SettingPage {
+    let volume = volume_field(
+        "Volume of the sounds",
+        1.0,
+        |cx| notices(cx).volume,
+        |_, _| {},
+        |volume, cx| change_notices(cx, |notices| notices.volume = volume),
+    );
+    let quiet = SettingField::switch(|cx: &App| notices(cx).quiet_in_a_crowd, |on: bool, cx: &mut App| change_notices(cx, |notices| notices.quiet_in_a_crowd = on));
+    let crowd = number_field("crowd", 1.0, 1000.0, 1.0, |cx: &App| f64::from(notices(cx).crowd), |value: f64, cx: &mut App| {
+        // Within the limits just given.
+        change_notices(cx, |notices| notices.crowd = value as u32);
+    });
+    let sounds = SettingGroup::new()
+        .title("Sounds")
+        .item(SettingItem::new("Volume", volume).description("Of the sounds of rumble only, not of the voices."))
+        .item(SettingItem::new("Quiet on a full server", quiet).description("People coming and going make no sound while many are connected. Friends still do."))
+        .item(SettingItem::new("Full above this number of users", crowd));
+    let show_text = SettingField::switch(|cx: &App| notices(cx).show_message_text, |on: bool, cx: &mut App| change_notices(cx, |notices| notices.show_message_text = on));
+    let desktop = SettingGroup::new()
+        .title("Desktop notifications")
+        .description("They come only while rumble is not in front.")
+        .item(SettingItem::new("Show the text of messages", show_text).description("It may be seen on the lock screen. Otherwise only who wrote is shown."));
+    let events = SettingGroup::new().title("Events").item(SettingItem::render(|_, _, cx| events_table(cx)));
+    SettingPage::new("Notifications").icon(Icon::empty().path("icons/rumble/bell.svg")).group(events).group(sounds).group(desktop)
+}
+
+/// A row for each kind of event with a switch for each way of telling about it, or nothing where there is no such way.
+fn events_table(cx: &App) -> impl IntoElement {
+    const COLUMN: f32 = 68.;
+    type Set = fn(&mut Ways, bool);
+    let head = h_flex().gap_2().text_sm().text_color(cx.theme().muted_foreground).child(div().flex_1());
+    let head = head.children(["Chat", "Sound", "Desktop"].map(|name| div().w(px(COLUMN)).flex_none().text_center().child(name)));
+    let rows = NoticeKind::ALL.map(|kind| {
+        let (on, offered) = (notices(cx).ways(kind), kind.offered());
+        let ways: [(&str, bool, bool, Set); 3] = [
+            ("chat", offered.chat, on.chat, |ways, on| ways.chat = on),
+            ("sound", offered.sound, on.sound, |ways, on| ways.sound = on),
+            ("desktop", offered.desktop, on.desktop, |ways, on| ways.desktop = on),
+        ];
+        let switches = ways.map(|(name, offered, on, set)| {
+            let switch = offered.then(|| {
+                let id = format!("notice-{kind:?}-{name}");
+                Switch::new(SharedString::from(id)).checked(on).accessibility_label(format!("{}, {name}", kind.label())).on_click(move |on, _, cx| {
+                    change_notices(cx, |notices| {
+                        let mut ways = notices.ways(kind);
+                        set(&mut ways, *on);
+                        notices.set_ways(kind, ways);
+                    });
+                })
+            });
+            h_flex().w(px(COLUMN)).flex_none().justify_center().children(switch)
+        });
+        h_flex().gap_2().child(div().flex_1().min_w_0().text_sm().child(kind.label())).children(switches)
+    });
+    v_flex().w_full().gap_3().child(head).children(rows)
+}
 
 /// WP-R02 part 2 (R-D4): the Network page, as upstream's Network settings, with a "Connection" group
 /// holding Force TCP mode (upstream's "Force TCP mode", `bTCPCompat`). Also the later home of QoS

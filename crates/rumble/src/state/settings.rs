@@ -20,7 +20,7 @@ use crate::audio::capture::CaptureChannels;
 use crate::audio::levels::valid_volume;
 use crate::audio::loopback::LoopbackOptions;
 use crate::net::VoiceOptions;
-use crate::state::TargetKey;
+use crate::state::{NoticeSettings, TargetKey};
 
 /// The default hold-to-talk key (STEP 6b's own former `RUMBLE_PTT_KEY` default) — produces no text, so
 /// it never interferes with the chat compose box.
@@ -35,6 +35,8 @@ const DEFAULT_PTT_KEY: &str = "f8";
 pub struct Settings {
     /// Whether the Talking UI window is shown.
     pub show_talking_ui: bool,
+    /// Whether the tree leaves out the channels with nobody in them.
+    pub hide_empty_channels: bool,
     /// STEP 9.23: whether the formatting bar is shown over the message box.
     pub show_formatting_bar: bool,
     /// STEP 7.1: the identity (`identity::IdentityStore` entry, identified by its stable `.p12` file
@@ -148,6 +150,8 @@ pub struct Settings {
     pub udp_broken_servers: BTreeSet<String>,
     /// The volume of everything rumble plays (STEP 9.22), from 0 to `audio::levels::MAX_VOLUME`.
     pub output_volume: f32,
+    /// What rumble tells about, and how.
+    pub notices: NoticeSettings,
 }
 
 /// One remote user's client-side-only preferences (STEP 8.1) — none of this is sent to the server or
@@ -234,6 +238,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             show_talking_ui: false,
+            hide_empty_channels: false,
             show_formatting_bar: false,
             active_identity_path: None,
             audio_backend: None,
@@ -259,6 +264,7 @@ impl Default for Settings {
             ping_saved_servers: true,
             udp_broken_servers: BTreeSet::new(),
             output_volume: 1.0,
+            notices: NoticeSettings::default(),
         }
     }
 }
@@ -343,6 +349,16 @@ impl SettingsStore {
     /// this UI.
     pub fn set_show_talking_ui(&mut self, show: bool) {
         self.settings.show_talking_ui = show;
+        self.save();
+    }
+
+    pub fn change_notices(&mut self, change: impl FnOnce(&mut NoticeSettings)) {
+        change(&mut self.settings.notices);
+        self.save();
+    }
+
+    pub fn set_hide_empty_channels(&mut self, hide: bool) {
+        self.settings.hide_empty_channels = hide;
         self.save();
     }
 

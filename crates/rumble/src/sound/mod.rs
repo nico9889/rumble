@@ -6,7 +6,7 @@ use std::io::Cursor;
 use rodio::mixer::Mixer;
 use rodio::{DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink};
 
-use crate::audio::levels::OutputVolume;
+use crate::audio::levels::{valid_volume, OutputVolume};
 
 /// Notification events that map to a shipped `.ogg` asset (`assets/sounds/`). STEP 2 wired up the first
 /// two; STEP 4 adds the channel-tree/user-roster events PLAN.md lists for it (see `state::roster`'s
@@ -140,11 +140,12 @@ impl SoundEngine {
         Ok(Self { _sink: sink, mixer, volume })
     }
 
-    /// Plays `event`'s sound once, detached (it keeps playing after this call returns).
-    pub fn play(&self, event: SoundEvent) {
+    /// Plays `event`'s sound once at `volume`, a share of the output volume, detached (it keeps playing after this call
+    /// returns).
+    pub fn play(&self, event: SoundEvent, volume: f32) {
         let Ok(sound) = rodio::Decoder::new(Cursor::new(event.asset())) else { return };
         let player = rodio::Player::connect_new(&self.mixer);
-        player.set_volume(self.volume.value());
+        player.set_volume(self.volume.value() * valid_volume(volume));
         player.append(sound);
         player.detach();
     }

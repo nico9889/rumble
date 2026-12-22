@@ -11,10 +11,15 @@
 /// per platform (Linux uses only `application`, Windows ignores `qualifier` entirely).
 pub const PROJECT_DIRS_IDENTIFIER: (&str, &str, &str) = ("me", "nico9889", "rumble");
 
+/// The same as one reverse-domain string, `me.nico9889.rumble`.
+pub fn identifier() -> String {
+    let (qualifier, organization, application) = PROJECT_DIRS_IDENTIFIER;
+    format!("{qualifier}.{organization}.{application}")
+}
+
 /// The reverse-domain string (`me.nico9889.rumble`) used as `secret_store::KeyringSecretStore`'s
 /// Keychain "service" name (STEP 7.7, shared with STEP 8's `servers::FavoritesStore`) — built from the
 /// same [`PROJECT_DIRS_IDENTIFIER`] tuple so the two identifiers can never drift apart.
 pub fn keychain_service_name() -> String {
-    let (qualifier, organization, application) = PROJECT_DIRS_IDENTIFIER;
-    format!("{qualifier}.{organization}.{application}")
+    identifier()
 }

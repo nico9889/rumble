@@ -15,8 +15,10 @@ that STEP 9 makes bindable — these six have *no* underlying feature in `rumble
 shortcut:
 
 - **Global output volume control**: **done** in STEP 9.22, with its two shortcuts.
-- **In-app search** (original: `ToggleSearch`, `Search::SearchDialog`). No search dialog
-  (roster/channels/messages) exists in `rumble`.
+- **In-app search** (original: `ToggleSearch`, `Search::SearchDialog`): **done** in STEP 9.28, in the tree itself. Without upstream's
+  regular expressions and case option. Upstream does not search messages either.
+- **Hiding empty channels, and what each event does** (upstream's channel filter and "Messages" page): **done** in STEP 9.28, with
+  desktop notifications. Left out: own sound files, a volume for each event, the window highlight.
 - **Whisper/Shout**: **done** in STEP 9.27. Upstream's targets "Subchannel #1" to "#8" and its keys that change a held whisper are left out
   (`WP-R14-whisper-and-shout.md`, section 5).
 - **Listen to Channel**: **done**, with its volume, in STEP 9.22. Its key, and one to join a channel, came with STEP 9.27.
@@ -25,7 +27,7 @@ shortcut:
   the only way to send a message in `rumble` is to compose it by hand in `ui::chat`.
 - **Minimize to the system tray** (original: `ToggleMainWindowVisibility`, requires
   `bHideInTray`/`QSystemTrayIcon`). `rumble` has no system tray icon and no
-  minimize-to-tray logic.
+  minimize-to-tray logic. The owner chose to look at it again with packaging (STEP 10; 2026-12-22).
 
 ## Identified during STEP 9, part B (implementation, 2026-07-30)
 
