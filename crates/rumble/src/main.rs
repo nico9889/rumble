@@ -20,6 +20,7 @@ mod audio;
 mod chat;
 mod config_file;
 mod identity;
+mod keychain;
 mod migration;
 mod net;
 mod notify;
@@ -71,11 +72,14 @@ fn fires_while_writing(combo: &state::KeyCombo) -> bool {
 /// blocks startup: any failure (no home directory, a write error) is logged and otherwise ignored, same
 /// "never let setup fail the whole app" precedent as `SoundEngine::new`/`audio::AudioController::open`.
 fn ensure_default_identity(cx: &mut App) {
-    let Ok(store) = identity::IdentityStore::open() else { return };
+    let Ok(store) = keychain::identity_store(cx) else { return };
     let Ok(existing) = store.list() else { return };
     if !existing.is_empty() {
         return;
     }
+    // The Keychain could ask the user something before there is a window. When the Settings window opens, the key moves there
+    // if the user wants it there.
+    store.set_use_keychain(false);
     match store.generate("rumble", identity::CertificateSubject::default()) {
         Ok(stored) => {
             let settings = cx.global_mut::<state::SettingsStore>();
@@ -484,9 +488,9 @@ fn connection_status_element(
     use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
 
     let line = status.status_line(channel)?;
-    let connecting = status.phase == ui::connection_status::Phase::Connecting;
+    let connecting = *status.shown_phase() == ui::connection_status::Phase::Connecting;
     let reconnection = status.reconnection_line(std::time::Instant::now());
-    let waiting = matches!(status.phase, ui::connection_status::Phase::Reconnecting { next_attempt: Some(_), .. });
+    let waiting = matches!(status.shown_phase(), ui::connection_status::Phase::Reconnecting { next_attempt: Some(_), .. });
     let bridge_for_reconnect = net_bridge.clone();
     let error = status.error().map(str::to_string);
     Some(
@@ -525,11 +529,12 @@ fn connection_status_element(
             })
             .when(connecting || reconnection.is_some(), |this| {
                 this.child(Button::new("cancel-connect").small().label("Cancel").on_click(move |_, _, cx| {
-                    net_bridge.disconnect();
                     // A reconnection ends with the event that `disconnect` causes; without it, that event would sound
                     // like a second disconnection.
                     if connecting {
-                        ui::connection_status::cancel(cx);
+                        ui::connecting::cancel(&net_bridge, cx);
+                    } else {
+                        net_bridge.disconnect();
                     }
                 }))
             })

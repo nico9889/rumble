@@ -45,6 +45,7 @@ use mumble_client::permissions::Permissions;
 use crate::audio::AudioController;
 use crate::net::NetworkBridge;
 use crate::state::SettingsStore;
+use crate::ui::connecting;
 use crate::ui::connection_status::{self, ConnectionStatus};
 use crate::ui::roster::PermissionsChanged;
 use crate::ui::roster_menu::{may_administer, ROOT_CHANNEL};
@@ -129,8 +130,8 @@ pub fn init(
         }
     });
 
-    cx.on_action(move |_: &Disconnect, _cx: &mut App| {
-        net_bridge.disconnect();
+    cx.on_action(move |_: &Disconnect, cx: &mut App| {
+        connecting::disconnect(&net_bridge, cx);
     });
 
     app_menu_bar
