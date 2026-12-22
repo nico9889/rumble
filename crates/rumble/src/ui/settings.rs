@@ -1246,7 +1246,16 @@ const FORCE_TCP_DESCRIPTION: &str =
 /// voice moves to the TCP tunnel and UDP pings stop, or the UDP probe restarts.
 fn network_page(this: &SettingsWindow) -> SettingPage {
     let net_bridge = this.net_bridge.clone();
-    let connection_group = SettingGroup::new().title("Connection").item(
+    let net_bridge_for_reconnect = this.net_bridge.clone();
+    let reconnect = SettingItem::new(
+        "Reconnect automatically",
+        SettingField::switch(|cx: &App| cx.global::<SettingsStore>().settings().auto_reconnect, move |enabled: bool, cx: &mut App| {
+            cx.global_mut::<SettingsStore>().set_auto_reconnect(enabled);
+            net_bridge_for_reconnect.set_auto_reconnect(enabled);
+        }),
+    )
+    .description("When the connection to a server is lost, tries again until it is back.");
+    let connection_group = SettingGroup::new().title("Connection").item(reconnect).item(
         SettingItem::new(
             "Force TCP mode",
             SettingField::switch(|cx: &App| cx.global::<SettingsStore>().settings().force_tcp, move |enabled: bool, cx: &mut App| {

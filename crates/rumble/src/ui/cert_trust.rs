@@ -161,13 +161,10 @@ impl CertTrustWindow {
         };
         self.net_bridge
             .accept_certificate_and_connect(decision, self.retry.clone());
-        // UX-03 (STEP 9.5): the retry is a new attempt for the same target (its label was recorded when
-        // Connect was clicked; `host:port` if this attempt somehow had none).
-        let target = crate::ui::connection_status::current(cx).target.unwrap_or_else(|| crate::ui::connection_status::ConnectTarget {
-            label: format!("{}:{}", self.retry.host, self.retry.port),
-            favorite_id: None,
-        });
-        crate::ui::connection_status::begin_connecting(target, cx);
+        // The target recorded when the attempt started.
+        if let Some(target) = crate::ui::connection_status::current(cx).target {
+            crate::ui::connection_status::begin_connecting(target, cx);
+        }
         window.remove_window();
     }
 

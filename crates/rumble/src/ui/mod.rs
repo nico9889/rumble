@@ -8,6 +8,7 @@ pub mod cert_trust;
 mod chat;
 pub mod colors;
 mod comment_dialog;
+pub mod connecting;
 pub mod connection_status;
 mod details;
 mod image_actions;

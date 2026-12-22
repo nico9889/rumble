@@ -220,6 +220,14 @@ impl Render for RumbleWindow {
 
         v_flex()
             .size_full()
+            .on_action({
+                let net_bridge = self.net_bridge.clone();
+                move |_: &ui::app_menu::AddThisServer, window, cx| {
+                    if let Some(server) = ui::connection_status::current(cx).unsaved_server() {
+                        ui::server_list::open_favorite_dialog(ui::server_list::FavoriteDialog::Keep(server.clone()), net_bridge.clone(), window, cx);
+                    }
+                }
+            })
             // STEP 9: general local-shortcut dispatch, only while this window has keyboard focus —
             // `gpui` 0.2.2 has no global-hotkey API (verified: no `global_shortcut`/`hotkey` anywhere in
             // its source), so true system-wide bindings are out of scope (PLAN.md's STEP 12).
@@ -293,8 +301,10 @@ impl Render for RumbleWindow {
                         .gap_2()
                         .items_center()
                         .min_w_0()
+                        .flex_1()
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Rumble"))
-                        .child(self.app_menu_bar.clone())
+                        // The menu bar would take the width the status needs.
+                        .child(div().flex_none().child(self.app_menu_bar.clone()))
                         .children(status_element),
                 ),
             )
@@ -331,6 +341,9 @@ fn connection_status_element(
 
     let line = status.status_line(channel)?;
     let connecting = status.phase == ui::connection_status::Phase::Connecting;
+    let reconnection = status.reconnection_line(std::time::Instant::now());
+    let waiting = matches!(status.phase, ui::connection_status::Phase::Reconnecting { next_attempt: Some(_), .. });
+    let bridge_for_reconnect = net_bridge.clone();
     let error = status.error().map(str::to_string);
     Some(
         h_flex()
@@ -339,9 +352,10 @@ fn connection_status_element(
             .gap_1p5()
             .items_center()
             .min_w_0()
+            .flex_1()
             .text_sm()
             .child(crate::ui::toolbar_divider(cx))
-            .when(error.is_some(), |this| this.child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger)))
+            .when(error.is_some() || reconnection.is_some(), |this| this.child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger)))
             .child(div().whitespace_nowrap().text_color(cx.theme().foreground).child(line))
             .when_some(error, |this, error| {
                 this.child(
@@ -354,10 +368,25 @@ fn connection_status_element(
                         .child(error),
                 )
             })
-            .when(connecting, |this| {
+            .when_some(reconnection.clone(), |this, text| {
+                this.child(div().whitespace_nowrap().text_color(cx.theme().muted_foreground).child(text))
+            })
+            .when(waiting, |this| {
+                this.child(
+                    Button::new("reconnect-now")
+                        .small()
+                        .label("Reconnect now")
+                        .on_click(move |_, _, _| bridge_for_reconnect.reconnect_now()),
+                )
+            })
+            .when(connecting || reconnection.is_some(), |this| {
                 this.child(Button::new("cancel-connect").small().label("Cancel").on_click(move |_, _, cx| {
                     net_bridge.disconnect();
-                    ui::connection_status::cancel(cx);
+                    // A reconnection ends with the event that `disconnect` causes; without it, that event would sound
+                    // like a second disconnection.
+                    if connecting {
+                        ui::connection_status::cancel(cx);
+                    }
                 }))
             })
             .into_any_element(),
@@ -456,6 +485,7 @@ fn main() {
         let (net_bridge, net_events) = NetworkBridge::spawn(voice_endpoints, settings_snapshot.voice_options, level_stats);
         net_bridge.seed_self_audio(net::SelfAudioState { mute: settings_snapshot.self_mute, deaf: settings_snapshot.self_deaf });
         net_bridge.seed_force_tcp(settings_snapshot.force_tcp);
+        net_bridge.seed_auto_reconnect(settings_snapshot.auto_reconnect);
         let net_bridge = Rc::new(net_bridge);
         // Best-effort: a missing/unavailable audio output device must not prevent the app from
         // starting, only silence notification sounds. `Rc`-wrapped so both this event loop and
@@ -647,6 +677,8 @@ fn main() {
 
             while let Ok(event) = net_events.recv().await {
                 let mut sounds_to_play: Vec<SoundEvent> = Vec::new();
+                // The status before this event: whether it is about a connection being made again.
+                let reconnecting = cx.update(|cx| ui::connection_status::current(cx).is_reconnecting());
 
                 match &event {
                     NetEvent::ServerConnected { session } => {
@@ -655,7 +687,11 @@ fn main() {
                         let session = *session;
                         my_session = Some(session);
                         let (self_mute, self_deaf) = roster.update(cx, |view, cx| {
-                            view.reset();
+                            if reconnecting {
+                                view.reset_for_reconnection();
+                            } else {
+                                view.reset();
+                            }
                             view.roster_mut().my_session = Some(session);
                             cx.notify();
                             (view.self_mute(), view.self_deaf())
@@ -671,25 +707,38 @@ fn main() {
                             net_bridge.set_self_deaf(true);
                         }
                         // STEP 8: mirrors the original client's own `ConnectDialog::accept()`, which
-                        // closes the dialog the moment a connection succeeds.
-                        cx.update(ui::server_list::close_if_open);
+                        // closes the dialog the moment a connection succeeds. Not when a lost connection comes
+                        // back: the user may be looking for another server in it.
+                        if !reconnecting {
+                            cx.update(ui::server_list::close_if_open);
+                        }
+                        cx.update(ui::connecting::remember_accepted);
                     }
-                    NetEvent::ServerDisconnected { reason } => {
-                        sounds_to_play.push(SoundEvent::ServerDisconnected);
+                    NetEvent::ServerDisconnected { cause, retry_in } => {
+                        // Once for a lost connection, not again for each attempt to get it back.
+                        if !reconnecting {
+                            sounds_to_play.push(SoundEvent::ServerDisconnected);
+                        }
                         initial_sync_done = false;
                         my_session = None;
                         // Without this, a failed connection attempt (wrong password, rejected username,
                         // TLS/handshake failure, …) was completely invisible: `reason` used to be
                         // discarded here (`{ .. }`), so the only feedback was a disconnect sound —
                         // indistinguishable from any other reason to end the connection.
-                        if let Some(reason) = reason.clone() {
+                        // A failed attempt that will be repeated says nothing new; the roster already told a kick or ban.
+                        let already_told = (reconnecting && retry_in.is_some()) || matches!(cause, net::DisconnectCause::Removed { .. });
+                        if let Some(reason) = cause.text().filter(|_| !already_told) {
                             chat.update(cx, |view, cx| {
                                 view.push_system_message(reason);
                                 cx.notify();
                             });
                         }
                         roster.update(cx, |view, cx| {
-                            view.reset();
+                            if retry_in.is_some() {
+                                view.reset_for_reconnection();
+                            } else {
+                                view.reset();
+                            }
                             cx.notify();
                         });
                     }
@@ -862,6 +911,8 @@ fn main() {
                         let details = root.read_with(cx, |window, _| window.details.clone());
                         details.update(cx, |panel, cx| panel.apply_stats(session, stats, cx));
                     }
+                    // Only the connection status shows it (below).
+                    NetEvent::Reconnecting => {}
                     NetEvent::PermissionsDropped => {
                         roster.update(cx, |view, cx| view.drop_permissions(cx));
                     }
@@ -938,6 +989,9 @@ fn main() {
                     cx.notify();
                 });
                 cx.update(|cx| ui::connection_status::apply_event(&event, cx));
+                if let NetEvent::ServerDisconnected { cause: net::DisconnectCause::Refused { kind, retry, .. }, retry_in: None } = &event {
+                    cx.update(|cx| ui::connecting::ask_again(*kind, retry, net_bridge.clone(), window_handle.into(), cx));
+                }
             }
         })
         .detach();
@@ -1380,7 +1434,7 @@ mod tests {
         assert!(cx.debug_bounds("connection-status").is_none(), "nothing to show while idle");
         cx.update(|_window, cx| {
             ui::connection_status::begin_connecting(
-                ui::connection_status::ConnectTarget { label: "Home".into(), favorite_id: None },
+                ui::connection_status::ConnectTarget::test("Home"),
                 cx,
             );
         });

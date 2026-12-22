@@ -130,6 +130,8 @@ pub struct Settings {
     /// WP-R02 part 2: upstream's "Force TCP mode" (`bTCPCompat`): voice only through the TCP tunnel and
     /// no UDP pings. Set on the Settings "Network" page, applied at once to the running connection.
     pub force_tcp: bool,
+    /// Whether a connection that drops is made again on its own (STEP 9.21), upstream's "Reconnect automatically".
+    pub auto_reconnect: bool,
     /// WP-R02 part 2: servers on which UDP did not work (a direction never counted a datagram before the
     /// fallback), keyed by `host:port` as typed (`net::server_key`, R-D3). A connection to one starts its
     /// voice on the TCP tunnel and probes UDP in the background; a return to UDP removes the entry.
@@ -235,6 +237,7 @@ impl Default for Settings {
             window_geometry: None,
             confirm_quit_while_connected: true,
             force_tcp: false,
+            auto_reconnect: true,
             udp_broken_servers: BTreeSet::new(),
         }
     }
@@ -460,6 +463,12 @@ impl SettingsStore {
     /// the network bridge (`NetworkBridge::set_force_tcp`).
     pub fn set_force_tcp(&mut self, force_tcp: bool) {
         self.settings.force_tcp = force_tcp;
+        self.save();
+    }
+
+    /// The caller also tells the network bridge (`NetworkBridge::set_auto_reconnect`).
+    pub fn set_auto_reconnect(&mut self, enabled: bool) {
+        self.settings.auto_reconnect = enabled;
         self.save();
     }
 

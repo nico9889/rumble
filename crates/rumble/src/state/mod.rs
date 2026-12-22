@@ -47,8 +47,9 @@ impl ConnectionState {
     pub fn apply(&mut self, event: &NetEvent) {
         match event {
             NetEvent::ServerConnected { .. } => *self = ConnectionState::Connected,
-            NetEvent::ServerDisconnected { reason: None } => *self = ConnectionState::Disconnected,
-            NetEvent::ServerDisconnected { reason: Some(reason) } => *self = ConnectionState::Error(reason.clone()),
+            NetEvent::ServerDisconnected { cause, .. } => {
+                *self = cause.text().map_or(ConnectionState::Disconnected, ConnectionState::Error);
+            }
             NetEvent::ChannelState(_)
             | NetEvent::ChannelRemove(_)
             | NetEvent::UserState(_)
@@ -64,6 +65,7 @@ impl ConnectionState {
             | NetEvent::VoiceTransportChanged { .. }
             | NetEvent::TalkingChanged { .. }
             | NetEvent::WelcomeText(_)
+            | NetEvent::Reconnecting
             | NetEvent::CertificateUntrusted { .. } => {}
         }
     }
@@ -72,6 +74,7 @@ impl ConnectionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::DisconnectCause;
 
     #[test]
     fn starts_disconnected() {
@@ -88,14 +91,14 @@ mod tests {
     #[test]
     fn clean_disconnect_transitions_to_disconnected() {
         let mut state = ConnectionState::Connected;
-        state.apply(&NetEvent::ServerDisconnected { reason: None });
+        state.apply(&NetEvent::ServerDisconnected { cause: DisconnectCause::ByUser, retry_in: None });
         assert_eq!(state, ConnectionState::Disconnected);
     }
 
     #[test]
     fn disconnect_with_a_reason_transitions_to_error() {
         let mut state = ConnectionState::Connected;
-        state.apply(&NetEvent::ServerDisconnected { reason: Some("connection reset".into()) });
+        state.apply(&NetEvent::ServerDisconnected { cause: DisconnectCause::Lost(Some("connection reset".into())), retry_in: None });
         assert_eq!(state, ConnectionState::Error("connection reset".into()));
     }
 

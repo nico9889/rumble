@@ -54,10 +54,8 @@ shortcut:
 From the upstream Mumble history `dedc8fbf..ca092bfa` (`reviews/2026-12_upstream_mumble_fixes.md`, section 2).
 The owner asked to record all of them; none is scheduled in a STEP yet.
 
-- **Password re-prompt and "don't save password"** (upstream PR #6820, `FailedConnectionDialog`). rumble has no
-  dialog after a rejected connection: a `WrongServerPw`/`WrongUserPw` reject only prints "Wrong password." in the
-  chat log. The original asks for the password (or a new username) again and, since #6820, lets the user choose
-  not to save it. Favorites already allow a blank, unsaved password.
+- **Password re-prompt and "don't save password"** (upstream PR #6820, `FailedConnectionDialog`). **Done** in STEP 9.21:
+  the dialog asks for what was refused and saves it only if wanted, once the server has accepted it.
 - **Ctrl + mouse wheel adjusts a user's local volume** (upstream PR #6629), over a user in the roster and in the
   Talking UI. rumble has the per-user local volume only as a context-menu slider (STEP 8.1).
 - ~~**Force TCP mode**~~ (upstream setting, made consistent by PR #7302): **done in STEP 9.7**
