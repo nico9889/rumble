@@ -7,6 +7,7 @@
 //! client. Rendering our own just-sent message locally means running that same string back through
 //! `sanitize`, exactly as if it had arrived from the network — one rendering path, not two.
 
+pub(crate) mod animation;
 pub mod compose;
 mod escape;
 pub(crate) mod fit_image;

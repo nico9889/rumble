@@ -425,7 +425,7 @@ fn done_transmit_hint(mode: TransmitMode, ptt: Option<&crate::state::KeyCombo>) 
                 "Hold {} to talk. The key works while the rumble window is in front.",
                 crate::ui::keystroke_capture::format_combo(combo)
             ),
-            None => "Push-to-talk has no key yet. Set one in Settings > Shortcuts before you connect.".to_string(),
+            None => "Push-to-talk has no key yet. Set one in the Shortcuts settings before you connect.".to_string(),
         },
         TransmitMode::Voice => "rumble sends your voice when it detects speech.".to_string(),
         TransmitMode::Continuous => "Your microphone is sent all the time while you are connected.".to_string(),
@@ -644,7 +644,7 @@ mod tests {
     fn the_done_screen_names_the_push_to_talk_key() {
         let hint = done_transmit_hint(TransmitMode::Ptt, Some(&crate::state::KeyCombo::bare("f8")));
         assert!(hint.starts_with("Hold F8 to talk."), "{hint}");
-        assert!(done_transmit_hint(TransmitMode::Ptt, None).contains("Settings > Shortcuts"));
+        assert!(done_transmit_hint(TransmitMode::Ptt, None).contains("in the Shortcuts settings"));
         assert!(done_transmit_hint(TransmitMode::Ptt, Some(&crate::state::KeyCombo::bare(""))).contains("no key"));
         assert!(!done_transmit_hint(TransmitMode::Voice, None).contains("Hold"));
     }
