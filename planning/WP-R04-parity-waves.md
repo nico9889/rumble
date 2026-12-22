@@ -49,12 +49,12 @@ rumble: bridge, state, interface.
 | 4 | 9.20 (done) | **Own profile and friends**: own comment and avatar, registering oneself, friends. Plan: `WP-R06-own-profile-and-friends.md`, editor of the comment: `WP-R07-rich-text-editor.md` | none |
 | 5 | 9.21 | **Connecting**: ask again after a wrong password or name, "do not save the password", access tokens, automatic reconnection, users and latency in the server list, "add this server", server information. Plan: `WP-R08-connecting.md`. **Done** | server ping, retry delays, token update (`WP-L10`) |
 | 6 | 9.22 | **Listening and volume**: master output volume, push to mute, quieter others while someone talks, Ctrl and wheel on a user, listened channels in the tree with their volume. Done. Plan: `WP-R09-listening-and-volume.md` | volume of a voice packet (`WP-L11`) |
-| 7 | 9.23 | **Channels**: add, edit (name, description, position, maximum users, temporary), remove, link and unlink | none |
-| 8 | 9.24 | **Moderation**: registering others, registered users, ban list, ban with address and duration, resetting comment and avatar | none |
-| 9 | 9.25 | **Access rules**: channel password, groups and ACL editor | none |
-| 10 | 9.26 | **Whisper and shout**, with their shortcuts | to be checked (voice targets) |
-| 11 | 9.27 | **Finding and being notified**: search, channel filter, desktop notifications, what each event does (message, sound, notification), system tray where the platform allows it | none |
-| 12 | after wave 6 | **Writing messages** (owner's request of 2026-12-21, see 3.1) | none |
+| 7 | 9.24 | **Channels**: add, edit (name, description, position, maximum users, temporary), remove, link and unlink | none |
+| 8 | 9.25 | **Moderation**: registering others, registered users, ban list, ban with address and duration, resetting comment and avatar | none |
+| 9 | 9.26 | **Access rules**: channel password, groups and ACL editor | none |
+| 10 | 9.27 | **Whisper and shout**, with their shortcuts | to be checked (voice targets) |
+| 11 | 9.28 | **Finding and being notified**: search, channel filter, desktop notifications, what each event does (message, sound, notification), system tray where the platform allows it | none |
+| 12 | 9.23 | **Writing messages** (owner's request of 2026-12-21, see 3.1). Plan: `WP-R10-writing-messages.md`, proposed | none |
 
 Wave 12 was added after the others were numbered. It comes between waves 6 and 7, with the features for everyone.
 
