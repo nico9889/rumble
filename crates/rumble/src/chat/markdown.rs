@@ -7,11 +7,7 @@
 //! constructs below are tried **in priority order**, anchored exactly at that position (must match
 //! starting there, not merely somewhere ahead) — the first to match wins, its captured inner text is
 //! HTML-escaped verbatim and never re-scanned for nested Markdown, and the cursor advances past the
-//! *source* span consumed. Note bold/italic/strikethrough's captures (`[^*]+`/`[^~]+`) exclude their own
-//! delimiter character, so e.g. `**bold *italic* text**` does *not* bold-match at all (no `**` closes
-//! immediately after "bold " — only a single `*` does) and instead falls through to per-character
-//! escaping interleaved with italic matches on the two `*italic*`-shaped spans — a faithful port of the
-//! original's own regexes, including this non-obvious edge case (see `nested_asterisks_inside_bold_dont_nest_but_still_parse_as_italic_spans` below).
+//! *source* span consumed.
 //! If nothing matches, the one character at the cursor is HTML-escaped and the cursor advances by one.
 //! This produces the same observable output as the original's in-place-buffer/regex-replace algorithm
 //! without needing to replicate its "don't re-scan already-emitted HTML" bookkeeping — that bookkeeping
@@ -36,10 +32,16 @@
 //! italic spanning both lines) and no list syntax at all to disambiguate it with. The marker requires a
 //! space right after the `*` (`"* "`, not just `"*"`) specifically so it never collides with italic
 //! (`*word*` has no space after the opening `*`) — the one heuristic that lets both coexist. List item
-//! content is *not* recursively re-scanned for other Markdown (matches this module's existing header/
-//! blockquote precedent, neither of which support nested inline formatting either) — kept simple and
-//! consistent rather than a special case just for lists.
+//! content was at first not read for other Markdown.
+//!
+//! **Third deviation (STEP 9.23, `planning/WP-R10-writing-messages.md`):** bold, italic and strikethrough work inside each
+//! other, `***word***` is bold and italic, and headings, list items and quotations are read for formatting too. The
+//! formatting bar needs all of it. A link keeps any scheme it has; the original writes `http://` before `mumble://`.
+//!
+//! [`read`] also gives the styles of the source, from the same scan as the HTML: the text field shows as bold exactly
+//! what is sent as bold.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -48,8 +50,9 @@ use super::escape::html_escape;
 
 static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#+) (.*)").unwrap());
 static LINK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[([^\]\[]+)\]\(([^)]+)\)").unwrap());
-static BOLD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\*\*([^*]+)\*\*").unwrap());
-static ITALIC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\*([^*]+)\*").unwrap());
+static BOLD_ITALIC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\*{3}([^*]+)\*{3}").unwrap());
+static BOLD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\*\*((?:[^*]|\*[^*]+\*)+)\*\*").unwrap());
+static ITALIC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\*((?:[^*]|\*\*[^*]+\*\*)+)\*").unwrap());
 static STRIKETHROUGH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^~~([^~]+)~~").unwrap());
 static BLOCKQUOTE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:> [^\n]*)(?:\n> [^\n]*)*").unwrap());
 static CODE_BLOCK_RE: LazyLock<Regex> =
@@ -70,179 +73,259 @@ static LIST_ITEM_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([ \t
 /// turns every other `\n` into `<br/>`) can't touch code formatting.
 const CODE_NEWLINE_PLACEHOLDER: &str = "\u{0}RUMBLE_CODE_NL\u{0}";
 
-/// Tries `re` anchored at `rest`'s start; on a match, wraps capture group 1 in `<tag>...</tag>`
-/// (HTML-escaped) and advances `pos` past the whole match. Shared by bold/italic/strikethrough/
-/// inline-code below, which are otherwise identical "wrap the whole match in one tag" constructs,
-/// differing only in which regex/tag name they use.
-fn try_wrap(rest: &str, re: &Regex, tag: &str, out: &mut String, pos: &mut usize) -> bool {
-    let Some(caps) = re.captures(rest) else { return false };
-    out.push_str(&format!("<{tag}>{}</{tag}>", html_escape(&caps[1])));
-    *pos += caps.get(0).unwrap().end();
-    true
+/// How a part of the source looks once it is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarkdownStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub strikethrough: bool,
+    pub code: bool,
+    pub link: bool,
+    /// Bold because of where it stands, not because of characters around it.
+    pub heading: bool,
+    /// Italic for the same reason.
+    pub quote: bool,
+    /// The characters that make the formatting and are not sent.
+    pub syntax: bool,
 }
 
-/// Tries to consume a run of one or more consecutive [`LIST_ITEM_LINE_RE`] lines starting at `rest`
-/// (which must already be at a line start — checked by the caller). Returns the emitted `<ul>` HTML and
-/// how many bytes of `rest` were consumed — deliberately *not* including a trailing `\n` after the last
-/// item, so the caller's own newline-to-`<br/>` handling stays uniform for whatever follows the list.
-fn try_parse_list(rest: &str) -> Option<(String, usize)> {
-    let mut lines: Vec<(usize, &str)> = Vec::new();
-    let mut pos = 0usize;
-    while let Some(caps) = LIST_ITEM_LINE_RE.captures(&rest[pos..]) {
-        let matched_len = caps.get(0).unwrap().end();
-        let indent = caps[1].len();
-        let content = caps.get(2).unwrap().as_str();
-        lines.push((indent, content));
-        pos += matched_len;
-
-        // Only fold the following line into this same list if it's *also* a list-item line — otherwise
-        // leave the separating `\n` for the normal scan to process.
-        match rest[pos..].strip_prefix('\n') {
-            Some(after_nl) if LIST_ITEM_LINE_RE.is_match(after_nl) => pos += 1,
-            _ => break,
-        }
-    }
-    if lines.is_empty() {
-        return None;
-    }
-    Some((build_nested_list_html(&lines), pos))
-}
-
-/// Builds nested `<ul><li>...</li></ul>` HTML from a flat `(indent, content)` sequence, using an
-/// indent-tracking stack — the same well-known algorithm real indent-based list parsers use. `lines` is
-/// never empty (checked by the only caller, [`try_parse_list`]).
-fn build_nested_list_html(lines: &[(usize, &str)]) -> String {
-    let mut out = format!("<ul><li>{}", html_escape(lines[0].1));
-    let mut stack: Vec<usize> = vec![lines[0].0];
-    for &(indent, content) in &lines[1..] {
-        if indent > *stack.last().expect("stack always has at least the root level") {
-            // Deeper than the previous item: that item becomes this one's parent — its own `<li>`
-            // stays open (not closed here), wrapping a freshly opened nested `<ul>`.
-            stack.push(indent);
-            out.push_str("<ul>");
-        } else {
-            // Same depth or shallower: close the previous item's `<li>`, then for every level we're
-            // popping out of, also close that level's `<ul>` *and* the parent `<li>` that owned it
-            // (mirrors the closing sequence below, done once per level instead of once at the end).
-            out.push_str("</li>");
-            while stack.len() > 1 && indent < *stack.last().expect("just checked len() > 1") {
-                stack.pop();
-                out.push_str("</ul></li>");
-            }
-        }
-        out.push_str("<li>");
-        out.push_str(&html_escape(content));
-    }
-    // Close the innermost still-open `<li>`, then unwind every remaining nested level the same way
-    // (`</ul></li>`) except the outermost, which has no parent `<li>` above it to close.
-    out.push_str("</li>");
-    while stack.len() > 1 {
-        stack.pop();
-        out.push_str("</ul></li>");
-    }
-    out.push_str("</ul>");
-    out
+/// Markdown read once, for the message that is sent and for the text field that shows how it will look.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Markdown {
+    pub html: String,
+    /// The parts of the source that do not look plain, in order and without overlaps.
+    pub styles: Vec<(Range<usize>, MarkdownStyle)>,
 }
 
 pub fn markdown_to_html(source: &str) -> String {
-    let mut out = String::new();
-    let bytes = source.as_bytes();
-    let mut pos = 0usize;
+    read(source).html
+}
 
+pub fn read(source: &str) -> Markdown {
+    let mut reader = Reader { source, out: String::new(), styles: Vec::new() };
+    let mut pos = 0;
     while pos < source.len() {
-        let at_line_start = pos == 0 || bytes[pos - 1] == b'\n';
-        let rest = &source[pos..];
+        let at_line_start = pos == 0 || source.as_bytes()[pos - 1] == b'\n';
+        let block = if at_line_start { reader.line_block(pos) } else { None };
+        pos = match block.or_else(|| reader.code_block(pos)) {
+            Some(end) => end,
+            None => reader.inline(pos, source.len()),
+        };
+    }
+    let with_breaks = reader.out.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "<br/>");
+    Markdown { html: with_breaks.replace(CODE_NEWLINE_PLACEHOLDER, "\n"), styles: reader.styles }
+}
 
-        if at_line_start {
-            if let Some(caps) = HEADER_RE.captures(rest) {
-                let level = caps[1].len().clamp(1, 6);
-                out.push_str(&format!("<h{level}>{}</h{level}>", html_escape(&caps[2])));
-                pos += caps.get(0).unwrap().end();
-                continue;
-            }
-            if let Some((html, consumed)) = try_parse_list(rest) {
-                out.push_str(&html);
-                pos += consumed;
-                continue;
-            }
+/// Every method that reads takes where to start and gives where it ended.
+struct Reader<'src> {
+    source: &'src str,
+    out: String,
+    styles: Vec<(Range<usize>, MarkdownStyle)>,
+}
+
+impl Reader<'_> {
+    fn style(&mut self, range: Range<usize>, style: MarkdownStyle) {
+        if style == MarkdownStyle::default() || range.is_empty() {
+            return;
         }
-
-        if let Some(caps) = LINK_RE.captures(rest) {
-            let label = html_escape(&caps[1]);
-            let mut href = caps[2].to_string();
-            if !href.to_ascii_lowercase().starts_with("http") {
-                href = format!("http://{href}");
-            }
-            out.push_str(&format!(r#"<a href="{}">{label}</a>"#, html_escape(&href)));
-            pos += caps.get(0).unwrap().end();
-            continue;
+        match self.styles.last_mut() {
+            Some((last, last_style)) if last.end == range.start && *last_style == style => last.end = range.end,
+            _ => self.styles.push((range, style)),
         }
-
-        if try_wrap(rest, &BOLD_RE, "b", &mut out, &mut pos) {
-            continue;
-        }
-
-        if try_wrap(rest, &ITALIC_RE, "i", &mut out, &mut pos) {
-            continue;
-        }
-
-        if try_wrap(rest, &STRIKETHROUGH_RE, "s", &mut out, &mut pos) {
-            continue;
-        }
-
-        if at_line_start {
-            if let Some(m) = BLOCKQUOTE_RE.find(rest) {
-                let content = m
-                    .as_str()
-                    .lines()
-                    .map(|line| line.strip_prefix("> ").unwrap_or(line))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                out.push_str(&format!("<div><i>{}</i></div>", html_escape(&content).replace('\n', "<br/>")));
-                pos += m.end();
-                continue;
-            }
-        }
-
-        if let Some(caps) = CODE_BLOCK_RE.captures(rest) {
-            // Trim a leading linebreak (the one right after the opening fence's language tag, if any)
-            // and trailing whitespace (typically the linebreak right before the closing fence) — matches
-            // the original trimming the same way, and falls through to try other constructs (same as the
-            // original returning `false`) if that leaves nothing, rather than emitting an empty `<pre>`.
-            let code = caps[1].trim_start_matches(['\n', '\r']).trim_end();
-            if !code.is_empty() {
-                let shielded = html_escape(code).replace('\n', CODE_NEWLINE_PLACEHOLDER);
-                out.push_str(&format!("<pre>{shielded}</pre>"));
-                pos += caps.get(0).unwrap().end();
-                continue;
-            }
-        }
-
-        if try_wrap(rest, &INLINE_CODE_RE, "code", &mut out, &mut pos) {
-            continue;
-        }
-
-        if let Some(m) = AUTOLINK_RE.find(rest) {
-            let matched = m.as_str();
-            let href = if matched.to_ascii_lowercase().starts_with("www.") { format!("https://{matched}") } else { matched.to_string() };
-            out.push_str(&format!(r#"<a href="{}">{}</a>"#, html_escape(&href), html_escape(matched)));
-            pos += m.end();
-            continue;
-        }
-
-        if let Some(caps) = ESCAPE_RE.captures(rest) {
-            out.push_str(&html_escape(&caps[1]));
-            pos += caps.get(0).unwrap().end();
-            continue;
-        }
-
-        let ch = rest.chars().next().expect("pos < source.len() guarantees at least one char remains");
-        out.push_str(&html_escape(&ch.to_string()));
-        pos += ch.len_utf8();
     }
 
-    let with_breaks = out.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "<br/>");
-    with_breaks.replace(CODE_NEWLINE_PLACEHOLDER, "\n")
+    fn syntax(&mut self, range: Range<usize>) {
+        self.style(range, MarkdownStyle { syntax: true, ..Default::default() });
+    }
+
+    /// Writes a part of the source as it is.
+    fn text(&mut self, range: Range<usize>, style: MarkdownStyle) {
+        self.out.push_str(&html_escape(&self.source[range.clone()]));
+        self.style(range, style);
+    }
+
+    /// A heading, a list or a quotation.
+    fn line_block(&mut self, pos: usize) -> Option<usize> {
+        let rest = &self.source[pos..];
+        if let Some(caps) = HEADER_RE.captures(rest) {
+            let level = caps[1].len().clamp(1, 6);
+            let end = pos + caps[0].len();
+            let content = end - caps[2].len();
+            self.syntax(pos..content);
+            self.out.push_str(&format!("<h{level}>"));
+            self.inline_all(content..end, MarkdownStyle { heading: true, ..Default::default() });
+            self.out.push_str(&format!("</h{level}>"));
+            return Some(end);
+        }
+        self.list(pos).or_else(|| self.quote(pos))
+    }
+
+    /// One or more consecutive [`LIST_ITEM_LINE_RE`] lines. Ends before the line break after the last item, so that what
+    /// follows is read like any other text.
+    ///
+    /// Nested by indentation, with a stack of the levels that are open.
+    fn list(&mut self, start: usize) -> Option<usize> {
+        let mut levels: Vec<usize> = Vec::new();
+        let mut pos = start;
+        let end = loop {
+            let caps = LIST_ITEM_LINE_RE.captures(&self.source[pos..])?;
+            let indent = caps[1].len();
+            let end = pos + caps[0].len();
+            let content = end - caps[2].len();
+            if levels.last().is_none_or(|level| indent > *level) {
+                // The item before stays open around the list that starts here.
+                levels.push(indent);
+                self.out.push_str("<ul>");
+            } else {
+                self.out.push_str("</li>");
+                while levels.len() > 1 && levels.last().is_some_and(|level| indent < *level) {
+                    levels.pop();
+                    self.out.push_str("</ul></li>");
+                }
+            }
+            self.out.push_str("<li>");
+            self.syntax(pos + indent..content);
+            self.inline_all(content..end, MarkdownStyle::default());
+            match self.source[end..].strip_prefix('\n') {
+                Some(next) if LIST_ITEM_LINE_RE.is_match(next) => pos = end + 1,
+                _ => break end,
+            }
+        };
+        self.out.push_str("</li>");
+        self.out.push_str(&"</ul></li>".repeat(levels.len() - 1));
+        self.out.push_str("</ul>");
+        Some(end)
+    }
+
+    fn quote(&mut self, start: usize) -> Option<usize> {
+        let end = start + BLOCKQUOTE_RE.find(&self.source[start..])?.end();
+        self.out.push_str("<div><i>");
+        let mut pos = start;
+        for line in self.source[start..end].split_inclusive('\n') {
+            if pos > start {
+                self.out.push_str("<br/>");
+            }
+            let content = pos + "> ".len();
+            self.syntax(pos..content);
+            let content_end = pos + line.trim_end_matches(['\r', '\n']).len();
+            self.inline_all(content..content_end, MarkdownStyle { quote: true, ..Default::default() });
+            pos += line.len();
+        }
+        self.out.push_str("</i></div>");
+        Some(end)
+    }
+
+    fn code_block(&mut self, pos: usize) -> Option<usize> {
+        let caps = CODE_BLOCK_RE.captures(&self.source[pos..])?;
+        let inner = caps.get(1).expect("the group is not optional");
+        // The line breaks beside the fences are not part of the code.
+        let from_start = inner.as_str().trim_start_matches(['\n', '\r']);
+        let code = from_start.trim_end();
+        // An empty one is left as it was written, as in the original.
+        if code.is_empty() {
+            return None;
+        }
+        let code_start = pos + inner.end() - from_start.len();
+        let (code_end, end) = (code_start + code.len(), pos + caps[0].len());
+        self.syntax(pos..code_start);
+        self.out.push_str(&format!("<pre>{}</pre>", html_escape(code).replace('\n', CODE_NEWLINE_PLACEHOLDER)));
+        self.style(code_start..code_end, MarkdownStyle { code: true, ..Default::default() });
+        self.syntax(code_end..end);
+        Some(end)
+    }
+
+    fn inline_all(&mut self, range: Range<usize>, style: MarkdownStyle) {
+        let mut pos = range.start;
+        while pos < range.end {
+            pos = self.inline_styled(pos, range.end, style);
+        }
+    }
+
+    fn inline(&mut self, pos: usize, end: usize) -> usize {
+        self.inline_styled(pos, end, MarkdownStyle::default())
+    }
+
+    /// One piece of a line, the first of these that fits: link, emphasis, code, address, escaped character, character.
+    fn inline_styled(&mut self, pos: usize, end: usize, style: MarkdownStyle) -> usize {
+        let rest = &self.source[pos..end];
+        if let Some(caps) = LINK_RE.captures(rest) {
+            let end = pos + caps[0].len();
+            let label = pos + 1..pos + 1 + caps[1].len();
+            self.out.push_str(&format!(r#"<a href="{}">"#, html_escape(&with_scheme(&caps[2]))));
+            self.syntax(pos..label.start);
+            self.text(label.clone(), MarkdownStyle { link: true, ..style });
+            self.out.push_str("</a>");
+            self.syntax(label.end..end);
+            return end;
+        }
+        if let Some(end) = self.emphasis(pos, end, style) {
+            return end;
+        }
+        if let Some(caps) = INLINE_CODE_RE.captures(rest) {
+            let end = pos + caps[0].len();
+            self.syntax(pos..pos + 1);
+            self.out.push_str("<code>");
+            self.text(pos + 1..end - 1, MarkdownStyle { code: true, ..style });
+            self.out.push_str("</code>");
+            self.syntax(end - 1..end);
+            return end;
+        }
+        if let Some(found) = AUTOLINK_RE.find(rest) {
+            let address = found.as_str();
+            let href = if address.to_ascii_lowercase().starts_with("www.") { format!("https://{address}") } else { address.to_string() };
+            self.out.push_str(&format!(r#"<a href="{}">"#, html_escape(&href)));
+            self.text(pos..pos + address.len(), MarkdownStyle { link: true, ..style });
+            self.out.push_str("</a>");
+            return pos + address.len();
+        }
+        if let Some(caps) = ESCAPE_RE.captures(rest) {
+            let end = pos + caps[0].len();
+            self.syntax(pos..pos + 1);
+            self.text(pos + 1..end, style);
+            return end;
+        }
+        let end = pos + rest.chars().next().map_or(1, char::len_utf8);
+        self.text(pos..end, style);
+        end
+    }
+
+    /// Bold, italic and strikethrough, which may stand inside each other. Everything else inside stays as written.
+    fn emphasis(&mut self, pos: usize, end: usize, style: MarkdownStyle) -> Option<usize> {
+        let rest = &self.source[pos..end];
+        let kinds = [
+            (&BOLD_ITALIC_RE, "<b><i>", "</i></b>", MarkdownStyle { bold: true, italic: true, ..style }),
+            (&BOLD_RE, "<b>", "</b>", MarkdownStyle { bold: true, ..style }),
+            (&ITALIC_RE, "<i>", "</i>", MarkdownStyle { italic: true, ..style }),
+            (&STRIKETHROUGH_RE, "<s>", "</s>", MarkdownStyle { strikethrough: true, ..style }),
+        ];
+        let (end, inner, open, close, style) = kinds.into_iter().find_map(|(re, open, close, style)| {
+            let inner = re.captures(rest)?.get(1)?;
+            // The same characters stand on both sides.
+            Some((pos + inner.end() + inner.start(), pos + inner.start()..pos + inner.end(), open, close, style))
+        })?;
+        self.syntax(pos..inner.start);
+        self.out.push_str(open);
+        let mut at = inner.start;
+        while at < inner.end {
+            at = self.emphasis(at, inner.end, style).unwrap_or_else(|| {
+                let end = at + self.source[at..].chars().next().map_or(1, char::len_utf8);
+                self.text(at..end, style);
+                end
+            });
+        }
+        self.out.push_str(close);
+        self.syntax(inner.end..end);
+        Some(end)
+    }
+}
+
+/// The address of a written link. Without a scheme it is a web page, as in the original.
+fn with_scheme(address: &str) -> String {
+    if address.contains("://") || address.to_ascii_lowercase().starts_with("mailto:") {
+        address.to_string()
+    } else {
+        format!("http://{address}")
+    }
 }
 
 #[cfg(test)]
@@ -257,11 +340,9 @@ mod tests {
     }
 
     #[test]
-    fn nested_asterisks_inside_bold_dont_nest_but_still_parse_as_italic_spans() {
-        // `[^*]+` inside bold's `**...**` excludes `*` itself, so the outer `**` never closes right
-        // after "bold " — the `**` prefix falls through to a literal escaped `*` for its first char, then
-        // matches italic's `\*([^*]+)\*` for the rest, exactly as the original's own regex would.
-        assert_eq!(markdown_to_html("**bold *italic* text**"), "*<i>bold </i>italic<i> text</i>*");
+    fn italic_stands_inside_bold_deviation_from_original() {
+        // The original gives `*<i>bold </i>italic<i> text</i>*`.
+        assert_eq!(markdown_to_html("**bold *italic* text**"), "<b>bold <i>italic</i> text</b>");
     }
 
     #[test]
@@ -385,6 +466,70 @@ mod tests {
     /// `chat::sanitize` (the *receiving* side, which learned to parse a nested `<ul>` first) back into
     /// the matching `Document` structure — proving the two halves of this feature actually connect,
     /// not just that each one's own unit tests pass in isolation.
+    /// The source with each styled part as `[letters:text]`; `.` stands for the characters that are not sent.
+    fn shown(source: &str) -> String {
+        let mut out = String::new();
+        let mut pos = 0;
+        for (range, style) in read(source).styles {
+            assert!(range.start >= pos, "parts are in order: {source:?}");
+            let flags = [
+                (style.bold, 'b'),
+                (style.italic, 'i'),
+                (style.strikethrough, 's'),
+                (style.code, 'c'),
+                (style.link, 'l'),
+                (style.syntax, '.'),
+            ];
+            let letters: String = flags.iter().filter(|(on, _)| *on).map(|(_, letter)| letter).collect();
+            out.push_str(&format!("{}[{letters}:{}]", &source[pos..range.start], &source[range.clone()]));
+            pos = range.end;
+        }
+        out + &source[pos..]
+    }
+
+    #[test]
+    fn emphasis_stands_inside_emphasis() {
+        for (source, html, styles) in [
+            ("***a***", "<b><i>a</i></b>", "[.:***][bi:a][.:***]"),
+            ("~~x **b** *i*~~", "<s>x <b>b</b> <i>i</i></s>", "[.:~~][s:x ][.:**][bs:b][.:**][s: ][.:*][is:i][.:*~~]"),
+            ("**~~a~~**", "<b><s>a</s></b>", "[.:**~~][bs:a][.:~~**]"),
+            ("**a *b***", "<b>a <i>b</i></b>", "[.:**][b:a ][.:*][bi:b][.:***]"),
+            ("*a **b** c*", "<i>a <b>b</b> c</i>", "[.:*][i:a ][.:**][bi:b][.:**][i: c][.:*]"),
+            ("***a* b**", "<b><i>a</i> b</b>", "[.:***][bi:a][.:*][b: b][.:**]"),
+            ("***a** b*", "<i><b>a</b> b</i>", "[.:***][bi:a][.:**][i: b][.:*]"),
+        ] {
+            assert_eq!((markdown_to_html(source).as_str(), shown(source).as_str()), (html, styles));
+        }
+    }
+
+    #[test]
+    fn headings_lists_and_quotations_may_hold_formatting() {
+        assert_eq!(markdown_to_html("# a **b**"), "<h1>a <b>b</b></h1>");
+        assert_eq!(markdown_to_html("* *a*\n* `b`"), "<ul><li><i>a</i></li><li><code>b</code></li></ul>");
+        assert_eq!(markdown_to_html("> a\n> **b**"), "<div><i>a<br/><b>b</b></i></div>");
+        assert_eq!(shown("* *a*"), "[.:* *][i:a][.:*]");
+    }
+
+    #[test]
+    fn a_link_keeps_the_scheme_it_has() {
+        assert_eq!(markdown_to_html("[a](mumble://b)"), r#"<a href="mumble://b">a</a>"#);
+        assert_eq!(markdown_to_html("[a](mailto:b@c)"), r#"<a href="mailto:b@c">a</a>"#);
+    }
+
+    #[test]
+    fn the_styles_fall_on_what_is_sent_with_them() {
+        for (source, styles) in [
+            ("plain * text", "plain * text"),
+            ("è **ù** z", "è [.:**][b:ù][.:**] z"),
+            ("[a](b) www.c.d", "[.:[][l:a][.:](b)] [l:www.c.d]"),
+            ("```rs\n**x**\n```\nz", "[.:```rs\n][c:**x**][.:\n```\n]z"),
+            (r"\*a*", r"[.:\]*a*"),
+            ("**a\nb**", "[.:**][b:a\nb][.:**]"),
+        ] {
+            assert_eq!(shown(source), styles);
+        }
+    }
+
     #[test]
     fn a_composed_nested_list_sanitizes_back_into_the_matching_document() {
         use crate::chat::model::{Block, Document, Inline, List, ListItem, TextRun};

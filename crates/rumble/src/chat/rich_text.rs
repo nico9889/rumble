@@ -353,7 +353,7 @@ fn push_formatted(html: &mut String, content: &str, format: &Format) {
     closing.iter().rev().for_each(|tag| html.push_str(tag));
 }
 
-fn image_html(image: &Image) -> String {
+pub(crate) fn image_html(image: &Image) -> String {
     let mime = match image.mime {
         ImageMime::Png => "png",
         ImageMime::Jpeg => "jpeg",

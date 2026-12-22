@@ -34,6 +34,8 @@ const DEFAULT_PTT_KEY: &str = "f8";
 pub struct Settings {
     /// Whether the Talking UI window is shown.
     pub show_talking_ui: bool,
+    /// STEP 9.23: whether the formatting bar is shown over the message box.
+    pub show_formatting_bar: bool,
     /// STEP 7.1: the identity (`identity::IdentityStore` entry, identified by its stable `.p12` file
     /// path — see `identity::StoredIdentity`'s doc for why a path, not a label) used by default once a
     /// real connect flow exists (STEP 8). `None` connects anonymously, same as today.
@@ -229,6 +231,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             show_talking_ui: false,
+            show_formatting_bar: false,
             active_identity_path: None,
             audio_backend: None,
             input_device: None,
@@ -328,6 +331,11 @@ impl SettingsStore {
     /// this UI.
     pub fn set_show_talking_ui(&mut self, show: bool) {
         self.settings.show_talking_ui = show;
+        self.save();
+    }
+
+    pub fn set_show_formatting_bar(&mut self, show: bool) {
+        self.settings.show_formatting_bar = show;
         self.save();
     }
 

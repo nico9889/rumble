@@ -28,27 +28,28 @@ use gpui::{
     actions, div, img, point, prelude::*, px, quad, App, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Edges, Element,
     Entity, FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
     IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle, Styled,
-    StrikethroughStyle, StyledText, Subscription, TextLayout, TextStyle, Window,
+    SharedString, StrikethroughStyle, StyledText, Subscription, TextLayout, TextStyle, Window,
 };
 use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogButtonProps;
-use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, WindowExt};
 
 use mumble_client::mumble_proto::tcp::TextMessage;
 
-use crate::chat::{markdown_to_html, plain_to_html, sanitize, Block, Document, Image as ChatImage, Inline, List, TextRun as ChatTextRun};
+use crate::chat::rich_text::HtmlLength;
+use crate::chat::{sanitize, Block, Document, Image as ChatImage, Inline, List, TextRun as ChatTextRun};
 use crate::net::NetworkBridge;
 use crate::sound::SoundEvent;
-use crate::state::{format_timestamp, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, RowKind};
+use crate::state::{format_timestamp, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, RowKind, TooLong};
 use crate::ui::colors;
 use crate::ui::image_actions;
 use crate::ui::image_viewer;
-use crate::ui::RosterView;
+use crate::ui::message_box::{MessageBox, MessageBoxEvent};
+use crate::ui::{too_long_text, RosterView};
 
-actions!(rumble_chat, [InsertNewline, CopySelection]);
+actions!(rumble_chat, [CopySelection]);
 
 /// Key context the chat log itself (not the compose `Input`) claims focus under, for
 /// [`CopySelection`]'s keybinding (STEP 5.5) — a name distinct from `InputState`'s own `"Input"`
@@ -56,20 +57,10 @@ actions!(rumble_chat, [InsertNewline, CopySelection]);
 /// this binding.
 const CHAT_LOG_CONTEXT: &str = "ChatLog";
 
-/// Registers the "Shift+Enter inserts a literal newline" keybinding (STEP 5.3) — `gpui-component`'s
-/// input binds `"enter"`/`"shift-enter"`/`"secondary-enter"` (Ctrl/Cmd+Enter) in its `"Input"` key
-/// context, and every one of them emits `PressEnter` (see `ChatView::on_input_event`'s doc), so there
-/// was no built-in way to add a line without a send event. Bound in the same `"Input"` context
-/// `InputState` itself establishes (a private constant there, hence the literal string) so it only takes
-/// effect while an `Input` has focus; harmless for other `Input`s elsewhere in the app (e.g. a future
-/// single-line search box) since nothing but `ChatView` mounts an `on_action` handler for it.
-///
-/// STEP 5.5 also registers `Ctrl+C`/`Cmd+C` (both explicitly, matching how `gpui-component`'s own
-/// `TextView` binds its equivalent copy action — `text/text_view.rs`) for [`CopySelection`], scoped to
-/// [`CHAT_LOG_CONTEXT`] so it only fires while the log itself (not the compose box) has focus.
+/// Registers Ctrl+C and Cmd+C for [`CopySelection`] (STEP 5.5), both explicitly as `gpui-component`'s own `TextView` does,
+/// and only while the log itself has focus, not the message box.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("shift-enter", InsertNewline, Some("Input")),
         KeyBinding::new("ctrl-c", CopySelection, Some(CHAT_LOG_CONTEXT)),
         KeyBinding::new("cmd-c", CopySelection, Some(CHAT_LOG_CONTEXT)),
     ]);
@@ -658,7 +649,7 @@ fn handle_link_click(href: &str, window: &mut Window, cx: &mut App) {
 
 pub struct ChatView {
     log: ChatLog,
-    input: Entity<TextareaState>,
+    message_box: Entity<MessageBox>,
     net: Rc<NetworkBridge>,
     roster: Entity<RosterView>,
     my_name: String,
@@ -681,10 +672,10 @@ pub struct ChatView {
     /// the container's builder reads (and clears, via `Option::take`) this to decide whether to prepend
     /// a "Copy message" item, so a later right-click elsewhere doesn't stick to a stale message.
     right_clicked_message: Option<usize>,
-    /// UX-01 (STEP 9.5): why the last Enter did not send (not connected, still joining) — shown above the
-    /// compose box until a send succeeds or a channel becomes available. The typed text is kept.
-    send_blocked: Option<&'static str>,
-    /// The placeholder last pushed into `input`, so `render` only calls `set_placeholder` when the target
+    /// Why the last Enter did not send (UX-01, STEP 9.5), shown above the message box until it no longer holds. The
+    /// text is kept.
+    not_sent: Option<NotSent>,
+    /// The placeholder last pushed into `message_box`, so `render` only calls `set_placeholder` when the target
     /// actually changed (F14: the placeholder names the channel a message will go to).
     placeholder: String,
     _subscriptions: Vec<Subscription>,
@@ -720,12 +711,32 @@ fn compose_placeholder(target: ComposeTarget) -> String {
     }
 }
 
-/// Why a message can't be sent to `target`, shown above the compose box after Enter (UX-01); `None` if it can.
-fn send_blocked_reason(target: &ComposeTarget) -> Option<&'static str> {
-    match target {
-        ComposeTarget::NotConnected => Some("Not sent: you're not connected to a server. Your text is kept."),
-        ComposeTarget::Joining => Some("Not sent: still joining the server. Try again in a moment."),
-        ComposeTarget::Channel { .. } => None,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotSent {
+    NotConnected,
+    Joining,
+    TooLong(TooLong),
+    /// The server leaves no formatting in messages, and images are formatting.
+    ImagesNotAllowed,
+}
+
+impl NotSent {
+    /// `None` if a message can be sent to `target`.
+    fn because_of(target: &ComposeTarget) -> Option<Self> {
+        match target {
+            ComposeTarget::NotConnected => Some(Self::NotConnected),
+            ComposeTarget::Joining => Some(Self::Joining),
+            ComposeTarget::Channel { .. } => None,
+        }
+    }
+
+    fn text(self) -> SharedString {
+        match self {
+            Self::NotConnected => "Not sent: you're not connected to a server. Your text is kept.".into(),
+            Self::Joining => "Not sent: still joining the server. Try again in a moment.".into(),
+            Self::TooLong(too_long) => too_long_text(too_long),
+            Self::ImagesNotAllowed => "This server doesn't accept images.".into(),
+        }
     }
 }
 
@@ -735,18 +746,11 @@ impl ChatView {
     /// `SoundEvent`) — unlike `RosterView`'s mute/deafen toolbar, nothing in this view plays a sound
     /// from a local, non-network-driven action, so it has no need for its own `SoundEngine` handle.
     pub fn new(window: &mut Window, cx: &mut Context<Self>, net: Rc<NetworkBridge>, roster: Entity<RosterView>) -> Self {
-        // STEP 5.3: grows with the message up to 5 rows (matching the original client's own compose
-        // box behavior of expanding for multi-line messages) before scrolling internally — replaces the
-        // fixed 2-row `.multi_line(true)` default.
-        //
-        // Deliberately not `submit_on_enter(true)` (tried for UX-01, STEP 9.5): in that mode `InputBaseState::
-        // enter` calls `cx.propagate()`, so the Enter keystroke also falls through to text input and a newline
-        // still lands in the box — after `PressEnter` was handled. See `on_input_event` for the undo instead.
-        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5).placeholder(compose_placeholder(ComposeTarget::NotConnected)));
-        let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
+        let message_box = cx.new(|cx| MessageBox::new(&roster, window, cx));
+        let subscription = cx.subscribe_in(&message_box, window, Self::on_message_box_event);
         Self {
             log: ChatLog::default(),
-            input,
+            message_box,
             net,
             roster,
             my_name: String::new(),
@@ -754,8 +758,9 @@ impl ChatView {
             selection: SelectionState::default(),
             focus_handle: cx.focus_handle(),
             right_clicked_message: None,
-            send_blocked: None,
-            placeholder: compose_placeholder(ComposeTarget::NotConnected),
+            not_sent: None,
+            // The first render sets it.
+            placeholder: String::new(),
             _subscriptions: vec![subscription],
         }
     }
@@ -776,7 +781,7 @@ impl ChatView {
     /// own listener regardless of what it inserts into the compose box). See PLAN.md's STEP 9 entry for
     /// why this is a focus check rather than a per-keystroke "does this produce text" heuristic.
     pub(crate) fn compose_is_focused(&self, window: &Window, cx: &App) -> bool {
-        self.input.read(cx).focus_handle(cx).is_focused(window)
+        self.message_box.focus_handle(cx).is_focused(window)
     }
 
     /// `true` if the log's last rendered frame had the viewport pinned to the bottom — same
@@ -863,73 +868,34 @@ impl ChatView {
         self.my_name = name;
     }
 
-    /// Sends the compose box's text on Enter. A multi-line `TextareaState` (GPUI Kit 0.12 split multi-line
-    /// text out of `InputState`) inserts a literal `\n` at the cursor *before* emitting `PressEnter` for a
-    /// plain Enter (see `gpui-base`'s `InputBaseState::enter`) — there's no pre-insert hook to stop it, so
-    /// this takes that one insertion back out (at the cursor, where it landed, not only at the end of the
-    /// text); Ctrl/Cmd+Enter inserts nothing. `secondary` is `true` for Ctrl+Enter (gpui's
-    /// `"secondary-enter"` binding), matching the original's Ctrl+Enter plain-text path; plain Enter runs the
-    /// Markdown path. Shift+Enter is bound to `InsertNewline` (see `on_insert_newline`/module `init`), which
-    /// inserts a line without sending (STEP 5.3).
-    ///
-    /// UX-01 (review F01): the text is cleared only after it was actually sent. While not connected (or
-    /// still joining) it stays in the box and `send_blocked` says why, instead of being silently dropped.
-    fn on_input_event(&mut self, input: &Entity<TextareaState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // GPUI Kit 0.12 also binds `"shift-enter"` itself, to `Enter { shift: true }`, which inserts the
-        // newline and then emits `PressEnter { shift: true }`: if that binding ever wins over ours, it must
-        // still only add a line, never send.
-        let InputEvent::PressEnter { secondary, shift } = event else { return };
-        if *shift {
-            return;
-        }
-        let secondary = *secondary;
-        let (mut raw, cursor) = {
-            let input = input.read(cx);
-            (input.text().to_string(), input.cursor())
+    /// The box is emptied only after its text was actually sent (UX-01); otherwise `not_sent` says why it stayed.
+    fn on_message_box_event(&mut self, message_box: &Entity<MessageBox>, event: &MessageBoxEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        let reading = match event {
+            MessageBoxEvent::Submitted(reading) => *reading,
+            MessageBoxEvent::Changed => {
+                self.not_sent = None;
+                return;
+            }
+            MessageBoxEvent::ImageRefused => {
+                self.not_sent = Some(NotSent::ImagesNotAllowed);
+                return;
+            }
         };
-        // Plain Enter's own newline sits just before the cursor.
-        let enter_newline = !secondary && cursor > 0 && raw.as_bytes().get(cursor - 1) == Some(&b'\n');
-        if enter_newline {
-            raw.remove(cursor - 1);
-        }
-
+        let Some(html) = message_box.read(cx).html(reading, cx) else { return };
         let roster = self.roster.read(cx).roster();
         let target = compose_target(roster);
-        let blocked = send_blocked_reason(&target).filter(|_| !raw.trim().is_empty());
-        let ComposeTarget::Channel { id: channel_id, .. } = target.clone() else {
-            // UX-01: not sent, so the text stays, minus the newline Enter just added.
-            if enter_newline {
-                let utf16_cursor = raw[..cursor - 1].encode_utf16().count() + 1;
-                input.update(cx, |input, cx| {
-                    gpui::EntityInputHandler::replace_text_in_range(input, Some(utf16_cursor - 1..utf16_cursor), "", window, cx);
-                });
-            }
-            self.send_blocked = blocked;
-            cx.notify();
-            return;
-        };
-        if raw.trim().is_empty() {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-            cx.notify();
-            return;
-        }
+        let limits = roster.limits;
+        let HtmlLength { whole, without_images } = HtmlLength::of(&html);
+        self.not_sent = NotSent::because_of(&target)
+            .or_else(|| (!limits.html && message_box.read(cx).has_images()).then_some(NotSent::ImagesNotAllowed))
+            .or_else(|| limits.exceeded_by(whole, without_images).map(NotSent::TooLong));
+        let (None, ComposeTarget::Channel { id: channel_id, .. }) = (self.not_sent, target) else { return };
         let my_session = roster.my_session;
-        let html = if secondary { plain_to_html(&raw) } else { markdown_to_html(&raw) };
         self.net.send_text_message(channel_id, html.clone());
-        self.log.push_outgoing(MessageScope::Channel, self.my_name.clone(), my_session, Some(channel_id), None, &html);
-        // STEP 5.2: a sent message should never leave the sender scrolled away from their own
-        // just-composed text — unlike an *incoming* message, which shouldn't yank someone's
-        // scroll position away from whatever they were reading further up the log.
-        self.scroll_to_bottom_now();
-        self.send_blocked = None;
-        input.update(cx, |input, cx| input.set_value("", window, cx));
-        cx.notify();
-    }
-
-    /// Handler for the `"shift-enter"` binding registered by this module's `init` — inserts a line
-    /// without emitting `PressEnter`/sending, unlike plain/Ctrl+Enter (STEP 5.3).
-    fn on_insert_newline(&mut self, _action: &InsertNewline, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |input, cx| input.insert("\n", window, cx));
+        // Goes to the end of the log: whoever sends wants to see it there (STEP 5.2).
+        self.log_outgoing(MessageScope::Channel, self.my_name.clone(), my_session, Some(channel_id), None, &html);
+        message_box.update(cx, |message_box, cx| message_box.sent(window, cx));
     }
 
     /// Handler for the `"ctrl-c"`/`"cmd-c"` binding registered by this module's `init` (STEP 5.5) — a
@@ -1067,19 +1033,17 @@ impl Render for ChatView {
         // UX-01/F14: keep the placeholder naming the current target, and drop a "not sent" notice once a
         // channel is available again (the kept text can now be sent with Enter).
         let target = compose_target(self.roster.read(cx).roster());
-        if send_blocked_reason(&target).is_none() {
-            self.send_blocked = None;
+        if matches!(self.not_sent, Some(NotSent::NotConnected | NotSent::Joining)) && NotSent::because_of(&target).is_none() {
+            self.not_sent = None;
         }
         let placeholder = compose_placeholder(target);
         if placeholder != self.placeholder {
             self.placeholder = placeholder.clone();
-            self.input.update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
+            self.message_box.update(cx, |message_box, cx| message_box.set_placeholder(placeholder, window, cx));
         }
-        let send_blocked = self.send_blocked;
 
         v_flex()
             .size_full()
-            .on_action(cx.listener(Self::on_insert_newline))
             .child(
                 div()
                     .relative()
@@ -1189,7 +1153,7 @@ impl Render for ChatView {
                 v_flex()
                     .border_t_1()
                     .border_color(cx.theme().colors.border)
-                    .when_some(send_blocked, |this, notice| {
+                    .when_some(self.not_sent, |this, not_sent| {
                         this.child(
                             div()
                                 .id("chat-send-blocked")
@@ -1198,16 +1162,11 @@ impl Render for ChatView {
                                 .pt_2()
                                 .text_sm()
                                 .text_color(cx.theme().foreground)
-                                .child(notice),
+                                .child(not_sent.text()),
                         )
                     })
                     .child(
-                        h_flex()
-                            .id("chat-input")
-                            .debug_selector(|| "chat-input".to_string())
-                            .p_2()
-                            .gap_2()
-                            .child(Textarea::new(&self.input).flex_1()),
+                        div().id("chat-input").debug_selector(|| "chat-input".to_string()).child(self.message_box.clone()),
                     ),
             )
     }
@@ -1809,7 +1768,10 @@ fn render_image(id: u64, image: &ChatImage, max_size: f32) -> AnyElement {
     div()
         .id(("chat-image", id))
         .cursor_pointer()
-        .child(img(gpui_image_source(image)).w(px(rendered_width)).h(px(rendered_height)))
+        .debug_selector(move || format!("chat-image-{id}"))
+        // Narrower when the bubble is, and then lower as well.
+        .max_w_full()
+        .child(img(gpui_image_source(image)).w(px(rendered_width)).max_w_full().aspect_ratio(rendered_width / rendered_height))
         .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
             // STEP 5.5: without this, the container's own `on_mouse_down` (which starts a text
             // selection drag, see `ChatView::render`) would also see this same press.
@@ -1888,6 +1850,8 @@ mod tests {
     use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
 
     use super::*;
+    use crate::chat::markdown_to_html;
+    use crate::state::ServerLimits;
     use crate::net::VoiceOptions;
 
     /// Bugfix regression: whatever this platform's concrete fallback is, it must never be gpui's own
@@ -1947,8 +1911,7 @@ mod tests {
                     });
                 });
                 let chat = cx.new(|cx| ChatView::new(window, cx, net_bridge.clone(), roster));
-                let input_state = chat.read(cx).input.clone();
-                input_state.update(cx, |input, cx| input.focus(window, cx));
+                chat.read(cx).message_box.focus_handle(cx).focus(window, cx);
                 *holder.borrow_mut() = Some(chat.clone());
                 Root::new(chat, window, cx)
             })
@@ -2029,7 +1992,7 @@ mod tests {
     #[gpui::test]
     async fn shift_enter_inserts_a_line_instead_of_sending(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
-        cx.update(init);
+        cx.update(crate::ui::init);
 
         let holder: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
         let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
@@ -2049,8 +2012,7 @@ mod tests {
                     });
                 });
                 let chat = cx.new(|cx| ChatView::new(window, cx, net_bridge.clone(), roster));
-                let input_state = chat.read(cx).input.clone();
-                input_state.update(cx, |input, cx| input.focus(window, cx));
+                chat.read(cx).message_box.focus_handle(cx).focus(window, cx);
                 *holder.borrow_mut() = Some(chat.clone());
                 Root::new(chat, window, cx)
             })
@@ -2063,7 +2025,7 @@ mod tests {
 
         chat.update(cx, |chat, cx| {
             assert_eq!(chat.log.messages.len(), 0, "shift-enter must not send yet");
-            assert_eq!(chat.input.read(cx).text().to_string(), "first\n", "shift-enter should have inserted a line");
+            assert_eq!(chat.message_box.read(cx).text(cx), "first\n", "shift-enter should have inserted a line");
         });
 
         cx.simulate_input("second");
@@ -2096,8 +2058,7 @@ mod tests {
                 // No `my_session`: the state right after startup, before any connection.
                 let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
                 let chat = cx.new(|cx| ChatView::new(window, cx, net_bridge.clone(), roster));
-                let input_state = chat.read(cx).input.clone();
-                input_state.update(cx, |input, cx| input.focus(window, cx));
+                chat.read(cx).message_box.focus_handle(cx).focus(window, cx);
                 *holder.borrow_mut() = Some(chat.clone());
                 Root::new(chat, window, cx)
             })
@@ -2109,10 +2070,131 @@ mod tests {
 
         chat.update(cx, |chat, cx| {
             assert_eq!(chat.log.messages.len(), 0, "nothing can be sent while not connected");
-            assert_eq!(chat.input.read(cx).text().to_string(), "hello", "the typed text must be kept, without a stray newline");
-            assert_eq!(chat.send_blocked, send_blocked_reason(&ComposeTarget::NotConnected));
+            assert_eq!(chat.message_box.read(cx).text(cx), "hello", "the typed text must be kept, without a stray newline");
+            assert_eq!(chat.not_sent, Some(NotSent::NotConnected));
         });
         assert!(cx.debug_bounds("chat-send-blocked").is_some(), "the reason must be visible above the compose box");
+    }
+
+    /// A chat in the channel "Lobby" of a server with `limits`, with the cursor in the message box.
+    fn connected_chat(cx: &mut gpui::TestAppContext, limits: ServerLimits) -> (Entity<ChatView>, &mut gpui::VisualTestContext) {
+        cx.update(gpui_component::init);
+        cx.update(crate::ui::init);
+        let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
+        let holder: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::default();
+        let (_root, cx) = {
+            let holder = holder.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
+                roster.update(cx, |view, _cx| {
+                    let roster = view.roster_mut();
+                    roster.limits = limits;
+                    roster.my_session = Some(1);
+                    roster.apply_user_state(&UserState { session: Some(1), name: Some("me".into()), channel_id: Some(0), ..Default::default() });
+                });
+                let chat = cx.new(|cx| ChatView::new(window, cx, net_bridge.clone(), roster));
+                chat.read(cx).message_box.focus_handle(cx).focus(window, cx);
+                *holder.borrow_mut() = Some(chat.clone());
+                Root::new(chat, window, cx)
+            })
+        };
+        let chat = holder.borrow_mut().take().expect("the window was opened");
+        (chat, cx)
+    }
+
+    fn text(chat: &Entity<ChatView>, cx: &mut gpui::VisualTestContext) -> String {
+        chat.read_with(cx, |chat, cx| chat.message_box.read(cx).text(cx))
+    }
+
+    #[gpui::test]
+    async fn a_message_that_is_too_long_stays_in_the_box(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = connected_chat(cx, ServerLimits { text: Some(5), ..Default::default() });
+        cx.simulate_input("123456");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&chat, cx), "123456");
+        chat.read_with(cx, |chat, _| {
+            assert_eq!(chat.log.messages.len(), 0);
+            assert_eq!(chat.not_sent, Some(NotSent::TooLong(TooLong::Text { length: 6, limit: 5 })));
+        });
+        cx.simulate_keystrokes("backspace");
+        chat.read_with(cx, |chat, _| assert_eq!(chat.not_sent, None));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&chat, cx), "");
+        chat.read_with(cx, |chat, _| assert_eq!(chat.log.messages.len(), 1));
+    }
+
+    #[gpui::test]
+    async fn formatting_earlier_messages_and_undo_go_through_the_field(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = connected_chat(cx, ServerLimits::default());
+        cx.simulate_keystrokes("ctrl-b");
+        cx.simulate_input("bold");
+        cx.simulate_keystrokes("ctrl-b");
+        cx.simulate_input(" plain");
+        assert_eq!(text(&chat, cx), "**bold** plain");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("draft");
+        cx.simulate_keystrokes("ctrl-up");
+        assert_eq!(text(&chat, cx), "**bold** plain");
+        cx.simulate_keystrokes("ctrl-down");
+        assert_eq!(text(&chat, cx), "draft");
+        cx.simulate_keystrokes("ctrl-a ctrl-i");
+        assert_eq!(text(&chat, cx), "*draft*");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text(&chat, cx), "draft");
+    }
+
+    #[gpui::test]
+    async fn an_image_waits_and_leaves_with_the_text(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = connected_chat(cx, ServerLimits::default());
+        let png = crate::state::avatar_test_support::png(4, 4);
+        cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(gpui::ImageFormat::Png, png)));
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("message-image-0").is_some());
+        chat.read_with(cx, |chat, _| assert_eq!(chat.log.messages.len(), 0, "nothing is sent by pasting"));
+        cx.simulate_input("look");
+        cx.simulate_keystrokes("enter");
+        chat.read_with(cx, |chat, cx| {
+            let Document(blocks) = &chat.log.messages[0].document;
+            let Block::Paragraph(inlines) = &blocks[0] else { panic!("expected a paragraph") };
+            assert!(matches!(&inlines[..], [Inline::Text(_), Inline::Break, Inline::Image(_)]), "{inlines:?}");
+            assert!(!chat.message_box.read(cx).has_images());
+        });
+    }
+
+    #[gpui::test]
+    async fn dropped_files_are_added_and_a_wide_image_stays_in_its_bubble(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = connected_chat(cx, ServerLimits::default());
+        cx.simulate_resize(gpui::size(px(500.), px(600.)));
+        let file = std::env::temp_dir().join(format!("rumble-drop-{}.png", std::process::id()));
+        std::fs::write(&file, crate::state::avatar_test_support::png(900, 600)).unwrap();
+        let position = cx.debug_bounds("chat-input").expect("the box is drawn").center();
+        cx.simulate_event(gpui::FileDropEvent::Entered { position, paths: gpui::ExternalPaths(vec![file.clone()].into()) });
+        cx.simulate_event(gpui::FileDropEvent::Submit { position });
+        cx.run_until_parked();
+        std::fs::remove_file(&file).unwrap();
+        assert!(cx.debug_bounds("message-image-0").is_some());
+        chat.update_in(cx, |chat, window, cx| chat.message_box.focus_handle(cx).focus(window, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let bubble = cx.debug_bounds("chat-bubble-0").expect("the message is drawn");
+        let image = cx.debug_bounds("chat-image-0").expect("the image is drawn");
+        assert!(image.right() <= bubble.right() && image.size.width > px(100.), "{image:?} in {bubble:?}");
+        assert!((image.size.width / image.size.height - 1.5).abs() < 0.05, "{image:?}");
+    }
+
+    #[gpui::test]
+    async fn a_server_without_formatting_gets_no_images_and_no_bar(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = connected_chat(cx, ServerLimits { html: false, ..Default::default() });
+        let png = crate::state::avatar_test_support::png(4, 4);
+        cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(gpui::ImageFormat::Png, png)));
+        cx.simulate_keystrokes("ctrl-v ctrl-b");
+        cx.run_until_parked();
+        assert_eq!(text(&chat, cx), "");
+        chat.read_with(cx, |chat, cx| {
+            assert_eq!(chat.not_sent, Some(NotSent::ImagesNotAllowed));
+            assert!(!chat.message_box.read(cx).has_images());
+        });
     }
 
     #[test]
@@ -2134,9 +2216,9 @@ mod tests {
     fn the_placeholder_names_the_target_and_only_a_channel_can_be_sent_to() {
         assert_eq!(compose_placeholder(ComposeTarget::Channel { id: 3, name: "Lobby".into() }), "Message Lobby");
         assert_eq!(compose_placeholder(ComposeTarget::NotConnected), "Not connected");
-        assert!(send_blocked_reason(&ComposeTarget::NotConnected).is_some());
-        assert!(send_blocked_reason(&ComposeTarget::Joining).is_some());
-        assert!(send_blocked_reason(&ComposeTarget::Channel { id: 3, name: "Lobby".into() }).is_none());
+        assert!(NotSent::because_of(&ComposeTarget::NotConnected).is_some());
+        assert!(NotSent::because_of(&ComposeTarget::Joining).is_some());
+        assert!(NotSent::because_of(&ComposeTarget::Channel { id: 3, name: "Lobby".into() }).is_none());
     }
 
     /// Bugfix regression test: a message bubble used to have its own `.context_menu(...)` nested

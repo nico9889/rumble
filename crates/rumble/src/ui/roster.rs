@@ -45,6 +45,7 @@ use crate::state::{
 };
 use crate::ui::colors::TransportIconTone;
 use crate::ui::ChatView;
+use crate::ui::message_dialog::{open_message_dialog, Recipient};
 use crate::ui::roster_actions;
 use crate::ui::roster_menu::ROOT_CHANNEL;
 
@@ -308,9 +309,8 @@ impl RosterView {
         match self.selected {
             Some(RowKind::Channel(channel_id)) => self.net.move_to_channel(channel_id),
             Some(RowKind::User(session) | RowKind::Listener { session, .. }) if self.roster.my_session != Some(session) => {
-                let Some(name) = self.roster.users.get(&session).map(|u| u.name.clone()) else { return };
                 let (view, net) = (cx.entity(), self.net.clone());
-                window.defer(cx, move |window, cx| roster_actions::open_private_message_dialog(window, cx, name, view, net, session));
+                window.defer(cx, move |window, cx| open_message_dialog(window, cx, Recipient::User(session), view, net));
             }
             _ => {}
         }
