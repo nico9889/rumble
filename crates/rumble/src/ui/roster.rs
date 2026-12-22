@@ -22,6 +22,8 @@
 //! `click_count` says — `RosterView::render`'s doc has more on why this is app-level state, not
 //! per-row state that would reset on every re-render.
 
+mod finder;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -43,7 +45,7 @@ use crate::audio::levels::valid_volume;
 use crate::sound::{SoundEngine, SoundEvent};
 use crate::state::{in_words, Reach, SpeechTarget};
 use crate::state::{
-    forget_channels, forget_session, Channel, KeyCombo, LocalUserPrefs, OtherName, Roster, RowFilters, RowKind, SettingsStore, ShortcutAction, User,
+    forget_channels, forget_session, Channel, EmptyChannels, KeyCombo, LocalUserPrefs, NoticeKind, OtherName, Roster, RowFilters, RowKind, SettingsStore, ShortcutAction, User,
 };
 use crate::ui::colors::TransportIconTone;
 use crate::ui::{connection_status, ChatView};
@@ -64,6 +66,9 @@ actions!(rumble_roster, [SelectPrevRow, SelectNextRow, SelectFirstRow, SelectLas
 /// the roster. Shift+F10 (GPUI Kit's `ShowContextMenu`) opens the focused row's menu with no binding of ours.
 const ROSTER_CONTEXT: &str = "RosterList";
 
+/// Opens the search.
+const FIND_KEY: &str = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
+
 /// Registers the roster's keyboard bindings (F06). Called from `ui::init`.
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
@@ -74,6 +79,10 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("left", CollapseOrParent, Some(ROSTER_CONTEXT)),
         KeyBinding::new("right", ExpandOrChild, Some(ROSTER_CONTEXT)),
         KeyBinding::new("enter", ActivateRow, Some(ROSTER_CONTEXT)),
+        // Only the main window, which has the tree, answers. The fields have a search of their own on this key, which is only
+        // for editors.
+        KeyBinding::new(FIND_KEY, crate::ui::app_menu::FindInTree, None),
+        KeyBinding::new(FIND_KEY, crate::ui::app_menu::FindInTree, Some("Input")),
     ]);
 }
 
@@ -186,6 +195,10 @@ pub struct RosterView {
     /// "Show hidden channels" in the Server menu: they are listed, dimmed, so that "Hide" can be undone. Kept across
     /// connections, because the menu shows its state.
     show_hidden_channels: bool,
+    /// "Hide empty channels" in the Server menu.
+    hide_empty_channels: bool,
+    /// The search, while its field is open.
+    finder: Option<finder::Finder>,
     /// STEP 8.1: channel context menu's "Pin" — pinned channels sort before their unpinned siblings,
     /// otherwise keeping the normal name/position order (see `Roster::visible_rows`'s doc).
     pinned_channels: BTreeSet<u32>,
@@ -289,6 +302,9 @@ impl RosterView {
             session_only_prefs: std::collections::BTreeMap::new(),
             hidden_channels: BTreeSet::new(),
             show_hidden_channels: false,
+            // Some tests have no settings.
+            hide_empty_channels: cx.try_global::<SettingsStore>().is_some_and(|store| store.settings().hide_empty_channels),
+            finder: None,
             pinned_channels: BTreeSet::new(),
             list_focus: cx.focus_handle(),
             row_focus: cx.focus_handle(),
@@ -326,7 +342,12 @@ impl RosterView {
     fn visible_rows(&self) -> Vec<crate::state::Row> {
         let none = BTreeSet::new();
         let hidden = if self.show_hidden_channels { &none } else { &self.hidden_channels };
-        self.roster.visible_rows(RowFilters { collapsed: &self.collapsed, hidden, pinned: &self.pinned_channels })
+        let selected_channel = match self.selected {
+            Some(RowKind::Channel(id)) => Some(id),
+            Some(RowKind::User(_) | RowKind::Listener { .. }) | None => None,
+        };
+        let empty = if self.hide_empty_channels { EmptyChannels::Hidden { except: selected_channel } } else { EmptyChannels::Shown };
+        self.roster.visible_rows(RowFilters { collapsed: &self.collapsed, hidden, pinned: &self.pinned_channels, empty, matches: self.matches() })
     }
 
     /// F06: applies one navigation key — see [`roster_nav`].
@@ -404,6 +425,16 @@ impl RosterView {
         cx.notify();
     }
 
+    pub(crate) fn hides_empty_channels(&self) -> bool {
+        self.hide_empty_channels
+    }
+
+    pub(crate) fn toggle_empty_channels(&mut self, cx: &mut Context<Self>) {
+        self.hide_empty_channels = !self.hide_empty_channels;
+        cx.global_mut::<SettingsStore>().set_hide_empty_channels(self.hide_empty_channels);
+        cx.notify();
+    }
+
     /// STEP 8.1: channel context menu's "Hide" toggle — see `hidden_channels`'s own doc.
     pub(crate) fn set_channel_hidden(&mut self, channel_id: u32, hidden: bool) {
         if hidden {
@@ -433,10 +464,15 @@ impl RosterView {
         }
     }
 
+    /// The local preferences for `session`.
+    pub fn local_prefs(&self, cx: &App, session: u32) -> LocalUserPrefs {
+        let cert_hash = self.roster.users.get(&session).and_then(|user| user.cert_hash.as_deref());
+        self.effective_local_prefs(cx, session, cert_hash)
+    }
+
     /// Whether the local user chose "Ignore messages" for `session`.
     pub fn ignores_messages_from(&self, cx: &App, session: u32) -> bool {
-        let cert_hash = self.roster.users.get(&session).and_then(|u| u.cert_hash.as_deref());
-        self.effective_local_prefs(cx, session, cert_hash).local_ignore
+        self.local_prefs(cx, session).local_ignore
     }
 
     /// Persists (or, for an anonymous user, remembers in-session) `prefs` for `session`, and applies
@@ -695,6 +731,7 @@ impl RosterView {
     /// (the original re-applies the same mute/deafen state to every new connection too).
     pub fn reset(&mut self) {
         self.reset_for_reconnection();
+        self.finder = None;
         self.collapsed.clear();
         self.hidden_channels.clear();
         self.pinned_channels.clear();
@@ -706,13 +743,18 @@ impl RosterView {
         self.roster = Roster::default();
         self.told_audience = None;
         self.selected = None;
+        if let Some(finder) = &mut self.finder {
+            finder.forget_selection();
+        }
         self.last_channel_click = None;
         self.session_only_prefs.clear();
     }
 
-    fn play(&self, event: SoundEvent) {
-        if let Some(engine) = self.sound_engine.as_ref() {
-            engine.play(event);
+    /// The sound of the user's own mute and deafen.
+    fn play(&self, event: SoundEvent, cx: &App) {
+        let notices = &cx.global::<SettingsStore>().settings().notices;
+        if let Some(engine) = self.sound_engine.as_ref().as_ref().filter(|_| notices.ways(NoticeKind::OwnMute).sound) {
+            engine.play(event, notices.volume);
         }
     }
 
@@ -730,14 +772,14 @@ impl RosterView {
                 self.self_deaf = false;
                 self.net.set_self_deaf(false);
                 cx.global_mut::<SettingsStore>().set_self_deaf(false);
-                self.play(SoundEvent::SelfUndeaf);
+                self.play(SoundEvent::SelfUndeaf, cx);
             } else {
-                self.play(SoundEvent::SelfUnmute);
+                self.play(SoundEvent::SelfUnmute, cx);
             }
         } else {
             self.self_mute = true;
             self.net.set_self_mute(true);
-            self.play(SoundEvent::SelfMute);
+            self.play(SoundEvent::SelfMute, cx);
         }
         // Bugfix: persists so a restart remembers this — see `Settings::self_mute`'s doc.
         cx.global_mut::<SettingsStore>().set_self_mute(self.self_mute);
@@ -754,13 +796,13 @@ impl RosterView {
         if self.self_deaf {
             self.self_deaf = false;
             self.net.set_self_deaf(false);
-            self.play(SoundEvent::SelfUndeaf);
+            self.play(SoundEvent::SelfUndeaf, cx);
         } else {
             self.self_deaf = true;
             self.self_mute = true;
             self.net.set_self_deaf(true);
             self.net.set_self_mute(true);
-            self.play(SoundEvent::SelfDeaf);
+            self.play(SoundEvent::SelfDeaf, cx);
         }
         // Bugfix: persists both — deafening also force-mutes, see this method's own doc above.
         cx.global_mut::<SettingsStore>().set_self_deaf(self.self_deaf);
@@ -794,11 +836,13 @@ impl Render for RosterView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.trim_avatars(AVATAR_MEMORY, cx);
         self.leave_ended_listening();
+        self.search(cx);
         let rows = self.visible_rows();
         let state = Rc::new(RowRenderState {
             roster: self.roster.clone(),
             selected: self.selected,
-            collapsed: self.collapsed.clone(),
+            // A search looks into collapsed channels.
+            collapsed: if self.matches().is_some() { BTreeSet::new() } else { self.collapsed.clone() },
             row_focus: self.row_focus.clone(),
         });
         let view = cx.entity();
@@ -829,6 +873,7 @@ impl Render for RosterView {
             // F34 (STEP 9.8): no channel yet (not connected, connecting, or joining) shows what is going on
             // instead of a blank sidebar.
             .when(self.roster.channels.is_empty(), |el| el.child(empty_state_element(&crate::ui::connection_status::current(cx), cx)))
+            .children(self.finder_element(cx))
             .when(!self.roster.channels.is_empty(), |el| el.child({
                 let net = self.net.clone();
                 // F06 (STEP 9.5): the list is keyboard-operable — see `init`'s bindings and `roster_nav`.
@@ -1599,7 +1644,7 @@ mod tests {
     }
 
     fn nav(roster: &Roster, collapsed: &BTreeSet<u32>, selected: Option<RowKind>, key: RosterKey) -> NavOutcome {
-        let rows: Vec<Row> = roster.visible_rows(RowFilters { collapsed, hidden: &BTreeSet::new(), pinned: &BTreeSet::new() });
+        let rows: Vec<Row> = roster.visible_rows(RowFilters { collapsed, ..Default::default() });
         roster_nav(&rows, selected, key, collapsed, |id| channel_has_children(roster, id), |kind| match kind {
             RowKind::Channel(id) => roster.channels.get(&id).and_then(|c| c.parent),
             RowKind::User(session) => roster.users.get(&session).map(|u| u.channel_id),

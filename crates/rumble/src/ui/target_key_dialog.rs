@@ -128,8 +128,7 @@ fn places(roster: &Roster, server: Option<&str>, present: Option<&ChannelChoice>
     let relative = [(ChannelChoice::Mine, "Your channel"), (ChannelChoice::AboveMine, "The channel above yours"), (ChannelChoice::Root, "The root channel")];
     let mut places: Vec<Place> = relative.into_iter().map(|(choice, name)| Place { choice, name: name.into(), depth: 0 }).collect();
     if let Some(server) = server {
-        let nothing = Default::default();
-        let rows = roster.visible_rows(RowFilters { hidden: &nothing, collapsed: &nothing, pinned: &nothing });
+        let rows = roster.visible_rows(RowFilters::default());
         places.extend(rows.into_iter().filter_map(|row| match row.kind {
             RowKind::Channel(id) => {
                 let name = roster.channel_display_name(id)?.to_string();

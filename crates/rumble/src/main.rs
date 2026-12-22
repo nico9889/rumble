@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    App, AsyncApp, Bounds, Context, Entity, FontWeight, Subscription, Window, WindowBounds, WindowDecorations,
+    App, Bounds, Context, Entity, FontWeight, Subscription, Window, WindowBounds, WindowDecorations,
     WindowOptions, div, prelude::*, px, size,
 };
 use gpui_component::menu::AppMenuBar;
@@ -22,6 +22,7 @@ mod config_file;
 mod identity;
 mod migration;
 mod net;
+mod notify;
 mod secret_store;
 mod secure_fs;
 mod servers;
@@ -33,7 +34,7 @@ use net::{NetEvent, NetworkBridge, TransmitMode};
 #[cfg(test)]
 use net::VoiceOptions;
 use sound::{SoundEngine, SoundEvent};
-use state::{ChannelChoice, ConnectionState, RosterEvent, ShortcutAction, SpeechTarget, TargetAction, TriggerKind};
+use state::{ChannelChoice, ConnectionState, DesktopText, Notice, NoticeKind, Parties, ShortcutAction, SpeechTarget, TargetAction, TriggerKind};
 use ui::{ChatView, RosterView, assets::Assets};
 
 /// STEP 9: `ShortcutAction::CycleTransmitMode` walks this fixed order, matching the top-to-bottom order
@@ -177,7 +178,7 @@ impl RumbleWindow {
         match action {
             ShortcutAction::PushToTalk => {
                 self.net_bridge.set_push_to_talk(true);
-                self.play(SoundEvent::PttOn);
+                self.play(SoundEvent::PttOn, cx);
             }
             ShortcutAction::MuteSelf => {
                 self.roster.update(cx, |view, cx| view.toggle_self_mute(cx));
@@ -212,7 +213,7 @@ impl RumbleWindow {
         match action {
             TargetAction::Speak(target) => {
                 self.held_speech.push((key, target));
-                self.play(SoundEvent::PttOn);
+                self.play(SoundEvent::PttOn, cx);
                 self.tell_speech_targets(cx);
             }
             TargetAction::Listen(channel) => {
@@ -245,7 +246,7 @@ impl RumbleWindow {
         let held = self.held_speech.len();
         self.held_speech.retain(|(key, _)| !ended(key));
         if self.held_speech.len() < held {
-            self.play(SoundEvent::PttOff);
+            self.play(SoundEvent::PttOff, cx);
             self.tell_speech_targets(cx);
         }
     }
@@ -255,9 +256,11 @@ impl RumbleWindow {
         self.roster.update(cx, |view, cx| view.speak_to(targets, cx));
     }
 
-    fn play(&self, sound: SoundEvent) {
-        if let Some(engine) = self.sound_engine.as_ref() {
-            engine.play(sound);
+    /// The sound of push to talk.
+    fn play(&self, sound: SoundEvent, cx: &App) {
+        let notices = &cx.global::<state::SettingsStore>().settings().notices;
+        if let Some(engine) = self.sound_engine.as_ref().as_ref().filter(|_| notices.ways(NoticeKind::PushToTalk).sound) {
+            engine.play(sound, notices.volume);
         }
     }
 
@@ -282,7 +285,7 @@ impl RumbleWindow {
         match action {
             ShortcutAction::PushToTalk => {
                 self.net_bridge.set_push_to_talk(false);
-                self.play(SoundEvent::PttOff);
+                self.play(SoundEvent::PttOff, cx);
             }
             ShortcutAction::PushToMute => self.set_push_to_mute(false, cx),
             ShortcutAction::MuteSelf
@@ -335,6 +338,9 @@ impl Render for RumbleWindow {
                 let (roster, net_bridge) = (self.roster.clone(), self.net_bridge.clone());
                 move |_: &ui::app_menu::ShowRegisteredUsers, window, cx| ui::open_registered_users(roster.clone(), net_bridge.clone(), window, cx)
             })
+            .on_action(cx.listener(|this, _: &ui::app_menu::FindInTree, window, cx| {
+                this.roster.update(cx, |view, cx| view.open_finder(window, cx));
+            }))
             .on_action({
                 let net_bridge = self.net_bridge.clone();
                 move |_: &ui::app_menu::AddThisServer, window, cx| {
@@ -518,17 +524,37 @@ fn voice_limited_text(limit: u32, bitrate: u32) -> String {
     )
 }
 
-/// Plays each roster event's sound and folds its message into the chat log — shared tail of
-/// `NetEvent::UserState`/`NetEvent::UserRemove` handling below, which only differ in which `Roster`
-/// method produced `events`.
-fn apply_roster_events(events: Vec<RosterEvent>, sounds_to_play: &mut Vec<SoundEvent>, chat: &Entity<ChatView>, cx: &mut AsyncApp) {
-    sounds_to_play.extend(events.iter().map(|e| e.sound));
-    chat.update(cx, |view, cx| {
-        for message in events.into_iter().filter_map(|e| e.message) {
-            view.push_system_message(message);
-        }
-        cx.notify();
-    });
+/// Tells the user about `notice` in the ways they chose.
+fn tell(notice: Notice, roster: &Entity<RosterView>, chat: &Entity<ChatView>, sound_engine: &Option<SoundEngine>, cx: &mut App) {
+    let notices = &cx.global::<state::SettingsStore>().settings().notices;
+    let ways = notices.ways_for(&notice, roster.read(cx).roster().users.len());
+    let volume = notices.volume;
+    if let Some(line) = notice.line.filter(|_| ways.chat) {
+        chat.update(cx, |view, cx| {
+            view.push_system_message(line);
+            cx.notify();
+        });
+    }
+    if let (Some(sound), Some(engine), true) = (notice.sound, sound_engine, ways.sound) {
+        engine.play(sound, volume);
+    }
+    let ignored = || notice.from.is_some_and(|from| roster.read(cx).ignores_messages_from(cx, from));
+    if let Some(text) = notice.desktop.filter(|_| ways.desktop && !ignored()) {
+        let kind = if notice.friend { NoticeKind::FriendConnected } else { notice.kind };
+        notify::tell(notify::Note { kind, text, from: notice.from }, cx);
+    }
+}
+
+/// How a notification of the desktop tells about a message `from` somebody, in the channel `place` unless it is private.
+/// `text` is `None` if it is not to be shown.
+fn message_notification(from: &str, place: Option<&str>, text: Option<String>) -> DesktopText {
+    let title = match place {
+        Some(place) => format!("{from} in {place}"),
+        None => from.to_string(),
+    };
+    let body = text.filter(|text| !text.trim().is_empty());
+    let nothing_shown = if place.is_some() { "Wrote in the channel" } else { "Wrote to you" };
+    DesktopText { title, body: body.unwrap_or_else(|| nothing_shown.to_string()) }
 }
 
 fn main() {
@@ -546,6 +572,7 @@ fn main() {
     tracing::info!("rumble {} starting on {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
 
     gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
+        cx.set_app_identity(&app_identity::identifier(), "rumble");
         gpui_component::init(cx);
         ui::init(cx);
         ui::image_viewer::init(cx);
@@ -710,6 +737,24 @@ fn main() {
                     .detach();
                 }
 
+                notify::init(
+                    {
+                        let roster = roster.clone();
+                        move |from, cx| {
+                            // The window may be gone by now.
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                window.activate_window();
+                                roster.update(cx, |view, cx| {
+                                    if let Some(session) = from.filter(|session| view.roster().users.contains_key(session)) {
+                                        view.reveal(state::RowKind::User(session), window, cx);
+                                    }
+                                });
+                            });
+                        }
+                    },
+                    cx,
+                );
+
                 // STEP 9: captures the window's current size/position on every close attempt (regardless of
                 // how it's answered below — a canceled close still means the user was looking at *this* size a
                 // moment ago) and, while connected, asks for confirmation before actually disconnecting and
@@ -800,15 +845,21 @@ fn main() {
             let _audio_controller = audio_controller;
             let mut initial_sync_done = false;
             let mut my_session: Option<u32> = None;
+            let mut whispers = state::Whispers::default();
 
             while let Ok(event) = net_events.recv().await {
-                let mut sounds_to_play: Vec<SoundEvent> = Vec::new();
+                let mut notices: Vec<Notice> = Vec::new();
                 // The status before this event: whether it is about a connection being made again.
                 let reconnecting = cx.update(|cx| ui::connection_status::current(cx).is_reconnecting());
 
                 match &event {
                     NetEvent::ServerConnected { session } => {
-                        sounds_to_play.push(SoundEvent::ServerConnected);
+                        let mut connected = Notice::new(NoticeKind::Connection, SoundEvent::ServerConnected);
+                        // The first time the user asked for it.
+                        connected.desktop = reconnecting.then(|| DesktopText { title: "Connected again".into(), ..Default::default() });
+                        notices.push(connected);
+                        whispers.clear();
+                        cx.update(notify::forget_senders);
                         initial_sync_done = false;
                         let session = *session;
                         my_session = Some(session);
@@ -841,10 +892,6 @@ fn main() {
                         cx.update(ui::connecting::remember_accepted);
                     }
                     NetEvent::ServerDisconnected { cause, retry_in } => {
-                        // Once for a lost connection, not again for each attempt to get it back.
-                        if !reconnecting {
-                            sounds_to_play.push(SoundEvent::ServerDisconnected);
-                        }
                         initial_sync_done = false;
                         my_session = None;
                         // Without this, a failed connection attempt (wrong password, rejected username,
@@ -853,12 +900,15 @@ fn main() {
                         // indistinguishable from any other reason to end the connection.
                         // A failed attempt that will be repeated says nothing new; the roster already told a kick or ban.
                         let already_told = (reconnecting && retry_in.is_some()) || matches!(cause, net::DisconnectCause::Removed { .. });
-                        if let Some(reason) = cause.text().filter(|_| !already_told) {
-                            chat.update(cx, |view, cx| {
-                                view.push_system_message(reason);
-                                cx.notify();
-                            });
-                        }
+                        let reason = cause.text().filter(|_| !already_told);
+                        let title = if matches!(cause, net::DisconnectCause::Lost(_)) { "Connection lost" } else { "Not connected" };
+                        notices.push(Notice {
+                            // Once for a lost connection, not again for each attempt to get it back.
+                            sound: (!reconnecting).then_some(SoundEvent::ServerDisconnected),
+                            desktop: reason.clone().map(|body| DesktopText { title: title.into(), body }),
+                            line: reason,
+                            ..Notice::new(NoticeKind::Connection, SoundEvent::ServerDisconnected)
+                        });
                         roster.update(cx, |view, cx| {
                             if retry_in.is_some() {
                                 view.reset_for_reconnection();
@@ -908,7 +958,7 @@ fn main() {
                         // `git` HEAD (was `C::Result<R>`, an associated type letting `AsyncApp` make it
                         // fallible) — the `if let Ok(...)` wrapping below is gone throughout this loop.
                         let was_registered = roster.read_with(cx, |view, _| view.roster().i_am_registered());
-                        let events = roster.update(cx, |view, cx| {
+                        let (events, friend) = roster.update(cx, |view, cx| {
                             let events = if synced {
                                 view.roster_mut().apply_user_state_with_events(&user_state)
                             } else {
@@ -916,12 +966,13 @@ fn main() {
                                 Vec::new()
                             };
                             cx.notify();
-                            events
+                            let friend = user_state.session.is_some_and(|session| view.local_prefs(cx, session).is_friend());
+                            (events, friend)
                         });
-                        // STEP 5.5: join/leave/move/mute/etc. events, previously only a sound, now
-                        // also a chat log line (`RosterEvent::message`) — mirrors the original
-                        // client's log widget, which always shows both together.
-                        apply_roster_events(events, &mut sounds_to_play, &chat, cx);
+                        if let Some(user) = user_state.session {
+                            let parties = Parties { me: my_session, actor: user_state.actor, user, friend };
+                            notices.extend(events.into_iter().map(|event| state::roster_notice(event, parties)));
+                        }
                         if synced && user_state.session == my_session {
                             // The answer to "Register…": nothing else on screen would show it.
                             if !was_registered && roster.read_with(cx, |view, _| view.roster().i_am_registered()) {
@@ -962,6 +1013,8 @@ fn main() {
                     NetEvent::UserRemove(user_remove) => {
                         let user_remove = user_remove.clone();
                         let synced = initial_sync_done;
+                        // Afterwards nothing is known of the user.
+                        let ignored = roster.read_with(cx, |view, cx| view.ignores_messages_from(cx, user_remove.session));
                         let events = roster.update(cx, |view, cx| {
                             let events = if synced {
                                 view.roster_mut().apply_user_remove_with_events(&user_remove)
@@ -973,7 +1026,11 @@ fn main() {
                             cx.notify();
                             events
                         });
-                        apply_roster_events(events, &mut sounds_to_play, &chat, cx);
+                        let parties = Parties { me: my_session, actor: user_remove.actor, user: user_remove.session, friend: false };
+                        notices.extend(events.into_iter().map(|event| {
+                            let notice = state::roster_notice(event, parties);
+                            Notice { desktop: notice.desktop.filter(|_| !ignored), ..notice }
+                        }));
                     }
                     NetEvent::InitialSyncComplete => {
                         initial_sync_done = true;
@@ -1027,6 +1084,21 @@ fn main() {
                     }
                     NetEvent::TalkingChanged { session, talking } => {
                         let (session, talking) = (*session, *talking);
+                        if Some(session) != my_session && whispers.begins(session, talking, std::time::Instant::now()) {
+                            let whisper = roster.read_with(cx, |view, cx| {
+                                let name = view.roster().user_display_name(session)?;
+                                let prefs = view.local_prefs(cx, session);
+                                let only_friends = cx.global::<state::SettingsStore>().settings().voice_options.whispers_only_from_friends;
+                                let heard = !prefs.local_mute && (prefs.is_friend() || !only_friends);
+                                heard.then(|| format!("{name} whispers to you"))
+                            });
+                            notices.extend(whisper.map(|title| Notice {
+                                line: Some(format!("{title}.")),
+                                desktop: Some(DesktopText { title, body: String::new() }),
+                                from: Some(session),
+                                ..Notice::new(NoticeKind::Whisper, SoundEvent::PrivateTextMessage)
+                            }));
+                        }
                         roster.update(cx, |view, cx| {
                             view.roster_mut().apply_talking(session, talking);
                             cx.notify();
@@ -1052,16 +1124,12 @@ fn main() {
                         roster.update(cx, |view, cx| view.drop_permissions(cx));
                     }
                     NetEvent::PermissionDenied(permission_denied) => {
-                        sounds_to_play.push(SoundEvent::PermissionDenied);
                         let notice = roster.update(cx, |view, cx| {
                             let notice = state::format_permission_denied(permission_denied, view.roster());
                             cx.emit(ui::ChannelNews::Refused(notice.clone().into()));
                             notice
                         });
-                        chat.update(cx, |view, cx| {
-                            view.push_system_message(notice);
-                            cx.notify();
-                        });
+                        notices.push(Notice { line: Some(notice), ..Notice::new(NoticeKind::Refused, SoundEvent::PermissionDenied) });
                     }
                     NetEvent::CertificateUntrusted { presented_cert_der, presented_pin, previous_pin, reason, presented_is_valid, retry } => {
                         let prompt = ui::cert_trust::CertificatePrompt {
@@ -1104,21 +1172,28 @@ fn main() {
                         };
                         // "Ignore messages": dropped without a trace or a sound, as upstream (`msgTextMessage`).
                         if !ignored {
-                            let sound = chat.update(cx, |view, cx| {
-                                let sound = view.push_incoming(&text_message, sender_name);
+                            let (sound, text) = chat.update(cx, |view, cx| {
+                                let sound = view.push_incoming(&text_message, sender_name.clone());
                                 cx.notify();
-                                sound
+                                (sound, view.log().messages.last().map(|message| message.document.to_plain_text()))
                             });
-                            sounds_to_play.push(sound);
+                            let kind = if sound == SoundEvent::PrivateTextMessage { NoticeKind::PrivateMessage } else { NoticeKind::ChannelMessage };
+                            let place = text_message.channel_id.first().or(text_message.tree_id.first());
+                            let desktop = roster.read_with(cx, |view, cx| {
+                                let text = text.filter(|_| cx.global::<state::SettingsStore>().settings().notices.show_message_text);
+                                let place = place.and_then(|id| view.roster().channel_display_name(*id));
+                                message_notification(sender_name.as_deref().unwrap_or("The server"), place, text)
+                            });
+                            notices.push(Notice { desktop: Some(desktop), from: text_message.actor, ..Notice::new(kind, sound) });
                         }
                     }
                 }
 
-                if let Some(engine) = sound_engine.as_ref() {
-                    for sound in sounds_to_play {
-                        engine.play(sound);
+                cx.update(|cx| {
+                    for notice in notices {
+                        tell(notice, &roster, &chat, &sound_engine, cx);
                     }
-                }
+                });
 
                 if window_handle.update(cx, |_, _, _| ()).is_err() {
                     break; // the window was closed
@@ -1259,6 +1334,108 @@ mod tests {
         chat.update(cx, |chat, _cx| {
             assert_eq!(chat.log().messages.len(), 1, "expected the outgoing message to be recorded in the log");
         });
+    }
+
+    /// Ctrl+F from the message box, a part of a name, Enter: the user is selected in the whole tree, with their channel open. And an
+    /// event reaches the chat and the desktop as chosen.
+    #[gpui::test]
+    async fn full_window_finds_a_user_and_tells_about_events(cx: &mut gpui::TestAppContext) {
+        use mumble_client::mumble_proto::tcp::ChannelState;
+        use state::RowKind;
+
+        cx.update(gpui_component::init);
+        cx.update(ui::init);
+        let settings_dir = TestSettingsDir::new();
+        cx.update(|cx| {
+            cx.set_global(state::SettingsStore::at(settings_dir.path.join("settings.toml")));
+            cx.set_app_identity("me.nico9889.rumble", "rumble");
+        });
+        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
+        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+        let net_bridge = Rc::new(net_bridge);
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
+                roster.update(cx, |view, _cx| {
+                    let roster = view.roster_mut();
+                    roster.my_session = Some(1);
+                    for (id, parent, name) in [(0, None, "Root"), (1, Some(0), "Games"), (2, Some(1), "Chess")] {
+                        roster.apply_channel_state(&ChannelState { channel_id: Some(id), parent, name: Some(name.into()), ..Default::default() });
+                    }
+                    for (session, name, channel_id) in [(1, "me", 0), (2, "Anna", 2), (3, "Hannah", 0)] {
+                        roster.apply_user_state(&UserState { session: Some(session), name: Some(name.into()), channel_id: Some(channel_id), ..Default::default() });
+                    }
+                    view.set_collapsed(1, true);
+                });
+                let app_menu_bar = AppMenuBar::new(cx);
+                let window_view = cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                *holder.borrow_mut() = Some(window_view.clone());
+                Root::new(window_view, window, cx)
+            })
+        };
+        let rumble_window = holder.borrow_mut().take().expect("the window's builder has run");
+        let (roster, chat) = cx.update(|_, cx| (rumble_window.read(cx).roster.clone(), rumble_window.read(cx).chat.clone()));
+        let selected = |cx: &mut gpui::VisualTestContext| roster.update(cx, |view, _| view.selected());
+
+        let bounds = cx.debug_bounds("chat-input").expect("the message box is there");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        let find_key = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
+        cx.simulate_keystrokes(find_key);
+        assert!(cx.debug_bounds("roster-finder").is_some(), "the search opens from the message box too");
+        cx.simulate_input("ann");
+        assert_eq!(selected(cx), Some(RowKind::User(3)), "the first one in the tree");
+        cx.simulate_keystrokes("down down");
+        assert_eq!(selected(cx), Some(RowKind::User(2)), "the last one stays");
+        cx.simulate_keystrokes("enter");
+        assert!(cx.debug_bounds("roster-finder").is_none());
+        roster.update(cx, |view, _| assert!(!view.is_collapsed(1), "Anna's channel is open"));
+        assert_eq!(selected(cx), Some(RowKind::User(2)));
+
+        // Escape goes back to where the search began.
+        cx.simulate_keystrokes(find_key);
+        cx.simulate_input("root");
+        assert_eq!(selected(cx), Some(RowKind::Channel(0)));
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("roster-finder").is_none());
+        assert_eq!(selected(cx), Some(RowKind::User(2)));
+
+        let moved = |line: &str| Notice {
+            line: Some(line.into()),
+            desktop: Some(DesktopText { title: line.into(), body: String::new() }),
+            from: Some(2),
+            ..Notice::new(NoticeKind::Moved, SoundEvent::SelfChannelJoinOther)
+        };
+        let ways = |chat, desktop| state::Ways { chat, sound: true, desktop };
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.deactivate_window();
+        cx.update(|_, cx| {
+            cx.global_mut::<state::SettingsStore>().change_notices(|notices| notices.set_ways(NoticeKind::Moved, ways(true, false)));
+            tell(moved("only in the chat"), &roster, &chat, &None, cx);
+            cx.global_mut::<state::SettingsStore>().change_notices(|notices| notices.set_ways(NoticeKind::Moved, ways(false, true)));
+            tell(moved("only on the desktop"), &roster, &chat, &None, cx);
+            let ignore = state::LocalUserPrefs { local_ignore: true, ..Default::default() };
+            roster.update(cx, |view, cx| view.set_local_prefs(cx, 2, None, ignore));
+            tell(moved("from somebody ignored"), &roster, &chat, &None, cx);
+        });
+        chat.update(cx, |chat, _| {
+            let lines: Vec<_> = chat.log().messages.iter().map(|message| message.document.to_plain_text()).collect();
+            assert_eq!(lines, ["only in the chat"]);
+        });
+        cx.executor().advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        let shown: Vec<_> = cx.shown_system_notifications().into_iter().map(|shown| shown.title).collect();
+        assert_eq!(shown, ["only on the desktop"]);
+    }
+
+    #[test]
+    fn a_notification_says_who_wrote_and_what_only_if_wanted() {
+        let shown = |place, text: Option<&str>| message_notification("Anna", place, text.map(str::to_string));
+        assert_eq!(shown(None, Some("Hi")), DesktopText { title: "Anna".into(), body: "Hi".into() });
+        assert_eq!(shown(Some("Lobby"), Some("Hi")), DesktopText { title: "Anna in Lobby".into(), body: "Hi".into() });
+        assert_eq!(shown(None, None).body, "Wrote to you");
+        assert_eq!(shown(Some("Lobby"), Some(" ")).body, "Wrote in the channel");
     }
 
     /// Regression test for a real bug caught live, through the *full* window (`RumbleWindow`'s

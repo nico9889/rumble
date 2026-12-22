@@ -30,7 +30,7 @@ use crate::net::VoiceTransportState;
 use crate::net::listening::apply_listening;
 use crate::sound::SoundEvent;
 use crate::audio::levels::HeardAs;
-use crate::state::{Avatar, Blob, KnownPermissions, ServerLimits};
+use crate::state::{Avatar, Blob, KnownPermissions, Matches, ServerLimits};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Channel {
@@ -135,7 +135,7 @@ impl User {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RowKind {
     Channel(u32),
     User(u32),
@@ -159,14 +159,33 @@ pub struct Row {
     pub kind: RowKind,
 }
 
-/// The three independent per-channel sets [`Roster::visible_rows`] needs — bundled into one struct
-/// (rather than three separate `&BTreeSet<u32>` parameters threaded through the recursive
-/// `push_channel_rows`) since STEP 8.1 grew this from one filter (`collapsed`) to three.
+/// What [`Roster::visible_rows`] leaves out and puts first.
 #[derive(Debug, Clone, Copy)]
 pub struct RowFilters<'a> {
     pub collapsed: &'a BTreeSet<u32>,
     pub hidden: &'a BTreeSet<u32>,
     pub pinned: &'a BTreeSet<u32>,
+    pub empty: EmptyChannels,
+    /// What a search found. Nothing else is shown then, not even what matches in a hidden channel, but neither collapsed
+    /// nor empty channels keep a match from being seen.
+    pub matches: Option<&'a Matches>,
+}
+
+/// What happens to the channels with nobody in them or below them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmptyChannels {
+    #[default]
+    Shown,
+    /// Left out, but for pinned ones and `except`, which is the selected one.
+    Hidden { except: Option<u32> },
+}
+
+impl Default for RowFilters<'_> {
+    /// Leaves out nothing.
+    fn default() -> Self {
+        static NOTHING: BTreeSet<u32> = BTreeSet::new();
+        Self { collapsed: &NOTHING, hidden: &NOTHING, pinned: &NOTHING, empty: EmptyChannels::Shown, matches: None }
+    }
 }
 
 /// A notification sound paired with the human-readable log line that should accompany it (STEP 5.5) —
@@ -513,6 +532,25 @@ impl Roster {
         linked
     }
 
+    /// `channels` and all those above them.
+    pub fn with_channels_above(&self, channels: impl IntoIterator<Item = u32>) -> BTreeSet<u32> {
+        let mut all = BTreeSet::new();
+        for channel in channels {
+            let mut next = Some(channel);
+            // What is above a channel that is there already is there too, which also ends a circle.
+            while let Some(id) = next.filter(|id| all.insert(*id)) {
+                next = self.channels.get(&id).and_then(|channel| channel.parent);
+            }
+        }
+        all
+    }
+
+    /// The root, the channels with somebody in them or listening to them, `others`, and all those above one of these.
+    fn channels_in_use(&self, others: impl Iterator<Item = u32>) -> BTreeSet<u32> {
+        let used = self.users.values().flat_map(|user| user.listening_channels.keys().copied().chain([user.channel_id]));
+        self.with_channels_above(used.chain(others).chain([0]))
+    }
+
     /// `true` if `a` and `b` are the same channel, or linked.
     fn channel_or_linked(&self, a: u32, b: u32) -> bool {
         a == b || self.linked_with(a).contains(&b)
@@ -522,8 +560,7 @@ impl Roster {
     /// own sub-channels, nor into a temporary channel.
     pub fn possible_parents(&self, channel_id: u32) -> Vec<(u32, usize)> {
         let own = self.channel_subtree(channel_id);
-        let nothing = BTreeSet::new();
-        let filters = RowFilters { hidden: &own, collapsed: &nothing, pinned: &nothing };
+        let filters = RowFilters { hidden: &own, ..Default::default() };
         let mut rows = Vec::new();
         self.push_channel_rows(0, 0, filters, &mut rows);
         rows.into_iter()
@@ -879,27 +916,31 @@ impl Roster {
     /// "each channel's users before its sub-channels, one sub-channel's whole subtree before the next"
     /// depth-first shape [`Self::visible_rows`]'s doc describes.
     fn push_channel_rows(&self, channel_id: u32, depth: usize, filters: RowFilters, rows: &mut Vec<Row>) {
+        let in_use = match (filters.matches, filters.empty) {
+            (None, EmptyChannels::Hidden { except }) => Some(self.channels_in_use(filters.pinned.iter().copied().chain(except))),
+            _ => None,
+        };
+        let shown = filters.matches.map(|matches| &matches.channels).or(in_use.as_ref());
+        let matches = |kind| filters.matches.is_none_or(|matches| matches.rows.contains(&kind));
         let mut stack = vec![(channel_id, depth)];
         while let Some((channel_id, depth)) = stack.pop() {
-            if filters.hidden.contains(&channel_id) {
+            if filters.hidden.contains(&channel_id) || shown.is_some_and(|shown| !shown.contains(&channel_id)) {
                 continue;
             }
             rows.push(Row { depth, kind: RowKind::Channel(channel_id) });
-            if filters.collapsed.contains(&channel_id) {
+            if filters.matches.is_none() && filters.collapsed.contains(&channel_id) {
                 continue;
             }
 
             let mut listeners: Vec<&User> = self.users.values().filter(|u| u.listening_channels.contains_key(&channel_id)).collect();
             listeners.sort_by_cached_key(|u| user_order_key(u));
-            for user in listeners {
-                rows.push(Row { depth: depth + 1, kind: RowKind::Listener { session: user.session, channel_id } });
-            }
+            let listeners = listeners.into_iter().map(|user| RowKind::Listener { session: user.session, channel_id });
+            rows.extend(listeners.filter(|kind| matches(*kind)).map(|kind| Row { depth: depth + 1, kind }));
 
             let mut users: Vec<&User> = self.users.values().filter(|u| u.channel_id == channel_id).collect();
             users.sort_by_cached_key(|u| user_order_key(u));
-            for user in users {
-                rows.push(Row { depth: depth + 1, kind: RowKind::User(user.session) });
-            }
+            let users = users.into_iter().map(|user| RowKind::User(user.session));
+            rows.extend(users.filter(|kind| matches(*kind)).map(|kind| Row { depth: depth + 1, kind }));
 
             let mut children: Vec<&Channel> = self.channels.values().filter(|c| c.parent == Some(channel_id)).collect();
             children.sort_by_cached_key(|c| channel_order_key(c, filters.pinned));
@@ -1308,7 +1349,7 @@ mod tests {
         let mut roster = synced_roster();
         roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
 
-        let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &BTreeSet::new(), pinned: &BTreeSet::new() });
+        let rows = roster.visible_rows(RowFilters::default());
         assert_eq!(
             rows,
             vec![
@@ -1320,7 +1361,7 @@ mod tests {
         );
 
         let collapsed = BTreeSet::from([1]);
-        let rows = roster.visible_rows(RowFilters { collapsed: &collapsed, hidden: &BTreeSet::new(), pinned: &BTreeSet::new() });
+        let rows = roster.visible_rows(RowFilters { collapsed: &collapsed, ..Default::default() });
         assert_eq!(
             rows,
             vec![Row { depth: 0, kind: RowKind::Channel(0) }, Row { depth: 1, kind: RowKind::User(1) }, Row { depth: 1, kind: RowKind::Channel(1) }]
@@ -1333,7 +1374,7 @@ mod tests {
         roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
 
         let hidden = BTreeSet::from([1]);
-        let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &hidden, pinned: &BTreeSet::new() });
+        let rows = roster.visible_rows(RowFilters { hidden: &hidden, ..Default::default() });
         assert_eq!(rows, vec![Row { depth: 0, kind: RowKind::Channel(0) }, Row { depth: 1, kind: RowKind::User(1) }]);
     }
 
@@ -1344,7 +1385,7 @@ mod tests {
 
         // Alphabetically "Alpha" (2) would sort before "Other" (1) — pin 1 to prove pinned wins first.
         let pinned = BTreeSet::from([1]);
-        let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &BTreeSet::new(), pinned: &pinned });
+        let rows = roster.visible_rows(RowFilters { pinned: &pinned, ..Default::default() });
         let channel_rows: Vec<u32> =
             rows.into_iter().filter_map(|r| match r.kind { RowKind::Channel(id) => Some(id), _ => None }).collect();
         assert_eq!(channel_rows, vec![0, 1, 2], "pinned channel 1 must sort before unpinned channel 2 despite alphabetical order");
@@ -1356,7 +1397,7 @@ mod tests {
         roster.apply_user_state(&UserState { session: Some(2), name: Some("Bob".into()), channel_id: Some(0), ..Default::default() });
         roster.apply_user_state(&UserState { session: Some(3), name: Some("Alice".into()), channel_id: Some(0), ..Default::default() });
 
-        let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &BTreeSet::new(), pinned: &BTreeSet::new() });
+        let rows = roster.visible_rows(RowFilters::default());
         let user_rows: Vec<u32> = rows
             .into_iter()
             .filter_map(|r| match r.kind {
@@ -1380,7 +1421,7 @@ mod tests {
             roster.apply_channel_state(&ChannelState { channel_id: Some(id), parent, ..Default::default() });
         }
 
-        let rows = roster.visible_rows(RowFilters { collapsed: &BTreeSet::new(), hidden: &BTreeSet::new(), pinned: &BTreeSet::new() });
+        let rows = roster.visible_rows(RowFilters::default());
 
         assert_eq!(rows.len(), DEPTH as usize, "every channel in the chain must still produce exactly one row");
         assert_eq!(rows.last(), Some(&Row { depth: DEPTH as usize - 1, kind: RowKind::Channel(DEPTH - 1) }), "depth-first order must reach all the way down");
@@ -1932,12 +1973,30 @@ mod tests {
     }
 
     #[test]
+    fn empty_channels_are_left_out_but_for_those_of_use() {
+        let mut roster = synced_roster();
+        for (id, parent) in [(10, 0), (11, 10), (12, 11), (20, 0), (21, 20), (30, 0), (40, 0), (50, 0)] {
+            roster.apply_channel_state(&ChannelState { channel_id: Some(id), parent: Some(parent), name: Some(format!("c{id}")), ..Default::default() });
+        }
+        roster.apply_user_state(&UserState { name: Some("bob".into()), channel_id: Some(11), ..user_state(2) });
+        roster.apply_user_state(&UserState { listening_channel_add: vec![40], ..user_state(2) });
+        let pinned = BTreeSet::from([21]);
+        let filters = RowFilters { pinned: &pinned, empty: EmptyChannels::Hidden { except: Some(30) }, ..Default::default() };
+        let channels: BTreeSet<u32> = roster.visible_rows(filters).iter().filter_map(|row| match row.kind {
+            RowKind::Channel(id) => Some(id),
+            RowKind::User(_) | RowKind::Listener { .. } => None,
+        }).collect();
+        let own = roster.my_channel_id().expect("the local user is there");
+        // Bob's and the one above, the pinned one and the one above, the selected one, and the one Bob listens to.
+        assert_eq!(channels, BTreeSet::from([0, own, 10, 11, 20, 21, 30, 40]));
+    }
+
+    #[test]
     fn listeners_come_before_the_users_of_a_channel_and_are_gone_with_either() {
         let mut roster = synced_roster();
         roster.apply_user_state(&UserState { name: Some("bob".into()), channel_id: Some(1), ..user_state(2) });
         roster.apply_user_state(&UserState { listening_channel_add: vec![1], ..user_state(1) });
-        let none = BTreeSet::new();
-        let filters = RowFilters { collapsed: &none, hidden: &none, pinned: &none };
+        let filters = RowFilters::default();
         let listener = RowKind::Listener { session: 1, channel_id: 1 };
         let rows: Vec<RowKind> = roster.visible_rows(filters).iter().map(|row| row.kind).collect();
         let at = rows.iter().position(|row| *row == listener).expect("the listener has a row");

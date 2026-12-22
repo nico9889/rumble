@@ -1,6 +1,6 @@
 # WP-R15: finding and being notified (wave 11, STEP 9.28)
 
-**Status: proposed** (2026-12-22). Waits for the owner's answers to section 6.
+**Status: accepted** (owner, 2026-12-22): D-1 to D-5 as recommended. **Done** in STEP 9.28.
 
 The last wave of `WP-R04-parity-waves.md`: finding people and channels, hiding empty channels, and choosing what each event does
 (line in the chat, sound, desktop notification).
