@@ -1,6 +1,7 @@
 # WP-R18: an icon in the system tray (STEP 10.2)
 
-**Status: proposed** (2026-12-22). Waits for the owner's answers to D-1 to D-4.
+**Status: accepted** (owner, 2026-12-22): D-1 **2** (also closing into the background, since the owner uses GNOME and the Flatpak), D-2 **2**
+(`tray-icon`, because the other systems come anyway), D-3 and D-4 as recommended.
 
 Put off to this point in `WP-R15` (D-4) and `WP-R17` (D-6). The result is a small icon that shows whether one is muted, deafened or
 talking, with a menu for the most used commands, without going to the window.
