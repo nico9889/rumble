@@ -10,7 +10,9 @@
 //! all — see `pkcs12.rs`'s module doc) and, on explicit user action, saves a **copy** into rumble's
 //! own [`super::IdentityStore`]. The original file is never modified.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
 
 use super::error::IdentityError;
 use super::pkcs12;
@@ -25,7 +27,11 @@ const BACKUP_FILE_NAME: &str = "MumbleAutomaticCertificateBackup.p12";
 /// it — both are ordinary "nothing to import" outcomes, not errors: most working Mumble installs keep
 /// their identity in `QSettings` only and never write this file at all (see the module doc).
 pub fn find_official_backup() -> Option<PathBuf> {
-    let candidate = directories::UserDirs::new()?.document_dir()?.join(BACKUP_FILE_NAME);
+    find_backup_in(directories::UserDirs::new()?.document_dir()?)
+}
+
+fn find_backup_in(documents: &Path) -> Option<PathBuf> {
+    let candidate = documents.join(BACKUP_FILE_NAME);
     candidate.is_file().then_some(candidate)
 }
 
@@ -42,11 +48,11 @@ pub fn find_official_backup() -> Option<PathBuf> {
 /// fallback [`super::generate::generate_identity`] uses for a blank one, per explicit product
 /// decision — a CN the user can recognize beats a label they can't). Every caller benefits from this
 /// automatically, without needing its own CN-reading logic.
-pub fn import_official_backup(store: &IdentityStore, path: &std::path::Path, password: &str, default_label: &str) -> Result<Identity, IdentityError> {
-    let bytes = std::fs::read(path)?;
-    let (cert_der, key_der) = pkcs12::read(&bytes, password)?;
+pub fn import_official_backup(store: &IdentityStore, path: &Path, password: &str, default_label: &str) -> Result<Identity, IdentityError> {
+    let bytes = Zeroizing::new(std::fs::read(path)?);
+    let (cert_der, mut key_der) = pkcs12::read(&bytes, password)?;
     let label = common_name_of(&cert_der).unwrap_or_else(|| default_label.to_string());
-    let identity = Identity { label, cert_der, key_der };
+    let identity = Identity { label, cert_der, key_der: std::mem::take(&mut *key_der) };
     store.save(&identity)?;
     Ok(identity)
 }
@@ -132,13 +138,14 @@ mod tests {
     }
 
     #[test]
-    fn find_official_backup_is_none_when_the_file_does_not_exist() {
-        // Exercises the "nothing to import" path against whatever this test-runner's real Documents
-        // folder is (never written to) — a fresh CI/dev environment has no
-        // `MumbleAutomaticCertificateBackup.p12` there. Not exhaustive (can't force "no Documents
-        // folder at all" portably), but covers the common case cheaply.
-        if let Some(docs) = directories::UserDirs::new().and_then(|d| d.document_dir().map(|p| p.to_path_buf())) {
-            assert_eq!(docs.join(BACKUP_FILE_NAME).is_file(), find_official_backup().is_some());
-        }
+    fn the_backup_is_found_only_as_a_file_with_its_name() {
+        let env = test_env(BACKUP_LEGACY);
+        assert_eq!(find_backup_in(env.dir.path()), Some(env.backup_path.clone()));
+
+        std::fs::remove_file(&env.backup_path).unwrap();
+        assert_eq!(find_backup_in(env.dir.path()), None);
+
+        std::fs::create_dir(&env.backup_path).unwrap();
+        assert_eq!(find_backup_in(env.dir.path()), None, "a folder is not a backup");
     }
 }

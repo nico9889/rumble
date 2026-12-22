@@ -26,12 +26,11 @@
 //! plumbing beyond a single last-error line, no search/sidebar chrome. The Devices screen reuses
 //! `ui::settings`'s own dropdown-value helpers (`device_setting_value`/`device_setting_from_value`/
 //! `dropdown_options_with_default_label`) and `audio::AudioController`'s own
-//! `set_backend`/`set_input_device`/`set_output_device` directly — same persist-immediately-and-hot-
+//! `set_backend`/`set_input_device`/`set_output_device` directly — same persist-and-hot-
 //! apply behavior as the real Settings page, just without its sidebar/multi-page framework. The Test
 //! screen reuses the self-loopback ("echo test") path STEP 7.2 already built (`audio::loopback`,
 //! `NetworkBridge::set_loopback_options`) instead of a bespoke device test — turning it on for the
-//! duration of this screen only, restoring whatever was persisted beforehand (`original_loopback_options`,
-//! snapshotted once at [`open_forced`]) the moment the screen is left, by any path (Back, Next, or the
+//! duration of this screen only, going back to the persisted options the moment the screen is left, by any path (Back, Next, or the
 //! window closing outright).
 //!
 //! **VU-meter**: the open note left above (no such widget existed at the time) is now closed —
@@ -44,33 +43,14 @@
 //! `AudioWizard`'s "Trigger" page, a VAD threshold slider paired with a live signal bar): the Test screen
 //! now also exposes the same "Mode" dropdown and "Voice activation threshold" number field `ui::settings`'s
 //! "Voice" page has (`transmit_mode_field`/`vad_threshold_field` there) — previously only reachable after
-//! finishing this wizard, leaving VAD tuning invisible during first-run setup. Built by hand
-//! (`InputState`/`NumberInput` directly, following `gpui_component::setting::fields::number::NumberField`'s
-//! own vendored technique — source read directly, not through the `SettingField` framework this module
-//! doesn't use) but reading/writing the exact same `Settings::voice_options` (`update_voice_options` below,
-//! duplicated rather than imported since `ui::settings`'s own helper of the same name is private to that
-//! module — both go through the identical `SettingsStore`/`NetworkBridge` calls, so it's the one real
-//! setting either way, never a parallel copy). The threshold row only renders in "Voice activation" mode,
+//! finishing this wizard, leaving VAD tuning invisible during first-run setup. Both windows use the same
+//! `ui::number_field::NumberField` for the same `Settings::voice_options`. The threshold row only renders in "Voice activation" mode,
 //! unlike `ui::settings`'s own "always show" precedent for this field: a first-run wizard defaults to
 //! Push-to-talk, and showing an irrelevant threshold slider before VAD mode is even chosen would read as
 //! clutter rather than guidance. `ui::vu_meter::VuMeter`'s VAD bar already reads `Settings::
 //! voice_options.transmit_mode` live off the same `SettingsStore` global (verified by reading that
 //! widget's own `render`, not assumed) — no new cross-thread plumbing needed here, moving the threshold
 //! field updates the meter's marker for free.
-//!
-//! **STEP 7.6 fixes (four real, live-tested bugs)**: (1) `net::voice::TransmitMode::Voice` used to carry
-//! the threshold as its own `f32` payload, so editing it while any *other* mode was active (this wizard's
-//! own default, `Ptt`) was a silent no-op — `vad_threshold_input`'s change handler now writes the
-//! independent `VoiceOptions::vad_threshold` field unconditionally, always editable regardless of the
-//! current mode; see `net::voice::TransmitMode`'s own doc. One direct consequence: `render_transmit_mode_
-//! field`'s mode dropdown no longer needs to thread a "previous threshold" value through mode switches to
-//! avoid losing it (there is nothing mode-specific left to lose) — `transmit_mode_from_key` dropped that
-//! parameter entirely. (2) `vad_threshold_input`'s `InputState` builder never called `.step()/.min()/
-//! .max()`, so its +/- buttons silently stepped an unclamped raw value that never reached this module's
-//! own persist logic at all (an upstream `gpui_component` behavior, see `ui::settings`'s own STEP 7.6 doc
-//! for the vendored-source investigation) — fixed by adding those three calls to the existing builder
-//! chain below. (3)/(4) were `ui::settings`/`audio::loopback` bugs (duplicate VU-meter, loopback hardcoding
-//! VAD off) with no code in this module.
 //!
 //! **Window kind — `WindowKind::Dialog`, not `Floating`**: source-verified (not assumed) on both Linux
 //! backends this project builds for. Wayland (`gpui_linux::linux::wayland::window.rs`): `Dialog` calls
@@ -96,11 +76,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, size, AnyElement, App, Bounds, Context, Entity, FontWeight, IntoElement, Render, SharedString, Styled, Subscription,
+    div, prelude::*, px, size, AnyElement, App, Bounds, Context, Entity, FontWeight, IntoElement, Render, SharedString, Styled,
     Window, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{InputEvent, InputState, NumberInput};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, Root, TitleBar};
@@ -110,9 +89,10 @@ use crate::audio::{self, AudioController};
 use crate::net::{NetworkBridge, TransmitMode};
 use crate::state::SettingsStore;
 use crate::ui::settings::{
-    build_number_input_state, clamp_vad_threshold, device_setting_from_value, device_setting_value, dropdown_options_with_default_label,
-    transmit_mode_from_key, transmit_mode_key, transmit_mode_options, update_voice_options,
+    device_setting_from_value, device_setting_value, dropdown_options_with_default_label,
+    transmit_mode_from_key, transmit_mode_key, transmit_mode_options, update_voice_options, vad_threshold_input,
 };
+use crate::ui::number_field::NumberField;
 use crate::ui::vu_meter::VuMeter;
 
 const WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(480.), px(420.));
@@ -177,11 +157,6 @@ impl WizardScreen {
 /// trigger a second call — while one instance is open, so a real double-open from the menu can't
 /// actually happen in practice.
 pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, cx: &mut App) {
-    // Snapshotted once, before any screen can touch it — see `AudioWizard::leave_test_screen`'s doc for
-    // why every exit path (Back, Next, or the window closing outright) restores exactly this value
-    // rather than a hardcoded "off".
-    let original_loopback_options = cx.global::<SettingsStore>().settings().loopback_options;
-
     let bounds = Bounds::centered(None, WINDOW_SIZE, cx);
     cx.open_window(
         WindowOptions {
@@ -197,14 +172,14 @@ pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<A
         },
         move |window, cx| {
             let window_id = window.window_handle().window_id();
-            let wizard = cx.new(|cx| AudioWizard::new(net_bridge.clone(), audio_controller, original_loopback_options, window, cx));
+            let wizard = cx.new(|cx| AudioWizard::new(net_bridge.clone(), audio_controller, window, cx));
             cx.on_window_closed(move |cx, closed_window_id| {
                 if closed_window_id != window_id {
                     return;
                 }
                 // Mirrors `main.cpp`'s own unconditional `audioWizardShown = true` right after `wizard->exec()`
                 // returns — see the module doc's opening quote. Runs regardless of *how* the window closed.
-                net_bridge.set_loopback_options(original_loopback_options);
+                net_bridge.set_loopback_options(cx.global::<SettingsStore>().settings().loopback_options);
                 cx.global_mut::<SettingsStore>().set_audio_wizard_shown(true);
             })
             .detach();
@@ -218,9 +193,6 @@ struct AudioWizard {
     screen: WizardScreen,
     net_bridge: Rc<NetworkBridge>,
     audio_controller: Option<Rc<RefCell<AudioController>>>,
-    /// The persisted loopback settings as they were before this wizard ever touched them — see
-    /// `leave_test_screen`'s doc.
-    original_loopback_options: LoopbackOptions,
     /// Whether the Test screen's "Hear yourself" switch is currently on — local UI state only, never
     /// persisted (the test is transient, unlike `ui::settings`'s own Loopback test group).
     test_enabled: bool,
@@ -228,21 +200,9 @@ struct AudioWizard {
     /// doc for the same "built once, not per render" reasoning. `None` when no audio device is
     /// available (mirrors `audio_controller`).
     vu_meter: Option<Entity<VuMeter>>,
-    /// The "Voice activation threshold" number field on the Test screen — see the module doc's
-    /// "Transmit mode + VAD threshold" section for why this is built by hand (`InputState`/`NumberInput`
-    /// directly) rather than through `gpui_component::setting::SettingField::number_input`, and why it's
-    /// built once here rather than per-render (same "built once" reasoning as `vu_meter` above — a fresh
-    /// `InputState` every render would lose focus/cursor/typed-but-not-yet-committed text on every
-    /// keystroke). Its displayed text is kept in sync with the independent `Settings::voice_options::
-    /// vad_threshold` field (STEP 7.6: no longer a payload inside `TransmitMode::Voice`, see that type's
-    /// doc) purely through `_vad_threshold_subscription`'s `InputEvent::Change` handler (mirroring
-    /// `NumberField::render`'s vendored technique) — mode switches from the "Mode" dropdown
-    /// (`render_transmit_mode_field`) no longer touch this field at all, since the threshold is no
-    /// longer tied to which mode is active.
-    vad_threshold_input: Entity<InputState>,
-    /// Keeps `vad_threshold_input`'s `Change` subscription alive for the wizard's lifetime — dropping
-    /// this would silently stop threshold edits from ever persisting.
-    _vad_threshold_subscription: Subscription,
+    /// The "Voice activation threshold" on the Test screen, the same setting as in the Settings window. Built once here, so
+    /// that it keeps its focus and an unfinished number when the wizard is drawn again.
+    vad_threshold: Entity<NumberField>,
     last_error: Option<String>,
 }
 
@@ -250,74 +210,41 @@ impl AudioWizard {
     fn new(
         net_bridge: Rc<NetworkBridge>,
         audio_controller: Option<Rc<RefCell<AudioController>>>,
-        original_loopback_options: LoopbackOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let vu_meter = audio_controller.as_ref().map(|c| cx.new(|cx| VuMeter::new(c.borrow().level_stats(), cx)));
 
-        // STEP 7.6 (Bug 1 fix): `vad_threshold` is now independent of `transmit_mode` — always read
-        // directly, no mode-dependent fallback needed.
-        let initial_threshold = cx.global::<SettingsStore>().settings().voice_options.vad_threshold;
-        // STEP 7.6 (Bug 2 fix): `.step()/.min()/.max()` were missing here — see the module doc's STEP
-        // 7.6 note for the upstream `gpui_component` behavior this works around (verified reading
-        // `InputState::on_number_input_step`/`step_value` in the vendored `number_input.rs`, not
-        // assumed): without them, the +/- buttons stepped an unclamped raw value entirely inside
-        // `InputState` and never reached this field's own `Change` subscription below at all.
-        //
-        // STEP 7.6 hotfix: shares `ui::settings::build_number_input_state` with every numeric field on
-        // the Settings Voice page, instead of building this `InputState` by hand with `.default_value(...)`
-        // — this field used to be the same latent-blank-on-first-paint risk those fields were live-tested
-        // to actually hit, just not yet observed here because the `VuMeter` above happens to always be
-        // polling nearby and its `cx.notify()` forces the incidental follow-up repaint that field's own
-        // fix no longer depends on luck for. See that helper's doc for the full mechanism.
-        let vad_threshold_input = build_number_input_state(window, cx, 0.0, 1.0, 0.05, initial_threshold as f64);
-        let vad_threshold_subscription = cx.subscribe_in(&vad_threshold_input, window, {
+        let vad_threshold = {
             let net_bridge = net_bridge.clone();
-            move |_this, input, event: &InputEvent, window, cx| {
-                let InputEvent::Change = event else { return };
-                let Ok(typed) = input.read(cx).value().parse::<f64>() else { return };
-                let clamped = clamp_vad_threshold(typed);
-                // STEP 7.6 (Bug 1 fix): unconditional — `vad_threshold` is always editable now,
-                // regardless of the current `transmit_mode` (see `net::voice::TransmitMode`'s doc for
-                // the bug this replaces: editing used to be a silent no-op outside `Voice` mode).
-                update_voice_options(&net_bridge, cx, |o| o.vad_threshold = clamped);
-                if f64::from(clamped) != typed {
-                    input.update(cx, |input, cx| {
-                        input.set_value(SharedString::from(clamped.to_string()), window, cx);
-                    });
-                }
-            }
-        });
+            cx.new(|cx| vad_threshold_input(net_bridge, window, cx))
+        };
 
         Self {
             screen: WizardScreen::Welcome,
             net_bridge,
             audio_controller,
-            original_loopback_options,
             test_enabled: false,
             vu_meter,
-            vad_threshold_input,
-            _vad_threshold_subscription: vad_threshold_subscription,
+            vad_threshold,
             last_error: None,
         }
     }
 
-    /// Turns the live self-loopback path back off (restoring whatever was persisted before this wizard
-    /// started, not a hardcoded "disabled" — see `original_loopback_options`'s doc) and resets the local
+    /// Turns the live self-loopback path back off (to what the settings say, not a hardcoded "disabled") and resets the local
     /// switch state. Called whenever the Test screen is left by any path (Back, Next) — the window-close
     /// case is handled separately by `open_forced`'s own hook, since by the time that fires this entity
     /// may already be gone.
-    fn leave_test_screen(&mut self) {
+    fn leave_test_screen(&mut self, cx: &App) {
         if self.test_enabled {
-            self.net_bridge.set_loopback_options(self.original_loopback_options);
+            self.net_bridge.set_loopback_options(cx.global::<SettingsStore>().settings().loopback_options);
             self.test_enabled = false;
         }
     }
 
     fn go_next(&mut self, cx: &mut Context<Self>) {
         if self.screen == WizardScreen::Test {
-            self.leave_test_screen();
+            self.leave_test_screen(cx);
         }
         if let Some(next) = self.screen.next() {
             self.screen = next;
@@ -327,7 +254,7 @@ impl AudioWizard {
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
         if self.screen == WizardScreen::Test {
-            self.leave_test_screen();
+            self.leave_test_screen(cx);
         }
         if let Some(back) = self.screen.back() {
             self.screen = back;
@@ -539,7 +466,6 @@ fn render_test(this: &AudioWizard, entity: Entity<AudioWizard>, cx: &App) -> Any
     }
 
     let net_bridge = this.net_bridge.clone();
-    let original_loopback_options = this.original_loopback_options;
     let test_enabled = this.test_enabled;
     let entity_for_switch = entity.clone();
 
@@ -552,7 +478,7 @@ fn render_test(this: &AudioWizard, entity: Entity<AudioWizard>, cx: &App) -> Any
                 .child(Switch::new("wizard-test-switch").checked(test_enabled).on_click(move |checked, _window, cx| {
                     let checked = *checked;
                     let options =
-                        if checked { LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 } } else { original_loopback_options };
+                        if checked { LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 } } else { cx.global::<SettingsStore>().settings().loopback_options };
                     net_bridge.set_loopback_options(options);
                     entity_for_switch.update(cx, |this, cx| {
                         this.test_enabled = checked;
@@ -569,7 +495,7 @@ fn render_test(this: &AudioWizard, entity: Entity<AudioWizard>, cx: &App) -> Any
     // Bug 1 fix made `vad_threshold` independent of `transmit_mode` entirely, so there's no
     // mode-dependent value that could ever go stale behind this toggle.
     if matches!(cx.global::<SettingsStore>().settings().voice_options.transmit_mode, TransmitMode::Voice) {
-        column = column.child(labeled_field("Voice activation threshold", NumberInput::new(&this.vad_threshold_input).w_full()));
+        column = column.child(labeled_field("Voice activation threshold", this.vad_threshold.clone()));
     }
 
     if let Some(vu_meter) = this.vu_meter.clone() {
@@ -582,9 +508,8 @@ fn render_test(this: &AudioWizard, entity: Entity<AudioWizard>, cx: &App) -> Any
 /// transmit_mode_from_key}` this module now imports (`pub(crate)`) rather than forking, per this module
 /// doc's "Transmit mode + VAD threshold" section: it's the one real setting either way.
 ///
-/// STEP 7.6 (Bug 1 fix): no longer threads a "previous threshold" through mode switches — `vad_threshold`
-/// is an independent `VoiceOptions` field now (see `net::voice::TransmitMode`'s doc), so switching modes
-/// never touches it and `vad_threshold_input`'s displayed text never goes stale from a mode change alone.
+/// `vad_threshold` is an independent `VoiceOptions` field (see `net::voice::TransmitMode`'s doc), so switching modes never
+/// touches it.
 fn render_transmit_mode_field(this: &AudioWizard, entity: Entity<AudioWizard>, cx: &App) -> impl IntoElement {
     let net_bridge = this.net_bridge.clone();
     let current = SharedString::from(transmit_mode_key(cx.global::<SettingsStore>().settings().voice_options.transmit_mode));
@@ -673,7 +598,7 @@ mod tests {
         assert_eq!(WizardScreen::Done.step_number(), 4);
     }
 
-    // `transmit_mode_key`/`transmit_mode_from_key`/`transmit_mode_options`/`clamp_vad_threshold` are
+    // `transmit_mode_key`/`transmit_mode_from_key`/`transmit_mode_options` are
     // `ui::settings`'s own functions (this module only imports them, see this file's top `use`) — their
     // tests moved to `ui::settings::tests` accordingly, where the implementations actually live.
 }
