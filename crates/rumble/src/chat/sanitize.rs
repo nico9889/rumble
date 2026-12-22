@@ -512,6 +512,10 @@ fn parse_color_value(value: &str) -> Option<Rgb> {
 }
 
 fn parse_hex_color(hex: &str) -> Option<Rgb> {
+    // Anything else cannot be cut at every byte.
+    if !hex.is_ascii() {
+        return None;
+    }
     let channel = |s: &str| u8::from_str_radix(s, 16).ok();
     match hex.len() {
         3 => Some(Rgb {
@@ -546,6 +550,7 @@ fn named_color(name: &str) -> Option<Rgb> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::avatar_test_support::png;
 
     fn text(s: &str) -> Inline {
         Inline::Text(TextRun::plain(s))
@@ -965,10 +970,24 @@ mod tests {
     }
 
     #[test]
-    fn oversized_declared_dimensions_are_rejected() {
-        // Same PNG bytes but claiming to be huge would be rejected by the dimension check; here we just
-        // confirm garbage/undecodable data: payloads are dropped rather than panicking.
-        let html = r#"<img src="data:image/png;base64,not-valid-base64!!!"/>"#;
-        assert_eq!(sanitize(html), Document::default());
+    fn a_damaged_payload_is_dropped() {
+        assert_eq!(sanitize(r#"<img src="data:image/png;base64,not-valid-base64!!!"/>"#), Document::default());
+    }
+
+    #[test]
+    fn an_image_with_a_side_too_long_is_dropped() {
+        for (width, height, accepted) in [(4096, 1, true), (1, 4096, true), (4097, 1, false), (1, 4097, false)] {
+            let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png(width, height));
+            let document = sanitize(&format!(r#"<img src="data:image/png;base64,{encoded}"/>"#));
+            assert_eq!(!document.0.is_empty(), accepted, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn a_colour_that_is_not_ascii_is_ignored() {
+        for color in ["#é1", "#a€bc", "#é", "#ééé", "rgb(é,1,2)", "é"] {
+            let html = format!(r#"<span style="color:{color}">a</span>"#);
+            assert_eq!(sanitize(&html), Document(vec![Block::Paragraph(vec![text("a")])]), "{color}");
+        }
     }
 }
