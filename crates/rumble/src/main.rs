@@ -71,7 +71,14 @@ fn ensure_default_identity(cx: &mut App) {
         return;
     }
     match store.generate("rumble", identity::CertificateSubject::default()) {
-        Ok(stored) => cx.global_mut::<state::SettingsStore>().set_active_identity_path(Some(stored.path)),
+        Ok(stored) => {
+            let settings = cx.global_mut::<state::SettingsStore>();
+            settings.set_active_identity_path(Some(stored.path));
+            // Now that the identity exists, no later start would make it the active one.
+            if let Err(e) = settings.save_now() {
+                tracing::warn!("failed to save which identity is active: {e}");
+            }
+        }
         Err(e) => tracing::warn!("failed to auto-generate a default identity: {e}"),
     }
 }
@@ -579,7 +586,7 @@ fn main() {
         cx.set_global(state::LinkWarningPreference::default());
         // STEP 7: first persisted setting `rumble` has — loaded once here, before anything that reads
         // it (the menu build below, and the Talking UI's initial visibility).
-        cx.set_global(state::SettingsStore::open());
+        state::SettingsStore::open().install(cx);
         // STEP 7.1: silently provisions a default identity on a genuinely first run — see the
         // function's own doc for why this mirrors the original client's behavior instead of leaving
         // `rumble` anonymous forever.
@@ -717,6 +724,12 @@ fn main() {
             let root = rumble_window_holder.borrow_mut().take().expect("the window's builder has run");
             let chat = cx.update(|cx| {
                 let chat = root.read(cx).chat.clone();
+                if let Some(problem) = cx.global::<state::SettingsStore>().load_problem().map(ToString::to_string) {
+                    chat.update(cx, |view, cx| {
+                        view.push_system_message(problem);
+                        cx.notify();
+                    });
+                }
 
                 // Upstream Mumble PR #7134 port: a lost audio device (USB unplug, default device change, a
                 // stream the backend invalidated) used to leave voice dead until a restart. Polls the audio

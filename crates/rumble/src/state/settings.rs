@@ -7,10 +7,16 @@
 //! `data_dir()`), one level below the original client's own storage (`QSettings`, an INI file on
 //! Linux, the registry on Windows, a plist on macOS) — genuinely new territory here too, not a port.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use gpui::Global;
+use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 
 use super::key_combo::KeyCombo;
@@ -277,31 +283,93 @@ pub enum KeyOwner {
     Target(usize),
 }
 
+/// How long after a change it is saved, with what else changed meanwhile: turning the wheel over a volume changes it many
+/// times a second.
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// Why the saved settings are not in use. Its text is for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadProblem {
+    /// The file could not be read, or was damaged and could not be moved aside. It is left as it is: nothing is saved over
+    /// it.
+    InPlace { path: PathBuf, detail: String },
+    /// The file was damaged, and is now at `backup`.
+    MovedAside { path: PathBuf, backup: PathBuf },
+}
+
+impl std::fmt::Display for LoadProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InPlace { path, detail } => write!(
+                f,
+                "The settings and saved servers ({}) could not be read: {detail}. rumble started with the default settings. Changes are not saved, so that the file is not replaced. Restart rumble once the file can be read.",
+                path.display()
+            ),
+            Self::MovedAside { path, backup } => write!(
+                f,
+                "The settings and saved servers ({}) were damaged. The file was moved to {}, and rumble started with the default settings.",
+                path.display(),
+                backup.display()
+            ),
+        }
+    }
+}
+
+/// Where the settings are saved. Shared with the background task that writes them.
+struct SettingsFile {
+    /// `None` if there is no home directory, or if the file there holds settings that could not be read.
+    path: Option<PathBuf>,
+    /// Held while writing: one write at a time.
+    writing: Mutex<()>,
+    /// The revision that is in the file. Changes only while `writing` is held.
+    saved: AtomicU64,
+}
+
+impl SettingsFile {
+    /// Writes `settings` atomically, unless the file already has this revision or a later one: a write that was overtaken
+    /// must not bring old settings back.
+    fn write(&self, revision: u64, settings: &Settings) -> io::Result<()> {
+        // What the lock guards is in the file and in `saved`, both correct also after a panic.
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.saved.load(Ordering::Acquire) >= revision {
+            return Ok(());
+        }
+        let Some(path) = self.path.as_deref() else {
+            return Err(io::Error::other("there is no settings file that can be written"));
+        };
+        crate::config_file::write_pretty_toml(path, settings)?;
+        self.saved.store(revision, Ordering::Release);
+        Ok(())
+    }
+}
+
 /// Owns the current in-memory [`Settings`] plus where they're persisted, as a `gpui::Global` so any
 /// view/action handler can read or flip a setting without threading a value through every
 /// constructor — same pattern `state::LinkWarningPreference` already uses, just with a disk-backed
-/// value instead of a session-only one.
+/// value instead of a session-only one. It is the only source of the settings: a view that needs one reads it here.
+///
+/// A setter changes the settings at once. [`Self::install`] sees to it that they are saved shortly after, and when the
+/// program closes. What must be on disk before the next step uses [`Self::change_and_save`].
 pub struct SettingsStore {
-    /// `None` if `directories::ProjectDirs` couldn't resolve a home directory — `load`/`save` then
-    /// silently no-op rather than failing app startup, same "never block app start" precedent as
-    /// `IdentityStore`/`SoundEngine`.
-    path: Option<PathBuf>,
+    file: Arc<SettingsFile>,
     settings: Settings,
+    /// Counts the changes of `settings`.
+    revision: u64,
     /// STEP 7.2: whether a `settings.toml` file already existed on disk at open time, regardless of
-    /// whether it actually parsed — see [`Self::had_existing_config`]'s own doc for what this is for and
-    /// why it's file *existence*, not parse success (STEP 7.6 hotfix: this used to be `existing.is_some()`
-    /// — see that method's doc for the real bug that turned out to be).
+    /// whether it could be used — see [`Self::had_existing_config`]'s own doc.
     file_existed: bool,
+    load_problem: Option<LoadProblem>,
 }
 
 impl SettingsStore {
-    /// Opens the real per-user settings file, loading whatever is there (or defaults, on any error —
-    /// missing file, corrupt content, no home directory).
+    /// Opens the real per-user settings file, loading whatever is there, or the defaults if there is none or it cannot be
+    /// used (see [`Self::load_problem`]).
     pub fn open() -> Self {
-        let path = default_path();
-        let file_existed = path.as_deref().is_some_and(|p| p.exists());
-        let settings = path.as_deref().and_then(read_or_backup_corrupt).unwrap_or_default();
-        Self { path, settings, file_existed }
+        match default_path() {
+            Some(path) => Self::from_read(std::fs::read(&path), path),
+            // "Never block app start", as `IdentityStore`/`SoundEngine`: the settings then last until the program ends.
+            None => Self::new(None, Settings::default(), false, None),
+        }
     }
 
     /// For tests: a store rooted at an arbitrary path, so tests never touch the real per-user config
@@ -310,9 +378,139 @@ impl SettingsStore {
     /// handling reads `SettingsStore` on every keystroke (STEP 7.1).
     #[cfg(test)]
     pub(crate) fn at(path: PathBuf) -> Self {
-        let file_existed = path.exists();
-        let settings = read_or_backup_corrupt(&path).unwrap_or_default();
-        Self { path: Some(path), settings, file_existed }
+        Self::from_read(std::fs::read(&path), path)
+    }
+
+    /// The store of the file at `path`, given what reading it returned. Only a file that is not there means that there are no
+    /// settings. A damaged one (not text, not TOML, or of a shape that `Settings` no longer accepts) is renamed to the same
+    /// name plus a `.bck` suffix, in place of the backup of an earlier damage. One that cannot be read, or cannot be renamed,
+    /// is never written. There is no attempt to recover single fields of a damaged file (deferred by the user, see PLAN.md's
+    /// STEP 9 entry).
+    fn from_read(contents: io::Result<Vec<u8>>, path: PathBuf) -> Self {
+        let in_place = |path: PathBuf, detail: String| {
+            tracing::warn!("{} is left alone: {detail}", path.display());
+            Self::new(None, Settings::default(), true, Some(LoadProblem::InPlace { path, detail }))
+        };
+        let contents = match contents {
+            Ok(contents) => zeroize::Zeroizing::new(contents),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::new(Some(path), Settings::default(), false, None),
+            Err(e) => return in_place(path, e.to_string()),
+        };
+        // The errors are reduced to their message: their full text quotes the file, which can hold passwords.
+        let parsed = std::str::from_utf8(&contents)
+            .map_err(|e| e.to_string())
+            .and_then(|text| toml::from_str(text).map_err(|e| e.message().to_string()));
+        let detail = match parsed {
+            Ok(settings) => return Self::new(Some(path), settings, true, None),
+            Err(detail) => detail,
+        };
+        let backup = backup_path(&path);
+        if let Err(e) = std::fs::rename(&path, &backup) {
+            return in_place(path, format!("it is damaged, and could not be moved to {}: {e}", backup.display()));
+        }
+        tracing::warn!("{} was damaged ({detail}) and is now {}", path.display(), backup.display());
+        Self::new(Some(path.clone()), Settings::default(), true, Some(LoadProblem::MovedAside { path, backup }))
+    }
+
+    fn new(path: Option<PathBuf>, settings: Settings, file_existed: bool, load_problem: Option<LoadProblem>) -> Self {
+        let file = SettingsFile { path, writing: Mutex::new(()), saved: AtomicU64::new(0) };
+        Self { file: Arc::new(file), settings, revision: 0, file_existed, load_problem }
+    }
+
+    /// Makes this the program's settings, and keeps them saved: a change is written [`SAVE_DELAY`] later away from the
+    /// interface thread, and one still waiting when the program closes is written then.
+    pub fn install(self, cx: &mut App) {
+        cx.set_global(self);
+        let saving = Rc::new(Cell::new(false));
+        cx.observe_global::<Self>(move |cx| {
+            if saving.get() || !cx.global::<Self>().has_unsaved_changes() {
+                return;
+            }
+            saving.set(true);
+            let saving = saving.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(SAVE_DELAY).await;
+                    let (file, revision, settings) = cx.update(|cx| {
+                        let store = cx.global::<Self>();
+                        (store.file.clone(), store.revision, store.settings.clone())
+                    });
+                    let written = cx.background_executor().spawn(async move { file.write(revision, &settings) }).await;
+                    if let Err(e) = written {
+                        tracing::warn!("failed to save settings: {e}");
+                    }
+                    // After a failure the next change tries again, and so does closing.
+                    if cx.update(|cx| cx.global::<Self>().revision) == revision {
+                        break;
+                    }
+                }
+                saving.set(false);
+            })
+            .detach();
+        })
+        .detach();
+        cx.on_app_quit(|cx| {
+            let store = cx.global::<Self>();
+            if store.has_unsaved_changes() {
+                if let Err(e) = store.save_now() {
+                    tracing::warn!("failed to save settings while closing: {e}");
+                }
+            }
+            async {}
+        })
+        .detach();
+    }
+
+    /// Whether there are changes that the file could have and does not.
+    fn has_unsaved_changes(&self) -> bool {
+        self.file.path.is_some() && self.file.saved.load(Ordering::Acquire) < self.revision
+    }
+
+    /// Notes that `settings` changed.
+    fn changed(&mut self) {
+        self.revision += 1;
+    }
+
+    /// Saves the settings before returning, on this thread.
+    pub fn save_now(&self) -> io::Result<()> {
+        self.file.write(self.revision, &self.settings)
+    }
+
+    /// Changes the settings and saves them before returning, or changes nothing. For changes that something irreversible
+    /// follows, such as deleting a secret that the old settings refer to.
+    pub fn change_and_save(&mut self, change: impl FnOnce(&mut Settings)) -> io::Result<()> {
+        let before = self.settings.clone();
+        change(&mut self.settings);
+        if self.settings == before && !self.has_unsaved_changes() {
+            return Ok(());
+        }
+        self.changed();
+        let saved = self.save_now();
+        if saved.is_err() {
+            self.settings = before;
+            self.changed();
+        }
+        saved
+    }
+
+    pub fn set_use_keychain_for_identities(&mut self, value: bool) {
+        self.settings.use_keychain_for_identities = value;
+        self.changed();
+    }
+
+    pub fn set_favorites(&mut self, value: Vec<crate::servers::Favorite>) {
+        self.settings.favorites = value;
+        self.changed();
+    }
+
+    pub fn set_use_keychain_for_servers(&mut self, value: bool) {
+        self.settings.use_keychain_for_servers = value;
+        self.changed();
+    }
+
+    /// Why the saved settings are not in use, if they are not.
+    pub fn load_problem(&self) -> Option<&LoadProblem> {
+        self.load_problem.as_ref()
     }
 
     pub fn settings(&self) -> &Settings {
@@ -343,55 +541,52 @@ impl SettingsStore {
         self.file_existed
     }
 
-    /// Sets the Talking UI's persisted visibility and saves immediately — the whole point of this
-    /// being a settings *store* rather than a bare in-memory flag is that a change takes effect on disk
-    /// the moment the user makes it, not just at some later "save settings" point that doesn't exist in
-    /// this UI.
+    /// Sets the Talking UI's persisted visibility.
     pub fn set_show_talking_ui(&mut self, show: bool) {
         self.settings.show_talking_ui = show;
-        self.save();
+        self.changed();
     }
 
     pub fn change_notices(&mut self, change: impl FnOnce(&mut NoticeSettings)) {
         change(&mut self.settings.notices);
-        self.save();
+        self.changed();
     }
 
     pub fn set_hide_empty_channels(&mut self, hide: bool) {
         self.settings.hide_empty_channels = hide;
-        self.save();
+        self.changed();
     }
 
     pub fn set_show_formatting_bar(&mut self, show: bool) {
         self.settings.show_formatting_bar = show;
-        self.save();
+        self.changed();
     }
 
     /// STEP 7.1: sets the default identity for a future connect flow (STEP 8) — see `Settings::
     /// active_identity_path`'s doc.
     pub fn set_active_identity_path(&mut self, path: Option<PathBuf>) {
         self.settings.active_identity_path = path;
-        self.save();
+        self.changed();
     }
 
     pub fn set_audio_backend(&mut self, name: Option<String>) {
         self.settings.audio_backend = name;
-        self.save();
+        self.changed();
     }
 
     pub fn set_input_device(&mut self, name: Option<String>) {
         self.settings.input_device = name;
-        self.save();
+        self.changed();
     }
 
     pub fn set_output_device(&mut self, name: Option<String>) {
         self.settings.output_device = name;
-        self.save();
+        self.changed();
     }
 
     pub fn set_capture_channels(&mut self, capture_channels: CaptureChannels) {
         self.settings.capture_channels = capture_channels;
-        self.save();
+        self.changed();
     }
 
     /// Binds `action` to `combo`, replacing whatever it was previously bound to (or adding it, if it
@@ -401,14 +596,14 @@ impl SettingsStore {
     /// time this runs, any such reassignment has already been decided.
     pub fn bind_shortcut(&mut self, action: ShortcutAction, combo: KeyCombo) {
         self.settings.shortcuts.insert(action, combo);
-        self.save();
+        self.changed();
     }
 
     /// Removes any binding for `action` — used when the Shortcuts page reassigns a combo away from its
     /// previous owner, and by a row's Clear button (F27, STEP 9.8).
     pub fn unbind_shortcut(&mut self, action: ShortcutAction) {
         self.settings.shortcuts.remove(&action);
-        self.save();
+        self.changed();
     }
 
     /// Who has `combo`. An empty one, for no key, belongs to nobody.
@@ -435,7 +630,7 @@ impl SettingsStore {
             KeyOwner::Target(index) => {
                 if let Some(key) = self.settings.target_keys.get_mut(index) {
                     key.combo = KeyCombo::default();
-                    self.save();
+                    self.changed();
                 }
             }
         }
@@ -450,24 +645,24 @@ impl SettingsStore {
             Some(present) => *present = key,
             None => self.settings.target_keys.push(key),
         }
-        self.save();
+        self.changed();
     }
 
     pub fn remove_target_key(&mut self, index: usize) {
         if index < self.settings.target_keys.len() {
             self.settings.target_keys.remove(index);
-            self.save();
+            self.changed();
         }
     }
 
     pub fn set_voice_options(&mut self, options: VoiceOptions) {
         self.settings.voice_options = options;
-        self.save();
+        self.changed();
     }
 
     pub fn set_loopback_options(&mut self, options: LoopbackOptions) {
         self.settings.loopback_options = options;
-        self.save();
+        self.changed();
     }
 
     /// STEP 7.2: marks the forced first-run audio setup wizard as done — called exactly once, from
@@ -477,32 +672,7 @@ impl SettingsStore {
     /// dialog's own accept/reject result.
     pub fn set_audio_wizard_shown(&mut self, shown: bool) {
         self.settings.audio_wizard_shown = shown;
-        self.save();
-    }
-
-    /// STEP 7.7: persists the Identity page's "Use system Keychain" toggle. The actual bulk
-    /// migration of existing identities is a separate step the caller (`ui::settings`) drives through
-    /// `identity::IdentityStore::migrate_all` — this setter only records the resulting choice.
-    pub fn set_use_keychain_for_identities(&mut self, enabled: bool) {
-        self.settings.use_keychain_for_identities = enabled;
-        self.save();
-    }
-
-    /// STEP 8: replaces the whole saved-server list and persists it — `ui::server_list` reads the
-    /// current list, adds/edits/removes/migrates via `servers::FavoritesStore`, and writes the whole
-    /// result back through here, same "whole-`Vec`-at-once" shape as any other setting with no per-item
-    /// setter of its own.
-    pub fn set_favorites(&mut self, favorites: Vec<crate::servers::Favorite>) {
-        self.settings.favorites = favorites;
-        self.save();
-    }
-
-    /// STEP 8: persists the Server List window's "Use system Keychain" toggle for saved passwords — the
-    /// actual bulk migration is a separate step the caller (`ui::server_list`) drives through
-    /// `servers::FavoritesStore::migrate_all`, same split as `set_use_keychain_for_identities`.
-    pub fn set_use_keychain_for_servers(&mut self, enabled: bool) {
-        self.settings.use_keychain_for_servers = enabled;
-        self.save();
+        self.changed();
     }
 
     /// STEP 8.1: the current local prefs for a certificate hash, or an all-`false`/`None` default if
@@ -512,7 +682,7 @@ impl SettingsStore {
         self.settings.local_user_prefs.get(cert_hash).cloned().unwrap_or_default()
     }
 
-    /// Sets one certificate hash's local prefs and saves immediately. A `prefs` equal to
+    /// Sets one certificate hash's local prefs. A `prefs` equal to
     /// `LocalUserPrefs::default()` (every toggle off, no nickname) removes the entry instead of storing
     /// it — an all-default row carries no information over just being absent, and this keeps the map
     /// from accumulating a permanent entry for every user ever right-clicked.
@@ -522,63 +692,63 @@ impl SettingsStore {
         } else {
             self.settings.local_user_prefs.insert(cert_hash.to_string(), prefs);
         }
-        self.save();
+        self.changed();
     }
 
     /// Bugfix: persists the local user's own self-mute toggle — see `Settings::self_mute`'s doc.
     pub fn set_self_mute(&mut self, mute: bool) {
         self.settings.self_mute = mute;
-        self.save();
+        self.changed();
     }
 
     /// Bugfix: persists the local user's own self-deafen toggle — see `Settings::self_deaf`'s doc.
     pub fn set_self_deaf(&mut self, deaf: bool) {
         self.settings.self_deaf = deaf;
-        self.save();
+        self.changed();
     }
 
     /// STEP 9: persists the Appearance page's theme picker. `main.rs`/`ui::settings` are responsible
     /// for actually applying the theme (`gpui_component::Theme`) — this setter only records the choice.
     pub fn set_theme_name(&mut self, name: Option<String>) {
         self.settings.theme_name = name;
-        self.save();
+        self.changed();
     }
 
     /// STEP 9: captures the main window's current size/position — called once, right before the window
     /// actually closes (`main.rs`'s `on_window_should_close` hook), not on every resize/move.
     pub fn set_window_geometry(&mut self, geometry: WindowGeometry) {
         self.settings.window_geometry = Some(geometry);
-        self.save();
+        self.changed();
     }
 
     /// STEP 9: persists the Appearance page's "Confirm before quitting while connected" toggle.
     pub fn set_confirm_quit_while_connected(&mut self, enabled: bool) {
         self.settings.confirm_quit_while_connected = enabled;
-        self.save();
+        self.changed();
     }
 
     /// WP-R02 part 2: persists the Network page's "Force TCP mode" switch. The caller also applies it to
     /// the network bridge (`NetworkBridge::set_force_tcp`).
     pub fn set_force_tcp(&mut self, force_tcp: bool) {
         self.settings.force_tcp = force_tcp;
-        self.save();
+        self.changed();
     }
 
     pub fn set_ping_saved_servers(&mut self, enabled: bool) {
         self.settings.ping_saved_servers = enabled;
-        self.save();
+        self.changed();
     }
 
     /// The caller also applies it (`NetworkBridge::output_volume`).
     pub fn set_output_volume(&mut self, volume: f32) {
         self.settings.output_volume = valid_volume(volume);
-        self.save();
+        self.changed();
     }
 
     /// The caller also tells the network bridge (`NetworkBridge::set_auto_reconnect`).
     pub fn set_auto_reconnect(&mut self, enabled: bool) {
         self.settings.auto_reconnect = enabled;
-        self.save();
+        self.changed();
     }
 
     /// Whether the server `host:port` is remembered as having no working UDP (see
@@ -593,15 +763,9 @@ impl SettingsStore {
     pub fn apply_udp_memory(&mut self, server: &str, update: Option<bool>) -> bool {
         let changed = apply_udp_memory_update(&mut self.settings.udp_broken_servers, server, update);
         if changed {
-            self.save();
+            self.changed();
         }
         changed
-    }
-
-    /// Best-effort save — a failure (e.g. a read-only filesystem) is logged, never surfaced to the
-    /// caller: the setting still works for the rest of this session even if persisting it fails.
-    fn save(&self) {
-        crate::config_file::save_pretty_toml(self.path.as_deref(), &self.settings, "settings");
     }
 }
 
@@ -618,28 +782,6 @@ fn apply_udp_memory_update(servers: &mut BTreeSet<String>, server: &str, update:
 
 fn default_path() -> Option<PathBuf> {
     crate::config_file::default_path("settings.toml")
-}
-
-/// Reads `path`, or `None` if there's no file there at all (a genuine first run, or an unreadable
-/// path — both fall through to `Settings::default()` in the caller, same as before). A file that *is*
-/// present but fails to parse (invalid TOML syntax, or a shape `Settings` no longer accepts) is backed
-/// up first — renamed to the same name plus a `.bck` suffix, overwriting a previous backup from an
-/// earlier corruption rather than accumulating a history — so the broken content is never just
-/// silently overwritten by the next `save()` with no trace left. Deliberately does **not** attempt to
-/// selectively recover "fundamental" fields (e.g. `active_identity_path`, `favorites`) out of the
-/// corrupt file — explicitly deferred by the user, see PLAN.md's STEP 9 entry.
-fn read_or_backup_corrupt(path: &Path) -> Option<Settings> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    match toml::from_str(&contents) {
-        Ok(settings) => Some(settings),
-        Err(e) => {
-            tracing::warn!("settings.toml failed to parse ({e}), backing it up to {:?} and starting fresh", backup_path(path));
-            if let Err(e) = std::fs::rename(path, backup_path(path)) {
-                tracing::warn!("failed to back up corrupt settings.toml: {e}");
-            }
-            None
-        }
-    }
 }
 
 /// `settings.toml` -> `settings.toml.bck` — appends to the whole file name (not a sibling with a
@@ -730,6 +872,7 @@ mod tests {
         store.set_window_geometry(WindowGeometry { x: 10.0, y: 20.0, width: 900.0, height: 700.0 });
         store.set_confirm_quit_while_connected(false);
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert_eq!(reopened.settings().theme_name.as_deref(), Some("Dracula"));
         assert_eq!(reopened.settings().window_geometry, Some(WindowGeometry { x: 10.0, y: 20.0, width: 900.0, height: 700.0 }));
@@ -746,6 +889,7 @@ mod tests {
         store.set_self_mute(true);
         store.set_self_deaf(true);
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert!(reopened.settings().self_mute);
         assert!(reopened.settings().self_deaf);
@@ -771,9 +915,14 @@ mod tests {
         };
 
         let mut store = SettingsStore::at(path.clone());
-        store.set_favorites(vec![favorite.clone()]);
-        store.set_use_keychain_for_servers(true);
+        store
+            .change_and_save(|settings| {
+                settings.favorites = vec![favorite.clone()];
+                settings.use_keychain_for_servers = true;
+            })
+            .unwrap();
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert_eq!(reopened.settings().favorites, vec![favorite]);
         assert!(reopened.settings().use_keychain_for_servers);
@@ -787,8 +936,9 @@ mod tests {
         let path = dir.0.join("settings.toml");
 
         let mut store = SettingsStore::at(path.clone());
-        store.set_use_keychain_for_identities(true);
+        store.change_and_save(|settings| settings.use_keychain_for_identities = true).unwrap();
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert!(reopened.settings().use_keychain_for_identities);
         assert!(reopened.had_existing_config());
@@ -817,6 +967,7 @@ mod tests {
         assert!(!store.had_existing_config());
         store.set_show_talking_ui(false); // writes the file even though the value itself is unchanged
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert!(reopened.had_existing_config());
     }
@@ -857,7 +1008,7 @@ mod tests {
     }
 
     /// STEP 9: only the most recent corruption is kept — a second corrupt file overwrites the first
-    /// backup rather than accumulating a history (explicit user decision, see `read_or_backup_corrupt`'s
+    /// backup rather than accumulating a history (explicit user decision, see `SettingsStore::from_read`'s
     /// doc).
     #[test]
     fn a_second_corruption_overwrites_the_previous_backup() {
@@ -876,8 +1027,7 @@ mod tests {
     }
 
     /// A settings file that's simply missing (the genuine first-run case) must never trigger any
-    /// backup — there's nothing corrupt to back up, `read_or_backup_corrupt` should just report `None`
-    /// via its very first `?` and never reach the rename logic at all.
+    /// backup — there's nothing corrupt to back up.
     #[test]
     fn no_backup_is_created_for_a_missing_file() {
         let dir = TestDir::new();
@@ -933,12 +1083,12 @@ mod tests {
         let path = dir.0.join("settings.toml");
         let mut store = SettingsStore::at(path.clone());
         store.set_show_talking_ui(true);
+        store.save_now().unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
-    /// `set_audio_wizard_shown` follows the exact same persist-immediately pattern as every other
-    /// setter.
+    /// `set_audio_wizard_shown` follows the same persist pattern as every other setter.
     #[test]
     fn audio_wizard_shown_persists_across_a_fresh_store() {
         let dir = TestDir::new();
@@ -947,6 +1097,7 @@ mod tests {
         let mut store = SettingsStore::at(path.clone());
         store.set_audio_wizard_shown(true);
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert!(reopened.settings().audio_wizard_shown);
         assert!(reopened.had_existing_config());
@@ -978,6 +1129,7 @@ mod tests {
         let mut store = SettingsStore::at(path.clone());
         store.set_show_talking_ui(true);
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert!(reopened.settings().show_talking_ui);
     }
@@ -989,11 +1141,12 @@ mod tests {
 
         let mut store = SettingsStore::at(path.clone());
         store.set_show_talking_ui(true);
+        store.save_now().unwrap();
 
         assert!(path.exists());
     }
 
-    /// STEP 7.1's new setters follow the exact same save-immediately pattern as
+    /// STEP 7.1's new setters follow the exact same save pattern as
     /// `set_show_talking_ui` — one representative check per field is enough, they all funnel through
     /// the same private `save`.
     #[test]
@@ -1018,6 +1171,7 @@ mod tests {
             ..Default::default()
         });
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert_eq!(reopened.settings().shortcuts.get(&ShortcutAction::PushToTalk), Some(&KeyCombo::bare("f9")));
         // STEP 7.4: `audio_backend` persists through its own dedicated setter, same pattern as
@@ -1051,6 +1205,7 @@ mod tests {
         let mut store = SettingsStore::at(path.clone());
         store.set_loopback_options(LoopbackOptions { enabled: true, packet_loss: 0.25, max_delay_ms: 150 });
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert_eq!(reopened.settings().loopback_options, LoopbackOptions { enabled: true, packet_loss: 0.25, max_delay_ms: 150 });
     }
@@ -1087,6 +1242,7 @@ mod tests {
 
         store.set_force_tcp(true);
         assert!(store.apply_udp_memory("voice.example.org:64738", Some(true)));
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert!(reopened.settings().force_tcp);
         assert!(reopened.udp_known_broken("voice.example.org", 64738));
@@ -1121,6 +1277,7 @@ mod tests {
         let mut store = SettingsStore::at(path.clone());
         store.bind_shortcut(ShortcutAction::PushToTalk, combo.clone());
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert_eq!(reopened.settings().shortcuts.get(&ShortcutAction::PushToTalk), Some(&combo));
     }
@@ -1154,6 +1311,7 @@ mod tests {
         store.remove_target_key(2);
         let saved = store.settings().target_keys.clone();
         assert_eq!(saved.iter().map(|key| key.combo.key.as_str()).collect::<Vec<_>>(), ["", "m", "s"]);
+        store.save_now().unwrap();
         assert_eq!(SettingsStore::at(path).settings().target_keys, saved);
     }
 
@@ -1167,6 +1325,7 @@ mod tests {
         store.unbind_shortcut(ShortcutAction::MuteSelf);
 
         assert!(!store.settings().shortcuts.contains_key(&ShortcutAction::MuteSelf));
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert!(!reopened.settings().shortcuts.contains_key(&ShortcutAction::MuteSelf));
     }
@@ -1182,6 +1341,7 @@ mod tests {
         let mut store = SettingsStore::at(path.clone());
         store.set_local_user_prefs("abc123", prefs.clone());
 
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert_eq!(reopened.local_user_prefs("abc123"), prefs);
     }
@@ -1197,7 +1357,9 @@ mod tests {
 
         let dir = TestDir::new();
         let path = dir.0.join("settings.toml");
-        SettingsStore::at(path.clone()).set_local_user_prefs("abc123", named.clone());
+        let mut store = SettingsStore::at(path.clone());
+        store.set_local_user_prefs("abc123", named.clone());
+        store.save_now().unwrap();
         assert_eq!(SettingsStore::at(path).local_user_prefs("abc123"), named);
     }
 
@@ -1227,7 +1389,131 @@ mod tests {
         store.set_local_user_prefs("abc123", LocalUserPrefs::default());
 
         assert!(store.settings().local_user_prefs.is_empty());
+        store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert!(reopened.settings().local_user_prefs.is_empty());
+    }
+
+    #[test]
+    fn a_file_that_is_not_text_is_moved_aside() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("settings.toml");
+        let damaged = b"theme_name = \"Dr\xffcula\"\n";
+        std::fs::write(&path, damaged).unwrap();
+
+        let mut store = SettingsStore::at(path.clone());
+        assert!(matches!(store.load_problem(), Some(LoadProblem::MovedAside { .. })));
+        store.set_self_mute(true);
+        store.save_now().unwrap();
+
+        assert_eq!(std::fs::read(backup_path(&path)).unwrap(), damaged);
+        assert!(SettingsStore::at(path).settings().self_mute);
+    }
+
+    /// The error is given and not provoked, because permissions do not stop every user.
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_replaced() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("settings.toml");
+        std::fs::write(&path, "self_deaf = true\n").unwrap();
+
+        let mut store = SettingsStore::from_read(Err(io::ErrorKind::PermissionDenied.into()), path.clone());
+        assert!(store.had_existing_config());
+        assert!(store.load_problem().unwrap().to_string().contains("Changes are not saved"));
+        store.set_self_mute(true);
+        assert!(store.settings().self_mute, "it works until the program ends");
+        assert!(store.save_now().is_err());
+        assert!(store.change_and_save(|settings| settings.use_keychain_for_servers = true).is_err());
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "self_deaf = true\n");
+        assert!(!backup_path(&path).exists());
+    }
+
+    #[test]
+    fn a_damaged_file_that_cannot_be_moved_is_never_replaced() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+        // A folder with something in it in the place of the backup.
+        std::fs::create_dir_all(backup_path(&path).join("something")).unwrap();
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+
+        let mut store = SettingsStore::at(path.clone());
+        assert!(matches!(store.load_problem(), Some(LoadProblem::InPlace { .. })));
+        store.set_self_mute(true);
+        assert!(store.save_now().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not valid toml {{{");
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_saved_is_taken_back() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("something"), "").unwrap();
+        let mut store = SettingsStore::from_read(Err(io::ErrorKind::NotFound.into()), path.clone());
+
+        assert!(store.change_and_save(|settings| settings.self_mute = true).is_err());
+        assert!(!store.settings().self_mute);
+
+        std::fs::remove_dir_all(&path).unwrap();
+        store.change_and_save(|settings| settings.self_mute = true).unwrap();
+        assert!(SettingsStore::at(path).settings().self_mute);
+    }
+
+    #[test]
+    fn an_overtaken_write_does_not_bring_old_settings_back() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+        let mut store = SettingsStore::at(path.clone());
+        store.set_output_volume(0.5);
+        let (file, revision, waiting) = (store.file.clone(), store.revision, store.settings.clone());
+        store.set_output_volume(0.7);
+        store.save_now().unwrap();
+
+        file.write(revision, &waiting).unwrap();
+
+        assert_eq!(SettingsStore::at(path).settings().output_volume, 0.7);
+    }
+
+    fn saved_volume(path: &Path) -> Option<f32> {
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(toml::from_str::<Settings>(&text).unwrap().output_volume)
+    }
+
+    #[gpui::test]
+    fn many_changes_are_saved_once_shortly_after(cx: &mut gpui::TestAppContext) {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+        cx.update(|cx| SettingsStore::at(path.clone()).install(cx));
+        let set = |volume: f32, cx: &mut gpui::TestAppContext| cx.update(|cx| cx.global_mut::<SettingsStore>().set_output_volume(volume));
+
+        for step in 1..=5 {
+            set(step as f32 / 10.0, cx);
+            cx.run_until_parked();
+            assert_eq!(saved_volume(&path), None, "not at each step");
+        }
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(saved_volume(&path), Some(0.5));
+
+        set(0.8, cx);
+        cx.run_until_parked();
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(saved_volume(&path), Some(0.8), "it goes on after the first save");
+    }
+
+    #[gpui::test]
+    fn a_change_just_before_closing_is_saved(cx: &mut gpui::TestAppContext) {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+        cx.update(|cx| {
+            SettingsStore::at(path.clone()).install(cx);
+            cx.global_mut::<SettingsStore>().set_output_volume(0.3);
+        });
+        cx.update(|cx| cx.shutdown());
+        assert_eq!(saved_volume(&path), Some(0.3));
     }
 }
