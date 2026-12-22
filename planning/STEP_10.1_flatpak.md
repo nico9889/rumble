@@ -27,6 +27,9 @@ Fedora.
   use the Image button.
 - Notifications need `xdg-dbus-proxy` 0.1.6 (August 2024) or newer on the system. With 0.1.5, as on Ubuntu 24.04, none is shown:
   `zbus` 6, used by gpui, no longer has the exception for older ones.
+- GNOME Software shows no licence and no links for a `.flatpak` file, though the file has them: for files it loads the AppStream data
+  without those fields (`gs_flatpak_file_to_app_bundle`). It says "potentially unsafe" also because of the X11 permission, which copying
+  an image needs on Wayland: gpui 0.3.0 offers only text there.
 
 ## Checks
 
