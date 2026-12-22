@@ -47,13 +47,19 @@ fn next_transmit_mode(mode: TransmitMode) -> TransmitMode {
     }
 }
 
-/// UX-04 (STEP 9.5): whether a shortcut bound to `combo` may fire while the compose box has focus. Only
+/// Whether a text field of the window has the focus: the message box, the search above the tree or any other. All of them
+/// have the key context of `gpui-component`'s inputs.
+fn is_writing(window: &Window) -> bool {
+    window.context_stack().iter().any(|context| context.contains("Input"))
+}
+
+/// UX-04 (STEP 9.5): whether a shortcut bound to `combo` may fire while a text field has the focus. Only
 /// function keys (F1-F24, with or without modifiers): they neither type text nor drive the text field's own
 /// editing (Ctrl+A/C/V/Z, Alt+arrows, ...), so a match can't steal a keystroke meant for the message. A
-/// bare letter, digit, Space, or a Ctrl/Alt combination stays suppressed while composing, as before (STEP 9:
+/// bare letter, digit, Space, or a Ctrl/Alt combination stays suppressed while writing (STEP 9:
 /// "does this key produce text" can't be decided for every layout and IME). The default push-to-talk key,
 /// F8, is a function key, so push-to-talk keeps working right after chatting.
-fn fires_while_composing(combo: &state::KeyCombo) -> bool {
+fn fires_while_writing(combo: &state::KeyCombo) -> bool {
     let key = combo.key.to_ascii_lowercase();
     key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n))
 }
@@ -134,10 +140,7 @@ impl RumbleWindow {
         let focus_subscription = cx.on_focus_lost(window, |this, window, cx| this.idle_focus.focus(window, cx));
         let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                for action in std::mem::take(&mut this.held).into_keys() {
-                    this.release_shortcut(action, cx);
-                }
-                this.release_speech(|_| true, cx);
+                this.release_all(cx);
             }
         });
         // UX-03 (STEP 9.5): the title bar shows `ui::connection_status`, which other windows also change.
@@ -241,6 +244,14 @@ impl RumbleWindow {
         found
     }
 
+    /// Ends everything a held key does.
+    fn release_all(&mut self, cx: &mut Context<Self>) {
+        for action in std::mem::take(&mut self.held).into_keys() {
+            self.release_shortcut(action, cx);
+        }
+        self.release_speech(|_| true, cx);
+    }
+
     /// Ends the whispers and shouts whose key is `ended`.
     fn release_speech(&mut self, ended: impl Fn(&str) -> bool, cx: &mut Context<Self>) {
         let held = self.held_speech.len();
@@ -309,6 +320,11 @@ impl Render for RumbleWindow {
         // "Rumble"). The OS title names channel and server; the title bar shows the same status, a Cancel
         // button while connecting, and the reason when a connection failed or was lost.
         let status = ui::connection_status::current(cx);
+        // A dialog takes the keyboard, so the end of a key held now would not be heard here either. Opening one draws the
+        // whole window.
+        if window.has_active_dialog(cx) && !(self.held.is_empty() && self.held_speech.is_empty()) {
+            cx.defer_in(window, |this, _, cx| this.release_all(cx));
+        }
         let channel = {
             let roster = self.roster.read(cx).roster();
             roster.my_channel_id().and_then(|id| roster.channel_display_name(id)).map(str::to_string)
@@ -364,14 +380,12 @@ impl Render for RumbleWindow {
                 if event.is_held {
                     return;
                 }
-                // While the compose box has focus, only bindings that can't type or edit text fire (UX-04,
-                // review F04: push-to-talk on F8 used to stop working right after chatting). Every other
-                // binding stays suppressed — see `fires_while_composing` for why the allowed set is limited
-                // to function keys rather than "anything that doesn't produce text".
-                let composing = this.chat.read(cx).compose_is_focused(window, cx);
+                // While a text field has the focus, only bindings that cannot type or edit text fire (UX-04), see
+                // `fires_while_writing`.
+                let writing = is_writing(window);
                 let shortcuts = cx.global::<state::SettingsStore>().settings().shortcuts.clone();
                 for (action, combo) in shortcuts {
-                    if composing && !fires_while_composing(&combo) {
+                    if writing && !fires_while_writing(&combo) {
                         continue;
                     }
                     if combo.matches(&event.keystroke) {
@@ -383,12 +397,12 @@ impl Render for RumbleWindow {
                 }
                 let target_keys = cx.global::<state::SettingsStore>().settings().target_keys.clone();
                 for state::TargetKey { combo, action } in target_keys {
-                    if combo.matches(&event.keystroke) && (!composing || fires_while_composing(&combo)) {
+                    if combo.matches(&event.keystroke) && (!writing || fires_while_writing(&combo)) {
                         this.fire_target_key(combo.key, action, window, cx);
                     }
                 }
             }))
-            // The end of a `Hold` action never starts anything, so it is processed while composing too. Only the key
+            // The end of a `Hold` action never starts anything, so it is processed while writing too. Only the key
             // counts, not its modifiers: they may be let go of first.
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _window, cx| {
                 let ended = this.held.extract_if(.., |_, key| *key == event.keystroke.key);
@@ -1262,19 +1276,19 @@ mod tests {
     }
 
     #[test]
-    fn only_function_keys_fire_while_composing() {
+    fn only_function_keys_fire_while_writing() {
         for key in ["f1", "f8", "F12", "f24"] {
-            assert!(fires_while_composing(&state::KeyCombo::bare(key)), "{key}");
+            assert!(fires_while_writing(&state::KeyCombo::bare(key)), "{key}");
         }
         let mut ctrl_f8 = state::KeyCombo::bare("f8");
         ctrl_f8.modifiers.control = true;
-        assert!(fires_while_composing(&ctrl_f8));
+        assert!(fires_while_writing(&ctrl_f8));
         for key in ["h", "f", "1", "space", "enter", "f0", "f25", "fx", "escape"] {
-            assert!(!fires_while_composing(&state::KeyCombo::bare(key)), "{key}");
+            assert!(!fires_while_writing(&state::KeyCombo::bare(key)), "{key}");
         }
         let mut ctrl_v = state::KeyCombo::bare("v");
         ctrl_v.modifiers.control = true;
-        assert!(!fires_while_composing(&ctrl_v), "editing shortcuts of the text field must stay suppressed");
+        assert!(!fires_while_writing(&ctrl_v), "editing shortcuts of the text field must stay suppressed");
     }
 
     /// Regression test for a reported bug ("messages received but not sent"): exercises the *real*
@@ -1391,6 +1405,17 @@ mod tests {
         assert!(cx.debug_bounds("roster-finder").is_none());
         roster.update(cx, |view, _| assert!(!view.is_collapsed(1), "Anna's channel is open"));
         assert_eq!(selected(cx), Some(RowKind::User(2)));
+
+        // What is typed there fires no shortcut, but a key that cannot type does.
+        let muted = |cx: &mut gpui::VisualTestContext| roster.read_with(cx, |view, _| view.self_mute());
+        cx.update(|_, cx| cx.global_mut::<state::SettingsStore>().bind_shortcut(ShortcutAction::MuteSelf, state::KeyCombo::bare("h")));
+        cx.simulate_keystrokes(find_key);
+        cx.simulate_input("hann");
+        assert!(!muted(cx));
+        cx.update(|_, cx| cx.global_mut::<state::SettingsStore>().bind_shortcut(ShortcutAction::MuteSelf, state::KeyCombo::bare("f9")));
+        cx.simulate_keystrokes("f9");
+        assert!(muted(cx));
+        cx.simulate_keystrokes("escape");
 
         // Escape goes back to where the search began.
         cx.simulate_keystrokes(find_key);
@@ -1636,7 +1661,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn a_whisper_key_reaches_the_selection_and_ends_with_the_focus(cx: &mut gpui::TestAppContext) {
+    async fn a_whisper_key_reaches_the_selection_and_ends_wherever_the_focus_goes(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         cx.update(crate::ui::init);
         let settings_dir = TestSettingsDir::new();
@@ -1687,6 +1712,22 @@ mod tests {
         cx.run_until_parked();
         cx.deactivate_window();
         assert_eq!(users(cx), None, "the key may be let go of in another window");
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_event(gpui::KeyDownEvent { keystroke: f7(), is_held: false, prefer_character_input: false });
+        assert!(users(cx).is_some());
+        cx.update(|window, cx| roster.update(cx, |view, cx| view.open_finder(window, cx)));
+        cx.run_until_parked();
+        assert!(users(cx).is_some(), "still held in the search field");
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: f7() });
+        assert_eq!(users(cx), None);
+
+        cx.simulate_event(gpui::KeyDownEvent { keystroke: f7(), is_held: false, prefer_character_input: false });
+        assert!(users(cx).is_some());
+        cx.update(|window, cx| window.open_alert_dialog(cx, |alert, _, _| alert.title("A question")));
+        cx.run_until_parked();
+        assert_eq!(users(cx), None, "a dialog keeps the keys, so the end of this one would not be heard");
     }
 
     /// UX-04 (STEP 9.5) regression test: a shortcut on a function key (push-to-talk's default, F8, is one) must

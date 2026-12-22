@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 use gpui::{
     actions, div, img, point, prelude::*, px, quad, App, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Edges, Element,
-    Entity, FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    Entity, FocusHandle, FontStyle, FontWeight, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
     IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle, Styled,
     SharedString, StrikethroughStyle, StyledText, Subscription, TextLayout, TextStyle, Window,
 };
@@ -773,15 +773,6 @@ impl ChatView {
     #[allow(dead_code)]
     pub fn log(&self) -> &ChatLog {
         &self.log
-    }
-
-    /// STEP 9: whether the compose box currently holds keyboard focus — `main.rs`'s shortcut dispatch
-    /// consults this to suppress *every* local shortcut (PTT included) while the user is typing, since
-    /// `InputState::on_key_down` never stops propagation (a typed key still bubbles up to `RumbleWindow`'s
-    /// own listener regardless of what it inserts into the compose box). See PLAN.md's STEP 9 entry for
-    /// why this is a focus check rather than a per-keystroke "does this produce text" heuristic.
-    pub(crate) fn compose_is_focused(&self, window: &Window, cx: &App) -> bool {
-        self.message_box.focus_handle(cx).is_focused(window)
     }
 
     /// `true` if the log's last rendered frame had the viewport pinned to the bottom — same
@@ -1850,6 +1841,7 @@ mod tests {
     use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
 
     use super::*;
+    use gpui::Focusable;
     use crate::chat::markdown_to_html;
     use crate::state::ServerLimits;
     use crate::net::VoiceOptions;
