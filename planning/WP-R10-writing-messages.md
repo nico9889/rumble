@@ -1,6 +1,7 @@
 # WP-R10: writing messages (wave 12, STEP 9.23)
 
-**Status: proposed** (2026-12-22), waiting for the owner's decisions in section 6.
+**Status: accepted** (owner, 2026-12-22): D-1, D-2 and D-3 as recommended; D-4 the second option. No workaround for emoji that
+the system font cannot show: updating the libraries below will fix it, without code of ours to maintain.
 
 Wave 12 of `WP-R04-parity-waves.md`, section 3.1: help with formatting in the message box and the two message dialogs, and
 emoji suggestions while typing. It comes before wave 7. Reading the original showed four smaller gaps in the same box, which
@@ -70,7 +71,8 @@ do today. A screen reader is told the chosen row and how many there are.
 build). Emoji are sent as ordinary characters, so every client understands them.
 
 **Fedora.** Its emoji font still cannot be drawn: zed-industries/zed#66365 is open and in no release of `gpui`, and
-zed-industries/gpui#745 states that it does not cover this. Checked on 2026-12-22. See D-4.
+zed-industries/gpui#745 states that it does not cover this. Checked on 2026-12-22. Until then the chosen emoji is an
+empty space there (D-4).
 
 ## 4. Messages to a user or to another channel
 
@@ -88,7 +90,6 @@ sent. The question before discarding a written text comes from the comment dialo
 **Second build: suggestions.**
 1. The list and its keys, alone, with tests that Enter still sends.
 2. Emoji names; users.
-3. What D-4 decides.
 
 Each build: `rust-review` of its diff, live check on the official server, release build. Tests to write besides the
 present ones: every style falls on the text that is sent with it, commands applied twice give back the text, no text is lost
@@ -118,8 +119,8 @@ emoji, colour and underline in the message box (Markdown has neither; the dialog
 2. A table of our own in the repository. No new dependency, but we update it with each Unicode version.
 
 **D-4. Emoji where the system font cannot be drawn, as on Fedora.**
-1. **(recommended)** Suggestions now, and a setting "Show emoji as names", off by default. With it on, `:heart:` stays a word in the
+1. (recommended) Suggestions now, and a setting "Show emoji as names", off by default. With it on, `:heart:` stays a word in the
    box and becomes the character only when sent, and others' emoji are shown by name in the chat. It is useful until `gpui`
    draws them, and changes nothing in `gpui`.
-2. Suggestions now, without the setting. On Fedora the chosen emoji is an empty space, for the writer too.
+2. **(chosen)** Suggestions now, without the setting. On Fedora the chosen emoji is an empty space, for the writer too.
 3. No emoji until `gpui` draws them. The second build then has only the users' names.
