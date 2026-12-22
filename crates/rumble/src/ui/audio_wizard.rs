@@ -167,6 +167,7 @@ pub fn open(
     let bounds = Bounds::centered(None, WINDOW_SIZE, cx);
     cx.open_window(
         WindowOptions {
+            app_id: Some(crate::app_identity::identifier()),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitleBar::title_bar_options()),
             // Same rationale as every other top-level window in this codebase (see PLAN.md's UI/UX

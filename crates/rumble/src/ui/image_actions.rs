@@ -58,11 +58,17 @@ pub(crate) fn save_image(image: ChatImage, report_in: AnyWindowHandle, cx: &mut 
     .detach();
 }
 
+/// The clipboard that holds a copied image, kept for as long as rumble runs: on Linux the program that copied hands out the
+/// content, and dropping this at once would leave the clipboard empty wherever no clipboard manager takes it over.
+struct ImageClipboard(arboard::Clipboard);
+
+impl gpui::Global for ImageClipboard {}
+
 /// Copies `image` to the system clipboard as a real image (not just cached inside `rumble`) via
 /// `arboard` — `gpui`'s own clipboard never offers an image mime type on Linux, see STEP 5.8/5.9 in
 /// `PLAN.md`. Decodes the already-validated bytes to RGBA8 since `arboard::ImageData` takes raw
 /// pixels, not an encoded blob.
-pub(crate) fn copy_image_to_clipboard(image: &ChatImage, _cx: &mut App) {
+pub(crate) fn copy_image_to_clipboard(image: &ChatImage, cx: &mut App) {
     let decoded = match image::load_from_memory(image.bytes()) {
         Ok(decoded) => decoded.to_rgba8(),
         Err(e) => {
@@ -73,9 +79,17 @@ pub(crate) fn copy_image_to_clipboard(image: &ChatImage, _cx: &mut App) {
     let (width, height) = (decoded.width() as usize, decoded.height() as usize);
     let clipboard_image = arboard::ImageData { width, height, bytes: decoded.into_raw().into() };
 
-    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(clipboard_image)) {
-        Ok(()) => {}
-        Err(e) => tracing::warn!("failed to copy image to clipboard: {e}"),
+    if !cx.has_global::<ImageClipboard>() {
+        match arboard::Clipboard::new() {
+            Ok(clipboard) => cx.set_global(ImageClipboard(clipboard)),
+            Err(e) => {
+                tracing::warn!("failed to open the clipboard: {e}");
+                return;
+            }
+        }
+    }
+    if let Err(e) = cx.global_mut::<ImageClipboard>().0.set_image(clipboard_image) {
+        tracing::warn!("failed to copy image to clipboard: {e}");
     }
 }
 

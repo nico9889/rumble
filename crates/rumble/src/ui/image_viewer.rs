@@ -201,6 +201,7 @@ fn open_new_window(
     ImageViewerState::open(
         cx,
         WindowOptions {
+            app_id: Some(crate::app_identity::identifier()),
             window_bounds: Some(WindowBounds::Maximized(bounds)),
             titlebar: None,
             focus: true,

@@ -11,7 +11,8 @@
 /// per platform (Linux uses only `application`, Windows ignores `qualifier` entirely).
 pub const PROJECT_DIRS_IDENTIFIER: (&str, &str, &str) = ("me", "nico9889", "rumble");
 
-/// The same as one reverse-domain string, `me.nico9889.rumble`.
+/// The same as one reverse-domain string, `me.nico9889.rumble`. Every window carries it, and the files in `packaging/` have it as
+/// their name: a Linux desktop finds the name and the icon of a window through it.
 pub fn identifier() -> String {
     let (qualifier, organization, application) = PROJECT_DIRS_IDENTIFIER;
     format!("{qualifier}.{organization}.{application}")

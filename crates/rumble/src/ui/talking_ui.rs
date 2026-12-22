@@ -143,6 +143,7 @@ fn show(roster: Entity<RosterView>, on_close: Rc<dyn Fn(&mut App)>, cx: &mut App
     TalkingUiState::open(
         cx,
         WindowOptions {
+            app_id: Some(crate::app_identity::identifier()),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             focus: false,

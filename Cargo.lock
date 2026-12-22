@@ -6543,7 +6543,7 @@ checksum = "4ade083ccbb4bf536df69d1f6432cc23deb7acccff86b183f3923a6fd56a1153"
 
 [[package]]
 name = "rumble"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "async-channel",

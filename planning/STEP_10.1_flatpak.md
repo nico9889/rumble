@@ -1,0 +1,36 @@
+# STEP 10.1: a Flatpak for Linux
+
+The first part of STEP 10, planned in `WP-R17-flatpak.md`. Built and tried on 2026-12-22; the release 1.0.0 waits for the owner's check on
+Fedora and the choice of the icon.
+
+## What there is now
+
+- `scripts/build-flatpak.sh` makes `rumble-<version>.flatpak` (16 MB) from the last commit.
+- `packaging/flatpak/`: the recipe and the list of the crates. `packaging/linux/`: menu entry, description, icon.
+- Every window carries `me.nico9889.rumble`, by which a desktop finds its name and icon.
+- `scripts/move-to-flatpak.sh` copies settings, identities and accepted certificates of an installation without Flatpak.
+- The version starts at 1.0.0 and is computed from the commits since the last tag by `scripts/next_version.py`. Builds that are not a
+  release end with "-dev". It is also what servers are told.
+
+## How
+
+- The crates are listed in `cargo-sources.json`, to be made again after each change of `Cargo.lock`. `mumble-proto` reads the protocol
+  files from outside its own folder, so the recipe copies them by hand.
+- `version.rs` takes `RUMBLE_VERSION` from the build.
+
+## Found on the way
+
+- `flatpak-builder` does not notice new sources in a local archive and packs its earlier build. The script turns its cache off.
+- "Copy image" closed the clipboard at once: the image was lost wherever no clipboard manager took it over. Now it stays while rumble runs.
+- A file dropped on the window cannot be read in the sandbox, since gpui does not use the portal for it. The message says to
+  use the Image button.
+- Notifications need `xdg-dbus-proxy` 0.1.6 (August 2024) or newer on the system. With 0.1.5, as on Ubuntu 24.04, none is shown:
+  `zbus` 6, used by gpui, no longer has the exception for older ones.
+
+## Checks
+
+- 1017 tests; clippy with only the known `enum_variant_names`; `desktop-file-validate`, `appstreamcli validate`.
+- In the sandbox, with the official server 1.5.517: a call between two Flatpaks, a tone without gaps over UDP; an identity moved to
+  GNOME Keyring; an identity exported and an image chosen through the system's dialogs; an image copied and
+  pasted; a notification and its click.
+- Not checked: a real desktop, Wayland, a graphics card, a device unplugged, the themes folder.
