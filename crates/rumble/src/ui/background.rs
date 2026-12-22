@@ -186,11 +186,6 @@ fn reopen(cx: &mut App) {
     .detach();
 }
 
-/// What a click on the icon in the tray does to the open window: away with it if the user looks at it, else in front.
-pub(crate) fn hide_or_raise(cx: &mut App) {
-    if cx.active_window().is_some() { hide(cx) } else { show(cx) }
-}
-
 /// Closes all windows while rumble goes on.
 pub(crate) fn hide(cx: &mut App) {
     // Not at once: the caller may be using one of them.
@@ -310,7 +305,7 @@ fn ask(question: Question, window: &mut Window, cx: &mut App) {
 
 // Coming back without the icon in the tray needs `desktop::linux`.
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
 
     use gpui::{TestAppContext, VisualTestContext};
@@ -321,7 +316,7 @@ mod tests {
     use crate::ui::main_window::test_support::TestSettingsDir;
 
     /// rumble with its main window open.
-    fn opened(cx: &mut TestAppContext) -> (Entity<RumbleWindow>, TestSettingsDir) {
+    pub(crate) fn opened(cx: &mut TestAppContext) -> (Entity<RumbleWindow>, TestSettingsDir) {
         let settings_dir = TestSettingsDir::new();
         let opening = cx.update(|cx| {
             gpui_component::init(cx);

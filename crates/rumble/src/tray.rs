@@ -112,6 +112,8 @@ struct Shown {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
+    /// A click on the icon itself.
+    Click,
     ShowOrHide,
     Mute,
     Deafen,
@@ -121,10 +123,12 @@ enum Command {
 }
 
 impl Command {
-    const ALL: [Self; 6] = [Self::ShowOrHide, Self::Mute, Self::Deafen, Self::TalkingUi, Self::Disconnect, Self::Quit];
+    /// Those in the menu.
+    const ENTRIES: [Self; 6] = [Self::ShowOrHide, Self::Mute, Self::Deafen, Self::TalkingUi, Self::Disconnect, Self::Quit];
 
     fn id(self) -> &'static str {
         match self {
+            Self::Click => "click",
             Self::ShowOrHide => "show-or-hide",
             Self::Mute => "mute",
             Self::Deafen => "deafen",
@@ -135,7 +139,7 @@ impl Command {
     }
 
     fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|command| command.id() == id)
+        Self::ENTRIES.into_iter().find(|command| command.id() == id)
     }
 }
 
@@ -211,7 +215,7 @@ pub(crate) fn init(roster: Entity<RosterView>, cx: &mut App) {
     })));
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-            let _ = pressed.try_send(Command::ShowOrHide);
+            let _ = pressed.try_send(Command::Click);
         }
     }));
     cx.spawn(async move |cx| {
@@ -322,13 +326,10 @@ fn run(command: Command, cx: &mut App) {
     let Some(tray) = cx.try_global::<Tray>() else { return };
     let roster = tray.roster.clone();
     match command {
-        Command::ShowOrHide => {
-            if background::is_open(cx) {
-                background::hide_or_raise(cx);
-            } else {
-                background::show(cx);
-            }
-        }
+        // While the menu is open the window does not have the keyboard, so only the click asks who has it.
+        Command::Click if background::is_open(cx) && cx.active_window().is_some() => background::hide(cx),
+        Command::ShowOrHide if background::is_open(cx) => background::hide(cx),
+        Command::Click | Command::ShowOrHide => background::show(cx),
         Command::Mute => roster.update(cx, |view, cx| view.toggle_self_mute(cx)),
         Command::Deafen => roster.update(cx, |view, cx| view.toggle_self_deaf(cx)),
         Command::TalkingUi => app_menu::toggle_talking_ui(cx),
@@ -338,7 +339,7 @@ fn run(command: Command, cx: &mut App) {
     refresh(cx);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use mumble_client::mumble_proto::tcp::UserState;
 
@@ -367,10 +368,31 @@ mod tests {
 
     #[test]
     fn each_entry_of_the_menu_leads_to_its_command() {
-        for command in Command::ALL {
+        for command in Command::ENTRIES {
             assert_eq!(Command::from_id(command.id()), Some(command));
         }
         assert_eq!(Command::from_id("other"), None);
+    }
+
+    #[gpui::test]
+    async fn the_menu_hides_a_window_that_nobody_looks_at_and_a_click_raises_it(cx: &mut gpui::TestAppContext) {
+        let (root, _dir) = background::tests::opened(cx);
+        let roster = root.read_with(cx, |root, _| root.roster.clone());
+        cx.update(|cx| cx.set_global(Tray { roster, present: None, refused: true, displayed: true }));
+        let [window] = cx.windows()[..] else { panic!("one window is open") };
+        let mut window = gpui::VisualTestContext::from_window(window, cx);
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        window.deactivate_window();
+
+        let press = |command| {
+            cx.update(|cx| run(command, cx));
+            cx.run_until_parked();
+            cx.windows().len()
+        };
+        assert_eq!(press(Command::Click), 1);
+        assert_eq!(press(Command::ShowOrHide), 0);
+        assert_eq!(press(Command::ShowOrHide), 1);
     }
 
     #[gpui::test]
