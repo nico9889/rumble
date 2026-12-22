@@ -993,7 +993,7 @@ struct RowRenderState {
 
 /// The accessible name of a channel row, with the states it shows.
 fn channel_row_label(name: &str, marks: ChannelMarks) -> String {
-    let marks = [(marks.collapsed, "collapsed"), (marks.locked, "can't enter"), (marks.has_description, "has a description"), (marks.hidden, "hidden")];
+    let marks = [(marks.collapsed, "collapsed"), (marks.locked, "can't enter"), (marks.linked, "linked with your channel"), (marks.has_description, "has a description"), (marks.hidden, "hidden")];
     marks.iter().filter(|(shown, _)| *shown).fold(format!("{name}, channel"), |label, (_, mark)| format!("{label}, {mark}"))
 }
 
@@ -1003,6 +1003,8 @@ struct ChannelMarks {
     collapsed: bool,
     hidden: bool,
     locked: bool,
+    /// Linked with the local user's channel, directly or through others.
+    linked: bool,
     has_description: bool,
 }
 
@@ -1136,13 +1138,14 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             let hidden = view.read(cx).is_channel_hidden(channel_id);
             let channel = roster.channels.get(&channel_id);
             let locked = channel.is_some_and(Channel::is_locked);
+            let linked = roster.my_channel_id().is_some_and(|mine| roster.linked_with(mine).contains(&channel_id));
             let has_description = channel.is_some_and(|channel| channel.description.exists());
             let foreground = if hidden { cx.theme().muted_foreground } else { cx.theme().secondary_foreground };
             let list_item = ListItem::new(("roster-channel", channel_id as u64))
                 .w_full()
                 .selected(is_selected)
                 .pl(indent)
-                .accessibility_label(channel_row_label(&name, ChannelMarks { collapsed: has_children && collapsed, hidden, locked, has_description }))
+                .accessibility_label(channel_row_label(&name, ChannelMarks { collapsed: has_children && collapsed, hidden, locked, linked, has_description }))
                 // Secondary background (STEP 5.2) on top of the bold name + icon (STEP 5.1) so channels
                 // read as distinct group headers rather than just slightly-bolder user rows.
                 .bg(cx.theme().secondary)
@@ -1190,6 +1193,12 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                                 .id("locked-channel")
                                 .child(Icon::empty().path("icons/rumble/lock.svg").text_color(foreground))
                                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("You can't enter this channel").build(window, cx))
+                        }))
+                        .children(linked.then(|| {
+                            div()
+                                .id("linked-channel")
+                                .child(Icon::empty().path("icons/rumble/link.svg").text_color(foreground))
+                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Linked with your channel").build(window, cx))
                         }))
                         .children(has_description.then(|| details_icon(row_kind, "Description", foreground, view.clone())))
                         .children(hidden.then(|| {
@@ -1513,8 +1522,8 @@ mod tests {
         assert_eq!(channel_row_label("Lobby", ChannelMarks::default()), "Lobby, channel");
         assert_eq!(channel_row_label("Lobby", ChannelMarks { collapsed: true, hidden: true, ..Default::default() }), "Lobby, channel, collapsed, hidden");
         assert_eq!(
-            channel_row_label("Staff", ChannelMarks { locked: true, has_description: true, ..Default::default() }),
-            "Staff, channel, can't enter, has a description"
+            channel_row_label("Staff", ChannelMarks { locked: true, linked: true, has_description: true, ..Default::default() }),
+            "Staff, channel, can't enter, linked with your channel, has a description"
         );
     }
 

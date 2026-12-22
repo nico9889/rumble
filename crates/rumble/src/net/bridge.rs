@@ -272,6 +272,9 @@ pub enum ConnectionCommand {
     EditChannel { channel_id: u32, edit: ChannelEdit },
     /// Removes the channel with its sub-channels.
     RemoveChannel(u32),
+    LinkChannels { channel_id: u32, other: u32 },
+    /// Ends the links between the channel and `others`.
+    UnlinkChannels { channel_id: u32, others: Vec<u32> },
     /// Sets the local user's avatar; no bytes remove it. The server answers with the new [`NetEvent::UserState`].
     SetMyAvatar(Vec<u8>),
     /// Sets the local user's comment, as HTML; an empty text removes it.
@@ -767,6 +770,16 @@ impl NetworkBridge {
 
     pub fn remove_channel(&self, channel_id: u32) {
         let _ = self.connection_commands.try_send(ConnectionCommand::RemoveChannel(channel_id));
+    }
+
+    /// The server wants the right to link in both channels.
+    pub fn link_channels(&self, channel_id: u32, other: u32) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::LinkChannels { channel_id, other });
+    }
+
+    /// The server wants the right to link in `channel_id` only.
+    pub fn unlink_channels(&self, channel_id: u32, others: Vec<u32>) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::UnlinkChannels { channel_id, others });
     }
 
     /// Sets the local user's self-mute flag: applied to the active connection (if any) and remembered
@@ -2009,6 +2022,14 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     ConnectionCommand::RemoveChannel(channel_id) => {
                         connection.send_raw(MessageType::ChannelRemove, &ChannelRemove { channel_id }).await
+                    }
+                    ConnectionCommand::LinkChannels { channel_id, other } => {
+                        let state = ChannelState { channel_id: Some(channel_id), links_add: vec![other], ..Default::default() };
+                        connection.send_raw(MessageType::ChannelState, &state).await
+                    }
+                    ConnectionCommand::UnlinkChannels { channel_id, others } => {
+                        let state = ChannelState { channel_id: Some(channel_id), links_remove: others, ..Default::default() };
+                        connection.send_raw(MessageType::ChannelState, &state).await
                     }
                     ConnectionCommand::MoveToChannel(channel_id) => {
                         let user_state =
@@ -3344,11 +3365,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channels_are_added_edited_and_removed() {
+    async fn channels_are_added_edited_linked_and_removed() {
         let sync = tcp::ServerSync { session: Some(7), ..Default::default() };
         let new = NewChannel { parent: 1, name: "Hall".into(), description: String::new(), position: -1, max_users: 0, temporary: true };
-        let edit = ChannelEdit { position: Some(3), ..Default::default() };
-        let commands = vec![ConnectionCommand::AddChannel(new), ConnectionCommand::EditChannel { channel_id: 5, edit }, ConnectionCommand::RemoveChannel(5)];
+        let edit = ChannelEdit { parent: Some(2), position: Some(3), ..Default::default() };
+        let commands = vec![
+            ConnectionCommand::AddChannel(new),
+            ConnectionCommand::EditChannel { channel_id: 5, edit },
+            ConnectionCommand::LinkChannels { channel_id: 5, other: 1 },
+            ConnectionCommand::UnlinkChannels { channel_id: 5, others: vec![1, 2] },
+            ConnectionCommand::RemoveChannel(5),
+        ];
         let (read, _) = exchange(sync, commands, Vec::new()).await;
         assert_eq!(
             read,
@@ -3362,7 +3389,9 @@ mod tests {
                     temporary: Some(true),
                     ..Default::default()
                 }),
-                Message::ChannelState(ChannelState { channel_id: Some(5), position: Some(3), ..Default::default() }),
+                Message::ChannelState(ChannelState { channel_id: Some(5), parent: Some(2), position: Some(3), ..Default::default() }),
+                Message::ChannelState(ChannelState { channel_id: Some(5), links_add: vec![1], ..Default::default() }),
+                Message::ChannelState(ChannelState { channel_id: Some(5), links_remove: vec![1, 2], ..Default::default() }),
                 Message::ChannelRemove(ChannelRemove { channel_id: 5 }),
             ]
         );

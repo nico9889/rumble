@@ -11,8 +11,10 @@ use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::{DialogButtonProps, DialogId};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::searchable_list::{SearchableListItem, SearchableVec};
+use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::spinner::Spinner;
-use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, WindowExt};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, IndexPath, Sizable, WindowExt};
 
 use crate::net::{ChannelEdit, NetworkBridge, NewChannel};
 use crate::state::Roster;
@@ -22,6 +24,9 @@ use crate::ui::roster_menu::{temporary_only, ROOT_CHANNEL};
 use crate::ui::{colors, confirm_discard, too_long_text, RosterView};
 
 const WIDTH: f32 = 600.0;
+const INDENT: f32 = 16.0;
+/// The server decides how deep the tree is; the names have to stay in sight.
+const MAX_INDENTS: usize = 12;
 /// The server drops some messages without a word, for instance when channels are added too quickly.
 const ANSWER_TIME: Duration = Duration::from_secs(5);
 
@@ -80,6 +85,7 @@ enum Request {
 
 /// The channel as it was when the dialog opened: what differs from it is what the user changed.
 struct Original {
+    parent: Option<u32>,
     name: String,
     position: i32,
     max_users: u32,
@@ -93,6 +99,8 @@ struct ChannelDialog {
     roster: Entity<RosterView>,
     net: Rc<NetworkBridge>,
     original: Original,
+    /// The channel around this one, to move it. `None` for a new channel and for the root.
+    inside: Option<Entity<SelectState<SearchableVec<Place>>>>,
     name: Entity<InputState>,
     position: Entity<InputState>,
     max_users: Entity<InputState>,
@@ -110,15 +118,28 @@ impl ChannelDialog {
     fn new(purpose: Purpose, my_session: u32, roster: Entity<RosterView>, net: Rc<NetworkBridge>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = roster.read(cx).roster();
         let original = match purpose {
-            Purpose::Edit(id) => state.channels.get(&id).map(|channel| Original { name: channel.name.clone(), position: channel.position, max_users: channel.max_users }),
+            Purpose::Edit(id) => state.channels.get(&id).map(|channel| Original {
+                parent: channel.parent,
+                name: channel.name.clone(),
+                position: channel.position,
+                max_users: channel.max_users,
+            }),
             Purpose::AddTo(_) => None,
         }
-        .unwrap_or(Original { name: String::new(), position: 0, max_users: 0 });
+        .unwrap_or(Original { parent: None, name: String::new(), position: 0, max_users: 0 });
         let temporary = purpose_allows_only_temporary(purpose, state);
         let max_users = if original.max_users == 0 { String::new() } else { original.max_users.to_string() };
         let name = cx.new(|cx| InputState::new(window, cx).default_value(original.name.clone()));
         let position = cx.new(|cx| InputState::new(window, cx).default_value(original.position.to_string()));
         let max_users = cx.new(|cx| InputState::new(window, cx).placeholder("Server's limit").default_value(max_users));
+        let places = match purpose {
+            Purpose::Edit(id) if id != ROOT_CHANNEL => places(roster.read(cx).roster(), id),
+            Purpose::Edit(_) | Purpose::AddTo(_) => Vec::new(),
+        };
+        let inside = (!places.is_empty()).then(|| {
+            let at = places.iter().position(|place| Some(place.id) == original.parent).map(|row| IndexPath::default().row(row));
+            cx.new(|cx| SelectState::new(SearchableVec::new(places), at, window, cx).searchable(true))
+        });
         let mut subscriptions = vec![
             cx.subscribe_in(&roster, window, Self::on_news),
             cx.observe_in(&roster, window, |dialog, _, window, cx| {
@@ -133,6 +154,7 @@ impl ChannelDialog {
                 InputEvent::Focus | InputEvent::Blur => {}
             })
         }));
+        subscriptions.extend(inside.as_ref().map(|inside| cx.subscribe(inside, |dialog, _, _: &SelectEvent<_>, cx| dialog.changed(cx))));
         let mut dialog = Self {
             id: None,
             purpose,
@@ -140,6 +162,7 @@ impl ChannelDialog {
             roster,
             net,
             original,
+            inside,
             name,
             position,
             max_users,
@@ -189,6 +212,12 @@ impl ChannelDialog {
         self.purpose != Purpose::Edit(ROOT_CHANNEL)
     }
 
+    /// Where the channel moves, if the user chose another place.
+    fn new_parent(&self, cx: &App) -> Option<u32> {
+        let chosen = *self.inside.as_ref()?.read(cx).selected_value()?;
+        (Some(chosen) != self.original.parent).then_some(chosen)
+    }
+
     /// The description, if the user changed it.
     fn new_description(&self, cx: &App) -> Option<String> {
         let editor = self.description.as_ref()?.read(cx);
@@ -205,8 +234,12 @@ impl ChannelDialog {
             return Err("This channel no longer exists.".into());
         }
         let name = self.name.read(cx).value().to_string();
+        let new_parent = self.new_parent(cx);
+        if new_parent.is_some_and(|parent| !roster.channels.contains_key(&parent)) {
+            return Err("The channel to move it into no longer exists.".into());
+        }
         if self.has_name() {
-            check_name(roster, self.purpose, &name)?;
+            check_name(roster, self.purpose, new_parent, &name)?;
         }
         let position = number::<i32>(&self.position.read(cx).value()).ok_or("The position has to be a whole number.")?;
         let max_users = number::<u32>(&self.max_users.read(cx).value()).ok_or("The maximum number of users has to be a whole number.")?;
@@ -219,6 +252,7 @@ impl ChannelDialog {
                 Request::Add(NewChannel { parent, name, description: description.unwrap_or_default(), position, max_users, temporary: self.temporary })
             }
             Purpose::Edit(_) => Request::Edit(ChannelEdit {
+                parent: new_parent,
                 name: (self.has_name() && name != self.original.name).then_some(name),
                 description,
                 position: (position != self.original.position).then_some(position),
@@ -282,6 +316,7 @@ impl ChannelDialog {
         self.name.read(cx).value() != self.original.name.as_str()
             || number(&self.position.read(cx).value()) != Some(self.original.position)
             || number(&max_users) != Some(self.original.max_users)
+            || self.new_parent(cx).is_some()
             || self.new_description(cx).is_some()
     }
 
@@ -307,22 +342,52 @@ impl ChannelDialog {
     }
 }
 
+/// A channel in the list of "Inside".
+#[derive(Clone)]
+struct Place {
+    id: u32,
+    name: SharedString,
+    depth: usize,
+}
+
+impl SearchableListItem for Place {
+    type Value = u32;
+
+    fn title(&self) -> SharedString {
+        self.name.clone()
+    }
+
+    /// Indented like the tree, because channels in different places can have the same name.
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div().pl(px(INDENT * self.depth.min(MAX_INDENTS) as f32)).child(self.name.clone())
+    }
+
+    fn value(&self) -> &u32 {
+        &self.id
+    }
+}
+
+fn places(roster: &Roster, channel_id: u32) -> Vec<Place> {
+    let place = |(id, depth)| Place { id, name: SharedString::from(roster.channel_display_name(id).unwrap_or_default().to_string()), depth };
+    roster.possible_parents(channel_id).into_iter().map(place).collect()
+}
+
 /// Whether `purpose` is to add a channel where the user may add temporary ones only.
 fn purpose_allows_only_temporary(purpose: Purpose, roster: &Roster) -> bool {
     matches!(purpose, Purpose::AddTo(parent) if temporary_only(roster, parent))
 }
 
 /// The server refuses these names without saying what is wrong with them.
-fn check_name(roster: &Roster, purpose: Purpose, name: &str) -> Result<(), &'static str> {
+fn check_name(roster: &Roster, purpose: Purpose, new_parent: Option<u32>, name: &str) -> Result<(), &'static str> {
     if name.trim().is_empty() {
         return Err("The channel needs a name.");
     }
     let (parent, itself) = match purpose {
         Purpose::AddTo(parent) => (Some(parent), None),
-        Purpose::Edit(id) => (roster.channels.get(&id).and_then(|channel| channel.parent), Some(id)),
+        Purpose::Edit(id) => (new_parent.or_else(|| roster.channels.get(&id)?.parent), Some(id)),
     };
     let taken = roster.channels.values().any(|other| other.parent == parent && Some(other.id) != itself && other.name == name);
-    if taken { Err("There is already a channel with this name here.") } else { Ok(()) }
+    if taken { Err("There is already a channel with this name in the same place.") } else { Ok(()) }
 }
 
 /// The number in a field; an empty field is zero.
@@ -356,6 +421,9 @@ impl Render for ChannelDialog {
         v_flex()
             .gap_3()
             .when(self.has_name(), |el| el.child(field("Name", Input::new(&self.name).aria_label("Name"))))
+            .children(self.inside.as_ref().map(|inside| {
+                field("Inside", Select::new(inside).accessibility_label("Inside").search_placeholder("Search channels"))
+            }))
             .child(field(
                 "Description",
                 match &self.description {
@@ -518,6 +586,23 @@ mod tests {
         assert!(requested(&dialog, cx).is_err());
         dialog.update_in(cx, |dialog, window, cx| dialog.position.update(cx, |field, cx| field.set_value("-2", window, cx)));
         assert_eq!(requested(&dialog, cx), Ok(ChannelEdit { position: Some(-2), ..Default::default() }));
+    }
+
+    #[gpui::test]
+    async fn a_channel_moves_where_its_name_is_free(cx: &mut gpui::TestAppContext) {
+        let (dialog, roster, cx) = dialog(cx, Purpose::Edit(1));
+        let choose = |id: u32, cx: &mut gpui::VisualTestContext| {
+            dialog.update_in(cx, |dialog, window, cx| {
+                dialog.inside.as_ref().expect("it is not the root").update(cx, |inside, cx| inside.set_selected_value(&id, window, cx));
+            });
+        };
+        choose(2, cx);
+        assert_eq!(requested(&dialog, cx), Ok(ChannelEdit { parent: Some(2), ..Default::default() }));
+        dialog.read_with(cx, |dialog, cx| assert!(dialog.is_modified(cx)));
+        roster.update(cx, |view, _| view.roster_mut().apply_channel_state(&ChannelState { parent: Some(2), ..channel(3, "Lobby") }));
+        assert!(requested(&dialog, cx).is_err(), "Music has a Lobby");
+        choose(0, cx);
+        assert_eq!(requested(&dialog, cx), Ok(ChannelEdit::default()));
     }
 
     #[gpui::test]

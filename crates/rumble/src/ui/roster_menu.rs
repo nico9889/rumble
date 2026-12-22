@@ -52,6 +52,10 @@ pub(crate) enum ChannelEntry {
     Description,
     Pin,
     Hide,
+    Link,
+    Unlink,
+    /// Ends all the links of the channel.
+    UnlinkAll,
     Add,
     Edit,
     Remove,
@@ -171,7 +175,31 @@ pub(crate) fn channel_menu(roster: &Roster, channel_id: u32) -> Vec<Vec<ChannelE
         (ChannelEntry::Edit, may_administer(there, Permissions::WRITE)),
         (ChannelEntry::Remove, not_root && may_administer(there, Permissions::WRITE)),
     ]);
-    [everyday, display, administration].into_iter().filter(|group| !group.is_empty()).collect()
+    let links = present(&[
+        (ChannelEntry::Link, may_link(roster, channel_id)),
+        (ChannelEntry::Unlink, link_to_mine(roster, channel_id).is_some()),
+        (ChannelEntry::UnlinkAll, !channel.links.is_empty() && may_administer(there, Permissions::LINK_CHANNEL)),
+    ]);
+    [everyday, display, links, administration].into_iter().filter(|group| !group.is_empty()).collect()
+}
+
+fn may_link_in(roster: &Roster, channel_id: u32) -> bool {
+    may_administer(roster.permissions_in(channel_id), Permissions::LINK_CHANNEL)
+}
+
+/// Whether the server will let the local user link `channel_id` with their own channel.
+fn may_link(roster: &Roster, channel_id: u32) -> bool {
+    let Some(mine) = roster.my_channel_id().filter(|mine| *mine != channel_id) else { return false };
+    let linked = roster.channels.get(&channel_id).is_some_and(|channel| channel.links.contains(&mine));
+    !linked && may_link_in(roster, channel_id) && may_link_in(roster, mine)
+}
+
+/// The link between `channel_id` and the local user's channel, if they may end it: first the end where they have the
+/// right to, because the server looks at that one only.
+pub(crate) fn link_to_mine(roster: &Roster, channel_id: u32) -> Option<(u32, u32)> {
+    let mine = roster.my_channel_id()?;
+    roster.channels.get(&channel_id)?.links.get(&mine)?;
+    [(channel_id, mine), (mine, channel_id)].into_iter().find(|(end, _)| may_link_in(roster, *end))
 }
 
 /// Whether the server will let the local user add a channel in `parent`, permanent or not. It wants to recognise who adds
@@ -293,6 +321,31 @@ mod tests {
         assert!(!channel_has(&roster, OTHER_CHANNEL, ChannelEntry::Description));
         roster.apply_channel_state(&ChannelState { channel_id: Some(OTHER_CHANNEL), description_hash: Some(vec![1]), ..Default::default() });
         assert!(channel_has(&roster, OTHER_CHANNEL, ChannelEntry::Description));
+    }
+
+    #[test]
+    fn links_follow_the_state_and_the_rights() {
+        let links = |roster: &Roster, id| {
+            let all = [ChannelEntry::Link, ChannelEntry::Unlink, ChannelEntry::UnlinkAll];
+            all.into_iter().filter(|entry| channel_has(roster, id, *entry)).collect::<Vec<_>>()
+        };
+        let link = Permissions::LINK_CHANNEL;
+        let connect = |mut roster: Roster| {
+            roster.apply_channel_state(&ChannelState { channel_id: Some(OTHER_CHANNEL), links_add: vec![ROOT_CHANNEL], ..Default::default() });
+            roster
+        };
+        assert_eq!(links(&roster_with(link, link), OTHER_CHANNEL), [ChannelEntry::Link]);
+        assert!(links(&roster_with(link, link), ROOT_CHANNEL).is_empty(), "one's own channel");
+        assert!(links(&roster_with(link, Permissions::NONE), OTHER_CHANNEL).is_empty(), "both ends need the right");
+        assert!(links(&roster_with(Permissions::NONE, link), OTHER_CHANNEL).is_empty(), "both ends need the right");
+
+        let both = connect(roster_with(link, link));
+        assert_eq!(links(&both, OTHER_CHANNEL), [ChannelEntry::Unlink, ChannelEntry::UnlinkAll]);
+        assert_eq!(links(&both, ROOT_CHANNEL), [ChannelEntry::UnlinkAll]);
+        let mine_only = connect(roster_with(link, Permissions::NONE));
+        assert_eq!(links(&mine_only, OTHER_CHANNEL), [ChannelEntry::Unlink]);
+        assert_eq!(link_to_mine(&mine_only, OTHER_CHANNEL), Some((ROOT_CHANNEL, OTHER_CHANNEL)));
+        assert!(links(&connect(roster_with(Permissions::NONE, Permissions::NONE)), OTHER_CHANNEL).is_empty());
     }
 
     #[test]
