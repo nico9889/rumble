@@ -12,9 +12,10 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::spinner::Spinner;
 use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable};
 
-use crate::net::{NetworkBridge, PacketCount, Packets, Ping, StatsScope, UserStats};
+use crate::net::{NetworkBridge, Packets, StatsScope, UserStats};
 use crate::state::{Avatar, Blob, Channel, RowKind, User};
 use crate::ui::chat::DocumentView;
+use crate::ui::facts::{bandwidth_text, fact_list, packet_text, ping_text};
 use crate::ui::roster::ShowDetails;
 use crate::ui::roster_menu;
 use crate::ui::RosterView;
@@ -341,20 +342,6 @@ fn note(text: &'static str, cx: &App) -> AnyElement {
     div().text_color(cx.theme().muted_foreground).child(text).into_any_element()
 }
 
-fn fact_list(facts: Vec<(&'static str, String)>, cx: &App) -> AnyElement {
-    v_flex()
-        .gap_1()
-        .text_sm()
-        .children(facts.into_iter().map(|(label, value)| {
-            h_flex()
-                .gap_2()
-                .items_start()
-                .child(div().w(px(100.0)).flex_shrink_0().text_color(cx.theme().muted_foreground).child(label))
-                .child(div().flex_1().min_w_0().child(value))
-        }))
-        .into_any_element()
-}
-
 fn packet_list(title: SharedString, packets: Packets, cx: &App) -> AnyElement {
     v_flex()
         .gap_1()
@@ -369,7 +356,7 @@ fn connection_facts(stats: &UserStats) -> Vec<(&'static str, String)> {
     let mut add = |label, value: Option<String>| facts.extend(value.map(|value| (label, value)));
     add("Online", stats.online.map(duration_text));
     add("Idle", stats.idle.map(duration_text));
-    add("Bandwidth", stats.bandwidth.map(|bits| format!("{:.1} kbit/s", bits as f32 / 1000.0)));
+    add("Bandwidth", stats.bandwidth.map(bandwidth_text));
     let Some(client) = &stats.client else { return facts };
     add("Version", client.version.clone());
     add("System", client.system.clone());
@@ -392,20 +379,6 @@ fn ping_facts(stats: &UserStats) -> Vec<(&'static str, String)> {
         ("TCP ping", ping_text(stats.tcp)),
         ("TCP packets", stats.tcp.packets.to_string()),
     ]
-}
-
-fn ping_text(ping: Ping) -> String {
-    match ping.time {
-        Some((average, deviation)) => format!("{average:.1} ms (deviation {deviation:.1} ms)"),
-        None => "Not measured".to_string(),
-    }
-}
-
-fn packet_text(count: PacketCount) -> String {
-    match count.late_and_lost_percent() {
-        Some((late, lost)) => format!("{} (late {late:.1}%, lost {lost:.1}%)", count.good),
-        None => "None".to_string(),
-    }
 }
 
 /// The two largest units: "45 s", "5 min 20 s", "2 h 5 min", "3 d 4 h".

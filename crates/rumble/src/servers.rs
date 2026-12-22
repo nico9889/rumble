@@ -7,7 +7,7 @@
 //! through the same OS Keychain (`crate::secret_store`), behind its own opt-in toggle
 //! (`Settings::use_keychain_for_servers`, independent of `use_keychain_for_identities`).
 //!
-//! [`Favorite::password`]'s [`FavoritePassword`] variant marks where a given favorite's password
+//! [`Favorite::password`]'s [`SavedSecret`] variant marks where a given favorite's password
 //! currently lives — the struct-field equivalent of `identity::store`'s file-extension trick, since
 //! there's no separate file per favorite to carry that information on. [`FavoritesStore`] holds only the
 //! Keychain backend and the current toggle state; the favorites *list* itself is data the caller reads
@@ -23,31 +23,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::secret_store::{KeyringSecretStore, SecretStore, SecretStoreError};
 
-/// Where a [`Favorite`]'s password currently lives — marks the format the same way `identity::store`'s
-/// `.p12`/`.cert` file extension does, just as a struct field instead (there's no per-favorite file to
-/// carry it on: every favorite lives inside the one `Settings::favorites` `Vec`).
+/// Where one of a [`Favorite`]'s secrets, its password or its access tokens, currently lives. Marks the format the
+/// same way `identity::store`'s `.p12`/`.cert` file extension does, just as a struct field instead (there's no
+/// per-favorite file to carry it on: every favorite lives inside the one `Settings::favorites` `Vec`).
 ///
-/// `Debug` is hand-written and redacts the plaintext password (CLAUDE.md rule, review M8), which also
+/// `Debug` is hand-written and redacts the plaintext (CLAUDE.md rule, review M8), which also
 /// keeps `Favorite`'s and `state::Settings`'s derived `Debug` free of it.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub enum FavoritePassword {
-    /// No password saved — the connect flow prompts for one, or connects without one, same as leaving
-    /// the field blank in the original client's own `ConnectDialogEdit`.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum SavedSecret {
+    /// Nothing saved. For a password: connects without one, and the server's refusal then asks for it.
+    #[default]
     None,
     /// Stored in cleartext, right here in `settings.toml` — the default until the user opts into the
     /// Keychain (`Settings::use_keychain_for_servers`), matching the original client's own plaintext
     /// SQLite column.
     Plaintext(String),
-    /// Stored in the OS Keychain, under `FavoritesStore::keychain_id(&favorite.id)`.
+    /// Stored in the OS Keychain, under [`Secret::keychain_id`].
     Keychain,
 }
 
-impl std::fmt::Debug for FavoritePassword {
+impl std::fmt::Debug for SavedSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FavoritePassword::None => f.write_str("None"),
-            FavoritePassword::Plaintext(_) => f.write_str("Plaintext(<redacted>)"),
-            FavoritePassword::Keychain => f.write_str("Keychain"),
+            SavedSecret::None => f.write_str("None"),
+            SavedSecret::Plaintext(_) => f.write_str("Plaintext(<redacted>)"),
+            SavedSecret::Keychain => f.write_str("Keychain"),
         }
     }
 }
@@ -65,7 +65,7 @@ pub struct Favorite {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub password: FavoritePassword,
+    pub password: SavedSecret,
     pub url: Option<String>,
     /// The identity (`identity::StoredIdentity::path`) to present when connecting to this favorite,
     /// overriding the globally active one — `None` falls back to whichever identity is currently active
@@ -73,6 +73,83 @@ pub struct Favorite {
     /// certificate (see [`NewFavorite::effective_identity_path`]'s own doc for why). A rumble-only addition:
     /// the original client has no per-server identity concept at all (see this module's own doc).
     pub identity_path: Option<PathBuf>,
+    /// The favorite's [`AccessTokens`], one per line. Absent in files written before STEP 9.21.
+    #[serde(default)]
+    pub tokens: SavedSecret,
+}
+
+/// Which secret of a favorite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Secret {
+    Password,
+    Tokens,
+}
+
+impl Secret {
+    const ALL: [Self; 2] = [Self::Password, Self::Tokens];
+
+    fn keychain_id(self, favorite: &str) -> String {
+        match self {
+            Self::Password => format!("favorite-{favorite}"),
+            Self::Tokens => format!("favorite-{favorite}-tokens"),
+        }
+    }
+
+    fn of(self, favorite: &Favorite) -> &SavedSecret {
+        match self {
+            Self::Password => &favorite.password,
+            Self::Tokens => &favorite.tokens,
+        }
+    }
+
+    fn of_mut(self, favorite: &mut Favorite) -> &mut SavedSecret {
+        match self {
+            Self::Password => &mut favorite.password,
+            Self::Tokens => &mut favorite.tokens,
+        }
+    }
+}
+
+/// The words that open the channels of a server whose rules name them. As secret as passwords.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AccessTokens(Vec<Zeroizing<String>>);
+
+impl AccessTokens {
+    /// The tokens in `text`, one per line, without surrounding spaces, empty lines and repetitions.
+    pub fn from_lines(text: &str) -> Self {
+        let mut tokens: Vec<Zeroizing<String>> = Vec::new();
+        for token in text.lines().map(str::trim).filter(|token| !token.is_empty()) {
+            if !tokens.iter().any(|known| known.as_str() == token) {
+                tokens.push(Zeroizing::new(token.to_string()));
+            }
+        }
+        Self(tokens)
+    }
+
+    fn to_lines(&self) -> Zeroizing<String> {
+        // Allocated once: a text that grows leaves copies behind that nothing wipes.
+        let mut text = Zeroizing::new(String::with_capacity(self.0.iter().map(|token| token.len() + 1).sum()));
+        for token in &self.0 {
+            text.push_str(token);
+            text.push('\n');
+        }
+        text
+    }
+
+    pub fn as_slice(&self) -> &[Zeroizing<String>] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Hand-written to redact the tokens (CLAUDE.md rule).
+impl std::fmt::Debug for AccessTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AccessTokens(<{} redacted>)", self.0.len())
+    }
 }
 
 impl Favorite {
@@ -175,12 +252,11 @@ impl From<SecretStoreError> for FavoritesError {
 /// driver `identity::MigrationOutcome` uses, see `crate::migration`'s doc.
 pub type MigrationOutcome = crate::migration::MigrationOutcome<Favorite, FavoritesError>;
 
-/// One favorite staged for a password migration — `original`/`migrated` are the full before/after
+/// One favorite staged for a migration of its secrets — `original`/`migrated` are the full before/after
 /// `Favorite` values (never touched in `Settings` until commit), mirroring `identity::store::
 /// StagedMigration`'s "stage produces the new copy, doesn't touch the old one" shape, just as in-memory
 /// values instead of files.
 struct StagedFavoriteMigration {
-    id: String,
     original: Favorite,
     migrated: Favorite,
 }
@@ -224,10 +300,6 @@ impl FavoritesStore {
         self.use_keychain.store(enabled, Ordering::Relaxed);
     }
 
-    fn keychain_id(id: &str) -> String {
-        format!("favorite-{id}")
-    }
-
     /// Creates or updates a favorite: `id` is `None` for a new favorite (a fresh UUID v4 is minted) or
     /// `Some(existing.id)` to edit one in place. `password` is whatever the form's password field
     /// currently holds (blank means "no password"), stored according to whichever mode is currently
@@ -235,49 +307,69 @@ impl FavoritesStore {
     /// outright" precedent as `IdentityStore::save`. Any previous Keychain entry for this id is deleted
     /// first (best-effort), so switching a favorite from a Keychain-stored password to none or to
     /// plaintext never leaves an orphaned Keychain entry behind.
-    pub fn save(&self, new: NewFavorite) -> Favorite {
+    ///
+    /// The access tokens are not part of the form: `tokens` is what the favorite has now, and stays.
+    pub fn save(&self, new: NewFavorite, tokens: SavedSecret) -> Favorite {
         let id = new.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let _ = self.secrets.delete_secret(&Self::keychain_id(&id));
-        let password = self.store_password(&id, new.password);
-        Favorite { id, name: new.name, host: new.host, port: new.port, username: new.username, password, url: new.url, identity_path: new.identity_path }
+        let password = self.replace(Secret::Password, &id, new.password);
+        Favorite { id, name: new.name, host: new.host, port: new.port, username: new.username, password, url: new.url, identity_path: new.identity_path, tokens }
     }
 
-    fn store_password(&self, id: &str, password: Option<Zeroizing<String>>) -> FavoritePassword {
-        let Some(password) = password.filter(|p| !p.is_empty()) else { return FavoritePassword::None };
+    /// Replaces the access tokens of `favorite`, stored like its password. The caller keeps the returned value.
+    pub fn save_tokens(&self, favorite: Favorite, tokens: &AccessTokens) -> Favorite {
+        let tokens = self.replace(Secret::Tokens, &favorite.id, Some(tokens.to_lines()));
+        Favorite { tokens, ..favorite }
+    }
+
+    fn replace(&self, which: Secret, favorite: &str, text: Option<Zeroizing<String>>) -> SavedSecret {
+        let id = which.keychain_id(favorite);
+        let _ = self.secrets.delete_secret(&id);
+        let Some(text) = text.filter(|text| !text.is_empty()) else { return SavedSecret::None };
         if self.use_keychain.load(Ordering::Relaxed) {
-            match self.secrets.set_secret(&Self::keychain_id(id), password.as_bytes()) {
-                Ok(()) => return FavoritePassword::Keychain,
+            match self.secrets.set_secret(&id, text.as_bytes()) {
+                Ok(()) => return SavedSecret::Keychain,
                 Err(e) => {
-                    tracing::warn!("system Keychain unavailable ({e}), falling back to plaintext storage for this favorite's password");
+                    tracing::warn!(?which, "system Keychain unavailable ({e}), falling back to plaintext storage for this favorite");
                 }
             }
         }
-        FavoritePassword::Plaintext(password.to_string())
+        SavedSecret::Plaintext(text.to_string())
     }
 
-    /// Deletes a favorite's Keychain entry, if it has one — best-effort, same "the primary record lives
+    /// Deletes a favorite's Keychain entries, if it has any — best-effort, same "the primary record lives
     /// elsewhere" reasoning as `IdentityStore::delete`'s own Keychain cleanup (the primary record here is
     /// `Settings::favorites` itself, which the caller removes this entry from separately).
     pub fn remove(&self, favorite: &Favorite) {
-        if matches!(favorite.password, FavoritePassword::Keychain) {
-            let _ = self.secrets.delete_secret(&Self::keychain_id(&favorite.id));
+        for which in Secret::ALL {
+            if matches!(which.of(favorite), SavedSecret::Keychain) {
+                let _ = self.secrets.delete_secret(&which.keychain_id(&favorite.id));
+            }
         }
     }
 
     /// Resolves a favorite's actual password (for connecting, or for prefilling an edit form) —
     /// transparent for `None`/`Plaintext`, reads the Keychain for `Keychain`.
     pub fn resolve_password(&self, favorite: &Favorite) -> Result<Option<String>, FavoritesError> {
-        match &favorite.password {
-            FavoritePassword::None => Ok(None),
-            FavoritePassword::Plaintext(password) => Ok(Some(password.clone())),
-            FavoritePassword::Keychain => {
-                let bytes = self.secrets.get_secret(&Self::keychain_id(&favorite.id))?;
-                Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        Ok(self.resolve(Secret::Password, favorite)?.map(|mut password| std::mem::take(&mut *password)))
+    }
+
+    /// The favorite's access tokens, wherever they are stored.
+    pub fn resolve_tokens(&self, favorite: &Favorite) -> Result<AccessTokens, FavoritesError> {
+        Ok(self.resolve(Secret::Tokens, favorite)?.map(|text| AccessTokens::from_lines(&text)).unwrap_or_default())
+    }
+
+    fn resolve(&self, which: Secret, favorite: &Favorite) -> Result<Option<Zeroizing<String>>, FavoritesError> {
+        match which.of(favorite) {
+            SavedSecret::None => Ok(None),
+            SavedSecret::Plaintext(text) => Ok(Some(Zeroizing::new(text.clone()))),
+            SavedSecret::Keychain => {
+                let bytes = Zeroizing::new(self.secrets.get_secret(&which.keychain_id(&favorite.id))?);
+                Ok(Some(Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned())))
             }
         }
     }
 
-    /// Bulk-migrates every favorite in `favorites` whose password doesn't already match `use_keychain`,
+    /// Bulk-migrates every favorite in `favorites` with a secret that doesn't already match `use_keychain`,
     /// atomically — same all-or-nothing guarantee as `identity::IdentityStore::migrate_all` (see that
     /// method's own doc for the full reasoning; `crate::migration::run` is the shared driver both now
     /// use). Returns the updated `Favorite` values that moved (`MigrationOutcome::migrated`) — **the
@@ -288,12 +380,7 @@ impl FavoritesStore {
     pub fn migrate_all(&self, favorites: &[Favorite], use_keychain: bool) -> MigrationOutcome {
         let candidates: Vec<Favorite> = favorites
             .iter()
-            .filter(|f| {
-                matches!(
-                    (use_keychain, &f.password),
-                    (true, FavoritePassword::Plaintext(_)) | (false, FavoritePassword::Keychain)
-                )
-            })
+            .filter(|f| Secret::ALL.iter().any(|which| moves(which.of(f), use_keychain)))
             .cloned()
             .collect();
 
@@ -302,7 +389,7 @@ impl FavoritesStore {
             |f: &Favorite| {
                 let result = self.stage_migrate(f, use_keychain);
                 if let Err(e) = &result {
-                    tracing::warn!("failed to stage password migration for favorite '{}': {e}", f.name);
+                    tracing::warn!("failed to stage the migration of the secrets of favorite '{}': {e}", f.name);
                 }
                 result
             },
@@ -316,56 +403,78 @@ impl FavoritesStore {
         outcome
     }
 
-    /// Stages one favorite's password move: reads the plaintext (from the favorite itself, or from the
+    /// Stages the move of one favorite's secrets: reads each plaintext (from the favorite itself, or from the
     /// Keychain if moving *out* of it), and — only when moving *into* the Keychain — writes and verifies
     /// the new entry. Never touches the favorite's existing storage (its `Settings` entry is untouched
     /// until commit; its existing Keychain entry, if any, is only ever read here, never deleted) — see
     /// [`Self::migrate_all`]'s doc for why.
     fn stage_migrate(&self, favorite: &Favorite, use_keychain: bool) -> Result<StagedFavoriteMigration, FavoritesError> {
-        let id = &favorite.id;
-        let plaintext = match &favorite.password {
-            FavoritePassword::Plaintext(p) if use_keychain => p.clone(),
-            FavoritePassword::Keychain if !use_keychain => {
-                String::from_utf8_lossy(&self.secrets.get_secret(&Self::keychain_id(id))?).into_owned()
+        let mut staged = StagedFavoriteMigration { original: favorite.clone(), migrated: favorite.clone() };
+        for which in Secret::ALL {
+            match self.stage_secret(which, favorite, use_keychain) {
+                Ok(Some(moved)) => *which.of_mut(&mut staged.migrated) = moved,
+                Ok(None) => {}
+                Err(e) => {
+                    self.rollback_staged(&staged);
+                    return Err(e);
+                }
             }
-            _ => unreachable!("migrate_all only stages favorites whose password doesn't already match the target mode"),
-        };
-
-        let mut migrated = favorite.clone();
-        if use_keychain {
-            self.secrets.set_secret(&Self::keychain_id(id), plaintext.as_bytes())?;
-            if self.secrets.get_secret(&Self::keychain_id(id))? != plaintext.as_bytes() {
-                let _ = self.secrets.delete_secret(&Self::keychain_id(id));
-                return Err(FavoritesError::KeychainVerificationFailed);
-            }
-            migrated.password = FavoritePassword::Keychain;
-        } else {
-            migrated.password = FavoritePassword::Plaintext(plaintext);
         }
-        Ok(StagedFavoriteMigration { id: id.clone(), original: favorite.clone(), migrated })
+        Ok(staged)
     }
 
-    /// Finishes a successfully staged migration: deletes the now-redundant Keychain entry if the
-    /// favorite used to have one (moving out of the Keychain) — best-effort, same reasoning as
+    /// The new place of one secret, `None` if it is already where it should be.
+    fn stage_secret(&self, which: Secret, favorite: &Favorite, use_keychain: bool) -> Result<Option<SavedSecret>, FavoritesError> {
+        if !moves(which.of(favorite), use_keychain) {
+            return Ok(None);
+        }
+        let Some(text) = self.resolve(which, favorite)? else { return Ok(None) };
+        if !use_keychain {
+            return Ok(Some(SavedSecret::Plaintext(text.to_string())));
+        }
+        let id = which.keychain_id(&favorite.id);
+        self.secrets.set_secret(&id, text.as_bytes())?;
+        if self.secrets.get_secret(&id)? != text.as_bytes() {
+            let _ = self.secrets.delete_secret(&id);
+            return Err(FavoritesError::KeychainVerificationFailed);
+        }
+        Ok(Some(SavedSecret::Keychain))
+    }
+
+    /// Finishes a successfully staged migration: deletes the now-redundant Keychain entries if the
+    /// favorite used to have any (moving out of the Keychain) — best-effort, same reasoning as
     /// `identity::store::IdentityStore::commit_staged`. Moving *into* the Keychain needs no extra cleanup
-    /// here: the favorite's old plaintext value only ever lived in `Settings`, and the caller overwrites
+    /// here: the favorite's old plaintext only ever lived in `Settings`, and the caller overwrites
     /// that field when it persists the returned `Favorite` — there's no separate "old copy" to delete
     /// the way `identity::store` must `remove_file` an old `.p12`.
     fn commit_staged(&self, staged: &StagedFavoriteMigration) -> Favorite {
-        if matches!(staged.original.password, FavoritePassword::Keychain) {
-            let _ = self.secrets.delete_secret(&Self::keychain_id(&staged.id));
-        }
+        self.delete_keychain_entries_only_in(&staged.original, &staged.migrated);
         staged.migrated.clone()
     }
 
-    /// Undoes a staged migration that must not be committed: deletes the Keychain entry this favorite's
-    /// own staging just wrote, if moving into the Keychain wrote one at all. Moving *out* of the Keychain
+    /// Undoes a staged migration that must not be committed: deletes the Keychain entries this favorite's
+    /// own staging just wrote, if moving into the Keychain wrote any. Moving *out* of the Keychain
     /// only ever read a secret during staging (never wrote or deleted anything), so there's nothing to
     /// roll back in that direction — mirrors `identity::store::IdentityStore::rollback_staged`.
     fn rollback_staged(&self, staged: &StagedFavoriteMigration) {
-        if matches!(staged.migrated.password, FavoritePassword::Keychain) {
-            let _ = self.secrets.delete_secret(&Self::keychain_id(&staged.id));
+        self.delete_keychain_entries_only_in(&staged.migrated, &staged.original);
+    }
+
+    fn delete_keychain_entries_only_in(&self, favorite: &Favorite, other: &Favorite) {
+        for which in Secret::ALL {
+            if *which.of(favorite) == SavedSecret::Keychain && *which.of(other) != SavedSecret::Keychain {
+                let _ = self.secrets.delete_secret(&which.keychain_id(&favorite.id));
+            }
         }
+    }
+}
+
+/// Whether a secret is in the other place than `use_keychain` asks for.
+fn moves(secret: &SavedSecret, use_keychain: bool) -> bool {
+    match secret {
+        SavedSecret::None => false,
+        SavedSecret::Plaintext(_) => use_keychain,
+        SavedSecret::Keychain => !use_keychain,
     }
 }
 
@@ -494,32 +603,33 @@ mod tests {
             host: "example.org".to_string(),
             port: 64738,
             username: "tester".to_string(),
-            password: FavoritePassword::None,
+            password: SavedSecret::None,
             url: None,
             identity_path: None,
+            tokens: SavedSecret::None,
         }
     }
 
     #[test]
     fn save_with_no_password_stores_none() {
         let store = FavoritesStore::at_with_mock();
-        let saved = store.save(new_favorite(None, None));
-        assert_eq!(saved.password, FavoritePassword::None);
+        let saved = store.save(new_favorite(None, None), SavedSecret::None);
+        assert_eq!(saved.password, SavedSecret::None);
     }
 
     #[test]
     fn save_with_keychain_disabled_stores_plaintext() {
         let store = FavoritesStore::at_with_mock();
-        let saved = store.save(new_favorite(None, Some("hunter2".into())));
-        assert_eq!(saved.password, FavoritePassword::Plaintext("hunter2".into()));
+        let saved = store.save(new_favorite(None, Some("hunter2".into())), SavedSecret::None);
+        assert_eq!(saved.password, SavedSecret::Plaintext("hunter2".into()));
     }
 
     #[test]
     fn save_with_keychain_enabled_round_trips_through_the_keychain() {
         let store = FavoritesStore::at_with_mock();
         store.set_use_keychain(true);
-        let saved = store.save(new_favorite(None, Some("hunter2".into())));
-        assert_eq!(saved.password, FavoritePassword::Keychain);
+        let saved = store.save(new_favorite(None, Some("hunter2".into())), SavedSecret::None);
+        assert_eq!(saved.password, SavedSecret::Keychain);
         assert_eq!(store.resolve_password(&saved).unwrap(), Some("hunter2".into()));
     }
 
@@ -527,17 +637,17 @@ mod tests {
     fn save_falls_back_to_plaintext_when_the_keychain_is_unreachable() {
         let store = FavoritesStore::at_with_poisoned_keychain();
         store.set_use_keychain(true);
-        let saved = store.save(new_favorite(None, Some("hunter2".into())));
-        assert_eq!(saved.password, FavoritePassword::Plaintext("hunter2".into()));
+        let saved = store.save(new_favorite(None, Some("hunter2".into())), SavedSecret::None);
+        assert_eq!(saved.password, SavedSecret::Plaintext("hunter2".into()));
     }
 
     #[test]
     fn editing_a_favorite_replaces_its_previous_keychain_entry() {
         let store = FavoritesStore::at_with_mock();
         store.set_use_keychain(true);
-        let saved = store.save(new_favorite(None, Some("old".into())));
+        let saved = store.save(new_favorite(None, Some("old".into())), SavedSecret::None);
 
-        let edited = store.save(new_favorite(Some(saved.id.clone()), Some("new".into())));
+        let edited = store.save(new_favorite(Some(saved.id.clone()), Some("new".into())), SavedSecret::None);
 
         assert_eq!(edited.id, saved.id);
         assert_eq!(store.resolve_password(&edited).unwrap(), Some("new".into()));
@@ -547,7 +657,7 @@ mod tests {
     fn remove_deletes_the_keychain_entry() {
         let store = FavoritesStore::at_with_mock();
         store.set_use_keychain(true);
-        let saved = store.save(new_favorite(None, Some("hunter2".into())));
+        let saved = store.save(new_favorite(None, Some("hunter2".into())), SavedSecret::None);
 
         store.remove(&saved);
 
@@ -558,13 +668,13 @@ mod tests {
     fn migrate_all_moves_plaintext_passwords_into_the_keychain() {
         let store = FavoritesStore::at_with_mock();
         let mut favorite = favorite_named("Home");
-        favorite.password = FavoritePassword::Plaintext("hunter2".into());
+        favorite.password = SavedSecret::Plaintext("hunter2".into());
 
         let outcome = store.migrate_all(&[favorite.clone()], true);
 
         assert!(outcome.all_succeeded());
         assert_eq!(outcome.migrated.len(), 1);
-        assert_eq!(outcome.migrated[0].password, FavoritePassword::Keychain);
+        assert_eq!(outcome.migrated[0].password, SavedSecret::Keychain);
         assert_eq!(store.resolve_password(&outcome.migrated[0]).unwrap(), Some("hunter2".into()));
     }
 
@@ -572,21 +682,21 @@ mod tests {
     fn migrate_all_moves_keychain_passwords_back_to_plaintext() {
         let store = FavoritesStore::at_with_mock();
         store.set_use_keychain(true);
-        let favorite = store.save(new_favorite(None, Some("hunter2".into())));
-        assert_eq!(favorite.password, FavoritePassword::Keychain);
+        let favorite = store.save(new_favorite(None, Some("hunter2".into())), SavedSecret::None);
+        assert_eq!(favorite.password, SavedSecret::Keychain);
 
         let outcome = store.migrate_all(&[favorite], false);
 
         assert!(outcome.all_succeeded());
         assert_eq!(outcome.migrated.len(), 1);
-        assert_eq!(outcome.migrated[0].password, FavoritePassword::Plaintext("hunter2".into()));
+        assert_eq!(outcome.migrated[0].password, SavedSecret::Plaintext("hunter2".into()));
     }
 
     #[test]
     fn migrate_all_is_a_noop_when_nothing_needs_moving() {
         let store = FavoritesStore::at_with_mock();
         let mut favorite = favorite_named("Home");
-        favorite.password = FavoritePassword::None;
+        favorite.password = SavedSecret::None;
 
         let outcome = store.migrate_all(&[favorite], true);
 
@@ -598,7 +708,7 @@ mod tests {
     fn migrate_all_reports_a_failure_instead_of_hiding_it() {
         let store = FavoritesStore::at_with_poisoned_keychain();
         let mut favorite = favorite_named("Home");
-        favorite.password = FavoritePassword::Plaintext("hunter2".into());
+        favorite.password = SavedSecret::Plaintext("hunter2".into());
 
         let outcome = store.migrate_all(&[favorite], true);
 
@@ -612,9 +722,9 @@ mod tests {
     #[test]
     fn migrate_all_rolls_back_every_favorite_if_even_one_fails() {
         let mut good = favorite_named("Good");
-        good.password = FavoritePassword::Plaintext("good-pw".into());
+        good.password = SavedSecret::Plaintext("good-pw".into());
         let mut bad = favorite_named("Bad");
-        bad.password = FavoritePassword::Plaintext("bad-pw".into());
+        bad.password = SavedSecret::Plaintext("bad-pw".into());
         let bad_id = bad.id.clone();
 
         let store = FavoritesStore::at_with_failing_keychain_for([format!("favorite-{bad_id}")]);
@@ -627,8 +737,47 @@ mod tests {
         // input) — the real thing rollback must undo is the Keychain entry its staging wrote. Checking
         // that directly (as if `good` had already been switched to `Keychain`) proves the rollback
         // actually deleted it, not just that the original in-memory plaintext value still round-trips.
-        let good_as_keychain = Favorite { password: FavoritePassword::Keychain, ..good };
+        let good_as_keychain = Favorite { password: SavedSecret::Keychain, ..good };
         assert!(store.resolve_password(&good_as_keychain).is_err(), "the rolled-back favorite's staged Keychain entry must be gone");
+    }
+
+    #[test]
+    fn tokens_are_cleaned_and_never_shown() {
+        let tokens = AccessTokens::from_lines(" staff-word \n\nmusic\r\nstaff-word\n");
+        assert_eq!(tokens.as_slice().iter().map(|token| token.as_str()).collect::<Vec<_>>(), ["staff-word", "music"]);
+        assert_eq!(AccessTokens::from_lines(&tokens.to_lines()), tokens);
+        assert_eq!(format!("{tokens:?}"), "AccessTokens(<2 redacted>)");
+    }
+
+    #[test]
+    fn tokens_are_stored_where_the_password_is() {
+        let store = FavoritesStore::at_with_mock();
+        let tokens = AccessTokens::from_lines("staff\nmusic");
+        let favorite = store.save_tokens(store.save(new_favorite(None, Some("pw".into())), SavedSecret::None), &tokens);
+        assert_eq!(favorite.tokens, SavedSecret::Plaintext("staff\nmusic\n".into()));
+
+        let moved = store.migrate_all(&[favorite], true).migrated.remove(0);
+        assert_eq!((&moved.password, &moved.tokens), (&SavedSecret::Keychain, &SavedSecret::Keychain));
+        assert_eq!(store.resolve_tokens(&moved).unwrap(), tokens);
+        assert_eq!(store.resolve_password(&moved).unwrap().as_deref(), Some("pw"));
+
+        // Editing the favorite keeps them, removing the last one leaves nothing behind.
+        let edited = store.save(new_favorite(Some(moved.id.clone()), None), moved.tokens.clone());
+        assert_eq!(store.resolve_tokens(&edited).unwrap(), tokens);
+        assert_eq!(store.save_tokens(edited, &AccessTokens::default()).tokens, SavedSecret::None);
+        assert!(store.resolve_tokens(&moved).is_err(), "the Keychain entry is gone");
+    }
+
+    #[test]
+    fn a_password_does_not_move_when_the_tokens_cannot() {
+        let mut favorite = favorite_named("Home");
+        favorite.password = SavedSecret::Plaintext("pw".into());
+        favorite.tokens = SavedSecret::Plaintext("staff\n".into());
+        let store = FavoritesStore::at_with_failing_keychain_for([format!("favorite-{}-tokens", favorite.id)]);
+        let outcome = store.migrate_all(std::slice::from_ref(&favorite), true);
+        assert!(!outcome.all_succeeded() && outcome.migrated.is_empty());
+        let as_if_moved = Favorite { password: SavedSecret::Keychain, ..favorite };
+        assert!(store.resolve_password(&as_if_moved).is_err(), "the password's staged entry must be gone");
     }
 
     #[test]
@@ -729,9 +878,10 @@ mod tests {
             host: "example.org".into(),
             port: 64738,
             username: "user".into(),
-            password: FavoritePassword::Plaintext(secret.into()),
+            password: SavedSecret::Plaintext(secret.into()),
             url: None,
             identity_path: None,
+            tokens: SavedSecret::None,
         };
         let parsed = parse_mumble_url(&format!("mumble://user:{secret}@example.org")).unwrap();
         assert_eq!(parsed.password.as_deref(), Some(secret));

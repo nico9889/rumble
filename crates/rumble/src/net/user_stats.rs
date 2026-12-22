@@ -103,7 +103,7 @@ impl ClientDetails {
     fn new(message: &tcp::UserStats, version: &tcp::Version) -> Self {
         Self {
             version: version_text(version),
-            system: joined(version.os.as_deref(), version.os_version.as_deref()),
+            system: system_text(version),
             address: message.address.as_deref().and_then(address),
             // The chain starts with the user's own certificate.
             certificate: message.certificates.first().map(|der| UserCertificate::from_der(der)),
@@ -131,7 +131,7 @@ impl Packets {
 }
 
 /// The protocol version, with the client's own name for its release when it sends one.
-fn version_text(version: &tcp::Version) -> Option<String> {
+pub(super) fn version_text(version: &tcp::Version) -> Option<String> {
     let number = match (version.version_v2, version.version_v1) {
         // 16 bits each for major, minor and patch, then 16 unused.
         (Some(v2), _) if v2 != 0 => Some(format!("{}.{}.{}", v2 >> 48, (v2 >> 32) & 0xffff, (v2 >> 16) & 0xffff)),
@@ -144,6 +144,10 @@ fn version_text(version: &tcp::Version) -> Option<String> {
         (Some(number), Some(release)) if release != number => Some(format!("{number} ({release})")),
         (number, release) => number.or(release),
     }
+}
+
+pub(super) fn system_text(version: &tcp::Version) -> Option<String> {
+    joined(version.os.as_deref(), version.os_version.as_deref())
 }
 
 fn joined(first: Option<&str>, second: Option<&str>) -> Option<String> {

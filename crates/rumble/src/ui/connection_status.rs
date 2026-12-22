@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use gpui::{App, Context, Global, Subscription};
 
 use crate::net::{DisconnectCause, NetEvent};
-use crate::servers::{Favorite, NewFavorite};
+use crate::servers::{AccessTokens, Favorite, NewFavorite};
 
 /// What the connection is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,11 +27,13 @@ pub struct ConnectTarget {
     pub server: Rc<NewFavorite>,
     /// Whether a correction of a favorite is saved once the server accepts it; `None` without a correction.
     pub remember: Option<bool>,
+    /// The access tokens in use.
+    pub tokens: AccessTokens,
 }
 
 impl ConnectTarget {
     pub fn new(server: NewFavorite) -> Self {
-        Self { server: Rc::new(server), remember: None }
+        Self { server: Rc::new(server), remember: None, tokens: AccessTokens::default() }
     }
 
     /// A target for tests, saved as "id-" and its name.
@@ -135,10 +137,15 @@ impl ConnectionStatus {
         matches!(self.phase, Phase::Reconnecting { .. })
     }
 
+    /// The server the user is connected to, also while a lost connection is made again.
+    pub fn connected_target(&self) -> Option<&ConnectTarget> {
+        let connected = matches!(self.phase, Phase::Connected | Phase::Reconnecting { .. });
+        self.target.as_ref().filter(|_| connected)
+    }
+
     /// The server to offer for saving: connected, and not a favorite.
     pub fn unsaved_server(&self) -> Option<&Rc<NewFavorite>> {
-        let connected = matches!(self.phase, Phase::Connected | Phase::Reconnecting { .. });
-        self.target.as_ref().map(|target| &target.server).filter(|server| connected && server.id.is_none())
+        self.connected_target().map(|target| &target.server).filter(|server| server.id.is_none())
     }
 
     fn target_label(&self) -> &str {
@@ -212,7 +219,7 @@ pub fn begin_connecting(target: ConnectTarget, cx: &mut App) {
 pub fn take_correction(cx: &mut App) -> Option<ConnectTarget> {
     let target = current(cx).target.filter(|target| target.remember.is_some() && target.server.id.is_some())?;
     let accepted = NewFavorite { password: None, ..NewFavorite::clone(&target.server) };
-    cx.default_global::<ConnectionStatus>().target = Some(ConnectTarget::new(accepted));
+    cx.default_global::<ConnectionStatus>().target = Some(ConnectTarget { tokens: target.tokens.clone(), ..ConnectTarget::new(accepted) });
     target.remember.filter(|remember| *remember).map(|_| target)
 }
 
@@ -220,7 +227,14 @@ pub fn take_correction(cx: &mut App) -> Option<ConnectTarget> {
 pub fn saved_as(favorite: &Favorite, cx: &mut App) {
     if let Some(target) = &mut cx.default_global::<ConnectionStatus>().target {
         let saved = NewFavorite { id: Some(favorite.id.clone()), name: favorite.name.clone(), password: None, ..NewFavorite::clone(&target.server) };
-        *target = ConnectTarget::new(saved);
+        *target = ConnectTarget { tokens: std::mem::take(&mut target.tokens), ..ConnectTarget::new(saved) };
+    }
+}
+
+/// The user changed the access tokens of the server they are connected to.
+pub fn set_tokens(tokens: AccessTokens, cx: &mut App) {
+    if let Some(target) = &mut cx.default_global::<ConnectionStatus>().target {
+        target.tokens = tokens;
     }
 }
 
@@ -383,6 +397,7 @@ mod tests {
                 password: None,
                 identity: None,
                 udp_known_broken: false,
+                tokens: AccessTokens::default(),
             },
         });
         assert_eq!(status.phase, Phase::AwaitingTrust);

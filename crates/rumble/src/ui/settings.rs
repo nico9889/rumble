@@ -686,7 +686,7 @@ fn servers_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, _cx: &App
             ),
         )
         .description(
-            "Store each saved server's password in the operating system's Keychain instead of settings.toml. Existing saved passwords are migrated immediately when you flip this switch, all at once. If even one fails (e.g. the Keychain isn't reachable), nothing is changed and the switch reverts, with an error shown on this page.",
+            "Store each saved server's password and access tokens in the operating system's Keychain instead of settings.toml. Existing saved passwords are migrated immediately when you flip this switch, all at once. If even one fails (e.g. the Keychain isn't reachable), nothing is changed and the switch reverts, with an error shown on this page.",
         ),
     );
 
@@ -1240,6 +1240,9 @@ fn shortcuts_icon() -> Icon {
 const FORCE_TCP_DESCRIPTION: &str =
     "Use only TCP to talk to the server. More overhead, and a lost packet causes a noticeable pause; use it only if UDP does not work.";
 
+const PING_DESCRIPTION: &str =
+    "While the server list is open, asks your saved servers for them. Each server sees your IP address. Force TCP mode turns this off.";
+
 /// WP-R02 part 2 (R-D4): the Network page, as upstream's Network settings, with a "Connection" group
 /// holding Force TCP mode (upstream's "Force TCP mode", `bTCPCompat`). Also the later home of QoS
 /// (`MISSING_FEATURES.md`). A change is saved and applied at once to the running connection (R-D5):
@@ -1265,7 +1268,15 @@ fn network_page(this: &SettingsWindow) -> SettingPage {
         )
         .description(FORCE_TCP_DESCRIPTION),
     );
-    SettingPage::new("Network").icon(Icon::empty().path("icons/rumble/cable.svg")).group(connection_group)
+    let ping = SettingItem::new(
+        "Show users and latency",
+        SettingField::switch(|cx: &App| cx.global::<SettingsStore>().settings().ping_saved_servers, |enabled: bool, cx: &mut App| {
+            cx.global_mut::<SettingsStore>().set_ping_saved_servers(enabled);
+        }),
+    )
+    .description(PING_DESCRIPTION);
+    let server_list_group = SettingGroup::new().title("Server list").item(ping);
+    SettingPage::new("Network").icon(Icon::empty().path("icons/rumble/cable.svg")).group(connection_group).group(server_list_group)
 }
 
 /// STEP 9: reserved dropdown key for "keep following the OS light/dark appearance" — an actual

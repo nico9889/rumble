@@ -47,7 +47,7 @@ use crate::state::SettingsStore;
 use crate::ui::connection_status::{self, ConnectionStatus};
 use crate::ui::{audio_wizard, server_list, settings, talking_ui, RosterView};
 
-actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, ToggleHiddenChannels]);
+actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, EditAccessTokens, ShowServerInformation, ToggleHiddenChannels]);
 
 /// Builds the menu bar and wires the actions it dispatches. Returns the `Entity` to place in
 /// `RumbleWindow`'s `TitleBar`. Deliberately does **not** apply the persisted Talking UI visibility —
@@ -155,18 +155,23 @@ fn update_menu(app_menu_bar: &Entity<AppMenuBar>, roster: &Entity<RosterView>, c
 
 fn build_menus(show_hidden_channels: bool, cx: &App) -> Vec<Menu> {
     let show_talking_ui = cx.global::<SettingsStore>().settings().show_talking_ui;
+    let status = connection_status::current(cx);
+    let connected = status.connected_target().is_some();
     vec![
         // STEP 8: mirrors the original client's own "Server" menu (`MainWindow.ui`'s `menuServer`) —
         // placed first, same position as upstream. Besides "Connect..."/"Disconnect" it holds "Show hidden channels" (STEP 9.18); the
-        // original's Information/Search/Access Tokens/Registered Users/Ban List entries belong to
+        // original's Search/Registered Users/Ban List entries belong to
         // later admin-focused STEPs (PLAN.md's post-v1 "Amministrazione server avanzata").
         Menu {
             name: "Server".into(),
             items: vec![
                 MenuItem::action("Connect...", OpenServerList),
                 MenuItem::action("Disconnect", Disconnect),
-                // Handled by the main window, which the dialog opens in.
-                MenuItem::action("Add this server…", AddThisServer).disabled(connection_status::current(cx).unsaved_server().is_none()),
+                // This and the next two are handled by the main window, which their dialogs open in.
+                MenuItem::action("Add this server…", AddThisServer).disabled(status.unsaved_server().is_none()),
+                MenuItem::separator(),
+                MenuItem::action("Access tokens…", EditAccessTokens).disabled(!connected),
+                MenuItem::action("Server information", ShowServerInformation).disabled(!connected),
                 MenuItem::separator(),
                 MenuItem::action("Show hidden channels", ToggleHiddenChannels).checked(show_hidden_channels),
             ],

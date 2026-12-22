@@ -198,7 +198,7 @@ mod tests {
     }
 
     fn refused(kind: RejectKind) -> Attempt {
-        let retry = ConnectParams { host: "h".into(), port: 1, username: "u".into(), password: None, identity: None, udp_known_broken: false };
+        let retry = ConnectParams { host: "h".into(), port: 1, username: "u".into(), password: None, identity: None, udp_known_broken: false, tokens: Default::default() };
         Attempt::Failed(DisconnectCause::Refused { kind, text: String::new(), retry: Box::new(retry) })
     }
 

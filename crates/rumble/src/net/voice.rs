@@ -94,7 +94,7 @@ pub struct VoiceSetup {
 /// The wildcard local address to bind the voice socket on for `peer`'s address family. Binding
 /// `0.0.0.0` (the old behavior) made `connect` fail for any IPv6 server, which left the whole
 /// connection without voice, not even the receive-only TCP tunnel.
-fn udp_bind_addr_for(peer: std::net::SocketAddr) -> std::net::SocketAddr {
+pub(super) fn udp_bind_addr_for(peer: std::net::SocketAddr) -> std::net::SocketAddr {
     match peer {
         std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
         std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -289,6 +289,17 @@ impl VoiceOptions {
             Some(pair) => pair,
             None => (self.custom_bitrate_bps, normalize_frame_duration_ms(self.custom_frame_duration_ms)),
         }
+    }
+
+    /// The bits per second that speaking takes on the network, headers included, estimated as the official client does
+    /// (`AudioInput::getNetworkBandwidth`). It is what the server compares with its limit.
+    pub fn network_bandwidth(&self) -> u32 {
+        /// IPv4, UDP, the encryption header, and the fields before the audio.
+        const HEADERS: u64 = 20 + 8 + 4 + 1 + 2;
+        let (bitrate, frame_ms) = self.effective_bitrate_and_frame_ms();
+        // One more byte for each 10 ms of audio.
+        let overhead = (HEADERS + frame_ms / 10) * 8 * 1000 / frame_ms.max(1);
+        u32::try_from(overhead).unwrap_or(u32::MAX).saturating_add(bitrate.max(0).unsigned_abs())
     }
 
     /// Mirrors `AudioInput::AudioInput`'s three-way `opusState` selection (READ-ONLY reference,
@@ -1911,6 +1922,14 @@ mod tests {
 
         let ultra = VoiceOptions { quality_preset: QualityPreset::Ultra, ..Default::default() };
         assert_eq!(ultra.effective_bitrate_and_frame_ms(), (72_000, 10));
+    }
+
+    #[test]
+    fn shorter_packets_take_more_bandwidth() {
+        let bandwidth = |quality_preset| VoiceOptions { quality_preset, ..Default::default() }.network_bandwidth();
+        // 37 bytes of headers 50 times a second, and 36 bytes 100 times.
+        assert_eq!(bandwidth(QualityPreset::Balanced), 40_000 + 14_800);
+        assert_eq!(bandwidth(QualityPreset::Ultra), 72_000 + 28_800);
     }
 
     #[test]

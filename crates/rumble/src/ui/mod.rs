@@ -1,6 +1,7 @@
 //! `gpui`/`gpui-component` widgets. Isolated behind this module so the
 //! widget library can be swapped without touching application logic.
 
+mod access_tokens;
 pub mod app_menu;
 pub mod assets;
 pub mod audio_wizard;
@@ -11,6 +12,7 @@ mod comment_dialog;
 pub mod connecting;
 pub mod connection_status;
 mod details;
+mod facts;
 mod image_actions;
 pub mod image_viewer;
 pub mod keystroke_capture;
@@ -19,16 +21,19 @@ mod rich_text_editor;
 mod roster;
 mod roster_actions;
 mod roster_menu;
+mod server_information;
 pub mod server_list;
 pub mod settings;
 mod single_window;
 pub mod talking_ui;
 pub mod vu_meter;
 
+pub use access_tokens::open_access_tokens;
 pub use chat::ChatView;
 pub use details::DetailsPanel;
 pub use roster::RosterView;
 pub(crate) use roster::transport_chat_line;
+pub use server_information::open_server_information;
 
 /// Registers the main window's key bindings: the chat's (STEP 5.3/5.5) and the roster's (F06, STEP 9.5).
 pub fn init(cx: &mut gpui::App) {
