@@ -1868,7 +1868,7 @@ the task cancels the opening (so `let _ = cx.open_window(..)` compiles and never
 
 ### STEP 10 — Cross-platform packaging
 Windows/Linux/Mac build and packaging, icons, hardening for release
-v1. The first part, a Flatpak for Linux (STEP 10.1), is planned in `WP-R17-flatpak.md`.
+v1. The first part, a Flatpak for Linux (STEP 10.1), was planned in `WP-R17-flatpak.md` and is described in `STEP_10.1_flatpak.md`.
 
 ### Parity with the official client — planned in waves, see `WP-R04-parity-waves.md`
 Owner request of 2026-12-21: a few features at a time, one wave per STEP from 9.16 on, with an interface review as the
