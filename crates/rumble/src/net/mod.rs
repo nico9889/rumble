@@ -6,6 +6,10 @@
 //! own OS thread and exposes the connection lifecycle to the UI side as a plain async channel of
 //! [`NetEvent`]s, meant to be read from a `cx.spawn` task on the gpui executor.
 //!
+//! The way of a connection: `bridge` is the handle the interface holds and `command` what it can ask, `command_loop`
+//! runs on the network thread, `connect` makes a connection (`server_trust`: is the certificate trusted), `reconnect`
+//! makes it again, `connection` runs it once it is up, and `event` is what the interface hears.
+//!
 //! STEP 3 adds `client_cert_tls`: the TLS client config used when `ConnectParams::identity` is set,
 //! presenting a `crate::identity::Identity` as a TLS client-authentication certificate (since STEP 9.6
 //! a thin adapter to `mumble_client::tls::client_config_with_client_auth`).

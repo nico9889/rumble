@@ -84,7 +84,7 @@ pub(super) struct HeldKeys {
     pub(super) whisper: bool,
 }
 
-/// The choices [`NetworkBridge`] stamps into every connect.
+/// The choices `NetworkBridge` stamps into every connect.
 #[derive(Debug, Clone, Copy)]
 pub struct StartChoices {
     pub(super) self_audio: SelfAudioState,
@@ -152,11 +152,8 @@ impl Carried {
 
 /// Bundles the two live audio-thread handles every connection-level function below needs — both always
 /// sourced together from the same `audio::AudioController` (`main.rs`'s construction, `NetworkBridge::
-/// spawn`'s own parameters) and passed downward unchanged from there. Grouped into one value purely to
-/// keep this module's already-long connection-setup parameter lists (`NetworkBridge::spawn`'s own doc:
-/// `ConnectParams`-> `command_loop` -> `run_connection` -> `drive_connection` -> `VoicePath::start`) from
-/// growing past clippy's `too_many_arguments` limit now that STEP 7.2's VU-meter plumbing adds
-/// `level_stats` alongside `endpoints` — not a speculative abstraction, a direct response to that limit.
+/// spawn`'s own parameters) and passed downward unchanged from there. Grouped into one value to
+/// keep the parameter lists on the way to `VoicePath::start` short.
 /// `Clone` is cheap: an `Option<Arc<_>>` and an `Arc<_>`, never a deep copy.
 #[derive(Clone)]
 pub(super) struct AudioHandles {

@@ -82,7 +82,7 @@ pub struct VoiceEndpoints {
     /// "device/stream-level, not `VoiceOptions`" category as a device or backend change).
     pub capture_channels: usize,
     /// Whether the echo test (`loopback`) uses both rings. A connection then leaves them alone: no microphone to the
-    /// server, no other user in the speakers. `net::bridge::command_loop` sets it.
+    /// server, no other user in the speakers. `net::command_loop` sets it.
     pub echo_test: bool,
 }
 
@@ -99,7 +99,7 @@ impl VoiceEndpoints {
 /// STEP 7.1: owns the live `cpal::Stream`s *and* a handle to the ring endpoints shared with the network
 /// thread, so a device change from the settings UI can reopen just the affected stream and splice its
 /// new ring end into the existing `Arc<Mutex<VoiceEndpoints>>` — the network thread reads through that
-/// same `Arc` on every pump tick (`net::bridge::drive_connection`) and never notices the swap. Lives on
+/// same `Arc` on every pump tick (`net::connection::drive_connection`) and never notices the swap. Lives on
 /// the gpui main thread for the app's lifetime, same as the `VoiceIo` it replaces in `main.rs`.
 ///
 /// Device names are stored (`Settings::input_device`/`output_device`, `None` = system default) purely
@@ -343,7 +343,7 @@ impl AudioController {
     /// producer (and channel count) into the shared `VoiceEndpoints`. **Known limitation, accepted and
     /// documented in PLAN.md's STEP 7.1**: if the new device's channel count differs from the previous
     /// one, an already-active connection's `Mixer` (sized once at connection start, see
-    /// `net::bridge::drive_connection`) keeps mixing for the old count until the next reconnect —
+    /// `net::connection::drive_connection`) keeps mixing for the old count until the next reconnect —
     /// degraded audio, not a crash, same category as STEP 6b's "no resampler" limitation.
     pub fn set_output_device(&mut self, device_name: Option<String>) -> Result<(), device::AudioError> {
         let host = device::resolve_host(self.host_name.as_deref())?;

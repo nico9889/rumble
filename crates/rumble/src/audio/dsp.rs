@@ -137,7 +137,7 @@ impl DspStage {
         self.noise_suppressor.process_render_i16(second, &mut scratch).expect("fixed 48kHz mono render config");
     }
 
-    /// Sets the AEC delay estimate in milliseconds (STEP 6c phase 3) — see `net::bridge`'s pump tick
+    /// Sets the AEC delay estimate in milliseconds (STEP 6c phase 3) — see `net::connection`'s pump tick
     /// for how it's derived from the capture/playback ring fill levels. `sonora` itself clamps to
     /// `[0, 500]` and only reports whether clamping happened (not a real error), so the result is
     /// deliberately discarded here rather than propagated.
@@ -276,7 +276,7 @@ mod tests {
         dsp.process_render(&vec![i16::MAX; crate::audio::FRAME_SAMPLES]);
     }
 
-    /// Real startup ordering in `net::bridge`'s pump tick: capture can arrive before the first
+    /// Real startup ordering in `net::connection`'s pump tick: capture can arrive before the first
     /// playback block has ever been rendered (e.g. no remote speaker has talked yet), so `suppress_noise`
     /// must not require a prior `process_render` call even with the echo canceller on.
     #[test]

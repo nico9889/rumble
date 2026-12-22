@@ -218,7 +218,7 @@ pub(super) mod tests {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // STEP 9.10: server certificate verification (WP-R03 §1.7.8), through `run_connection_with_deadline`
+    // STEP 9.10: server certificate verification (WP-R03 §1.7.8), through `connect_once_with_deadline`
     // against a real TLS listener on 127.0.0.1, with certificates made by `rcgen` at test time.
     // ---------------------------------------------------------------------------------------------
 

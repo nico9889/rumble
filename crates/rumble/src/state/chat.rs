@@ -209,7 +209,7 @@ impl ChatLog {
     /// incoming chat message goes through) instead of showing it as a single italic plain-text run —
     /// server admins often put real HTML formatting (bold, links) in a welcome message, and the
     /// original client renders it as rich text too (`Log::log`, not `Log::logHtml`... — same widget
-    /// either way). See `net::bridge::NetEvent::WelcomeText`'s doc for where this text comes from.
+    /// either way). See `net::NetEvent::WelcomeText`'s doc for where this text comes from.
     pub fn push_sanitized_system_message(&mut self, html: &str) {
         self.push_system(sanitize::sanitize(html));
     }

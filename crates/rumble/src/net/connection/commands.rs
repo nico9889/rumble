@@ -779,7 +779,7 @@ mod tests {
 
     /// STEP 7.1: `ConnectionCommand::UpdateVoiceOptions` reaching a connection that actually has a live
     /// `VoicePath` (unlike every other test above, which passes `voice_setup: None`) must not error or
-    /// hang the connection — proves the wiring in `drive_connection`'s `connection_commands` arm
+    /// hang the connection — proves the wiring in `RunningConnection::carry_out`
     /// actually calls `VoicePath::update_options` instead of, say, mismatching a type and failing to
     /// compile only for the `None` path tests to hide it. `VoicePath::update_options`'s own effect on
     /// `TransmitMode`/DSP config is unit-tested directly in `net::voice`.

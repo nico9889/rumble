@@ -84,7 +84,7 @@ async fn connect_once(
     audio: AudioHandles,
 ) -> Attempt {
     // 30 s, the original client's `Settings::iConnectionTimeoutDurationMsec` default, used here as one
-    // overall deadline (STEP 9.2's promise), see `run_connection_with_deadline`.
+    // overall deadline (STEP 9.2's promise), see `connect_once_with_deadline`.
     // STEP 9.10: the real per-user pin store and the operating system's roots (loaded once per process).
     let trust = TrustInputs {
         store: TrustStoreLocation::per_user(),

@@ -48,7 +48,7 @@ pub enum NetEvent {
     InitialSyncComplete,
     PermissionDenied(PermissionDenied),
     /// The local user's permissions in a channel: the root's once at connection, the others when asked for with
-    /// [`NetworkBridge::query_permissions`] or when the server sees them change.
+    /// [`NetworkBridge::query_permissions`](crate::net::NetworkBridge::query_permissions) or when the server sees them change.
     PermissionsGranted { channel_id: u32, permissions: Permissions },
     /// Permissions changed on the server: everything granted before no longer counts.
     PermissionsDropped,
@@ -60,7 +60,7 @@ pub enum NetEvent {
     RegisteredNames(Vec<(u32, String)>),
     /// The registered users, asked for or after a change.
     RegisteredUsers(Vec<RegisteredUser>),
-    /// The answer to [`NetworkBridge::request_user_stats`].
+    /// The answer to [`NetworkBridge::request_user_stats`](crate::net::NetworkBridge::request_user_stats).
     UserStats { session: u32, stats: Box<UserStats> },
     TextMessage(TextMessage),
     /// STEP 5.7: server-wide settings (`allow_html`, message/image size limits, …), sent once early in

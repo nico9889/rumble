@@ -5,7 +5,7 @@
 //! "accept any server certificate" verifier. Since STEP 9.10 that verifier is never used: [`server_trust_config`]
 //! starts from librumble's `tls::client_config`/`client_config_with_client_auth` and always replaces the verifier
 //! with a pinned or a "pinned or publicly valid" one (WP-R03 §1.7.3). The config goes to
-//! `mumble_client::connect::connect_host` (see `bridge.rs::run_connection_with_deadline`).
+//! `mumble_client::connect::connect_host` (see `net::connect::connect_once_with_deadline`).
 
 use std::sync::Arc;
 

@@ -53,7 +53,7 @@ pub(super) async fn command_loop(
     let mut loopback_options = LoopbackOptions::default();
     let mut loopback: Option<LoopbackController> = None;
 
-    // Same cadence as `drive_connection`'s own `voice_pump_timer` — the loopback path is meant to
+    // Same cadence as a connection's own `voice_pump_timer` — the loopback path is meant to
     // behave like an ordinary voice connection's pump tick, just without a connection.
     let mut loopback_pump_timer = tokio::time::interval(std::time::Duration::from_millis(crate::audio::FRAME_MS));
     loopback_pump_timer.tick().await;

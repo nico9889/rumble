@@ -105,8 +105,8 @@ pub enum StatsScope {
 
 /// Commands the UI side sends to the *currently active* connection (STEP 4): moving the local user to
 /// another channel, and muting/deafening the local user. There are no dedicated `Connection` methods for
-/// these (`mumble-client`'s §10 design keeps that type free of business logic — see `bridge.rs`'s own
-/// doc), so `drive_connection` builds and sends the `UserState` deltas itself via `Connection::send_raw`.
+/// these (`mumble-client`'s §10 design keeps that type free of business logic),
+/// so `net::connection` builds and sends the `UserState` deltas itself via `Connection::send_raw`.
 /// Sent while disconnected are silently dropped (`try_send` on a channel nobody is reading yet).
 ///
 /// `SendTextMessage` (STEP 5) is the one exception with a dedicated `Connection` method
@@ -212,13 +212,13 @@ pub enum ConnectionCommand {
     /// STEP 8.1: Local Mute — silences `session`'s incoming voice for this client only, never sent to
     /// the server (no wire message exists for it; it's the same category of purely-local state as
     /// `state::Settings::local_user_prefs`, just the *real-time-audio* half of it, kept here because
-    /// `drive_connection` is the single owner of the `JitterBuffer`/`Mixer` this needs to reach — see
+    /// `net::connection` is the single owner of the `JitterBuffer`/`Mixer` this needs to reach — see
     /// PLAN.md's STEP 8.1 entry on why this is a plain `HashSet<u32>` here, not a new `Arc<Mutex<_>>`).
     SetLocalMute { session: u32, muted: bool },
     /// Whether `session` is a friend, who may whisper even with "Whispers only from friends".
     SetFriend { session: u32, friend: bool },
     /// STEP 8.1: Local Volume — scales `session`'s incoming voice for this client only, same purely-local
-    /// category as `SetLocalMute` (no wire message, `drive_connection`-owned state). `volume`'s meaningful
+    /// category as `SetLocalMute` (no wire message, `net::connection`-owned state). `volume`'s meaningful
     /// default is `1.0`, not `0.0` — see `state::settings::LocalUserPrefs::local_volume`'s doc.
     SetLocalVolume { session: u32, volume: f32 },
     /// WP-R02 part 2 (R-D5): Force TCP mode switched in Settings, applied at once to the running

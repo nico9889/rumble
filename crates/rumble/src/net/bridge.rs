@@ -59,7 +59,7 @@ impl NetworkBridge {
         // `LoopbackController::new`) can hold and publish to it unconditionally instead of re-checking
         // `Option` at every call site -- a session with no audio device gets a harmless unread instance
         // (`LevelStats` is cheap `Default`, see its own doc), same "degrade, don't propagate `Option`
-        // everywhere" precedent already used for `voice_endpoints`/`mixer` elsewhere in this module.
+        // everywhere" precedent already used for `voice_endpoints`/`mixer` elsewhere.
         let output = OutputVolume::default();
         let audio = AudioHandles { endpoints: voice_endpoints, level_stats: level_stats.unwrap_or_default(), output: output.clone() };
 
