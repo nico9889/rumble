@@ -38,7 +38,7 @@ use gpui_component::{avatar::Avatar, ActiveTheme, Disableable, Icon, IconName, S
 use mumble_client::mumble_proto::tcp::ChannelState;
 use mumble_client::permissions::Permissions;
 
-use crate::net::{Ban, ContentRequest, FallbackReason, NetworkBridge, RegisteredUser, TransmitMode, TransportTransition, UserStats, VoiceTransportState};
+use crate::net::{Ban, ContentRequest, FallbackReason, NetworkBridge, RegisteredUser, RulesAnswer, TransmitMode, TransportTransition, UserStats, VoiceTransportState};
 use crate::audio::levels::valid_volume;
 use crate::sound::{SoundEngine, SoundEvent};
 use crate::state::{
@@ -234,6 +234,18 @@ impl EventEmitter<StatsArrived> for RosterView {}
 pub(crate) struct BansArrived(pub Vec<Ban>);
 
 impl EventEmitter<BansArrived> for RosterView {}
+
+/// The server answered about the access rules of a channel.
+#[derive(Debug, Clone)]
+pub(crate) struct AccessRulesArrived(pub RulesAnswer);
+
+impl EventEmitter<AccessRulesArrived> for RosterView {}
+
+/// The server gave the names of registered users, by number.
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredNamesArrived(pub Vec<(u32, String)>);
+
+impl EventEmitter<RegisteredNamesArrived> for RosterView {}
 
 /// The server sent the list of its registered users.
 #[derive(Debug, Clone)]

@@ -113,8 +113,8 @@ impl RichTextEditor {
             content = content.into_plain();
             fidelity = Fidelity::Complete;
         }
-        let display = cx.new(|cx| TextareaState::new(window, cx).rows(10));
-        let source = cx.new(|cx| TextareaState::new(window, cx).rows(10).default_value(html.to_string()));
+        let display = cx.new(|cx| TextareaState::new(window, cx).rows(8));
+        let source = cx.new(|cx| TextareaState::new(window, cx).rows(8).default_value(html.to_string()));
         let color = cx.new(|cx| ColorPickerState::new(window, cx));
         let subscriptions = vec![
             cx.subscribe(&display, Self::on_display_edited),

@@ -8,7 +8,7 @@ use mumble_client::connection::{Connection, ConnectionOptions, Event};
 use mumble_client::handshake::{HandshakeError, HandshakeOutcome, RejectKind};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp::{
-    self, permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, RequestBlob, ServerConfig, TextMessage, UserList, UserRemove, UserState,
+    self, permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, QueryUsers, RequestBlob, ServerConfig, TextMessage, UserList, UserRemove, UserState,
 };
 use mumble_client::permissions::Permissions;
 use mumble_client::ping;
@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 use crate::audio::levels::{OutputVolume, VoiceLevels};
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
+use crate::net::access_rules::{RulesAnswer, RulesChange, RulesQuestions};
 use crate::net::bans::{Ban, BanAnswer, BanChange, BanQuestions};
 use crate::net::channel_edit::{ChannelEdit, NewChannel};
 use crate::net::client_cert_tls;
@@ -340,6 +341,11 @@ pub enum ConnectionCommand {
     RequestRegisteredUsers,
     /// Changes the server's list as it is by then. The answer is the new list.
     ChangeBans(BanChange),
+    /// The answer is a [`NetEvent::AccessRules`], or a permission error.
+    RequestAccessRules(u32),
+    ChangeAccessRules { channel_id: u32, change: RulesChange },
+    /// Asks for the number of the registered user with this name.
+    FindRegisteredUser(String),
     /// The answer is the new list.
     ChangeRegistration(RegistrationChange),
     /// Registers the user with the certificate they are connected with. The answer is a [`NetEvent::UserState`].
@@ -433,6 +439,10 @@ pub enum NetEvent {
     PermissionsDropped,
     /// The server's bans, asked for or after a change.
     BanList(Vec<Ban>),
+    /// The rules of a channel, asked for or after a change.
+    AccessRules(RulesAnswer),
+    /// Registered users by number: those that the access rules name, or the one asked for by name if there is one.
+    RegisteredNames(Vec<(u32, String)>),
     /// The registered users, asked for or after a change.
     RegisteredUsers(Vec<RegisteredUser>),
     /// The answer to [`NetworkBridge::request_user_stats`].
@@ -901,6 +911,21 @@ impl NetworkBridge {
     /// one of certificate and address, which [`Self::ban_user`] cannot say.
     pub fn change_bans(&self, change: BanChange) {
         let _ = self.connection_commands.try_send(ConnectionCommand::ChangeBans(change));
+    }
+
+    /// Asks for the access rules of a channel; the answer is a [`NetEvent::AccessRules`].
+    pub fn request_access_rules(&self, channel_id: u32) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::RequestAccessRules(channel_id));
+    }
+
+    /// Changes the access rules of a channel; the answer is a [`NetEvent::AccessRules`].
+    pub fn change_access_rules(&self, channel_id: u32, change: RulesChange) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::ChangeAccessRules { channel_id, change });
+    }
+
+    /// Asks for the registered user called `name`; the answer is a [`NetEvent::RegisteredNames`].
+    pub fn find_registered_user(&self, name: String) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::FindRegisteredUser(name));
     }
 
     /// Asks for the registered users; the answer is a [`NetEvent::RegisteredUsers`].
@@ -1491,6 +1516,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // Set by a kick or ban, which the server follows by closing the connection.
     let mut removed: Option<DisconnectCause> = None;
     let mut ban_questions = BanQuestions::default();
+    let mut rules_questions = RulesQuestions::default();
     let my_session = outcome.session;
     let mut server_facts = ServerFacts::new(outcome.server_version.as_ref(), outcome.max_bandwidth);
     let peer = voice_setup.as_ref().map(|setup| setup.peer);
@@ -1905,6 +1931,24 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         }
                     }
+                    Message::Acl(present) => match rules_questions.answered(present) {
+                        Ok(answer) => {
+                            let _ = events.send(NetEvent::AccessRules(answer)).await;
+                        }
+                        Err([change, question]) => {
+                            let mut sent = connection.send_raw(MessageType::Acl, &change).await;
+                            if sent.is_ok() {
+                                sent = connection.send_raw(MessageType::Acl, &question).await;
+                            }
+                            if let Err(e) = sent {
+                                break Some(e.to_string());
+                            }
+                        }
+                    },
+                    Message::QueryUsers(answer) => {
+                        let names = answer.ids.into_iter().zip(answer.names).collect();
+                        let _ = events.send(NetEvent::RegisteredNames(names)).await;
+                    }
                     Message::UserList(list) => {
                         let users = list.users.into_iter().map(RegisteredUser::from).collect();
                         let _ = events.send(NetEvent::RegisteredUsers(users)).await;
@@ -1918,6 +1962,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     Message::PermissionDenied(permission_denied) => {
                         if permission_denied.permission == Some(Permissions::BAN.bits()) {
                             ban_questions.refused();
+                        }
+                        if permission_denied.permission == Some(Permissions::WRITE.bits()) {
+                            rules_questions.refused();
                         }
                         let _ = events.send(NetEvent::PermissionDenied(permission_denied)).await;
                     }
@@ -2004,17 +2051,15 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // Version/Authenticate/Reject/ServerSync only matter during the handshake
                     // (already consumed by `Connection::from_stream`). Everything else here is now
                     // decoded by `librumble` (STEP 5.7's dependency — see `mumble_client::message`'s
-                    // doc) but not yet something `rumble` itself has a use for: `Acl`/
+                    // doc) but not yet something `rumble` itself has a use for:
                     // `ContextAction(Modify)`/`VoiceTarget`/`RequestBlob`/
                     // `SuggestConfig`/`PluginDataTransmission` are all later-STEP admin/plugin
-                    // territory, `QueryUsers`/`CodecVersion` have no current consumer
+                    // territory, `CodecVersion` has no current consumer
                     // either. `Other` is any wire type outside the known catalog.
                     Message::Version(_)
                     | Message::Authenticate(_)
                     | Message::Reject(_)
                     | Message::ServerSync(_)
-                    | Message::Acl(_)
-                    | Message::QueryUsers(_)
                     | Message::ContextActionModify(_)
                     | Message::ContextAction(_)
                     | Message::VoiceTarget(_)
@@ -2181,6 +2226,13 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     ConnectionCommand::ChangeBans(change) => {
                         ban_questions.change(change);
                         connection.send_raw(MessageType::BanList, &ban_questions.ask()).await
+                    }
+                    ConnectionCommand::RequestAccessRules(channel_id) => connection.send_raw(MessageType::Acl, &rules_questions.ask(channel_id)).await,
+                    ConnectionCommand::ChangeAccessRules { channel_id, change } => {
+                        connection.send_raw(MessageType::Acl, &rules_questions.change(channel_id, change)).await
+                    }
+                    ConnectionCommand::FindRegisteredUser(name) => {
+                        connection.send_raw(MessageType::QueryUsers, &QueryUsers { names: vec![name], ..Default::default() }).await
                     }
                     // An empty list is the question.
                     ConnectionCommand::RequestRegisteredUsers => connection.send_raw(MessageType::UserList, &UserList::default()).await,
@@ -2463,7 +2515,7 @@ mod tests {
     use mumble_client::mumble_proto::tcp::BanList;
 
     use super::*;
-    use crate::net::NewBan;
+    use crate::net::{NewBan, Token};
     use mumble_client::mumble_proto::tcp::reject::RejectType;
 
     #[test]
@@ -3402,6 +3454,8 @@ mod tests {
         Permissions(PermissionQuery),
         Stats(Box<tcp::UserStats>),
         Bans(BanList),
+        Rules(tcp::Acl),
+        Names(tcp::QueryUsers),
         Users(UserList),
         Denied(PermissionDenied),
     }
@@ -3443,6 +3497,12 @@ mod tests {
                     }
                     ServerAnswer::Bans(answer) => {
                         mumble_client::message::write_message(&mut server_io, MessageType::BanList, &answer).await.unwrap();
+                    }
+                    ServerAnswer::Rules(answer) => {
+                        mumble_client::message::write_message(&mut server_io, MessageType::Acl, &answer).await.unwrap();
+                    }
+                    ServerAnswer::Names(answer) => {
+                        mumble_client::message::write_message(&mut server_io, MessageType::QueryUsers, &answer).await.unwrap();
                     }
                     ServerAnswer::Users(answer) => {
                         mumble_client::message::write_message(&mut server_io, MessageType::UserList, &answer).await.unwrap();
@@ -3496,6 +3556,36 @@ mod tests {
                 about_me(UserState { user_id: Some(0), ..Default::default() }),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_password_joins_the_present_rules() {
+        let sync = || tcp::ServerSync { session: Some(7), ..Default::default() };
+        let set = || ConnectionCommand::ChangeAccessRules { channel_id: 3, change: RulesChange::Password(Token::new("word")) };
+        let present = || {
+            let friends = tcp::acl::ChanAcl { group: Some("friends".into()), inherited: Some(false), ..Default::default() };
+            tcp::Acl { channel_id: 3, acls: vec![friends], ..Default::default() }
+        };
+        let (read, events) = exchange_and_follow_up(sync(), vec![set()], vec![ServerAnswer::Rules(present())], 2).await;
+        let [Message::Acl(question), Message::Acl(change), Message::Acl(again)] = read.as_slice() else { panic!("{read:?}") };
+        assert!(question.query() && question.acls.is_empty() && again == question);
+        assert!(!change.query() && change.acls.len() == 3 && change.acls[0].group() == "friends");
+        assert!(!events.iter().any(|event| matches!(event, NetEvent::AccessRules(_))), "the server has not said what it made of it");
+
+        // Refused: the password must not join rules that arrive later.
+        let denied = PermissionDenied { permission: Some(Permissions::WRITE.bits()), ..Default::default() };
+        let (read, events) = exchange(sync(), vec![set()], vec![ServerAnswer::Denied(denied), ServerAnswer::Rules(present())]).await;
+        assert_eq!(read.len(), 1);
+        assert!(events.contains(&NetEvent::AccessRules(RulesAnswer::Present(present().into()))));
+    }
+
+    #[tokio::test]
+    async fn a_registered_user_is_found_by_name() {
+        let sync = tcp::ServerSync { session: Some(7), ..Default::default() };
+        let answer = tcp::QueryUsers { ids: vec![12], names: vec!["Bob".into()] };
+        let (read, events) = exchange(sync, vec![ConnectionCommand::FindRegisteredUser("bob".into())], vec![ServerAnswer::Names(answer)]).await;
+        assert_eq!(read, [Message::QueryUsers(tcp::QueryUsers { ids: Vec::new(), names: vec!["bob".into()] })]);
+        assert!(events.contains(&NetEvent::RegisteredNames(vec![(12, "Bob".into())])));
     }
 
     #[tokio::test]
