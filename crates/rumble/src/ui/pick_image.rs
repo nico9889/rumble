@@ -108,8 +108,19 @@ fn read_and_fit(source: ImageSource, limit: ImageLimit) -> Result<Vec<u8>, Strin
     })
 }
 
+/// A Flatpak sees only the files chosen in the system's dialog, not one that was dropped on the window: for it that file
+/// does not exist.
+fn unreadable_text(error: &std::io::Error, in_flatpak: bool) -> String {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    if in_flatpak && matches!(error.kind(), NotFound | PermissionDenied) {
+        return "The Flatpak of rumble can't read a file dropped on it. Add it with the Image button instead.".to_string();
+    }
+    format!("Unable to read the file: {error}.")
+}
+
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    let unreadable = |e: std::io::Error| format!("Unable to read the file: {e}.");
+    let in_flatpak = std::env::var_os("FLATPAK_ID").is_some();
+    let unreadable = |e: std::io::Error| unreadable_text(&e, in_flatpak);
     if std::fs::metadata(path).map_err(unreadable)?.len() > MAX_FILE_BYTES {
         return Err(format!("The file is larger than {} MB.", MAX_FILE_BYTES / (1024 * 1024)));
     }
@@ -126,6 +137,15 @@ mod tests {
         let item = ClipboardItem::new_image(&image);
         assert!(matches!(ImageSource::from_clipboard(&item), Some(ImageSource::Bytes(bytes)) if bytes == [1, 2]));
         assert!(ImageSource::from_clipboard(&ClipboardItem::new_string("text".into())).is_none());
+    }
+
+    #[test]
+    fn a_flatpak_says_how_to_add_a_file_it_cannot_see() {
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(unreadable_text(&missing, true).contains("Image button"));
+        assert!(unreadable_text(&missing, false).starts_with("Unable to read the file: "));
+        let broken = std::io::Error::other("broken");
+        assert_eq!(unreadable_text(&broken, true), "Unable to read the file: broken.");
     }
 
     #[test]

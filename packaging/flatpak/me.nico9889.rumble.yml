@@ -1,5 +1,6 @@
 # Built with scripts/build-flatpak.sh. Why each permission is there: planning/WP-R17-flatpak.md.
 id: me.nico9889.rumble
+branch: stable
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
