@@ -267,6 +267,14 @@ impl Render for RumbleWindow {
                 move |_: &ui::app_menu::ShowServerInformation, window, cx| ui::open_server_information(roster.clone(), net_bridge.clone(), window, cx)
             })
             .on_action({
+                let (roster, net_bridge) = (self.roster.clone(), self.net_bridge.clone());
+                move |_: &ui::app_menu::ShowBanList, window, cx| ui::open_ban_list(roster.clone(), net_bridge.clone(), window, cx)
+            })
+            .on_action({
+                let (roster, net_bridge) = (self.roster.clone(), self.net_bridge.clone());
+                move |_: &ui::app_menu::ShowRegisteredUsers, window, cx| ui::open_registered_users(roster.clone(), net_bridge.clone(), window, cx)
+            })
+            .on_action({
                 let net_bridge = self.net_bridge.clone();
                 move |_: &ui::app_menu::AddThisServer, window, cx| {
                     if let Some(server) = ui::connection_status::current(cx).unsaved_server() {
@@ -964,6 +972,8 @@ fn main() {
                         let details = root.read_with(cx, |window, _| window.details.clone());
                         details.update(cx, |panel, cx| panel.apply_stats(session, stats, cx));
                     }
+                    NetEvent::BanList(bans) => roster.update(cx, |_, cx| cx.emit(ui::BansArrived(bans.clone()))),
+                    NetEvent::RegisteredUsers(users) => roster.update(cx, |_, cx| cx.emit(ui::RegisteredUsersArrived(users.clone()))),
                     // Only the connection status shows it (below).
                     NetEvent::Reconnecting => {}
                     NetEvent::PermissionsDropped => {

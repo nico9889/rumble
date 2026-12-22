@@ -1,6 +1,6 @@
 # WP-R12: moderation (wave 8, STEP 9.25)
 
-**Status: accepted** (owner, 2026-12-22): all four decisions as recommended.
+**Status: accepted** (owner, 2026-12-22): all four decisions as recommended. **Done** in STEP 9.25.
 
 Wave 8 of `WP-R04-parity-waves.md`: registering other users, removing their comment and avatar, a ban with duration and address,
 the list of bans and the list of registered users.

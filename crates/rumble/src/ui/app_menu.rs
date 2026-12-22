@@ -40,14 +40,17 @@ use std::rc::Rc;
 
 use gpui::{actions, App, Entity, Menu, MenuItem};
 use gpui_component::{menu::AppMenuBar, GlobalState};
+use mumble_client::permissions::Permissions;
 
 use crate::audio::AudioController;
 use crate::net::NetworkBridge;
 use crate::state::SettingsStore;
 use crate::ui::connection_status::{self, ConnectionStatus};
+use crate::ui::roster::PermissionsChanged;
+use crate::ui::roster_menu::{may_administer, ROOT_CHANNEL};
 use crate::ui::{audio_wizard, server_list, settings, talking_ui, RosterView};
 
-actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, EditAccessTokens, ShowServerInformation, ToggleHiddenChannels]);
+actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, EditAccessTokens, ShowServerInformation, ShowBanList, ShowRegisteredUsers, ToggleHiddenChannels]);
 
 /// Builds the menu bar and wires the actions it dispatches. Returns the `Entity` to place in
 /// `RumbleWindow`'s `TitleBar`. Deliberately does **not** apply the persisted Talking UI visibility —
@@ -69,6 +72,11 @@ pub fn init(
     cx.observe_global::<ConnectionStatus>({
         let (app_menu_bar, roster) = (app_menu_bar.clone(), roster.clone());
         move |cx| update_menu(&app_menu_bar, &roster, cx)
+    })
+    .detach();
+    cx.subscribe(&roster, {
+        let app_menu_bar = app_menu_bar.clone();
+        move |roster, _: &PermissionsChanged, cx| update_menu(&app_menu_bar, &roster, cx)
     })
     .detach();
 
@@ -146,32 +154,37 @@ fn build_on_close(app_menu_bar: Entity<AppMenuBar>, roster: Entity<RosterView>) 
 /// `AppMenuBar`'s own `GlobalState` copy), then asks the bar to `reload()` — needed every time
 /// an item's checked state should flip, not just once at startup.
 fn update_menu(app_menu_bar: &Entity<AppMenuBar>, roster: &Entity<RosterView>, cx: &mut App) {
-    let show_hidden_channels = roster.read(cx).shows_hidden_channels();
-    cx.set_menus(build_menus(show_hidden_channels, cx));
-    let owned = build_menus(show_hidden_channels, cx).into_iter().map(Menu::owned).collect();
+    let menus = build_menus(roster.read(cx), cx);
+    cx.set_menus(menus);
+    let owned = build_menus(roster.read(cx), cx).into_iter().map(Menu::owned).collect();
     GlobalState::global_mut(cx).set_app_menus(owned);
     app_menu_bar.update(cx, |bar, cx| bar.reload(cx));
 }
 
-fn build_menus(show_hidden_channels: bool, cx: &App) -> Vec<Menu> {
+fn build_menus(roster: &RosterView, cx: &App) -> Vec<Menu> {
+    let show_hidden_channels = roster.shows_hidden_channels();
+    let in_root = roster.roster().permissions_in(ROOT_CHANNEL);
+    let may = |needed| may_administer(in_root, needed);
     let show_talking_ui = cx.global::<SettingsStore>().settings().show_talking_ui;
     let status = connection_status::current(cx);
     let connected = status.connected_target().is_some();
     vec![
         // STEP 8: mirrors the original client's own "Server" menu (`MainWindow.ui`'s `menuServer`) —
         // placed first, same position as upstream. Besides "Connect..."/"Disconnect" it holds "Show hidden channels" (STEP 9.18); the
-        // original's Search/Registered Users/Ban List entries belong to
-        // later admin-focused STEPs (PLAN.md's post-v1 "Amministrazione server avanzata").
+        // original's Search entry belongs to a later STEP.
         Menu {
             name: "Server".into(),
             items: vec![
                 MenuItem::action("Connect...", OpenServerList),
                 MenuItem::action("Disconnect", Disconnect),
-                // This and the next two are handled by the main window, which their dialogs open in.
+                // This and the others with a dialog are handled by the main window, which the dialogs open in.
                 MenuItem::action("Add this server…", AddThisServer).disabled(status.unsaved_server().is_none()),
                 MenuItem::separator(),
                 MenuItem::action("Access tokens…", EditAccessTokens).disabled(!connected),
                 MenuItem::action("Server information", ShowServerInformation).disabled(!connected),
+                MenuItem::separator(),
+                MenuItem::action("Registered users", ShowRegisteredUsers).disabled(!(connected && may(Permissions::REGISTER))),
+                MenuItem::action("Ban list", ShowBanList).disabled(!(connected && may(Permissions::BAN))),
                 MenuItem::separator(),
                 MenuItem::action("Show hidden channels", ToggleHiddenChannels).checked(show_hidden_channels),
             ],

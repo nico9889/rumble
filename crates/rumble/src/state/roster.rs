@@ -437,8 +437,9 @@ impl Roster {
                 _ => user.cert_hash = hash,
             }
         }
-        if us.user_id.is_some() {
-            user.user_id = us.user_id;
+        if let Some(user_id) = us.user_id {
+            // The server writes -1 when a registration is removed.
+            user.user_id = Some(user_id).filter(|id| *id != u32::MAX);
         }
         let (avatar, comment) = (user.avatar.known(), user.comment.known());
         user.avatar.apply(BlobUpdate::texture(us, avatar), Avatar::from_bytes);
@@ -1040,6 +1041,15 @@ mod tests {
     #[test]
     fn my_channel_id_reflects_the_local_users_current_channel() {
         assert_eq!(synced_roster().my_channel_id(), Some(0));
+    }
+
+    #[test]
+    fn a_removed_registration_is_forgotten() {
+        let mut roster = synced_roster();
+        for (user_id, expected) in [(5, Some(5)), (u32::MAX, None)] {
+            roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), user_id: Some(user_id), ..Default::default() });
+            assert_eq!(roster.users[&2].user_id, expected);
+        }
     }
 
     #[test]

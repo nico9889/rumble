@@ -50,7 +50,7 @@ rumble: bridge, state, interface.
 | 5 | 9.21 | **Connecting**: ask again after a wrong password or name, "do not save the password", access tokens, automatic reconnection, users and latency in the server list, "add this server", server information. Plan: `WP-R08-connecting.md`. **Done** | server ping, retry delays, token update (`WP-L10`) |
 | 6 | 9.22 | **Listening and volume**: master output volume, push to mute, quieter others while someone talks, Ctrl and wheel on a user, listened channels in the tree with their volume. Done. Plan: `WP-R09-listening-and-volume.md` | volume of a voice packet (`WP-L11`) |
 | 7 | 9.24 | **Channels**: add, edit (name, description, position, maximum users, temporary), remove, link and unlink. Plan: `WP-R11-channels.md`, done (`STEP_9.24_channels.md`) | none |
-| 8 | 9.25 | **Moderation**: registering others, registered users, ban list, ban with address and duration, resetting comment and avatar. Plan: `WP-R12-moderation.md`, accepted | none |
+| 8 | 9.25 | **Moderation**: registering others, registered users, ban list, ban with address and duration, resetting comment and avatar. Plan: `WP-R12-moderation.md`. **Done** | none |
 | 9 | 9.26 | **Access rules**: channel password, groups and ACL editor | none |
 | 10 | 9.27 | **Whisper and shout**, with their shortcuts | to be checked (voice targets) |
 | 11 | 9.28 | **Finding and being notified**: search, channel filter, desktop notifications, what each event does (message, sound, notification), system tray where the platform allows it | none |

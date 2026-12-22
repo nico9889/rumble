@@ -106,7 +106,7 @@ the official client.
 - **Public server list, local network discovery, `mumble://` links opened from the system, proxy.** Not placed in a wave yet.
 - **Connecting at startup** to the last server, which upstream has and leaves off.
 - **Passwords of channels**: wave 9. They are built on tokens, so this wave prepares them.
-- **The server's Registered users and Ban list**: wave 8.
+- **The server's Registered users and Ban list**: wave 8, done in STEP 9.25.
 
 ## 6. Decisions of the owner
 

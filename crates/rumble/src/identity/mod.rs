@@ -33,7 +33,7 @@ pub use error::IdentityError;
 pub use generate::{CertificateSubject, generate_identity};
 pub use mumble_compat::{find_official_backup, import_official_backup};
 pub use store::{IdentityStore, MigratedIdentity, MigrationOutcome, StoredIdentity};
-pub use summary::{bounded, CertificateSummary, UserCertificate};
+pub use summary::{bounded, format_local, CertificateSummary, UserCertificate};
 
 /// A self-signed client-identity certificate and its private key (both DER-encoded), with a
 /// user-facing label. See the module doc for what this is used for.

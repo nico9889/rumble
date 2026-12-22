@@ -84,7 +84,7 @@ fn may(permissions: Option<Permissions>, needed: Permissions) -> bool {
 }
 
 /// An administrative action: offered only once the server said yes.
-fn may_administer(permissions: Option<Permissions>, needed: Permissions) -> bool {
+pub(crate) fn may_administer(permissions: Option<Permissions>, needed: Permissions) -> bool {
     permissions.is_some_and(|granted| allows(granted, needed))
 }
 

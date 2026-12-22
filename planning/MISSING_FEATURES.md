@@ -82,12 +82,12 @@ The owner noted that rumble is still far from parity with the original client, a
 list everything. Known gaps, beyond the sections above (several show as disabled entries in the roster context
 menus, `ui/roster_actions.rs`):
 
-- **Resetting another user's avatar** (administrators). One's own avatar is done (STEP 9.20).
+- **Removing another user's comment or avatar** (administrators): **done** in STEP 9.25.
 - **Channel administration**: adding, editing, moving and removing channels is **done** in STEP 9.24. Open: the channel password
   and the **ACL and groups editor** ("ACL...").
 - **Channel links**: **done** in STEP 9.24.
-- **Registering another user** (administrators). Registering oneself and friends are done (STEP 9.20).
-- Other administrative features of the original not yet inventoried (e.g. ban list, registered-users list,
+- **Registering another user**, the **registered users** and the **ban list**: **done** in STEP 9.25.
+- Other administrative features of the original not yet inventoried (e.g.
   server-side user moderation beyond what STEP 8.x covers): to be listed when a parity pass is planned.
 
 **Out of scope:**

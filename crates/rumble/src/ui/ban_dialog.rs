@@ -5,7 +5,6 @@
 
 use std::net::IpAddr;
 use std::rc::Rc;
-use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{div, prelude::*, px, App, Context, Entity, SharedString, Subscription, Window};
@@ -13,64 +12,14 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogId;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::searchable_list::SearchableListItem;
-use gpui_component::select::{Select, SelectEvent, SelectState};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, IndexPath, WindowExt};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, WindowExt};
 
-use crate::net::{NetworkBridge, NewBan, StatsScope, LONGEST_BAN};
+use crate::net::{BanChange, NetworkBridge, NewBan, StatsScope};
+use crate::ui::ban_length::{BanLength, LengthEvent, LengthPicker};
 use crate::ui::roster::StatsArrived;
 use crate::ui::{colors, RosterView};
 
 const WIDTH: f32 = 440.0;
-
-const HOUR: u64 = 60 * 60;
-const DAY: u64 = 24 * HOUR;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Length {
-    Forever,
-    For(Duration),
-    /// As many of the chosen unit as the user writes.
-    Other,
-}
-
-/// A line of a list of choices.
-#[derive(Clone)]
-struct Choice<T> {
-    label: &'static str,
-    value: T,
-}
-
-impl<T: Clone + PartialEq + 'static> SearchableListItem for Choice<T> {
-    type Value = T;
-
-    fn title(&self) -> SharedString {
-        self.label.into()
-    }
-
-    fn value(&self) -> &T {
-        &self.value
-    }
-}
-
-const LENGTHS: [Choice<Length>; 6] = [
-    Choice { label: "Forever", value: Length::Forever },
-    Choice { label: "1 hour", value: Length::For(Duration::from_secs(HOUR)) },
-    Choice { label: "1 day", value: Length::For(Duration::from_secs(DAY)) },
-    Choice { label: "1 week", value: Length::For(Duration::from_secs(7 * DAY)) },
-    Choice { label: "30 days", value: Length::For(Duration::from_secs(30 * DAY)) },
-    Choice { label: "Other", value: Length::Other },
-];
-
-/// In seconds.
-const UNITS: [Choice<u64>; 4] = [
-    Choice { label: "Minutes", value: 60 },
-    Choice { label: "Hours", value: HOUR },
-    Choice { label: "Days", value: DAY },
-    Choice { label: "Weeks", value: 7 * DAY },
-];
-
-type Choices<T> = Entity<SelectState<Vec<Choice<T>>>>;
 
 pub(crate) fn open_ban_dialog(window: &mut Window, cx: &mut App, session: u32, roster: Entity<RosterView>, net: Rc<NetworkBridge>) {
     let state = roster.read(cx).roster();
@@ -118,9 +67,7 @@ struct BanDialog {
     roster: Entity<RosterView>,
     net: Rc<NetworkBridge>,
     reason: Entity<InputState>,
-    length: Choices<Length>,
-    amount: Entity<InputState>,
-    unit: Choices<u64>,
+    length: Entity<LengthPicker>,
     by_certificate: bool,
     by_address: bool,
     _subscriptions: Vec<Subscription>,
@@ -128,12 +75,9 @@ struct BanDialog {
 
 impl BanDialog {
     fn new(target: Target, roster: Entity<RosterView>, net: Rc<NetworkBridge>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let first = Some(IndexPath::default());
         let reason = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
-        let length = cx.new(|cx| SelectState::new(LENGTHS.to_vec(), first, window, cx));
-        let amount = cx.new(|cx| InputState::new(window, cx).default_value("1"));
-        let unit = cx.new(|cx| SelectState::new(UNITS.to_vec(), Some(IndexPath::default().row(2)), window, cx));
-        let mut subscriptions = vec![
+        let length = cx.new(|cx| LengthPicker::new(None, window, cx));
+        let subscriptions = vec![
             cx.subscribe(&roster, |dialog, _, StatsArrived { session, stats }, cx| {
                 if *session == dialog.target.session && dialog.still_here(cx) {
                     let address = stats.client.as_ref().and_then(|client| client.address);
@@ -142,43 +86,24 @@ impl BanDialog {
                 }
             }),
             cx.observe(&roster, |_, _, cx| cx.notify()),
-            cx.subscribe(&length, |_, _, _: &SelectEvent<_>, cx| cx.notify()),
-            cx.subscribe(&unit, |_, _, _: &SelectEvent<_>, cx| cx.notify()),
+            cx.subscribe_in(&length, window, |dialog, _, event, window, cx| match event {
+                LengthEvent::Changed => cx.notify(),
+                LengthEvent::Confirmed => dialog.ban(window, cx),
+            }),
+            cx.subscribe_in(&reason, window, |dialog, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    dialog.ban(window, cx);
+                }
+            }),
         ];
-        subscriptions.extend([&reason, &amount].map(|field| {
-            cx.subscribe_in(field, window, |dialog, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => dialog.ban(window, cx),
-                InputEvent::Focus | InputEvent::Blur => {}
-            })
-        }));
         // An address is often shared by a home or a school, so it is the second choice.
         let by_certificate = target.certificate.is_some();
-        Self { id: None, target, roster, net, reason, length, amount, unit, by_certificate, by_address: !by_certificate, _subscriptions: subscriptions }
+        Self { id: None, target, roster, net, reason, length, by_certificate, by_address: !by_certificate, _subscriptions: subscriptions }
     }
 
     fn still_here(&self, cx: &App) -> bool {
         let user = self.roster.read(cx).roster().users.get(&self.target.session);
         user.is_some_and(|user| user.name == self.target.name && user.cert_hash == self.target.certificate)
-    }
-
-    fn length(&self, cx: &App) -> Length {
-        self.length.read(cx).selected_value().copied().unwrap_or(Length::Forever)
-    }
-
-    /// `None` is for ever.
-    fn duration(&self, cx: &App) -> Result<Option<Duration>, &'static str> {
-        match self.length(cx) {
-            Length::Forever => Ok(None),
-            Length::For(duration) => Ok(Some(duration)),
-            Length::Other => {
-                let unit = self.unit.read(cx).selected_value().copied().unwrap_or(DAY);
-                let amount = self.amount.read(cx).value().trim().parse::<u32>().ok().filter(|amount| *amount > 0);
-                let amount = amount.ok_or("The duration has to be a whole number greater than zero.")?;
-                let duration = Duration::from_secs(u64::from(amount) * unit);
-                if duration > LONGEST_BAN { Err("The server counts at most 68 years. Choose \u{201c}Forever\u{201d} instead.") } else { Ok(Some(duration)) }
-            }
-        }
     }
 
     /// The ban as chosen, or why it cannot be sent.
@@ -189,7 +114,10 @@ impl BanDialog {
         if !self.by_certificate && !self.by_address {
             return Err("Choose what to ban.");
         }
-        let duration = self.duration(cx)?;
+        let duration = match self.length.read(cx).length(cx)? {
+            BanLength::For(duration) => Some(duration),
+            BanLength::Unchanged | BanLength::Forever => None,
+        };
         let reason = self.reason.read(cx).value().to_string();
         let still_here = self.still_here(cx);
         let everything = self.by_address && (self.by_certificate || self.target.certificate.is_none());
@@ -202,14 +130,14 @@ impl BanDialog {
             None
         };
         let certificate = self.target.certificate.clone().filter(|_| self.by_certificate);
-        let ban = NewBan { address, certificate, name: self.target.name.clone(), reason, start: Utc::now(), duration };
+        let ban = NewBan { address: address.map(Into::into), certificate, name: self.target.name.clone(), reason, start: Utc::now(), duration };
         Ok(Request::Listed { ban, kick: still_here.then_some(self.target.session) })
     }
 
     fn ban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.request(cx) {
             Ok(Request::Whole { reason }) => self.net.ban_user(self.target.session, reason),
-            Ok(Request::Listed { ban, kick }) => self.net.add_ban(ban, kick),
+            Ok(Request::Listed { ban, kick }) => self.net.change_bans(BanChange::Add { ban: ban.into(), kick }),
             Err(_) => return,
         }
         self.close(window, cx);
@@ -264,20 +192,10 @@ fn field(label: &'static str, input: impl IntoElement) -> gpui::Div {
 impl Render for BanDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let problem = self.request(cx).err();
-        let other = self.length(cx) == Length::Other;
         v_flex()
             .gap_3()
             .child(field("Reason", Input::new(&self.reason).aria_label("Reason")))
-            .child(
-                field("Duration", Select::new(&self.length).accessibility_label("Duration")).when(other, |el| {
-                    el.child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.amount).aria_label("Amount")))
-                            .child(div().flex_1().min_w_0().child(Select::new(&self.unit).accessibility_label("Unit"))),
-                    )
-                }),
-            )
+            .child(field("Duration", self.length.clone()))
             .child(self.targets(cx))
             .when(!self.still_here(cx), |el| el.child(hint(format!("{} has left. The ban counts when they come back.", self.target.name), cx)))
             .children(problem.map(|problem| div().text_sm().text_color(colors::status_text(cx.theme().danger, cx)).child(problem)))
@@ -294,6 +212,7 @@ impl Render for BanDialog {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::time::Duration;
 
     use gpui_component::Root;
     use mumble_client::mumble_proto::tcp::UserState;
@@ -345,11 +264,11 @@ mod tests {
         dialog.update(cx, |dialog, _| dialog.by_address = true);
         assert_eq!(request(cx), Ok(Request::Whole { reason: String::new() }), "the server does this by itself");
 
-        dialog.update_in(cx, |dialog, window, cx| dialog.length.update(cx, |length, cx| length.set_selected_index(Some(IndexPath::default().row(1)), window, cx)));
+        dialog.update_in(cx, |dialog, window, cx| dialog.length.update(cx, |length, cx| length.choose("1 hour", "", window, cx)));
         assert!(request(cx).is_err(), "the address is not known yet");
         tell_address(&roster, cx);
         let Ok(Request::Listed { ban, .. }) = request(cx) else { panic!("not listed") };
-        assert_eq!((ban.address, ban.duration), ("192.0.2.7".parse().ok(), Some(Duration::from_secs(HOUR))));
+        assert_eq!((ban.address, ban.duration), ("192.0.2.7".parse().ok(), Some(Duration::from_secs(3600))));
 
         dialog.update(cx, |dialog, _| (dialog.by_address, dialog.by_certificate) = (false, false));
         assert!(request(cx).is_err());
@@ -376,20 +295,5 @@ mod tests {
         });
         roster.update(cx, |view, _| view.roster_mut().my_session = Some(9));
         dialog.read_with(cx, |dialog, cx| assert!(dialog.request(cx).is_err(), "another connection"));
-    }
-
-    #[gpui::test]
-    async fn another_duration_is_a_number_with_its_unit(cx: &mut gpui::TestAppContext) {
-        let (dialog, _, cx) = dialog(cx, Some("ab"));
-        dialog.update_in(cx, |dialog, window, cx| dialog.length.update(cx, |length, cx| length.set_selected_index(Some(IndexPath::default().row(5)), window, cx)));
-        let mut duration = |amount: &str| {
-            let amount = amount.to_string();
-            dialog.update_in(cx, |dialog, window, cx| {
-                dialog.amount.update(cx, |field, cx| field.set_value(amount, window, cx));
-                dialog.duration(cx).ok()
-            })
-        };
-        assert_eq!(duration("3"), Some(Some(Duration::from_secs(3 * DAY))));
-        assert_eq!((duration("0"), duration("-1"), duration(""), duration("99999")), (None, None, None, None));
     }
 }
