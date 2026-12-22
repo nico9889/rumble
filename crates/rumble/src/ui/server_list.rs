@@ -27,7 +27,6 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dialog::DialogFooter;
 use gpui_component::input::{Input, InputState};
-use gpui_component::spinner::Spinner;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Root, Sizable, TitleBar, WindowExt};
 
@@ -264,8 +263,11 @@ fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bo
         .justify_between()
         .child(
             v_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .gap_0p5()
-                .child(div().child(favorite.name.clone()))
+                .child(div().truncate().child(favorite.name.clone()))
                 .child(
                     h_flex()
                         .gap_3()
@@ -278,10 +280,10 @@ fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bo
         )
         .child(
             h_flex()
+                .flex_none()
                 .gap_1()
                 .when(connecting, |this| {
-                    // UX-03: while this favorite's attempt runs, the row says so and offers Cancel instead of
-                    // a second Connect.
+                    // UX-03: while this favorite's attempt runs, the row says so and offers only Cancel.
                     let entity_for_cancel = entity.clone();
                     this.child(
                         Button::new(format!("connecting-{}", favorite_for_edit.id))
@@ -300,30 +302,30 @@ fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bo
                     this.child(Button::new(format!("connect-{}", favorite.id)).small().primary().label("Connect").disabled(removing).on_click(move |_, _, cx| {
                         connect_to(&entity_for_connect, favorite.id.clone(), cx);
                     }))
-                })
-                .child(Button::new(format!("edit-{}", favorite_for_edit.id)).small().label("Edit").disabled(removing).on_click(move |_, window, cx| {
-                    let net_bridge = entity.read(cx).net_bridge.clone();
-                    open_favorite_dialog(FavoriteDialog::Edit(favorite_for_edit.clone()), net_bridge, window, cx);
-                }))
-                .child(Button::new(format!("remove-{id_for_remove}")).small().danger().label("Remove").loading(removing).disabled(removing).on_click(move |_, window, cx| {
-                    let id_for_remove = id_for_remove.clone();
-                    let name = name.clone();
-                    let entity_for_remove = entity_for_remove.clone();
-                    window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert
-                            .title("Remove favorite?")
-                            .description(format!("This removes '{name}' and its saved password, if any. This cannot be undone."))
-                            .show_cancel(true)
-                            .on_ok({
-                                let id_for_remove = id_for_remove.clone();
-                                let entity_for_remove = entity_for_remove.clone();
-                                move |_, _, cx| {
-                                    remove(&entity_for_remove, id_for_remove.clone(), cx);
-                                    true
-                                }
-                            })
-                    });
-                })),
+                    .child(Button::new(format!("edit-{}", favorite_for_edit.id)).small().label("Edit").disabled(removing).on_click(move |_, window, cx| {
+                        let net_bridge = entity.read(cx).net_bridge.clone();
+                        open_favorite_dialog(FavoriteDialog::Edit(favorite_for_edit.clone()), net_bridge, window, cx);
+                    }))
+                    .child(Button::new(format!("remove-{id_for_remove}")).small().danger().label("Remove").loading(removing).disabled(removing).on_click(move |_, window, cx| {
+                        let id_for_remove = id_for_remove.clone();
+                        let name = name.clone();
+                        let entity_for_remove = entity_for_remove.clone();
+                        window.open_alert_dialog(cx, move |alert, _, _| {
+                            alert
+                                .title("Remove favorite?")
+                                .description(format!("This removes '{name}' and its saved password, if any. This cannot be undone."))
+                                .show_cancel(true)
+                                .on_ok({
+                                    let id_for_remove = id_for_remove.clone();
+                                    let entity_for_remove = entity_for_remove.clone();
+                                    move |_, _, cx| {
+                                        remove(&entity_for_remove, id_for_remove.clone(), cx);
+                                        true
+                                    }
+                                })
+                        });
+                    }))
+                }),
         )
 }
 
@@ -444,6 +446,11 @@ fn validate_favorite(name: &str, host: &str, port: &str) -> Result<(String, Stri
     Ok((name, host.to_string(), port))
 }
 
+/// What the empty password field says.
+fn password_placeholder(saved: &SavedPassword) -> &'static str {
+    if matches!(saved, SavedPassword::Reading) { "Waiting for the system Keychain" } else { "Password (optional)" }
+}
+
 impl FavoriteForm {
     /// `initial` fills the fields; `None` for an empty form.
     fn new(identities: Vec<StoredIdentity>, initial: Option<NewFavorite>, saved_password: SavedPassword, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -451,7 +458,7 @@ impl FavoriteForm {
         let host_input = cx.new(|cx| InputState::new(window, cx).placeholder("Host"));
         let port_input = cx.new(|cx| InputState::new(window, cx).placeholder("Port"));
         let username_input = cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
-        let password_input = cx.new(|cx| InputState::new(window, cx).placeholder("Password (optional)").masked(true));
+        let password_input = cx.new(|cx| InputState::new(window, cx).placeholder(password_placeholder(&saved_password)).masked(true));
 
         if let Some(initial) = &initial {
             name_input.update(cx, |i, cx| i.set_value(SharedString::from(initial.name.clone()), window, cx));
@@ -515,9 +522,12 @@ impl FavoriteForm {
 
     /// The Keychain answered.
     fn password_read(&mut self, saved: SavedPassword, window: &mut Window, cx: &mut Context<Self>) {
-        if let SavedPassword::Known(Some(password)) = &saved {
-            self.password_input.update(cx, |input, cx| input.set_value(SharedString::from(password.to_string()), window, cx));
-        }
+        self.password_input.update(cx, |input, cx| {
+            input.set_placeholder(password_placeholder(&saved), window, cx);
+            if let SavedPassword::Known(Some(password)) = &saved {
+                input.set_value(SharedString::from(password.to_string()), window, cx);
+            }
+        });
         self.saved_password = saved;
         cx.notify();
     }
@@ -710,15 +720,7 @@ impl Render for FavoriteForm {
             // UX-05 (STEP 9.5): GPUI Kit's own eye toggle, named "Show password"/"Hide password".
             .child(v_flex().gap_1().child(div().text_sm().child("Password")).child(Input::new(&self.password_input).mask_toggle().disabled(reading)).map(
                 |this| match self.saved_password {
-                    SavedPassword::Known(_) => this,
-                    SavedPassword::Reading => this.child(
-                        h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(Spinner::new().small())
-                            .child("Waiting for the system Keychain. Without another password the saved one stays."),
-                    ),
+                    SavedPassword::Known(_) | SavedPassword::Reading => this,
                     SavedPassword::Unreadable => {
                         let warning = "The saved password cannot be read from the system Keychain. It stays saved unless you enter another one.";
                         this.child(div().text_sm().text_color(crate::ui::colors::status_text(cx.theme().danger, cx)).child(warning))
