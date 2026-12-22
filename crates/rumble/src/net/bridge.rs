@@ -213,6 +213,10 @@ pub enum ConnectionCommand {
     /// Asks about one user's connection. The answer is a [`NetEvent::UserStats`], or a permission error.
     RequestUserStats { session: u32, scope: StatsScope },
     MoveToChannel(u32),
+    /// Sets the local user's avatar; no bytes remove it. The server answers with the new [`NetEvent::UserState`].
+    SetMyAvatar(Vec<u8>),
+    /// Ties the local user's name to their certificate on this server. A client cannot undo it.
+    RegisterMyself,
     SetSelfMute(bool),
     SetSelfDeaf(bool),
     SendTextMessage { channel_id: u32, html: String },
@@ -712,6 +716,16 @@ impl NetworkBridge {
     /// Asks for the local user's permissions in `channel_id`; the answer is a [`NetEvent::PermissionsGranted`].
     pub fn query_permissions(&self, channel_id: u32) {
         let _ = self.connection_commands.try_send(ConnectionCommand::QueryPermissions(channel_id));
+    }
+
+    /// Sets the local user's avatar to a PNG or JPEG the server accepts, or removes it when `image` is empty.
+    pub fn set_my_avatar(&self, image: Vec<u8>) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetMyAvatar(image));
+    }
+
+    /// Registers the local user on this server.
+    pub fn register_myself(&self) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::RegisterMyself);
     }
 
     /// Asks for content the server announced. Asks once: the caller remembers what it asked for (`state::Blob`).
@@ -1807,6 +1821,15 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     ConnectionCommand::QueryPermissions(channel_id) => {
                         let query = PermissionQuery { channel_id: Some(channel_id), ..Default::default() };
                         connection.send_raw(MessageType::PermissionQuery, &query).await
+                    }
+                    ConnectionCommand::SetMyAvatar(image) => {
+                        let user_state = UserState { session: Some(my_session), texture: Some(image), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::RegisterMyself => {
+                        // Any number means "register"; the server chooses the real one. Zero as in the official client.
+                        let user_state = UserState { session: Some(my_session), user_id: Some(0), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
                     }
                     ConnectionCommand::RequestContent(request) => {
                         connection.send_raw(MessageType::RequestBlob, &RequestBlob::from(request)).await
@@ -3035,6 +3058,22 @@ mod tests {
             events.push(event);
         }
         (server.await.unwrap(), events)
+    }
+
+    #[tokio::test]
+    async fn my_avatar_and_registration_are_sent_about_myself() {
+        let sync = tcp::ServerSync { session: Some(7), ..Default::default() };
+        let commands = vec![ConnectionCommand::SetMyAvatar(vec![1, 2]), ConnectionCommand::SetMyAvatar(Vec::new()), ConnectionCommand::RegisterMyself];
+        let (read, _) = exchange(sync, commands, Vec::new()).await;
+        let about_me = |state| Message::UserState(UserState { session: Some(7), ..state });
+        assert_eq!(
+            read,
+            [
+                about_me(UserState { texture: Some(vec![1, 2]), ..Default::default() }),
+                about_me(UserState { texture: Some(Vec::new()), ..Default::default() }),
+                about_me(UserState { user_id: Some(0), ..Default::default() }),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mumble_client::blob::BlobUpdate;
-use mumble_client::mumble_proto::tcp::{ChannelState, UserRemove, UserState};
+use mumble_client::mumble_proto::tcp::{ChannelState, ServerConfig, UserRemove, UserState};
 use mumble_client::permissions::Permissions;
 
 use crate::net::VoiceTransportState;
@@ -176,6 +176,8 @@ pub struct Roster {
     pub voice_transport: Option<VoiceTransportState>,
     /// What the server lets the local user do, as far as it has said. Read it through [`Self::permissions_in`].
     pub permissions: KnownPermissions,
+    /// The largest image the server accepts, in bytes. `None` when it sets no limit or has not said.
+    pub image_limit: Option<usize>,
 }
 
 impl Roster {
@@ -185,6 +187,28 @@ impl Roster {
     /// has arrived (or before `my_session` itself is known).
     pub fn my_channel_id(&self) -> Option<u32> {
         self.users.get(&self.my_session?).map(|u| u.channel_id)
+    }
+
+    /// Takes the limits the server states. It may send only what changed.
+    pub fn apply_server_config(&mut self, config: &ServerConfig) {
+        if let Some(length) = config.image_message_length {
+            // The server uses zero for "no limit".
+            self.image_limit = usize::try_from(length).ok().filter(|length| *length > 0);
+        }
+    }
+
+    fn me(&self) -> Option<&User> {
+        self.users.get(&self.my_session?)
+    }
+
+    /// Whether the local user is registered on this server.
+    pub fn i_am_registered(&self) -> bool {
+        self.me().is_some_and(|user| user.user_id.is_some())
+    }
+
+    /// The local user's avatar, if there is one and it is in memory.
+    pub fn my_avatar(&self) -> Option<&Avatar> {
+        self.me()?.avatar.value()
     }
 
     /// Whether the local user listens to `channel_id` without being in it.
@@ -862,6 +886,30 @@ mod tests {
         roster.apply_user_state(&UserState { session: Some(1), name: Some("me".into()), channel_id: Some(0), ..Default::default() });
         roster.my_session = Some(1);
         roster
+    }
+
+    #[test]
+    fn what_is_known_about_me_follows_my_own_state() {
+        let mut roster = Roster { my_session: Some(1), ..Default::default() };
+        assert!(!roster.i_am_registered() && roster.my_avatar().is_none(), "not listed yet");
+        roster.apply_user_state(&UserState { session: Some(1), name: Some("me".into()), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), user_id: Some(5), ..Default::default() });
+        assert!(!roster.i_am_registered(), "someone else is");
+        let texture = Some(crate::state::avatar_test_support::png(4, 4));
+        roster.apply_user_state(&UserState { session: Some(1), user_id: Some(6), texture, ..Default::default() });
+        assert!(roster.i_am_registered() && roster.my_avatar().is_some());
+    }
+
+    #[test]
+    fn the_image_limit_follows_what_the_server_states() {
+        let mut roster = Roster::default();
+        let config = |image_message_length| ServerConfig { image_message_length, ..Default::default() };
+        assert_eq!(roster.image_limit, None);
+        roster.apply_server_config(&config(Some(1000)));
+        roster.apply_server_config(&config(None));
+        assert_eq!(roster.image_limit, Some(1000), "a message about something else changes nothing");
+        roster.apply_server_config(&config(Some(0)));
+        assert_eq!(roster.image_limit, None, "zero means no limit");
     }
 
     #[test]

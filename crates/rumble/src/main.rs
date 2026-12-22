@@ -735,6 +735,7 @@ fn main() {
                         // STEP 5.9: `Entity::update` on a strong handle is unconditionally infallible at
                         // `git` HEAD (was `C::Result<R>`, an associated type letting `AsyncApp` make it
                         // fallible) — the `if let Ok(...)` wrapping below is gone throughout this loop.
+                        let was_registered = roster.read_with(cx, |view, _| view.roster().i_am_registered());
                         let events = roster.update(cx, |view, cx| {
                             let events = if synced {
                                 view.roster_mut().apply_user_state_with_events(&user_state)
@@ -750,6 +751,18 @@ fn main() {
                         // client's log widget, which always shows both together.
                         apply_roster_events(events, &mut sounds_to_play, &chat, cx);
                         if synced && user_state.session == my_session {
+                            // The answer to "Register…": nothing else on screen would show it.
+                            if !was_registered && roster.read_with(cx, |view, _| view.roster().i_am_registered()) {
+                                chat.update(cx, |view, cx| {
+                                    view.push_system_message("You are now registered on this server.");
+                                    cx.notify();
+                                });
+                                // The server keeps only what a registered user sends: an avatar chosen before would be
+                                // gone at the next connection.
+                                if let Some(image) = roster.read_with(cx, |view, _| view.roster().my_avatar().map(|avatar| avatar.image().clone())) {
+                                    net_bridge.set_my_avatar(image.bytes().to_vec());
+                                }
+                            }
                             // Perhaps a move: the new channel has permissions of its own.
                             roster.update(cx, |view, _cx| view.request_own_channel_permissions());
                         }
@@ -792,7 +805,10 @@ fn main() {
                     // which is what the current live diagnosis needs. Surfacing this into the compose
                     // box (disable/warn when the server disallows HTML) is future work once there's an
                     // actual UI decision to hang it off, not before.
-                    NetEvent::ServerConfig(_) => {}
+                    NetEvent::ServerConfig(config) => {
+                        let config = config.clone();
+                        roster.update(cx, |view, _cx| view.roster_mut().apply_server_config(&config));
+                    }
                     NetEvent::VoiceUnavailable { reason } => {
                         let reason = reason.clone();
                         chat.update(cx, |view, cx| {

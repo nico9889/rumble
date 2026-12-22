@@ -4,15 +4,17 @@
 //! Every action goes to the server as a command and the server decides: a refusal shows up in the chat log like any
 //! other `PermissionDenied`.
 
+use std::path::Path;
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, App, Context, Entity, Window};
+use gpui::{div, prelude::*, px, App, AsyncWindowContext, Context, Entity, PathPromptOptions, Window};
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderState};
 use gpui_component::{v_flex, WindowExt};
 
+use crate::chat::fit_image::{fit_image, FitImageError, ImageLimit, MAX_FILE_BYTES};
 use crate::chat::markdown_to_html;
 use crate::net::NetworkBridge;
 use crate::state::{LocalUserPrefs, MessageScope, RowKind};
@@ -103,6 +105,9 @@ fn user_item(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge
                 cx.notify();
             });
         }),
+        UserEntry::ChooseAvatar => PopupMenuItem::new("Choose avatar…").on_click(move |_, window, cx| choose_avatar(window, cx, view.clone(), net.clone())),
+        UserEntry::RemoveAvatar => PopupMenuItem::new("Remove avatar").on_click(move |_, _window, _cx| net.set_my_avatar(Vec::new())),
+        UserEntry::Register => PopupMenuItem::new("Register…").on_click(move |_, window, cx| open_register_dialog(window, cx, &name, net.clone())),
         UserEntry::SendMessage => PopupMenuItem::new("Send message…").on_click(move |_, window, cx| {
             open_private_message_dialog(window, cx, name.clone(), view.clone(), net.clone(), session);
         }),
@@ -119,6 +124,11 @@ fn user_item(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge
         }),
         UserEntry::Nickname => PopupMenuItem::new("Nickname…").on_click(move |_, window, cx| {
             open_local_nickname_dialog(window, cx, name.clone(), view.clone(), session, cert_hash.clone(), prefs.clone());
+        }),
+        UserEntry::Friend => PopupMenuItem::new("Friend").checked(prefs.is_friend()).on_click(move |_, _window, cx| {
+            let friend_name = (!prefs.is_friend()).then(|| name.clone());
+            let prefs = LocalUserPrefs { friend_name, ..prefs.clone() };
+            view.update(cx, |view, cx| view.set_local_prefs(cx, session, cert_hash.as_deref(), prefs));
         }),
         UserEntry::JoinTheirChannel => {
             PopupMenuItem::new("Join their channel").on_click(move |_, _window, _cx| net.move_to_channel(channel_id))
@@ -269,6 +279,76 @@ fn channel_url(channel_id: u32, name: &str) -> String {
 /// (`net::bridge`'s `parse_mumble_url`).
 const CHANNEL_URL_ENCODE_SET: &percent_encoding::AsciiSet =
     &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+
+/// The longest side of an avatar, as in the official client.
+const AVATAR_SIDE: u32 = 1024;
+/// The size of an avatar on a server that states no limit: the one servers have by default.
+const DEFAULT_AVATAR_BYTES: usize = 128 * 1024;
+
+/// Lets the user pick a file and sends it as their avatar, made to fit the server's limit.
+fn choose_avatar(window: &mut Window, cx: &mut App, view: Entity<RosterView>, net: Rc<NetworkBridge>) {
+    let my_session = view.read(cx).roster().my_session;
+    let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+    window
+        .spawn(cx, async move |cx: &mut AsyncWindowContext| {
+            let prepared = match picked.await {
+                Ok(Ok(Some(paths))) => {
+                    let Some(path) = paths.into_iter().next() else { return };
+                    let bytes = view.read_with(cx, |view, _| view.roster().image_limit).unwrap_or(DEFAULT_AVATAR_BYTES);
+                    let limit = ImageLimit { side: AVATAR_SIDE, bytes };
+                    cx.background_executor().spawn(async move { avatar_from_file(&path, limit) }).await
+                }
+                Ok(Err(e)) => Err(format!("Unable to open the file chooser: {e}.")),
+                // Cancelled.
+                Ok(Ok(None)) | Err(_) => return,
+            };
+            // The window may be gone by now.
+            let _ = cx.update(|window, cx| match prepared {
+                // The user left while choosing: the picture was not meant for the next server.
+                Ok(_) if view.read(cx).roster().my_session != my_session => {}
+                Ok(image) => net.set_my_avatar(image),
+                Err(reason) => {
+                    window.open_alert_dialog(cx, move |alert, _window, _cx| {
+                        alert.title("Unable to set the avatar").description(reason.clone())
+                    });
+                }
+            });
+        })
+        .detach();
+}
+
+/// Reads and prepares the picked file; the error is a sentence for the user.
+fn avatar_from_file(path: &Path, limit: ImageLimit) -> Result<Vec<u8>, String> {
+    let size = std::fs::metadata(path).map_err(|e| format!("Unable to read the file: {e}."))?.len();
+    if size > MAX_FILE_BYTES {
+        return Err(format!("The file is larger than {} MB.", MAX_FILE_BYTES / (1024 * 1024)));
+    }
+    let file = std::fs::read(path).map_err(|e| format!("Unable to read the file: {e}."))?;
+    fit_image(&file, limit).map_err(|e| match e {
+        FitImageError::Unreadable(_) => "The file is not an image rumble can read, or it is damaged.".to_string(),
+        FitImageError::LimitTooSmall { .. } => "The server's limit is too low for any image.".to_string(),
+        FitImageError::Unwritable(_) => format!("{e}."),
+    })
+}
+
+/// Registering cannot be undone by the user, so the dialog says what it means.
+fn open_register_dialog(window: &mut Window, cx: &mut App, name: &str, net: Rc<NetworkBridge>) {
+    let description = format!(
+        "The name \u{201c}{name}\u{201d} will belong to the certificate you are connected with. Only an administrator can change this later. \
+         Without that certificate you lose the registration: keep a copy of it with \u{201c}Export…\u{201d} in the Identity settings."
+    );
+    window.open_alert_dialog(cx, move |alert, _window, _cx| {
+        let net = net.clone();
+        alert
+            .title("Register on this server?")
+            .description(description.clone())
+            .button_props(DialogButtonProps::default().ok_text("Register").show_cancel(true))
+            .on_ok(move |_, _window, _cx| {
+                net.register_myself();
+                true
+            })
+    });
+}
 
 /// How a user is taken off the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

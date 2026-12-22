@@ -82,11 +82,11 @@ list everything. Known gaps, beyond the sections above (several show as disabled
 menus, `ui/roster_actions.rs`):
 
 - **Setting one's own comment.** Reading comments, descriptions and a user's information is done (STEP 9.19).
-- **Changing one's own avatar** (and the admin "Reset Avatar" on another user).
+- **Resetting another user's avatar** (administrators). One's own avatar is done (STEP 9.20).
 - **Channel administration**: the channel edit window (name, description, position, password, max users),
   "Add Channel", "Remove Channel", and the **ACL and groups editor** ("ACL...").
 - **Channel links**: "Link", "Unlink", "Unlink All".
-- **User registration and friends**: "Register", "Add/Update/Remove Friend".
+- **Registering another user** (administrators). Registering oneself and friends are done (STEP 9.20).
 - Other administrative features of the original not yet inventoried (e.g. ban list, registered-users list,
   server-side user moderation beyond what STEP 8.x covers): to be listed when a parity pass is planned.
 

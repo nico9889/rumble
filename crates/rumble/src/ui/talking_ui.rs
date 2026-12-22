@@ -274,7 +274,7 @@ fn render_talker(user: &User, prefs: &LocalUserPrefs, cx: &App) -> impl IntoElem
         )
         // STEP 9.5 (F08): bold as well as ringed, so the state isn't carried by colour alone.
         .child(div().font_weight(gpui::FontWeight::BOLD).child(user.name.clone()))
-        .children(prefs.nickname.clone().map(|nickname| div().text_color(cx.theme().muted_foreground).child(nickname)))
+        .children(prefs.other_name(&user.name).map(|other| div().text_color(cx.theme().muted_foreground).child(other.text().to_string())))
         .children(
             status_icon
                 .into_iter()

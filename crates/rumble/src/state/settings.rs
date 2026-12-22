@@ -160,6 +160,9 @@ pub struct LocalUserPrefs {
     /// A local name for this user, shown beside their real one in the roster and the Talking UI, as upstream does
     /// by default. The chat keeps the real name.
     pub nickname: Option<String>,
+    /// The name this user had when they were added as a friend; `None` for whoever is not one. The server knows nothing
+    /// of friends.
+    pub friend_name: Option<String>,
     /// Local playback gain multiplier for this user's incoming voice (STEP 8.1's "Local Volume" menu
     /// item), `1.0` = unchanged. Independent of `local_mute` — see that field's doc. Wired the same way
     /// as Local Mute: `net::bridge::ConnectionCommand::SetLocalVolume` updates a plain `HashMap<u32,
@@ -167,9 +170,38 @@ pub struct LocalUserPrefs {
     pub local_volume: f32,
 }
 
+/// The name shown beside a user's current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherName<'a> {
+    /// The one the local user gave them.
+    Nickname(&'a str),
+    /// The one a friend had when they were added, if they have changed it.
+    AddedAs(&'a str),
+}
+
+impl<'a> OtherName<'a> {
+    pub fn text(self) -> &'a str {
+        match self {
+            Self::Nickname(name) | Self::AddedAs(name) => name,
+        }
+    }
+}
+
+impl LocalUserPrefs {
+    pub fn is_friend(&self) -> bool {
+        self.friend_name.is_some()
+    }
+
+    /// What to show beside `current_name`, which itself is always shown. A nickname already says who a renamed friend is.
+    pub fn other_name(&self, current_name: &str) -> Option<OtherName<'_>> {
+        let added_as = || self.friend_name.as_deref().filter(|name| *name != current_name).map(OtherName::AddedAs);
+        self.nickname.as_deref().map(OtherName::Nickname).or_else(added_as)
+    }
+}
+
 impl Default for LocalUserPrefs {
     fn default() -> Self {
-        Self { local_mute: false, local_ignore: false, local_ignore_tts: false, nickname: None, local_volume: 1.0 }
+        Self { local_mute: false, local_ignore: false, local_ignore_tts: false, nickname: None, friend_name: None, local_volume: 1.0 }
     }
 }
 
@@ -1002,6 +1034,21 @@ mod tests {
 
         let reopened = SettingsStore::at(path);
         assert_eq!(reopened.local_user_prefs("abc123"), prefs);
+    }
+
+    #[test]
+    fn a_friend_is_remembered_with_the_name_they_had() {
+        let friend = LocalUserPrefs { friend_name: Some("bob".to_string()), ..Default::default() };
+        assert!(friend.is_friend());
+        assert_eq!(friend.other_name("bob"), None);
+        assert_eq!(friend.other_name("robert"), Some(OtherName::AddedAs("bob")));
+        let named = LocalUserPrefs { nickname: Some("Bobby".to_string()), ..friend };
+        assert_eq!(named.other_name("robert"), Some(OtherName::Nickname("Bobby")));
+
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+        SettingsStore::at(path.clone()).set_local_user_prefs("abc123", named.clone());
+        assert_eq!(SettingsStore::at(path).local_user_prefs("abc123"), named);
     }
 
     /// A hash never explicitly set reads back as an all-default `LocalUserPrefs`, not an error/panic.

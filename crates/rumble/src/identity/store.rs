@@ -320,6 +320,14 @@ impl IdentityStore {
         Ok(Identity { label, cert_der, key_der })
     }
 
+    /// Writes a copy of the identity at `path` to `destination`, in the format the official client also imports. Like the
+    /// copies of that client it has no password, so the file is readable only by the current user.
+    pub fn export(&self, path: &Path, destination: &Path) -> Result<(), IdentityError> {
+        let identity = self.load(path)?;
+        let bytes = pkcs12::write(&identity.label, &identity.cert_der, &identity.key_der)?;
+        Ok(crate::secure_fs::write_private(destination, &bytes)?)
+    }
+
     /// Deletes an identity — its file, plus its Keychain entry if it has one (best-effort: a missing
     /// or already-gone Keychain entry doesn't fail the deletion, since the file is the primary record
     /// of the identity's existence).
@@ -511,6 +519,25 @@ mod tests {
         assert_eq!(listed[0].path, generated.path);
         assert_eq!(store.load(&listed[0].path).unwrap().cert_der, original.cert_der);
         assert_eq!(store.load(&listed[0].path).unwrap().key_der, original.key_der);
+    }
+
+    #[test]
+    fn an_exported_copy_can_be_imported_and_is_private() {
+        let (store, dir) = temp_store();
+        let generated = store.generate("test-identity", CertificateSubject::default()).unwrap();
+        let original = store.load(&generated.path).unwrap();
+        let copy = dir.path().join("copy.p12");
+        store.export(&generated.path, &copy).unwrap();
+
+        let (other_store, _other_dir) = temp_store();
+        let imported = crate::identity::import_official_backup(&other_store, &copy, "", "imported").unwrap();
+        assert_eq!((&imported.cert_der, &imported.key_der), (&original.cert_der, &original.key_der));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(store.export(&dir.path().join("gone.p12"), &copy).is_err());
     }
 
     #[test]

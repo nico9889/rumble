@@ -40,7 +40,7 @@ use mumble_client::permissions::Permissions;
 use crate::net::{ContentRequest, FallbackReason, NetworkBridge, TransmitMode, TransportTransition, VoiceTransportState};
 use crate::sound::{SoundEngine, SoundEvent};
 use crate::state::{
-    forget_channels, forget_session, Channel, KeyCombo, LocalUserPrefs, Roster, RowFilters, RowKind, SettingsStore, ShortcutAction, User,
+    forget_channels, forget_session, Channel, KeyCombo, LocalUserPrefs, OtherName, Roster, RowFilters, RowKind, SettingsStore, ShortcutAction, User,
 };
 use crate::ui::colors::TransportIconTone;
 use crate::ui::ChatView;
@@ -908,9 +908,10 @@ struct ChannelMarks {
 /// either); other rows never do.
 pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool, prefs: &LocalUserPrefs, transport: Option<VoiceTransportState>) -> String {
     let mut label = user.name.clone();
-    if let Some(nickname) = &prefs.nickname {
-        label.push_str(", nickname ");
-        label.push_str(nickname);
+    match prefs.other_name(&user.name) {
+        Some(OtherName::Nickname(name)) => label.push_str(&format!(", nickname {name}")),
+        Some(OtherName::AddedAs(name)) => label.push_str(&format!(", added as {name}")),
+        None => {}
     }
     if is_self {
         label.push_str(" (you)");
@@ -1150,7 +1151,7 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                         // STEP 9.5 (F08): a talking user's name is also bold, so the state isn't carried by
                         // the ring's colour alone (the row's accessible name says "talking" too).
                         .child(div().when(talking, |el| el.font_weight(FontWeight::BOLD)).child(name.clone()))
-                        .children(prefs.nickname.clone().map(|nickname| div().text_color(cx.theme().muted_foreground).child(nickname)))
+                        .children(prefs.other_name(&name).map(|other| div().text_color(cx.theme().muted_foreground).child(other.text().to_string())))
                         .children(
                             user.is_some_and(|user| user.comment.exists())
                                 .then(|| details_icon(row_kind, "Comment", cx.theme().muted_foreground, view.clone())),
@@ -1346,6 +1347,10 @@ mod tests {
         assert_eq!(user_row_label(&bob, false, &muted, None), "bob, muted, muted for me");
         let named = LocalUserPrefs { nickname: Some("Robert".to_string()), ..Default::default() };
         assert_eq!(user_row_label(&bob, false, &named, None), "bob, nickname Robert, muted");
+        let friend = LocalUserPrefs { friend_name: Some("bob".to_string()), ..Default::default() };
+        assert_eq!(user_row_label(&bob, false, &friend, None), "bob, muted, friend");
+        let renamed = LocalUserPrefs { friend_name: Some("rob".to_string()), ..Default::default() };
+        assert_eq!(user_row_label(&bob, false, &renamed, None), "bob, added as rob, muted, friend");
         let both = LocalUserPrefs { local_ignore: true, ..muted };
         assert_eq!(user_row_label(&bob, false, &both, None), "bob, muted, muted for me, messages ignored");
     }

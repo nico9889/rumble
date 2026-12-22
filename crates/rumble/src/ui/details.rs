@@ -193,12 +193,12 @@ impl DetailsPanel {
     }
 
     fn user_content(&self, user: &User, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let nickname = self.roster.read(cx).effective_local_prefs(cx, user.session, user.cert_hash.as_deref()).nickname;
+        let prefs = self.roster.read(cx).effective_local_prefs(cx, user.session, user.cert_hash.as_deref());
         let mut content = vec![v_flex()
             .gap_2()
             .children(user.avatar.value().map(picture))
             .child(heading(&user.name))
-            .children(nickname.map(|nickname| div().text_color(cx.theme().muted_foreground).child(nickname)))
+            .children(prefs.other_name(&user.name).map(|other| div().text_color(cx.theme().muted_foreground).child(other.text().to_string())))
             .into_any_element()];
         content.extend(self.text_content(&user.comment, cx));
         let mut facts = vec![("Registered", if user.user_id.is_some() { "Yes" } else { "No" }.to_string())];
