@@ -18,7 +18,7 @@ impl WindowGeometry {
     /// `bounds` should be the *restore* rect (`WindowBounds::get_bounds()`) — meaningful even if the
     /// window was maximized/fullscreen at the moment of capture (both variants carry the restore size,
     /// not the live one, per `gpui::WindowBounds`'s own doc). Only ever restored as `WindowBounds::
-    /// Windowed` (see `main.rs`) — deliberately not also remembering maximized/fullscreen state, out of
+    /// Windowed` (see `ui/main_window.rs`) — deliberately not also remembering maximized/fullscreen state, out of
     /// scope for this STEP's "remember size/position" ask.
     pub fn from_bounds(bounds: Bounds<Pixels>) -> Self {
         Self { x: bounds.origin.x.into(), y: bounds.origin.y.into(), width: bounds.size.width.into(), height: bounds.size.height.into() }

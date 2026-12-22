@@ -149,7 +149,7 @@ fn show(roster: Entity<RosterView>, on_close: Rc<dyn Fn(&mut App)>, cx: &mut App
             kind: WindowKind::Floating,
             window_background: WindowBackgroundAppearance::Opaque,
             // Client-side decorations: same rationale as `RumbleWindow`'s own main window (see
-            // `main.rs`) — without this, `window_border()` below draws no resize hitboxes/shadow at all
+            // `ui/main_window.rs`) — without this, `window_border()` below draws no resize hitboxes/shadow at all
             // on a compositor without server-side decoration support (this dev environment).
             window_decorations: Some(WindowDecorations::Client),
             ..Default::default()
@@ -168,10 +168,10 @@ struct TalkingUiWindow {
     /// through `hide()` directly and never touches this) so the persisted setting and the menu's
     /// checkmark stay in sync no matter which of the two the user actually clicks.
     on_close: Rc<dyn Fn(&mut App)>,
-    /// Repaints this window whenever the roster changes (any `NetEvent` fold in `main.rs` that calls
+    /// Repaints this window whenever the roster changes (any `NetEvent` fold in `event_loop.rs` that calls
     /// `cx.notify()` on the roster entity — in particular `NetEvent::TalkingChanged`) — `cx.observe`
     /// fires regardless of which window owns the observed entity, so this needs no wiring on
-    /// `main.rs`'s side beyond already-existing `cx.notify()` calls.
+    /// `event_loop.rs`'s side beyond already-existing `cx.notify()` calls.
     _subscription: Subscription,
 }
 

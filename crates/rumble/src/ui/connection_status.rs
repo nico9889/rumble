@@ -4,7 +4,7 @@
 //! `state::ConnectionState` only knows connected/disconnected/error and has no server name — the network
 //! bridge's events never carry one. This status adds what the UI needs on top of the same `NetEvent`
 //! stream: [`begin_connecting`] records the target when the user clicks Connect (`ui::server_list`, or
-//! Trust in `ui::cert_trust`), and `main.rs`'s event loop folds every event through [`apply_event`].
+//! Trust in `ui::cert_trust`), and the event loop (`event_loop.rs`) folds every event through [`apply_event`].
 //!
 //! Kept as a `gpui::Global` because three windows read it (main window title and status line, Server List
 //! rows and error, the compose placeholder via the roster), and none of them owns the others. Views that

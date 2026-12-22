@@ -24,6 +24,7 @@ mod facts;
 mod image_actions;
 pub mod image_viewer;
 pub mod keystroke_capture;
+pub mod main_window;
 mod message_box;
 mod message_dialog;
 mod number_field;
