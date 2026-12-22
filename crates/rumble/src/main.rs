@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -8,6 +9,7 @@ use gpui::{
     WindowOptions, div, prelude::*, px, size,
 };
 use gpui_component::menu::AppMenuBar;
+use gpui_component::notification::Notification;
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{Root, Theme, ThemeRegistry, TitleBar, WindowExt, h_flex, v_flex};
 
@@ -87,12 +89,17 @@ struct RumbleWindow {
     /// optimistically from the key edge itself (see `sound::SoundEvent::PttOn`'s doc: no server echo
     /// exists for either, same reasoning as `SelfMute`/`SelfDeaf`).
     sound_engine: Rc<Option<SoundEngine>>,
+    /// The `Hold` shortcuts engaged now, with the key that ends each.
+    held: BTreeMap<ShortcutAction, String>,
     /// UX-03 (STEP 9.5): the OS window title last set, so `render` only calls `set_window_title` on change.
     window_title: String,
     /// Keeps the system-appearance observer (see `new`) alive for the window's lifetime — dropping a
     /// `Subscription` cancels it.
     _subscriptions: Vec<Subscription>,
 }
+
+/// What a press of the volume shortcuts adds or takes away, as in the official client.
+const VOLUME_STEP: f32 = 0.1;
 
 impl RumbleWindow {
     fn new(
@@ -114,6 +121,15 @@ impl RumbleWindow {
         let appearance_subscription = window.observe_window_appearance(|window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
         });
+        // A key let go of in another window never says so here: without this, the user would keep talking, or stay
+        // muted, without knowing.
+        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                for action in std::mem::take(&mut this.held).into_keys() {
+                    this.release_shortcut(action, cx);
+                }
+            }
+        });
         // UX-03 (STEP 9.5): the title bar shows `ui::connection_status`, which other windows also change.
         let status_subscription = ui::connection_status::observe(cx);
         let details = cx.new(|cx| ui::DetailsPanel::new(roster.clone(), net_bridge.clone(), cx));
@@ -134,8 +150,9 @@ impl RumbleWindow {
             net_bridge,
             sound_engine,
             app_menu_bar,
+            held: BTreeMap::new(),
             window_title: String::new(),
-            _subscriptions: vec![appearance_subscription, status_subscription, roster_subscription, settings_subscription, details_subscription],
+            _subscriptions: vec![activation_subscription, appearance_subscription, status_subscription, roster_subscription, settings_subscription, details_subscription],
         }
     }
 
@@ -175,12 +192,30 @@ impl RumbleWindow {
             ShortcutAction::ClearLog => {
                 self.chat.update(cx, |view, cx| view.clear_log(cx));
             }
+            ShortcutAction::PushToMute => self.set_push_to_mute(true, cx),
+            ShortcutAction::VolumeUp => self.change_output_volume(VOLUME_STEP, window, cx),
+            ShortcutAction::VolumeDown => self.change_output_volume(-VOLUME_STEP, window, cx),
         }
     }
 
-    /// STEP 9: the key-up edge — only ever called for `Hold` actions (see `on_key_up`'s own filter), and
-    /// `PushToTalk` is the only one that exists today.
-    fn release_shortcut(&mut self, action: ShortcutAction, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn set_push_to_mute(&mut self, held: bool, cx: &mut Context<Self>) {
+        self.net_bridge.set_push_to_mute(held);
+        self.roster.update(cx, |view, cx| view.set_push_to_mute(held, cx));
+    }
+
+    /// Changes the output volume and shows the new one, which nothing else in this window does.
+    fn change_output_volume(&mut self, step: f32, window: &mut Window, cx: &mut Context<Self>) {
+        struct OutputVolumeNotice;
+        let output = self.net_bridge.output_volume();
+        output.set(((output.value() + step) / VOLUME_STEP).round() * VOLUME_STEP);
+        let volume = output.value();
+        cx.global_mut::<state::SettingsStore>().set_output_volume(volume);
+        let notice = Notification::new().id::<OutputVolumeNotice>().message(format!("Output volume {}", ui::percent_text(volume)));
+        window.push_notification(notice, cx);
+    }
+
+    /// STEP 9: the key-up edge — only ever called for the `Hold` actions in `held`.
+    fn release_shortcut(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
         match action {
             ShortcutAction::PushToTalk => {
                 self.net_bridge.set_push_to_talk(false);
@@ -188,13 +223,16 @@ impl RumbleWindow {
                     engine.play(SoundEvent::PttOff);
                 }
             }
+            ShortcutAction::PushToMute => self.set_push_to_mute(false, cx),
             ShortcutAction::MuteSelf
             | ShortcutAction::DeafenSelf
             | ShortcutAction::ToggleTalkingUi
             | ShortcutAction::ServerDisconnect
             | ShortcutAction::OpenSettings
             | ShortcutAction::CycleTransmitMode
-            | ShortcutAction::ClearLog => {
+            | ShortcutAction::ClearLog
+            | ShortcutAction::VolumeUp
+            | ShortcutAction::VolumeDown => {
                 debug_assert!(false, "{action:?} is not a Hold action, release_shortcut should never be called for it");
             }
         }
@@ -262,26 +300,19 @@ impl Render for RumbleWindow {
                         continue;
                     }
                     if combo.matches(&event.keystroke) {
+                        if action.trigger_kind() == TriggerKind::Hold {
+                            this.held.insert(action, combo.key.clone());
+                        }
                         this.fire_shortcut(action, window, cx);
                     }
                 }
             }))
-            // Release is processed regardless of compose-box focus — unlike key-down, it never starts a
-            // new side effect (only `PushToTalk`, the one `Hold` action, does anything here at all, and
-            // it only stops audio already in flight), so there is nothing to suppress; suppressing it
-            // would instead risk PTT getting stuck engaged if focus moved to the compose box mid-hold.
-            //
-            // Known limitation of matching modifiers on release too: if a combo has modifiers (e.g.
-            // Ctrl+F8) and the user releases Ctrl before F8, this key-up's `modifiers` no longer equals
-            // the recorded combo and PTT can get stuck engaged until F8 is pressed and released again.
-            // Not addressed here (would need extra "is PTT currently engaged" state this window doesn't
-            // otherwise track) — the zero-modifier default this replaces never had the problem.
-            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
-                let shortcuts = cx.global::<state::SettingsStore>().settings().shortcuts.clone();
-                for (action, combo) in shortcuts {
-                    if action.trigger_kind() == TriggerKind::Hold && combo.matches(&event.keystroke) {
-                        this.release_shortcut(action, window, cx);
-                    }
+            // The end of a `Hold` action never starts anything, so it is processed while composing too. Only the key
+            // counts, not its modifiers: they may be let go of first.
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _window, cx| {
+                let ended = this.held.extract_if(.., |_, key| *key == event.keystroke.key);
+                for (action, _) in ended.collect::<Vec<_>>() {
+                    this.release_shortcut(action, cx);
                 }
             }))
             .child(
@@ -401,6 +432,14 @@ fn connection_status_element(
     )
 }
 
+fn voice_limited_text(limit: u32, bitrate: u32) -> String {
+    format!(
+        "This server allows {} for each user. Your voice is sent at a lower quality, {}.",
+        ui::bandwidth_text(limit),
+        ui::bandwidth_text(bitrate)
+    )
+}
+
 /// Plays each roster event's sound and folds its message into the chat log — shared tail of
 /// `NetEvent::UserState`/`NetEvent::UserRemove` handling below, which only differ in which `Roster`
 /// method produced `events`.
@@ -494,13 +533,14 @@ fn main() {
         net_bridge.seed_self_audio(net::SelfAudioState { mute: settings_snapshot.self_mute, deaf: settings_snapshot.self_deaf });
         net_bridge.seed_force_tcp(settings_snapshot.force_tcp);
         net_bridge.seed_auto_reconnect(settings_snapshot.auto_reconnect);
+        net_bridge.output_volume().set(settings_snapshot.output_volume);
         let net_bridge = Rc::new(net_bridge);
         // Best-effort: a missing/unavailable audio output device must not prevent the app from
         // starting, only silence notification sounds. `Rc`-wrapped so both this event loop and
         // `RosterView`'s mute/deafen toolbar (which plays its `SelfMute`/`SelfDeaf`-family sounds
         // optimistically from the click itself, not from the server echo — see that module's doc) share
         // the one output stream.
-        let sound_engine = Rc::new(SoundEngine::new().ok());
+        let sound_engine = Rc::new(SoundEngine::new(net_bridge.output_volume().clone()).ok());
 
         let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), sound_engine.clone(), settings_snapshot.self_mute, settings_snapshot.self_deaf, cx));
 
@@ -900,6 +940,13 @@ fn main() {
                         let welcome_text = welcome_text.clone();
                         chat.update(cx, |view, cx| {
                             view.push_sanitized_system_message(&welcome_text);
+                            cx.notify();
+                        });
+                    }
+                    NetEvent::VoiceLimited { limit, bitrate } => {
+                        let text = voice_limited_text(*limit, *bitrate);
+                        chat.update(cx, |view, cx| {
+                            view.push_system_message(text);
                             cx.notify();
                         });
                     }

@@ -1,6 +1,7 @@
 # WP-R09: listening and volume (wave 6, STEP 9.22)
 
-**Status: proposed** (2026-12-22). Waits for the owner's answers in section 6.
+**Status: accepted** (owner, 2026-12-22): D-1, D-2, D-4 and D-5 as recommended; D-3 as recommended but with a better icon than an
+ear, to be shown to the owner before the second build. First build done, log in `STEP_9.22_listening_and_volume.md`.
 
 Wave 6 of `WP-R04-parity-waves.md`: master output volume, push to mute, quieter others while someone talks, Ctrl and wheel on
 a user, listened channels in the tree with their volume. The server's bandwidth limit, found missing in STEP 9.21, is
@@ -61,7 +62,7 @@ bot's version, so nothing changes for it until it moves the pin; its main sessio
 - **One gain per speaker and block**, computed in one pure function: the user's volume, the packet's adjustment, the
   priority speaker, the listened channel. The mixer keeps receiving a map, now filled with the result. No allocation is
   added to the audio path.
-- **No clicks.** A gain that changes goes to its new value across one 10 ms block instead of jumping.
+- **No clicks.** A gain that changes goes to its new value across one 20 ms block instead of jumping.
 - **The output volume** is applied before the clamp and before the echo canceller's reference, which must hear what the
   loudspeaker plays. `sound::SoundEngine` takes the same value.
 - **The network task** learns who is a priority speaker, and who is in one's own channel, from the messages it already
@@ -119,7 +120,7 @@ sound card, so levels are measured in tests and not heard.
    narrow bar.
 
 **D-3. Listened channels in the tree.**
-1. **(recommended)** As upstream: under a listened channel there is a row with an ear icon and the name of who listens,
+1. **(recommended)** As upstream: under a listened channel there is a row with an ear icon (another icon, owner) and the name of who listens,
    also for the others. One sees who can hear a channel, and one's own row has the menu with the volume.
 2. Only an ear icon on the row of the channels one listens to, with the volume in the channel's menu. The tree stays
    shorter, but it does not show which others are listening.

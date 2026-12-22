@@ -281,6 +281,7 @@ fn render_talker(user: &User, prefs: &LocalUserPrefs, cx: &App) -> impl IntoElem
                 .chain(super::local_pref_icons(prefs).map(|icon| icon.path))
                 .map(|path| Icon::empty().path(path).text_color(cx.theme().muted_foreground)),
         )
+        .children(super::local_volume_tag(prefs, cx))
 }
 
 #[cfg(test)]

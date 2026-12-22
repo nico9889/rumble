@@ -19,7 +19,7 @@ pub(super) fn fact_list(facts: Vec<(&'static str, String)>, cx: &App) -> AnyElem
         .into_any_element()
 }
 
-pub(super) fn bandwidth_text(bits_per_second: u32) -> String {
+pub(crate) fn bandwidth_text(bits_per_second: u32) -> String {
     format!("{:.1} kbit/s", bits_per_second as f32 / 1000.0)
 }
 

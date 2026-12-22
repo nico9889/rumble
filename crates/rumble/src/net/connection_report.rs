@@ -88,6 +88,10 @@ impl ServerFacts {
         self.max_bandwidth = config.max_bandwidth.filter(|bits| *bits > 0).or(self.max_bandwidth);
     }
 
+    pub(super) fn max_bandwidth(&self) -> Option<u32> {
+        self.max_bandwidth
+    }
+
     pub(super) fn report(&self) -> ConnectionReport {
         ConnectionReport {
             version: self.version.clone(),

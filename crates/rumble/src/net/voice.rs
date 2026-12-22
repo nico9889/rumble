@@ -278,6 +278,10 @@ pub struct VoiceOptions {
     /// [`VoiceOptions::resolved_preset`]'s doc for the one condition (>= 64000bps) it actually changes
     /// anything under.
     pub low_delay_mode: bool,
+    /// Upstream's `bAttenuateUsersOnPrioritySpeak`: the others play lower while the local user talks as a
+    /// priority speaker.
+    #[serde(default)]
+    pub lower_others_with_priority: bool,
 }
 
 impl VoiceOptions {
@@ -300,6 +304,27 @@ impl VoiceOptions {
         // One more byte for each 10 ms of audio.
         let overhead = (HEADERS + frame_ms / 10) * 8 * 1000 / frame_ms.max(1);
         u32::try_from(overhead).unwrap_or(u32::MAX).saturating_add(bitrate.max(0).unsigned_abs())
+    }
+
+    /// These options within what the server lets one user take, in bits per second, changed only as far as needed: the
+    /// server drops the voice above its limit. The steps are those of the official client
+    /// (`AudioInput::adjustBandwidth`), which does not go below 8 kbit/s whatever the limit.
+    pub fn within_bandwidth(self, limit: Option<u32>) -> Self {
+        const LOWEST_BITRATE: i32 = 8_000;
+        let Some(limit) = limit.filter(|limit| self.network_bandwidth() > *limit) else { return self };
+        let (bitrate, frame_ms) = self.effective_bitrate_and_frame_ms();
+        let frame_ms = match frame_ms {
+            ..=40 if limit <= 32_000 => 40,
+            10 if limit <= 64_000 => 20,
+            20 if limit <= 48_000 => 40,
+            other => other,
+        };
+        let mut limited =
+            Self { quality_preset: QualityPreset::Custom, custom_bitrate_bps: bitrate, custom_frame_duration_ms: frame_ms, ..self };
+        while limited.custom_bitrate_bps > LOWEST_BITRATE && limited.network_bandwidth() > limit {
+            limited.custom_bitrate_bps = (limited.custom_bitrate_bps - 1_000).max(LOWEST_BITRATE);
+        }
+        limited
     }
 
     /// Mirrors `AudioInput::AudioInput`'s three-way `opusState` selection (READ-ONLY reference,
@@ -345,6 +370,7 @@ impl Default for VoiceOptions {
             custom_bitrate_bps: 40_000,
             custom_frame_duration_ms: 20,
             low_delay_mode: true,
+            lower_others_with_priority: false,
         }
     }
 }
@@ -611,6 +637,8 @@ pub struct VoicePath {
     /// (see `drain_capture`'s own doc: "useful even while nothing is being sent, e.g. watching the bar
     /// react before pressing PTT"), same reasoning applies while muted.
     self_mute: bool,
+    /// The push-to-mute key is held: silent like [`Self::self_mute`], but nobody is told.
+    push_to_mute: bool,
     /// STEP 7.5: reused downmix scratch for [`Self::should_transmit`]'s `Voice` branch — the VAD model
     /// is mono-only (`audio::vad::Vad`, not re-architected by this STEP), so a stereo capture's
     /// interleaved frame is downmixed to mono here before analysis. Only ever populated when
@@ -623,6 +651,12 @@ pub struct VoicePath {
     packet_scratch: BytesMut,
     /// Reused 20 ms capture frame of [`Self::drain_capture`] (CLAUDE.md hot-path rule).
     capture_scratch: Vec<i16>,
+}
+
+/// The samples of each channel in a packet of `frame_ms`, and how far it moves the frame number, which counts 10 ms.
+fn packetization(frame_ms: u64) -> (usize, u64) {
+    let units = frame_ms / 10;
+    (SAMPLES_PER_10MS * units as usize, units)
 }
 
 impl VoicePath {
@@ -669,6 +703,7 @@ impl VoicePath {
         let socket = UdpSocket::bind(udp_bind_addr_for(setup.peer)).await.map_err(VoiceStartError::Io)?;
         socket.connect(setup.peer).await.map_err(VoiceStartError::Io)?;
 
+        let (packet_samples, frame_number_step) = packetization(frame_duration_ms);
         let transmit_mode = options.transmit_mode;
         let (vad, vad_gate) = match transmit_mode {
             TransmitMode::Voice => (Some(Vad::new(SAMPLE_RATE)), Some(VadGate::new(options.vad_threshold))),
@@ -698,12 +733,12 @@ impl VoicePath {
                 resync: ResyncRule::new(ClockInstant::now()),
                 transport: TransportPolicy::new(transport_mode(transport.force_tcp), transport.udp_known_broken, ClockInstant::now()),
                 frame_number: 0,
-                frame_number_step: frame_duration_ms / 10,
+                frame_number_step,
                 jitter,
                 known_sessions: HashSet::new(),
                 capture_drain: CaptureDrain::new(channels),
                 packet_acc: Vec::new(),
-                packet_samples: SAMPLES_PER_10MS * (frame_duration_ms / 10) as usize,
+                packet_samples,
                 channels,
                 dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db),
                 was_talking: false,
@@ -717,6 +752,7 @@ impl VoicePath {
                 packet_scratch: BytesMut::with_capacity(MAX_UDP_PACKET_SIZE),
                 capture_scratch: Vec::new(),
                 self_mute: false,
+                push_to_mute: false,
             },
         ))
     }
@@ -727,6 +763,11 @@ impl VoicePath {
     /// sends the `UserState` delta to the server.
     pub fn set_self_mute(&mut self, muted: bool) {
         self.self_mute = muted;
+    }
+
+    /// Silences the microphone while the push-to-mute key is held.
+    pub fn set_push_to_mute(&mut self, held: bool) {
+        self.push_to_mute = held;
     }
 
     /// STEP 7.1: applies a new [`VoiceOptions`] to this already-running connection — the hot-apply half
@@ -773,16 +814,8 @@ impl VoicePath {
     /// (bitrate preserved across the rebuild), still without touching `crypt`/`decoders` — this
     /// `VoicePath::update_options` call site is unchanged, the fix is entirely inside `librumble`.
     ///
-    /// **Still not hot-applied, for a genuinely different reason**: `custom_frame_duration_ms`
-    /// (packetization) — this was never an `Encoder` limitation to begin with. Packet duration only
-    /// ever drove *this struct's own* bookkeeping (`packet_samples`, `frame_number_step`, both computed
-    /// once in [`Self::start`] and threaded through `drain_capture`'s accumulation into `packet_acc`) —
-    /// changing it mid-call needs `VoicePath` itself to support re-deriving those and re-slicing
-    /// whatever's already sitting in `packet_acc` at the old duration, not a `librumble` accessor.
-    /// Left as a known follow-up rather than done here: switching quality preset mid-call now changes
-    /// the *encoded* bitrate/application-mode immediately but keeps sending at the *old* packet
-    /// duration until the next connection — e.g. Low→Ultra hot-applies the bitrate/`LowDelay`-vs-`Voip`
-    /// choice but keeps 60ms packets, not the 10ms `Ultra` calls for, until reconnect.
+    /// The packet duration (STEP 9.22) needs no more than the two values that count samples and frames: whatever sits
+    /// in `packet_acc` is cut at the new length.
     pub fn update_options(&mut self, options: VoiceOptions) {
         self.transmit_mode = options.transmit_mode;
         self.vad_threshold = options.vad_threshold;
@@ -803,7 +836,8 @@ impl VoicePath {
         // only fail on a genuinely invalid value (out-of-range bitrate), which `VoiceOptions`'s own
         // construction shouldn't be able to produce — same "should never happen, don't crash the call
         // over it" treatment as every other best-effort path in this module.
-        let (bitrate_bps, _frame_duration_ms) = options.effective_bitrate_and_frame_ms();
+        let (bitrate_bps, frame_duration_ms) = options.effective_bitrate_and_frame_ms();
+        (self.packet_samples, self.frame_number_step) = packetization(frame_duration_ms);
         if let Err(e) = self.session.set_encoder_bitrate(Bitrate::Bits(bitrate_bps)) {
             tracing::warn!("failed to hot-apply voice bitrate: {e}");
         }
@@ -916,7 +950,7 @@ impl VoicePath {
             // `should_transmit` itself (and its `set_vad` publish) is skipped entirely while muted, not
             // just its result discarded, so the VAD reading simply freezes rather than tracking mic
             // input nobody's decision depends on anymore.
-            transmitting = !self.self_mute && self.should_transmit(&scratch, ptt_down);
+            transmitting = !self.self_mute && !self.push_to_mute && self.should_transmit(&scratch, ptt_down);
             if transmitting {
                 self.dsp.apply_gain(&mut scratch);
                 self.packet_acc.append(&mut scratch);
@@ -2081,16 +2115,68 @@ mod tests {
     }
 
     #[test]
-    fn update_options_leaves_packetization_untouched_on_a_live_connection() {
-        // Documents the STEP 7.3 deviation explained on `update_options`'s own doc: quality/latency
-        // settings only take effect on the *next* connect, never on one already running.
-        let packet_samples = crate::audio::SAMPLES_PER_10MS * 6; // Low-shaped connection
-        let mut path = test_voice_path_with_packetization(packet_samples, 6, 1);
+    fn a_new_packet_duration_applies_to_a_running_connection() {
+        let ten_ms = crate::audio::SAMPLES_PER_10MS;
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(ten_ms * 12);
+        let mut path = test_voice_path_with_packetization(ten_ms * 6, 6, 1);
+        path.transmit_mode = TransmitMode::Continuous;
+        for _ in 0..ten_ms * 4 {
+            producer.push(3).unwrap();
+        }
+        assert!(drain(&mut path, &mut consumer, false, Instant::now()).is_empty(), "40 ms wait for a packet of 60");
 
-        path.update_options(VoiceOptions { quality_preset: QualityPreset::Ultra, ..Default::default() });
+        path.update_options(VoiceOptions {
+            transmit_mode: TransmitMode::Continuous,
+            quality_preset: QualityPreset::Ultra,
+            aec_enabled: false,
+            ..Default::default()
+        });
+        for _ in 0..ten_ms * 2 {
+            producer.push(3).unwrap();
+        }
+        let frames = drain(&mut path, &mut consumer, false, Instant::now());
+        assert_eq!(frames.iter().map(|(pcm, _)| pcm.len()).collect::<Vec<_>>(), [ten_ms; 6]);
+        assert_eq!(path.frame_number_step, 1);
+    }
 
-        assert_eq!(path.packet_samples, packet_samples);
-        assert_eq!(path.frame_number_step, 6);
+    #[test]
+    fn push_to_mute_silences_every_transmit_mode_and_ends_the_spurt() {
+        for mode in [TransmitMode::Ptt, TransmitMode::Continuous] {
+            let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+            let mut path = test_voice_path();
+            path.transmit_mode = mode;
+            let mut talk = |path: &mut VoicePath| {
+                for _ in 0..crate::audio::FRAME_SAMPLES {
+                    producer.push(3).unwrap();
+                }
+                drain(path, &mut consumer, true, Instant::now())
+            };
+            assert_eq!(talk(&mut path).len(), 1);
+            path.set_push_to_mute(true);
+            talk(&mut path);
+            assert!(!path.is_transmitting(), "{mode:?}");
+            assert!(talk(&mut path).is_empty(), "{mode:?}");
+            path.set_push_to_mute(false);
+            assert_eq!(talk(&mut path).len(), 1, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn quality_goes_down_only_as_much_as_the_server_requires() {
+        let balanced = VoiceOptions::default();
+        let within = |options: VoiceOptions, limit| options.within_bandwidth(Some(limit)).effective_bitrate_and_frame_ms();
+        assert_eq!(balanced.within_bandwidth(None), balanced);
+        assert_eq!(balanced.within_bandwidth(Some(54_800)), balanced, "exactly at the limit");
+        assert_eq!(within(balanced, 50_000), (35_000, 20));
+        assert_eq!(within(balanced, 48_000), (40_000, 40), "longer packets are enough");
+        assert_eq!(within(balanced, 32_000), (24_000, 40));
+        let ultra = VoiceOptions { quality_preset: QualityPreset::Ultra, ..Default::default() };
+        assert_eq!(within(ultra, 72_000), (43_000, 10));
+        assert_eq!(within(ultra, 64_000), (49_000, 20));
+        assert_eq!(within(ultra, 1), (8_000, 40), "never below 8 kbit/s");
+        for limit in (16_000..100_000).step_by(1_000) {
+            assert!(ultra.within_bandwidth(Some(limit)).network_bandwidth() <= limit, "{limit}");
+        }
     }
 
     /// STEP 7.5: `drain_capture` on a stereo (`channels == 2`) connection must treat the ring/`packet_acc`
@@ -2490,7 +2576,7 @@ mod tests {
             let mut held = None;
             let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
             let mut block = Vec::new();
-            let (muted, volumes) = (std::collections::HashSet::new(), std::collections::HashMap::new());
+            let levels = crate::audio::levels::VoiceLevels::default();
             let (mut incoming, mut render, mut changes) = (AllocTally::default(), AllocTally::default(), AllocTally::default());
             let (mut audio, mut pings) = (0, 0);
             let t0 = Instant::now();
@@ -2516,7 +2602,7 @@ mod tests {
                     }
                 }
                 let (n, contributors) =
-                    crate::alloc_count::count(|| mixer.render(path.jitter_mut(), now, &mut block, &muted, &volumes));
+                    crate::alloc_count::count(|| mixer.render(path.jitter_mut(), now, &mut block, &levels, 1.0));
                 if measured {
                     render.add(n);
                     assert_eq!(contributors, 3, "tick {tick}: all three speakers must be playing");
@@ -2548,7 +2634,7 @@ mod tests {
         let pcm = alloc_sine(0.05);
         let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
         let mut block = Vec::new();
-        let (muted, volumes) = (std::collections::HashSet::new(), std::collections::HashMap::new());
+        let levels = crate::audio::levels::VoiceLevels::default();
         let t0 = Instant::now();
         let mut tick = 0u64;
         let mut per_spurt = Vec::new();
@@ -2574,7 +2660,7 @@ mod tests {
                 tick += 1;
                 let (n, changes) = crate::alloc_count::count(|| {
                     path.handle_incoming(&packet, Transport::Udp, ClockInstant::from_std(now));
-                    mixer.render(path.jitter_mut(), now, &mut block, &muted, &volumes);
+                    mixer.render(path.jitter_mut(), now, &mut block, &levels, 1.0);
                     path.jitter_mut().take_talking_changes()
                 });
                 talking.extend(changes);
@@ -2590,7 +2676,7 @@ mod tests {
                 let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * tick);
                 tick += 1;
                 let (n, changes) = crate::alloc_count::count(|| {
-                    mixer.render(path.jitter_mut(), now, &mut block, &muted, &volumes);
+                    mixer.render(path.jitter_mut(), now, &mut block, &levels, 1.0);
                     path.jitter_mut().take_talking_changes()
                 });
                 edges += n;
@@ -2687,6 +2773,7 @@ mod tests {
             packet_scratch: BytesMut::with_capacity(MAX_UDP_PACKET_SIZE),
             capture_scratch: Vec::new(),
             self_mute: false,
+                push_to_mute: false,
         }
     }
 

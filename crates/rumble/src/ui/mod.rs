@@ -42,8 +42,10 @@ pub fn init(cx: &mut gpui::App) {
     rich_text_editor::init(cx);
 }
 
-use gpui::{px, App, IntoElement, ParentElement, Styled};
-use gpui_component::ActiveTheme;
+use gpui::{px, App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled};
+use gpui_component::{h_flex, ActiveTheme, Icon};
+
+pub(crate) use facts::bandwidth_text;
 
 use crate::state::{LocalUserPrefs, User};
 
@@ -67,6 +69,28 @@ pub(crate) fn user_status_icon_path(user: &User) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// A volume, where 1 changes nothing, as a percentage.
+pub(crate) fn percent_text(volume: f32) -> String {
+    format!("{:.0}%", volume * 100.0)
+}
+
+/// The volume the local user gave another one, when it isn't the normal one. Shared by `ui::roster` and `ui::talking_ui`.
+pub(crate) fn local_volume_tag(prefs: &LocalUserPrefs, cx: &App) -> Option<impl IntoElement + use<>> {
+    let icon = if prefs.local_volume < 1.0 { "icons/rumble/volume-1.svg" } else { "icons/rumble/volume-2.svg" };
+    prefs.changes_volume().then(|| {
+        h_flex()
+            .id("local-volume")
+            .flex_none()
+            .gap_0p5()
+            .items_center()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(Icon::empty().path(icon))
+            .child(percent_text(prefs.local_volume))
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Volume for me").build(window, cx))
+    })
 }
 
 /// An icon for something the local user set on another user, which only they see: `ear-off` and not the mute

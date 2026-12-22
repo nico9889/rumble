@@ -10,41 +10,36 @@
 //! per-device-channel `out` buffer): AEC models one acoustic echo path, and duplicating the same
 //! signal across channels would only make the reference redundant, not more accurate.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::audio::convert::expand_mono_to_interleaved;
-use crate::audio::jitter::JitterBuffer;
+use crate::audio::jitter::{JitterBuffer, Ramp};
+use crate::audio::levels::VoiceLevels;
 
 /// Reusable accumulator + device-layout buffer — both allocated once and reused every block, so a
 /// render call itself allocates nothing beyond what `Vec::reserve` needs on the very first call.
 pub struct Mixer {
     mono: Vec<f32>,
     channels: usize,
+    /// The output volume of the latest block; `None` before the first one.
+    output: Option<f32>,
 }
 
 impl Mixer {
     pub fn new(block_samples: usize, channels: usize) -> Self {
-        Self { mono: vec![0.0; block_samples], channels }
+        Self { mono: vec![0.0; block_samples], channels, output: None }
     }
 
-    /// Zeroes the mono accumulator, lets every playing speaker in `jitter` add into it, clamps to
-    /// `[-1.0, 1.0]`, and expands to `channels` interleaved samples in `out`. Returns how many
-    /// speakers contributed. `muted` (STEP 8.1's Local Mute) excludes those sessions from the mix, and
-    /// `volumes` (STEP 8.1's Local Volume) scales the rest — see `JitterBuffer::render_into`'s doc.
-    pub fn render(
-        &mut self,
-        jitter: &mut JitterBuffer,
-        now: Instant,
-        out: &mut Vec<f32>,
-        muted: &HashSet<u32>,
-        volumes: &HashMap<u32, f32>,
-    ) -> usize {
+    /// Zeroes the mono accumulator, lets every playing speaker in `jitter` add into it as loud as `levels` says,
+    /// applies the `output` volume, clamps to `[-1.0, 1.0]`, and expands to `channels` interleaved samples in
+    /// `out`. Returns how many speakers contributed. The volume comes before the echo canceller's reference
+    /// ([`Self::last_rendered_mono`]), which must be what the loudspeaker plays.
+    pub fn render(&mut self, jitter: &mut JitterBuffer, now: Instant, out: &mut Vec<f32>, levels: &VoiceLevels, output: f32) -> usize {
         self.mono.iter_mut().for_each(|s| *s = 0.0);
-        let contributors = jitter.render_into(&mut self.mono, now, muted, volumes);
+        let contributors = jitter.render_into(&mut self.mono, now, levels);
+        let mut ramp = Ramp::new(self.output.replace(output), output, self.mono.len());
         for sample in &mut self.mono {
-            *sample = sample.clamp(-1.0, 1.0);
+            *sample = (*sample * ramp.next_gain()).clamp(-1.0, 1.0);
         }
         expand_mono_to_interleaved(&self.mono, self.channels, out);
         contributors
@@ -83,7 +78,7 @@ mod tests {
         let mut mixer = Mixer::new(SAMPLES_PER_10MS, 2);
         let mut jitter = JitterBuffer::new(immediate_config());
         let mut out = Vec::new();
-        let contributors = mixer.render(&mut jitter, Instant::now(), &mut out, &HashSet::new(), &HashMap::new());
+        let contributors = mixer.render(&mut jitter, Instant::now(), &mut out, &VoiceLevels::default(), 1.0);
         assert_eq!(contributors, 0);
         assert!(out.iter().all(|&s| s == 0.0));
         assert_eq!(out.len(), SAMPLES_PER_10MS * 2);
@@ -98,7 +93,7 @@ mod tests {
         jitter.push(2, 0, frame(8000), false, t0);
 
         let mut out = Vec::new();
-        mixer.render(&mut jitter, t0, &mut out, &HashSet::new(), &HashMap::new());
+        mixer.render(&mut jitter, t0, &mut out, &VoiceLevels::default(), 1.0);
         let expected = crate::audio::convert::i16_to_f32(8000) * 2.0;
         assert!((out[0] - expected).abs() < 1e-6);
     }
@@ -113,7 +108,7 @@ mod tests {
         }
 
         let mut out = Vec::new();
-        mixer.render(&mut jitter, t0, &mut out, &HashSet::new(), &HashMap::new());
+        mixer.render(&mut jitter, t0, &mut out, &VoiceLevels::default(), 1.0);
         assert!(out.iter().all(|&s| s == 1.0), "four full-scale speakers must hard-clip to 1.0, never wrap or exceed it");
     }
 
@@ -123,8 +118,8 @@ mod tests {
         let mut jitter = JitterBuffer::new(immediate_config());
         let cap_before = mixer.mono.capacity();
         let mut out = Vec::new();
-        mixer.render(&mut jitter, Instant::now(), &mut out, &HashSet::new(), &HashMap::new());
-        mixer.render(&mut jitter, Instant::now(), &mut out, &HashSet::new(), &HashMap::new());
+        mixer.render(&mut jitter, Instant::now(), &mut out, &VoiceLevels::default(), 1.0);
+        mixer.render(&mut jitter, Instant::now(), &mut out, &VoiceLevels::default(), 1.0);
         assert_eq!(mixer.mono.capacity(), cap_before);
     }
 
@@ -140,7 +135,9 @@ mod tests {
         jitter.push(2, 0, frame(1000), false, t0); // not muted
 
         let mut out = Vec::new();
-        mixer.render(&mut jitter, t0, &mut out, &HashSet::from([1u32]), &HashMap::new());
+        let mut levels = VoiceLevels::default();
+        levels.set_mute(1, true);
+        mixer.render(&mut jitter, t0, &mut out, &levels, 1.0);
         let expected = crate::audio::convert::i16_to_f32(1000);
         assert!((out[0] - expected).abs() < 1e-6, "only the unmuted speaker should be in the mix");
     }
@@ -156,8 +153,28 @@ mod tests {
         jitter.push(1, 0, frame(8000), false, t0);
 
         let mut out = Vec::new();
-        mixer.render(&mut jitter, t0, &mut out, &HashSet::new(), &HashMap::from([(1u32, 0.5)]));
+        let mut levels = VoiceLevels::default();
+        levels.set_volume(1, 0.5);
+        mixer.render(&mut jitter, t0, &mut out, &levels, 1.0);
         let expected = crate::audio::convert::i16_to_f32(8000) * 0.5;
         assert!((out[0] - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_output_volume_scales_the_mix_and_the_echo_reference() {
+        let mut mixer = Mixer::new(SAMPLES_PER_10MS, 1);
+        let mut jitter = JitterBuffer::new(immediate_config());
+        let t0 = Instant::now();
+        jitter.push(1, 0, frame(8000), false, t0);
+        jitter.push(1, 1, frame(8000), false, t0);
+        let mut out = Vec::new();
+        mixer.render(&mut jitter, t0, &mut out, &VoiceLevels::default(), 0.5);
+        let half = crate::audio::convert::i16_to_f32(8000) * 0.5;
+        assert!(out.iter().all(|&s| s == half));
+        assert_eq!(mixer.last_rendered_mono(), out);
+
+        mixer.render(&mut jitter, t0, &mut out, &VoiceLevels::default(), 0.0);
+        assert!(out[0] < half && out[0] > half * 0.9, "a new volume is reached without a step");
+        assert_eq!(out.last(), Some(&0.0));
     }
 }
