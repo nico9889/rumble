@@ -38,7 +38,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
-use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_component::input::{Input, InputState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings as SettingsView};
@@ -55,6 +55,7 @@ use crate::audio::{self, AudioController};
 use crate::identity::{self, IdentityStore, StoredIdentity};
 use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::{Favorite, FavoritesStore};
+use crate::ui::number_field::{as_written, NumberField};
 use crate::state::{KeyCombo, KeyOwner, NoticeKind, NoticeSettings, ShortcutAction, SettingsStore, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
@@ -1210,7 +1211,7 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
                     0.0,
                     90.0,
                     1.0,
-                    |cx: &App| cx.global::<SettingsStore>().settings().voice_options.agc_max_gain_db as f64,
+                    |cx: &App| as_written(cx.global::<SettingsStore>().settings().voice_options.agc_max_gain_db),
                     {
                         let net_bridge = net_bridge.clone();
                         move |value: f64, cx: &mut App| {
@@ -1717,58 +1718,7 @@ pub(crate) fn update_voice_options(net_bridge: &Rc<NetworkBridge>, cx: &mut App,
     net_bridge.set_voice_options(options);
 }
 
-/// Backing entity for [`number_field`]'s hand-rolled `InputState` — mirrors `gpui_component::setting::
-/// fields::number::NumberField`'s own private `State` (vendored source read directly), minus the
-/// `NumberInputEvent::Step` subscription that field's bug lives in (see [`number_field`]'s own doc).
-struct NumberFieldState {
-    input: Entity<InputState>,
-    initial_value: f64,
-    _subscription: Subscription,
-}
-
-/// Replaces `SettingField::number_input`/`NumberFieldOptions` for every numeric field on this page — a
-/// real bug found investigating this STEP (PLAN.md's STEP 7.6 entry): `gpui_component::setting::fields::
-/// number::NumberField::render` builds its own `InputState` via `InputState::new(window, cx).
-/// default_value(...)` and never calls `.step()/.min()/.max()` on it (vendored source read directly, not
-/// assumed). `InputState`'s own default (`number_step: Some(NumberStep::Fixed(1.0))`, no `number_min`/
-/// `number_max`) then wins: the widget's +/- buttons (and Up/Down keys) step the *displayed* text by a
-/// raw, unclamped 1.0 entirely inside `InputState::on_number_input_step`, which only falls through to
-/// `NumberField`'s real clamp/persist subscription (`NumberInputEvent::Step`) when `number_step` is
-/// explicitly `None` — never the case here. Typed edits are unaffected (`InputEvent::Change` isn't gated
-/// by any of this), so every one of these fields visibly "works" until someone actually clicks +/-, which
-/// silently changes the displayed number without ever touching the persisted `VoiceOptions`/
-/// `LoopbackOptions`.
-///
-/// The fix: build the `InputState` ourselves with `.step(step).min(min).max(max)` set correctly, which
-/// makes `InputState`'s *own* internal stepping do the right clamped math directly — verified reading
-/// `on_number_input_step`/`step_value` in the vendored `number_input.rs`, not just assumed: `step_value`
-/// already clamps against `number_min`/`number_max` when they're set. It still emits `InputEvent::Change`
-/// for a stepped edit exactly like a typed one — `replace_text_in_range_silent`'s "silent" only suppresses
-/// the completion-trigger UI (`state.rs`'s own `if !self.silent_replace_text { self.handle_completion_
-/// trigger(..) }`), never the `cx.emit(InputEvent::Change)` call right below it, which isn't gated on the
-/// silent flag at all. So one `Change` subscription below catches both typed and stepped edits.
-/// Otherwise mirrors `NumberField::render`'s own technique exactly (`window.use_keyed_state`, keyed so the
-/// same field keeps its `InputState`/focus/cursor across re-renders instead of losing it every frame) —
-/// this is the fix `ui::audio_wizard`'s hand-built VAD threshold field already stumbled onto half of
-/// (missing only the `.step()/.min()/.max()` calls themselves, see that module's own STEP 7.6 fix).
-/// Builds an `InputState` configured for numeric `.step()/.min()/.max()` self-clamping (STEP 7.6 Bug 2's
-/// fix — see [`number_field`]'s own doc for the full investigation), with its initial text materialized
-/// *eagerly* via `set_value` rather than the builder's own `.default_value(...)` (STEP 7.6 hotfix — see
-/// [`number_field`]'s doc for why `.default_value(...)`'s materialization is deferred and unreliable for
-/// a freshly-constructed widget with no guaranteed follow-up repaint). `pub(crate)` so `ui::audio_wizard`'s
-/// hand-built VAD threshold field shares this exact construction instead of re-deriving it — that field
-/// used to build its `InputState` with the same `.step()/.min()/.max()` calls but still through
-/// `.default_value(...)`, latent to the same blank-on-first-paint bug this fixes, just not yet observed
-/// there because a `VuMeter`'s poll loop happens to always be running nearby and papers over it with an
-/// incidental follow-up repaint (see that module's own construction site).
-pub(crate) fn build_number_input_state(window: &mut Window, cx: &mut App, min: f64, max: f64, step: f64, initial_value: f64) -> Entity<InputState> {
-    let input = cx.new(|cx| InputState::new(window, cx).step(step).min(min).max(max));
-    input.update(cx, |input, cx| {
-        input.set_value(SharedString::from(initial_value.to_string()), window, cx);
-    });
-    input
-}
-
+/// A row's [`NumberField`]. `key` names it: the field keeps its focus and an unfinished number when the page is drawn again.
 fn number_field(
     key: &'static str,
     min: f64,
@@ -1778,53 +1728,14 @@ fn number_field(
     set_value: impl Fn(f64, &mut App) + Clone + 'static,
 ) -> SettingField<SharedString> {
     SettingField::render(move |options, window, cx| {
-        let current = value(cx);
-        let init_value = value.clone();
-        let subscription_set_value = set_value.clone();
-        let state = window.use_keyed_state(SharedString::from(key), cx, move |window, cx| {
-            // STEP 7.6 hotfix: see `build_number_input_state`'s own doc for why this goes through
-            // `set_value` (via that shared helper) rather than the more obvious `.default_value(...)` --
-            // deliberate, not an oversight, and load-bearing for every field on this page below the fold.
-            let initial = init_value(cx);
-            let input = build_number_input_state(window, cx, min, max, step, initial);
-            let subscription = cx.subscribe_in(&input, window, move |state: &mut NumberFieldState, input, event: &InputEvent, window, cx| {
-                let InputEvent::Change = event else { return };
-                let Ok(typed) = input.read(cx).value().parse::<f64>() else { return };
-                let clamped = typed.clamp(min, max);
-                if clamped == state.initial_value {
-                    return;
-                }
-                subscription_set_value(clamped, cx);
-                state.initial_value = clamped;
-                if clamped != typed {
-                    input.update(cx, |input, cx| {
-                        input.set_value(SharedString::from(clamped.to_string()), window, cx);
-                    });
-                }
-            });
-            NumberFieldState { input, initial_value: init_value(cx), _subscription: subscription }
+        let field = window.use_keyed_state(SharedString::from(key), cx, |window, cx| {
+            NumberField::new(min..=max, step, value.clone(), set_value.clone(), window, cx)
         });
+        field.update(cx, |field, _| field.set_disabled(options.is_disabled()));
 
-        // Sync the displayed value when the underlying setting changed externally — same reasoning as
-        // `NumberField::render`'s own equivalent step.
-        state.update(cx, |state, cx| {
-            if state.initial_value != current {
-                state.initial_value = current;
-                state.input.update(cx, |input, cx| {
-                    input.set_value(SharedString::from(current.to_string()), window, cx);
-                });
-            }
-        });
-
-        // Bugfix (user-reported, screenshots): correct at a narrow window width, but the field
-        // collapsed to near-invisible at a wide one. Root cause (`gpui_component::setting::
-        // SettingItem::render_item`, read directly): the row is `h_flex().justify_between()` with the
-        // title column capped at `.max_w_3_5()` (60%) and the field column (`div#field`, the direct
-        // parent of whatever this closure returns) given *no* explicit width at all — `NumberInput`'s
-        // own `.w_full()` alone just means "fill whatever `div#field` turns out to be", which a wider
-        // window's flex-shrink apparently squeezes down rather than growing. `min_w` on this wrapper
-        // is a hard floor a flex item can't shrink below regardless of that outer computation.
-        div().min_w(px(140.)).child(NumberInput::new(&state.read(cx).input).disabled(options.is_disabled()).w_full())
+        // The row gives this column no width of its own (`gpui_component::setting::SettingItem::render_item`), and a wide window
+        // would shrink it to almost nothing: a flex item does not go below its `min_w`.
+        div().min_w(px(140.)).child(field)
     })
 }
 
@@ -1856,14 +1767,6 @@ pub(crate) fn transmit_mode_from_key(key: &str) -> TransmitMode {
         "continuous" => TransmitMode::Continuous,
         _ => TransmitMode::Ptt,
     }
-}
-
-/// Clamps a raw typed VAD threshold into its valid range — the same `[0.0, 1.0]` bounds
-/// [`vad_threshold_field`] passes to [`number_field`] below (which clamps internally via `InputState`'s
-/// own `min`/`max`), pulled out as a named constant-bounds helper for `ui::audio_wizard`'s hand-built
-/// equivalent field, which doesn't go through `number_field` and so has to clamp explicitly.
-pub(crate) fn clamp_vad_threshold(value: f64) -> f32 {
-    value.clamp(0.0, 1.0) as f32
 }
 
 fn transmit_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
@@ -1909,26 +1812,33 @@ fn jitter_buffer_margin_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
     .description("Starting playback delay before adapting to real jitter. Takes effect on the next connection, not the current call.")
 }
 
-/// STEP 7.6 (Bug 1 fix): unconditionally reads/writes `VoiceOptions::vad_threshold` — no mode guard
-/// needed anymore, so this field is now genuinely always editable, matching how it already always
-/// *renders* regardless of mode ("significant only under Voice mode" per its own description text below,
-/// which stays true). Before this fix, the setter's `if let TransmitMode::Voice(_) = ..` guard silently
-/// discarded every edit made while any other mode was active — since `Ptt` is this app's default
-/// transmit mode, a user who tried to set a threshold before ever switching into Voice activation mode
-/// had every edit thrown away with no error, no feedback: exactly "not editable". See `net::voice::
-/// TransmitMode`'s own doc for the full fix.
+const VAD_THRESHOLDS: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+const VAD_THRESHOLD_STEP: f64 = 0.05;
+
+fn saved_vad_threshold(cx: &App) -> f64 {
+    as_written(cx.global::<SettingsStore>().settings().voice_options.vad_threshold)
+}
+
+fn set_vad_threshold(net_bridge: &Rc<NetworkBridge>, value: f64, cx: &mut App) {
+    update_voice_options(net_bridge, cx, |o| o.vad_threshold = value as f32);
+}
+
+/// The field of the voice activation threshold for `ui::audio_wizard`, without the row of the Settings window.
+pub(crate) fn vad_threshold_input(net_bridge: Rc<NetworkBridge>, window: &mut Window, cx: &mut Context<NumberField>) -> NumberField {
+    NumberField::new(VAD_THRESHOLDS, VAD_THRESHOLD_STEP, saved_vad_threshold, move |value, cx| set_vad_threshold(&net_bridge, value, cx), window, cx)
+}
+
+/// Editable in every transmit mode, although it only matters in "Voice activation" mode.
 fn vad_threshold_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
     SettingItem::new(
         "Voice activation threshold",
         number_field(
             "vad-threshold",
-            0.0,
-            1.0,
-            0.05,
-            |cx: &App| cx.global::<SettingsStore>().settings().voice_options.vad_threshold as f64,
-            move |value: f64, cx: &mut App| {
-                update_voice_options(&net_bridge, cx, |o| o.vad_threshold = value as f32);
-            },
+            *VAD_THRESHOLDS.start(),
+            *VAD_THRESHOLDS.end(),
+            VAD_THRESHOLD_STEP,
+            saved_vad_threshold,
+            move |value: f64, cx: &mut App| set_vad_threshold(&net_bridge, value, cx),
         ),
     )
     .description("Minimum probability (0-1) for speech to be transmitted. Only in \"Voice activation\" mode.")
@@ -2071,7 +1981,7 @@ fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_vad_threshold, default_label_for_path, delete_identity_copy, file_name_for, identity_details,
+        default_label_for_path, delete_identity_copy, file_name_for, identity_details,
         load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options,
     };
     use crate::net::TransmitMode;
@@ -2233,19 +2143,6 @@ mod tests {
                 (SharedString::from("continuous"), SharedString::from("Continuous")),
             ]
         );
-    }
-
-    #[test]
-    fn clamp_vad_threshold_passes_through_in_range_values() {
-        assert_eq!(clamp_vad_threshold(0.0), 0.0);
-        assert_eq!(clamp_vad_threshold(0.5), 0.5);
-        assert_eq!(clamp_vad_threshold(1.0), 1.0);
-    }
-
-    #[test]
-    fn clamp_vad_threshold_clamps_out_of_range_values() {
-        assert_eq!(clamp_vad_threshold(-1.0), 0.0);
-        assert_eq!(clamp_vad_threshold(5.0), 1.0);
     }
 
     #[test]
