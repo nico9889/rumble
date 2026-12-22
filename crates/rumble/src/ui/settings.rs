@@ -40,6 +40,7 @@ use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings as SettingsView};
 use gpui_component::{
     h_flex, v_flex, ActiveTheme, AxisExt, Disableable, Icon, IconName, Root, Sizable, Theme, ThemeRegistry, TitleBar, WindowExt,
@@ -47,6 +48,7 @@ use gpui_component::{
 
 use crate::audio::capture::CaptureChannels;
 use crate::audio::dsp::NsLevel;
+use crate::audio::levels::MAX_VOLUME;
 use crate::audio::loopback::LoopbackOptions;
 use crate::audio::{self, AudioController};
 use crate::identity::{self, IdentityStore, StoredIdentity};
@@ -830,7 +832,7 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
         group = group.item(SettingItem::render(|_, _, cx| {
             div().text_sm().text_color(cx.theme().muted_foreground).child("No audio device available in this session.")
         }));
-        return SettingPage::new("Audio Devices").icon(device_icon()).group(group);
+        return SettingPage::new("Audio Devices").icon(device_icon()).group(volume_group(this.net_bridge.clone())).group(group);
     }
     if let Some(error) = this.last_error.clone() {
         group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(crate::ui::colors::status_text(cx.theme().danger, cx)).child(error.clone())));
@@ -991,7 +993,56 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
         }));
     }
 
-    SettingPage::new("Audio Devices").icon(device_icon()).group(group)
+    SettingPage::new("Audio Devices").icon(device_icon()).group(volume_group(this.net_bridge.clone())).group(group)
+}
+
+fn volume_group(net_bridge: Rc<NetworkBridge>) -> SettingGroup {
+    SettingGroup::new().title("Volume").item(
+        SettingItem::new("Output volume", output_volume_field(net_bridge)).description("The voices and the sounds of rumble."),
+    )
+}
+
+/// The slider's state and the volume it last showed or set.
+struct VolumeSlider {
+    slider: Entity<SliderState>,
+    volume: f32,
+    _subscription: Subscription,
+}
+
+/// Applied while the slider moves, saved when it stops.
+fn output_volume_field(net_bridge: Rc<NetworkBridge>) -> SettingField<SharedString> {
+    SettingField::render(move |_, window, cx| {
+        let current = cx.global::<SettingsStore>().settings().output_volume;
+        let net_bridge = net_bridge.clone();
+        let state = window.use_keyed_state("output-volume", cx, move |_, cx| {
+            let slider = cx.new(|_| SliderState::new().min(0.0).max(MAX_VOLUME * 100.0).step(5.0).default_value(current * 100.0));
+            let subscription = cx.subscribe(&slider, move |state: &mut VolumeSlider, _, event: &SliderEvent, cx| {
+                let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                state.volume = value.end() / 100.0;
+                net_bridge.output_volume().set(state.volume);
+                if matches!(event, SliderEvent::Release(_)) {
+                    cx.global_mut::<SettingsStore>().set_output_volume(state.volume);
+                }
+                cx.notify();
+            });
+            VolumeSlider { slider, volume: current, _subscription: subscription }
+        });
+        // The volume shortcuts change it too, but not while the slider moves: what it shows isn't saved yet.
+        let saved = window.use_keyed_state("output-volume-saved", cx, |_, _| current);
+        if *saved.read(cx) != current {
+            saved.update(cx, |saved, _| *saved = current);
+            state.update(cx, |state, cx| {
+                state.volume = current;
+                state.slider.update(cx, |slider, cx| slider.set_value(current * 100.0, window, cx));
+            });
+        }
+        let (slider, volume) = (state.read(cx).slider.clone(), state.read(cx).volume);
+        h_flex()
+            .gap_3()
+            .w(px(260.))
+            .child(Slider::new(&slider).accessibility_label("Output volume"))
+            .child(div().w(px(44.)).flex_none().text_sm().text_right().child(crate::ui::percent_text(volume)))
+    })
 }
 
 const CAPTURE_CHANNELS_OPTIONS: &[(&str, &str)] = &[("mono", "Mono"), ("stereo", "Stereo")];
@@ -1042,6 +1093,22 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
     if let Some(vu_meter) = this.vu_meter.clone() {
         transmit_group = transmit_group.item(vu_meter_item(vu_meter));
     }
+
+    let priority_group = SettingGroup::new().title("Priority speaker").item(
+        SettingItem::new(
+            "Lower the others while I talk",
+            SettingField::switch(
+                |cx: &App| cx.global::<SettingsStore>().settings().voice_options.lower_others_with_priority,
+                {
+                    let net_bridge = net_bridge.clone();
+                    move |enabled: bool, cx: &mut App| {
+                        update_voice_options(&net_bridge, cx, |o| o.lower_others_with_priority = enabled);
+                    }
+                },
+            ),
+        )
+        .description("When you are the priority speaker. While another priority speaker talks, the others are always lower."),
+    );
 
     let quality_group = SettingGroup::new()
         .title("Quality & latency")
@@ -1104,6 +1171,7 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
     SettingPage::new("Voice")
         .icon(voice_icon())
         .group(transmit_group)
+        .group(priority_group)
         .group(quality_group)
         .group(processing_group)
         .group(playback_group)
@@ -1741,7 +1809,7 @@ fn quality_preset_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
             },
         ),
     )
-    .description("Low: 16kbps, 60ms/packet. Balanced: 40kbps, 20ms/packet. Ultra: 72kbps, 10ms/packet. Custom: set below. Takes effect on the next connection, not the current call.")
+    .description("Low: 16kbps, 60ms/packet. Balanced: 40kbps, 20ms/packet. Ultra: 72kbps, 10ms/packet. Custom: set below.")
 }
 
 /// Always shown, only actually consulted under `QualityPreset::Custom` — same "always show, doesn't
@@ -1804,7 +1872,7 @@ fn low_delay_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
             },
         ),
     )
-    .description("Trades some quality for lower algorithmic delay. Only changes anything at 64kbps or above. Takes effect on the next connection, not the current call.")
+    .description("Trades some quality for lower algorithmic delay. Only changes anything at 64kbps or above.")
 }
 
 const NS_LEVEL_OPTIONS: &[(&str, &str)] =

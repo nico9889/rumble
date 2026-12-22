@@ -38,6 +38,7 @@ use gpui_component::{avatar::Avatar, ActiveTheme, Disableable, Icon, IconName, S
 use mumble_client::permissions::Permissions;
 
 use crate::net::{ContentRequest, FallbackReason, NetworkBridge, TransmitMode, TransportTransition, VoiceTransportState};
+use crate::audio::levels::valid_volume;
 use crate::sound::{SoundEngine, SoundEvent};
 use crate::state::{
     forget_channels, forget_session, Channel, KeyCombo, LocalUserPrefs, OtherName, Roster, RowFilters, RowKind, SettingsStore, ShortcutAction, User,
@@ -150,6 +151,10 @@ pub struct RosterView {
     self_deaf: bool,
     net: Rc<NetworkBridge>,
     sound_engine: Rc<Option<SoundEngine>>,
+    /// The push-to-mute key is held.
+    push_to_mute: bool,
+    /// The part of a volume step that the wheel turned so far.
+    wheel: f32,
     /// App-level double-click tracking for channel rows (STEP 5.5) — see this module's doc for why
     /// `ClickEvent`'s platform-reported `click_count` alone isn't trusted anymore.
     last_channel_click: Option<(u32, Instant)>,
@@ -221,6 +226,8 @@ impl RosterView {
             self_deaf,
             net,
             sound_engine,
+            push_to_mute: false,
+            wheel: 0.0,
             last_channel_click: None,
             chat: None,
             session_only_prefs: std::collections::BTreeMap::new(),
@@ -393,6 +400,24 @@ impl RosterView {
         self.net.set_local_mute(session, prefs.local_mute);
         self.net.set_local_volume(session, prefs.local_volume);
         cx.notify();
+    }
+
+    /// Shows that the push-to-mute key is held, or let go of.
+    pub(crate) fn set_push_to_mute(&mut self, held: bool, cx: &mut Context<Self>) {
+        self.push_to_mute = held;
+        cx.notify();
+    }
+
+    /// The wheel turned over `session` with Ctrl held (Command on macOS): changes that user's volume.
+    fn turn_local_volume(&mut self, session: u32, delta: &gpui::ScrollDelta, cx: &mut Context<Self>) {
+        let steps = wheel_steps(&mut self.wheel, delta);
+        if steps == 0.0 {
+            return;
+        }
+        let cert_hash = self.roster.users.get(&session).and_then(|user| user.cert_hash.clone());
+        let mut prefs = self.effective_local_prefs(cx, session, cert_hash.as_deref());
+        prefs.local_volume = valid_volume((prefs.local_volume / WHEEL_VOLUME_STEP).round() * WHEEL_VOLUME_STEP + steps * WHEEL_VOLUME_STEP);
+        self.set_local_prefs(cx, session, cert_hash.as_deref(), prefs);
     }
 
     /// STEP 8.1: re-applies this user's persisted Local Mute/Volume to the network thread's per-session
@@ -631,6 +656,28 @@ impl RosterView {
     }
 }
 
+/// What a notch of the wheel changes a user's volume by, as the slider of the volume dialog does.
+const WHEEL_VOLUME_STEP: f32 = 0.05;
+
+/// The whole volume steps in `delta`; the rest of a slow or smooth movement waits in `rest`.
+fn wheel_steps(rest: &mut f32, delta: &gpui::ScrollDelta) -> f32 {
+    /// What a touchpad moves for one step.
+    const PIXELS: f32 = 40.0;
+    /// What most systems count for a notch. Some let the user choose, so a whole line is a notch too.
+    const LINES: f32 = 3.0;
+    *rest += match delta {
+        gpui::ScrollDelta::Lines(lines) if lines.y.abs() >= 1.0 => {
+            *rest = 0.0;
+            lines.y.signum()
+        }
+        gpui::ScrollDelta::Lines(lines) => lines.y / LINES,
+        gpui::ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / PIXELS,
+    };
+    let steps = rest.trunc();
+    *rest -= steps;
+    steps
+}
+
 impl Render for RosterView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.trim_avatars(AVATAR_MEMORY, cx);
@@ -783,9 +830,20 @@ pub(crate) struct TransmitIndicator {
     pub transmitting: bool,
 }
 
-pub(crate) fn transmit_indicator(mode: TransmitMode, ptt: Option<&KeyCombo>, self_mute: bool, transmitting: bool) -> TransmitIndicator {
-    let label = if self_mute {
+/// Why the local user's microphone is silent, if it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Silence {
+    No,
+    Muted,
+    /// By the push-to-mute key.
+    KeyHeld,
+}
+
+pub(crate) fn transmit_indicator(mode: TransmitMode, ptt: Option<&KeyCombo>, silence: Silence, transmitting: bool) -> TransmitIndicator {
+    let label = if silence == Silence::Muted {
         "Muted".to_string()
+    } else if silence == Silence::KeyHeld {
+        "Muted while you hold the key".to_string()
     } else if transmitting {
         "Talking".to_string()
     } else {
@@ -798,7 +856,7 @@ pub(crate) fn transmit_indicator(mode: TransmitMode, ptt: Option<&KeyCombo>, sel
             TransmitMode::Continuous => "Continuous transmission".to_string(),
         }
     };
-    TransmitIndicator { label, transmitting: transmitting && !self_mute }
+    TransmitIndicator { label, transmitting: transmitting && silence == Silence::No }
 }
 
 /// The transmit indicator row: a mic icon and [`transmit_indicator`]'s text. While transmitting the text
@@ -811,8 +869,13 @@ fn transmit_indicator_row(view: &RosterView, cx: &App) -> impl IntoElement {
         None => (TransmitMode::Ptt, None),
     };
     let transmitting = view.roster.my_session.and_then(|session| view.roster.users.get(&session)).is_some_and(|user| user.talking);
-    let indicator = transmit_indicator(mode, ptt.as_ref(), view.self_mute, transmitting);
-    let icon_path = if view.self_mute { "icons/rumble/mic-off.svg" } else { "icons/rumble/mic.svg" };
+    let silence = match (view.self_mute, view.push_to_mute) {
+        (true, _) => Silence::Muted,
+        (false, true) => Silence::KeyHeld,
+        (false, false) => Silence::No,
+    };
+    let indicator = transmit_indicator(mode, ptt.as_ref(), silence, transmitting);
+    let icon_path = if silence != Silence::No { "icons/rumble/mic-off.svg" } else { "icons/rumble/mic.svg" };
     h_flex()
         .id("transmit-indicator")
         .debug_selector(|| "transmit-indicator".to_string())
@@ -939,6 +1002,9 @@ pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool, prefs: &L
     for icon in super::local_pref_icons(prefs) {
         label.push_str(", ");
         label.push_str(&icon.label.to_lowercase());
+    }
+    if prefs.changes_volume() {
+        label.push_str(&format!(", volume {}", super::percent_text(prefs.local_volume)));
     }
     if let Some(spoken) = transport.filter(|_| is_self).and_then(transport_spoken) {
         label.push_str(", ");
@@ -1175,6 +1241,7 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                                 .child(Icon::empty().path(icon.path).text_color(cx.theme().muted_foreground))
                                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.label).build(window, cx))
                         }))
+                        .children(super::local_volume_tag(&prefs, cx))
                         // WP-R02 part 2 (R-D1, R-D2 as amended in STEP 9.8): voice through TCP, on the own
                         // row only, after the name and the mute/deafen icon; the tooltip says why. Nothing
                         // over UDP.
@@ -1190,11 +1257,25 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             // STEP 8.1: right-click context menu — see the channel branch's own comment just above for
             // why this wraps in a `div()` rather than chaining `.context_menu(...)` on the `ListItem`
             // itself, and `ui::roster_actions::user_menu`'s doc for the menu content.
-            wrap_with_context_menu(("roster-user-menu", session as u64), list_item, row_focus, {
+            let row = wrap_with_context_menu(("roster-user-menu", session as u64), list_item, row_focus, {
                 let view = view.clone();
                 let net = net.clone();
                 move |menu, window, cx| roster_actions::user_menu(menu, window, cx, view.clone(), net.clone(), session)
-            })
+            });
+            let view = view.clone();
+            div()
+                .w_full()
+                .when(!is_self, |el| {
+                    el.on_scroll(move |event, _, cx| {
+                        if event.modifiers.secondary(cx) {
+                            // The list must not scroll as well.
+                            cx.stop_propagation();
+                            view.update(cx, |view, cx| view.turn_local_volume(session, &event.delta, cx));
+                        }
+                    })
+                })
+                .child(row)
+                .into_any_element()
         }
     }
 }
@@ -1362,6 +1443,25 @@ mod tests {
         assert_eq!(user_row_label(&bob, false, &renamed, None), "bob, added as rob, muted, friend");
         let both = LocalUserPrefs { local_ignore: true, ..muted };
         assert_eq!(user_row_label(&bob, false, &both, None), "bob, muted, muted for me, messages ignored");
+    }
+
+    #[test]
+    fn a_row_says_a_volume_that_is_not_the_normal_one() {
+        let bob = roster().users[&2].clone();
+        let label = |local_volume| user_row_label(&bob, false, &LocalUserPrefs { local_volume, ..Default::default() }, None);
+        assert_eq!(label(0.35), "bob, volume 35%");
+        assert_eq!(label(1.0), "bob");
+    }
+
+    #[test]
+    fn a_notch_of_the_wheel_is_one_step_and_a_smooth_movement_adds_up() {
+        use gpui::{point, px, ScrollDelta};
+        let mut rest = 0.0;
+        assert_eq!(wheel_steps(&mut rest, &ScrollDelta::Lines(point(0.0, 3.0))), 1.0);
+        assert_eq!(wheel_steps(&mut rest, &ScrollDelta::Lines(point(0.0, -1.0))), -1.0);
+        let steps: Vec<f32> = (0..4).map(|_| wheel_steps(&mut rest, &ScrollDelta::Pixels(point(px(0.0), px(-20.0))))).collect();
+        assert_eq!(steps, [0.0, -1.0, 0.0, -1.0]);
+        assert_eq!(wheel_steps(&mut rest, &ScrollDelta::Pixels(point(px(0.0), px(90.0)))), 2.0);
     }
 
     /// WP-R02 part 2: the own row's accessible name says when voice goes through TCP; other rows never do.
@@ -1589,12 +1689,14 @@ mod tests {
     #[test]
     fn the_transmit_indicator_names_the_mode_the_key_and_the_live_state() {
         let f8 = KeyCombo::bare("f8");
-        assert_eq!(transmit_indicator(TransmitMode::Ptt, Some(&f8), false, false).label, "Hold F8 to talk");
-        assert_eq!(transmit_indicator(TransmitMode::Ptt, None, false, false).label, "Push-to-talk: no key set");
-        assert_eq!(transmit_indicator(TransmitMode::Voice, None, false, false).label, "Voice activation");
-        let talking = transmit_indicator(TransmitMode::Ptt, Some(&f8), false, true);
+        assert_eq!(transmit_indicator(TransmitMode::Ptt, Some(&f8), Silence::No, false).label, "Hold F8 to talk");
+        assert_eq!(transmit_indicator(TransmitMode::Ptt, None, Silence::No, false).label, "Push-to-talk: no key set");
+        assert_eq!(transmit_indicator(TransmitMode::Voice, None, Silence::No, false).label, "Voice activation");
+        let talking = transmit_indicator(TransmitMode::Ptt, Some(&f8), Silence::No, true);
         assert_eq!((talking.label.as_str(), talking.transmitting), ("Talking", true));
-        let muted = transmit_indicator(TransmitMode::Continuous, None, true, true);
+        let held = transmit_indicator(TransmitMode::Continuous, None, Silence::KeyHeld, true);
+        assert_eq!((held.label.as_str(), held.transmitting), ("Muted while you hold the key", false));
+        let muted = transmit_indicator(TransmitMode::Continuous, None, Silence::Muted, true);
         assert_eq!((muted.label.as_str(), muted.transmitting), ("Muted", false));
     }
 

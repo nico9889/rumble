@@ -11,6 +11,7 @@ pub mod convert;
 pub mod device;
 pub mod dsp;
 pub mod jitter;
+pub mod levels;
 pub mod loopback;
 pub mod meter;
 pub mod mixer;

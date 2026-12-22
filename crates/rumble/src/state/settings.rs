@@ -17,6 +17,7 @@ use super::key_combo::KeyCombo;
 use super::shortcuts::ShortcutAction;
 use super::window_geometry::WindowGeometry;
 use crate::audio::capture::CaptureChannels;
+use crate::audio::levels::valid_volume;
 use crate::audio::loopback::LoopbackOptions;
 use crate::net::VoiceOptions;
 
@@ -140,6 +141,8 @@ pub struct Settings {
     /// voice on the TCP tunnel and probes UDP in the background; a return to UDP removes the entry.
     /// Unbounded, like upstream's table: one short entry per server that ever failed.
     pub udp_broken_servers: BTreeSet<String>,
+    /// The volume of everything rumble plays (STEP 9.22), from 0 to `audio::levels::MAX_VOLUME`.
+    pub output_volume: f32,
 }
 
 /// One remote user's client-side-only preferences (STEP 8.1) — none of this is sent to the server or
@@ -193,6 +196,11 @@ impl<'a> OtherName<'a> {
 }
 
 impl LocalUserPrefs {
+    /// Whether the user plays louder or quieter than normal.
+    pub fn changes_volume(&self) -> bool {
+        (self.local_volume - 1.0).abs() > 0.004
+    }
+
     pub fn is_friend(&self) -> bool {
         self.friend_name.is_some()
     }
@@ -243,6 +251,7 @@ impl Default for Settings {
             auto_reconnect: true,
             ping_saved_servers: true,
             udp_broken_servers: BTreeSet::new(),
+            output_volume: 1.0,
         }
     }
 }
@@ -472,6 +481,12 @@ impl SettingsStore {
 
     pub fn set_ping_saved_servers(&mut self, enabled: bool) {
         self.settings.ping_saved_servers = enabled;
+        self.save();
+    }
+
+    /// The caller also applies it (`NetworkBridge::output_volume`).
+    pub fn set_output_volume(&mut self, volume: f32) {
+        self.settings.output_volume = valid_volume(volume);
         self.save();
     }
 

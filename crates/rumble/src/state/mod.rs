@@ -65,6 +65,7 @@ impl ConnectionState {
             | NetEvent::VoiceTransportChanged { .. }
             | NetEvent::TalkingChanged { .. }
             | NetEvent::WelcomeText(_)
+            | NetEvent::VoiceLimited { .. }
             | NetEvent::Reconnecting
             | NetEvent::CertificateUntrusted { .. } => {}
         }

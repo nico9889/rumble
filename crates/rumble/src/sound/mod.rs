@@ -6,6 +6,8 @@ use std::io::Cursor;
 use rodio::mixer::Mixer;
 use rodio::{DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink};
 
+use crate::audio::levels::OutputVolume;
+
 /// Notification events that map to a shipped `.ogg` asset (`assets/sounds/`). STEP 2 wired up the first
 /// two; STEP 4 adds the channel-tree/user-roster events PLAN.md lists for it (see `state::roster`'s
 /// sound-triage logic for exactly when each of these fires); STEP 5 adds `TextMessage`/
@@ -125,22 +127,26 @@ pub struct SoundEngine {
     // Keeping the sink alive keeps the output stream open; dropping it stops playback.
     _sink: MixerDeviceSink,
     mixer: Mixer,
+    volume: OutputVolume,
 }
 
 impl SoundEngine {
     /// Opens the default audio output device. Fails if there is none — a caller should treat that as
     /// non-fatal (notification sounds are best-effort, never required to use the app).
-    pub fn new() -> Result<Self, DeviceSinkError> {
+    /// Each sound plays at what `volume` is when it starts.
+    pub fn new(volume: OutputVolume) -> Result<Self, DeviceSinkError> {
         let sink = DeviceSinkBuilder::open_default_sink()?;
         let mixer = sink.mixer().clone();
-        Ok(Self { _sink: sink, mixer })
+        Ok(Self { _sink: sink, mixer, volume })
     }
 
     /// Plays `event`'s sound once, detached (it keeps playing after this call returns).
     pub fn play(&self, event: SoundEvent) {
-        if let Ok(player) = rodio::play(&self.mixer, Cursor::new(event.asset())) {
-            player.detach();
-        }
+        let Ok(sound) = rodio::Decoder::new(Cursor::new(event.asset())) else { return };
+        let player = rodio::Player::connect_new(&self.mixer);
+        player.set_volume(self.volume.value());
+        player.append(sound);
+        player.detach();
     }
 }
 

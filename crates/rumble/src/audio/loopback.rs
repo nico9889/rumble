@@ -41,6 +41,7 @@ use crate::audio::capture::CaptureDrain;
 use crate::audio::convert;
 use crate::audio::dsp::{MultiChannelDsp, NsLevel};
 use crate::audio::jitter::{JitterBuffer, JitterConfig};
+use crate::audio::levels::VoiceLevels;
 use crate::audio::meter::{peak_amplitude, LevelStats};
 use crate::audio::mixer::Mixer;
 use crate::audio::vad::Vad;
@@ -253,8 +254,8 @@ impl LoopbackController {
     /// reached their virtual arrival time into the jitter buffer, then renders one block back out to
     /// `playback` — mirroring `net::bridge::drive_connection`'s own "skip the render if there's not
     /// room for a whole block" pacing (`audio::playback`'s module doc: the ring's own fill level is
-    /// the playback device's consumption clock).
-    pub fn tick(&mut self, capture: &mut rtrb::Consumer<i16>, playback: &mut rtrb::Producer<f32>, options: LoopbackOptions, now: Instant) {
+    /// the playback device's consumption clock). `output` is the output volume.
+    pub fn tick(&mut self, capture: &mut rtrb::Consumer<i16>, playback: &mut rtrb::Producer<f32>, options: LoopbackOptions, output: f32, now: Instant) {
         while self.capture_drain.next_frame(capture, &mut self.frame_scratch) {
             self.dsp.suppress_noise(&mut self.frame_scratch);
             // Published post-NS, pre-AGC -- same tap point `net::voice::VoicePath::drain_capture` uses
@@ -320,15 +321,8 @@ impl LoopbackController {
 
         let block_len = self.playback_channels * FRAME_SAMPLES;
         if playback.slots() >= block_len {
-            // Self-loopback has no Local Mute/Volume concept (STEP 8.1's `muted`/`volumes` are
-            // per-remote-user, only meaningful on a real connection) — always empty here.
-            self.mixer.render(
-                &mut self.jitter,
-                now,
-                &mut self.playback_block,
-                &std::collections::HashSet::new(),
-                &std::collections::HashMap::new(),
-            );
+            // No user's volume applies to one's own voice; the volume of everything does.
+            self.mixer.render(&mut self.jitter, now, &mut self.playback_block, &VoiceLevels::default(), output);
             let _ = playback.push_partial_slice(&self.playback_block);
         }
     }
@@ -420,7 +414,7 @@ mod tests {
 
         let mut ctrl = LoopbackController::new(1, 1, dsp_options(false), Arc::new(LevelStats::default()));
         let options = LoopbackOptions { enabled: true, packet_loss: 1.0, max_delay_ms: 0 };
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
 
         let mut popped = 0;
         while let Ok(sample) = pb_consumer.pop() {
@@ -446,7 +440,7 @@ mod tests {
         // A single tick drains both buffered frames (`CaptureDrain::next_frame`'s own `while` loop),
         // pushes both (zero delay -> already "arrived"), and only then renders -- so one call is
         // enough to cross the buffering target.
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, now);
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, now);
 
         let mut popped = 0;
         while pb_consumer.pop().is_ok() {
@@ -470,7 +464,7 @@ mod tests {
         let level_stats = Arc::new(LevelStats::default());
         let mut ctrl = LoopbackController::new(1, 1, dsp_options(true), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
 
         assert!(level_stats.vad().is_some(), "a VAD probability must be published once voice activation is enabled");
     }
@@ -489,7 +483,7 @@ mod tests {
         let level_stats = Arc::new(LevelStats::default());
         let mut ctrl = LoopbackController::new(1, 1, dsp_options(false), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
 
         assert!(level_stats.vad().is_none(), "VAD must stay explicitly not-applicable outside voice activation mode");
     }
@@ -509,7 +503,7 @@ mod tests {
         for _ in 0..FRAME_SAMPLES {
             cap_producer.push(12_345).unwrap();
         }
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
         assert!(level_stats.vad().is_none());
 
         ctrl.update_dsp(dsp_options(true));
@@ -518,7 +512,7 @@ mod tests {
         for _ in 0..FRAME_SAMPLES {
             cap_producer.push(12_345).unwrap();
         }
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
         assert!(level_stats.vad().is_some(), "update_dsp must hot-apply a newly enabled voice activation mode");
     }
 
@@ -537,7 +531,7 @@ mod tests {
         let level_stats = Arc::new(LevelStats::default());
         let mut ctrl = LoopbackController::new(2, 1, dsp_options(true), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
 
         assert!(level_stats.vad().is_some(), "a stereo capture must still reach the mono VAD model via the downmix");
     }
@@ -558,7 +552,7 @@ mod tests {
 
         let mut ctrl = LoopbackController::new(2, 1, dsp_options(false), Arc::new(LevelStats::default()));
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
 
         let mut popped = 0;
         while pb_consumer.pop().is_ok() {

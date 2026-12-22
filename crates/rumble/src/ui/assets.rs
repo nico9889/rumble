@@ -46,6 +46,7 @@ use gpui::{AssetSource, Result, SharedString};
 const MIC: &[u8] = include_bytes!("../../assets/icons/rumble/mic.svg");
 const MIC_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/mic-off.svg");
 const VOLUME_2: &[u8] = include_bytes!("../../assets/icons/rumble/volume-2.svg");
+const VOLUME_1: &[u8] = include_bytes!("../../assets/icons/rumble/volume-1.svg");
 const VOLUME_X: &[u8] = include_bytes!("../../assets/icons/rumble/volume-x.svg");
 const USERS: &[u8] = include_bytes!("../../assets/icons/rumble/users.svg");
 const DOWNLOAD: &[u8] = include_bytes!("../../assets/icons/rumble/download.svg");
@@ -79,6 +80,7 @@ impl AssetSource for Assets {
             "icons/rumble/mic.svg" => Some(MIC),
             "icons/rumble/mic-off.svg" => Some(MIC_OFF),
             "icons/rumble/volume-2.svg" => Some(VOLUME_2),
+            "icons/rumble/volume-1.svg" => Some(VOLUME_1),
             "icons/rumble/volume-x.svg" => Some(VOLUME_X),
             "icons/rumble/users.svg" => Some(USERS),
             "icons/rumble/download.svg" => Some(DOWNLOAD),
@@ -117,6 +119,7 @@ impl AssetSource for Assets {
             "icons/rumble/mic.svg",
             "icons/rumble/mic-off.svg",
             "icons/rumble/volume-2.svg",
+            "icons/rumble/volume-1.svg",
             "icons/rumble/volume-x.svg",
             "icons/rumble/users.svg",
             "icons/rumble/download.svg",

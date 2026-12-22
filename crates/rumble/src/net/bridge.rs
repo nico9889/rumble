@@ -27,6 +27,7 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant as ClockInstant;
 use zeroize::Zeroizing;
 
+use crate::audio::levels::{OutputVolume, VoiceLevels};
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
 use crate::net::client_cert_tls;
@@ -278,6 +279,8 @@ pub enum ConnectionCommand {
     /// `net::voice::VoicePath::drain_capture`). A no-op if disconnected or if no capture device was
     /// opened at startup.
     SetPushToTalk(bool),
+    /// The push-to-mute key: while held, nothing is transmitted, whatever the transmit mode. The server is not told.
+    SetPushToMute(bool),
     /// STEP 7.1: applies a new `VoiceOptions` to the currently active connection's `VoicePath`
     /// immediately (`net::voice::VoicePath::update_options`) — the "already connected" half of
     /// hot-apply, see `NetCommand::UpdateVoiceOptions`'s doc for the other half. A no-op if
@@ -433,6 +436,9 @@ pub enum NetEvent {
     /// value first. Admins often put rich HTML in this field, so `main.rs` sanitizes it the same way an
     /// incoming chat message is, rather than showing raw tags.
     WelcomeText(String),
+    /// The server lets a user take less than the voice settings ask for (`limit`, bits per second), so voice is sent
+    /// at `bitrate`. Sent once for each change.
+    VoiceLimited { limit: u32, bitrate: u32 },
     /// STEP 8.3, rule of STEP 9.10 (`net::trust_store`'s module doc): the TLS verifier refused the
     /// server's certificate — a server without a pin (`previous_pin: None`) whose certificate does not
     /// validate for its name, or a pinned server that presented another certificate (`Some`). Mirrors the original client's own reaction, verified against
@@ -604,6 +610,7 @@ pub struct NetworkBridge {
     force_tcp: std::cell::Cell<bool>,
     /// The "Reconnect automatically" setting, stamped into every connect like `self_audio`.
     auto_reconnect: std::cell::Cell<bool>,
+    output: OutputVolume,
 }
 
 /// Bundles the two live audio-thread handles every connection-level function below needs — both always
@@ -618,6 +625,7 @@ pub struct NetworkBridge {
 struct AudioHandles {
     endpoints: Option<std::sync::Arc<std::sync::Mutex<crate::audio::VoiceEndpoints>>>,
     level_stats: std::sync::Arc<crate::audio::meter::LevelStats>,
+    output: OutputVolume,
 }
 
 impl NetworkBridge {
@@ -643,7 +651,8 @@ impl NetworkBridge {
         // `Option` at every call site -- a session with no audio device gets a harmless unread instance
         // (`LevelStats` is cheap `Default`, see its own doc), same "degrade, don't propagate `Option`
         // everywhere" precedent already used for `voice_endpoints`/`mixer` elsewhere in this module.
-        let audio = AudioHandles { endpoints: voice_endpoints, level_stats: level_stats.unwrap_or_default() };
+        let output = OutputVolume::default();
+        let audio = AudioHandles { endpoints: voice_endpoints, level_stats: level_stats.unwrap_or_default(), output: output.clone() };
 
         let thread = thread::Builder::new()
             .name("rumble-net".to_string())
@@ -664,6 +673,7 @@ impl NetworkBridge {
                 self_audio: std::cell::Cell::new(SelfAudioState::default()),
                 force_tcp: std::cell::Cell::new(false),
                 auto_reconnect: std::cell::Cell::new(false),
+                output,
             },
             event_rx,
         )
@@ -778,6 +788,16 @@ impl NetworkBridge {
     /// or if no capture device was opened at startup — see `ConnectionCommand::SetPushToTalk`.
     pub fn set_push_to_talk(&self, down: bool) {
         let _ = self.connection_commands.try_send(ConnectionCommand::SetPushToTalk(down));
+    }
+
+    /// Silences the microphone while the push-to-mute key is held.
+    pub fn set_push_to_mute(&self, held: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetPushToMute(held));
+    }
+
+    /// The volume of everything rumble plays. Whoever holds it, sets it or follows it at once.
+    pub fn output_volume(&self) -> &OutputVolume {
+        &self.output
     }
 
     /// STEP 7.1: applies new voice/DSP settings immediately. Sends to *both* command channels — see
@@ -1002,7 +1022,7 @@ async fn command_loop(
                     LoopbackController::new(capture_channels, playback_channels, loopback_dsp_options(&voice_options), audio.level_stats.clone())
                 });
                 let crate::audio::VoiceEndpoints { capture, playback, .. } = &mut *guard;
-                controller.tick(capture, playback, loopback_options, Instant::now());
+                controller.tick(capture, playback, loopback_options, audio.output.value(), Instant::now());
             }
         }
     }
@@ -1423,7 +1443,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 &setup,
                 crypt_setup.as_ref(),
                 outcome.server_version.as_ref(),
-                voice_options,
+                voice_options.within_bandwidth(server_facts.max_bandwidth()),
                 audio.level_stats.clone(),
                 capture_channels,
                 &transport_start,
@@ -1456,8 +1476,10 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // remembered as UDP-broken, or Force TCP), reported once now and then on every change.
     let server = transport_start.server;
     let mut reported_transport: Option<VoiceTransportState> = None;
+    let mut reported_limit = None;
     if let Some(path) = voice_path.as_ref() {
         report_transport(path.transport_state(), &mut reported_transport, None, &server, events).await;
+        report_voice_limit(&voice_options, server_facts.max_bandwidth(), &mut reported_limit, events).await;
     }
     let mut udp_recv_buf = [0u8; 2048];
     // Servers older than Mumble 1.5 only accept the legacy voice format, which librumble does not send by
@@ -1489,9 +1511,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // below only sends on an actual edge — mirrors how the jitter buffer only reports remote
     // speakers' talk-spurt *boundaries*, not their steady-state per tick.
     let mut reported_local_talking = false;
-    // STEP 8.1: Local Mute/Volume for this connection's sessions — see `LocalAudioPrefs`'s doc (it also
-    // forgets a session on `UserRemove`, since the server recycles session ids: upstream PR #7402).
-    let mut local_audio = LocalAudioPrefs::default();
+    // It forgets a session on `UserRemove`, since the server recycles session ids: upstream PR #7402.
+    let mut levels = VoiceLevels::default();
 
     // The server keeps no mute state across sessions: tell it right away, before the roster burst, so
     // other users never see this user unmuted. A failed send also breaks `next_event` below, which
@@ -1528,6 +1549,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 own_channel.moved_to(channel_id);
             }
         }
+        note_priority(&mut levels, &user_state);
         let _ = events.send(NetEvent::UserState(user_state)).await;
     }
     let _ = events.send(NetEvent::InitialSyncComplete).await;
@@ -1588,7 +1610,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     if let Some(mixer) = mixer.as_mut() {
                         let block_len = guard.playback_channels * crate::audio::FRAME_SAMPLES;
                         if guard.playback.slots() >= block_len {
-                            mixer.render(path.jitter_mut(), ClockInstant::now().into_std(), &mut playback_block, &local_audio.muted, &local_audio.volumes);
+                            let i_talk_first = carried.options.lower_others_with_priority && path.is_transmitting() && levels.has_priority(my_session);
+                            levels.set_lowered_by_me(i_talk_first);
+                            mixer.render(path.jitter_mut(), ClockInstant::now().into_std(), &mut playback_block, &levels, audio.output.value());
                             // Deafened: still render (so the jitter buffer keeps draining normally
                             // and remote speakers still correctly report talking/not-talking) but
                             // discard the mixed audio instead of pushing it to the device -- silence,
@@ -1728,6 +1752,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         if let (Some(path), Some(session)) = (voice_path.as_mut(), user_state.session) {
                             path.add_known_session(session);
                         }
+                        note_priority(&mut levels, &user_state);
                         let _ = events.send(NetEvent::UserState(user_state)).await;
                     }
                     Message::UserRemove(user_remove) => {
@@ -1744,7 +1769,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         // The server hands this session id to the next user who connects — Local
                         // Mute/Volume must not carry over to them.
-                        local_audio.forget_session(user_remove.session);
+                        levels.forget_session(user_remove.session);
                         let _ = events.send(NetEvent::UserRemove(user_remove)).await;
                     }
                     Message::PermissionQuery(answer) => {
@@ -1771,7 +1796,17 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     Message::ServerConfig(server_config) => {
                         tracing::debug!(allow_html = ?server_config.allow_html, "server config received");
+                        let limit = server_facts.max_bandwidth();
                         server_facts.apply(&server_config);
+                        if server_facts.max_bandwidth() != limit {
+                            let limited = carried.options.within_bandwidth(server_facts.max_bandwidth());
+                            if let Some(path) = voice_path.as_mut() {
+                                if limited != carried.options.within_bandwidth(limit) {
+                                    path.update_options(limited);
+                                }
+                                report_voice_limit(&carried.options, server_facts.max_bandwidth(), &mut reported_limit, events).await;
+                            }
+                        }
                         // Bugfix: `ServerConfig.welcome_text` is the other place the original client
                         // reads the welcome text from (`MainWindow::msgServerConfig`, alongside
                         // `msgServerSync`) — see `NetEvent::WelcomeText`'s doc for why both matter.
@@ -1920,7 +1955,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         let received = voice_path.as_ref().map(VoicePath::ping_stats).unwrap_or_default();
                         let report = ConnectionReport {
                             address: peer,
-                            voice_bandwidth: voice_path.as_ref().map(|_| carried.options.network_bandwidth()),
+                            voice_bandwidth: voice_path.as_ref().map(|_| carried.options.within_bandwidth(server_facts.max_bandwidth()).network_bandwidth()),
                             transport: voice_path.as_ref().and_then(VoicePath::transport_state),
                             udp: udp_latency.ping(),
                             tcp: tcp_latency.ping(),
@@ -1967,12 +2002,19 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         ptt_down = down;
                         Ok(())
                     }
+                    ConnectionCommand::SetPushToMute(held) => {
+                        if let Some(path) = voice_path.as_mut() {
+                            path.set_push_to_mute(held);
+                        }
+                        Ok(())
+                    }
                     ConnectionCommand::UpdateVoiceOptions(options) => {
                         // A no-op if no voice path is active (e.g. no audio device was opened at
                         // startup) — same "settings apply where they can, silently skip where they
                         // can't" precedent as every other `ConnectionCommand` while disconnected.
                         if let Some(path) = voice_path.as_mut() {
-                            path.update_options(options);
+                            path.update_options(options.within_bandwidth(server_facts.max_bandwidth()));
+                            report_voice_limit(&options, server_facts.max_bandwidth(), &mut reported_limit, events).await;
                         }
                         Ok(())
                     }
@@ -2051,11 +2093,11 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         connection.send_text_message(&text_message).await
                     }
                     ConnectionCommand::SetLocalMute { session, muted } => {
-                        local_audio.set_mute(session, muted);
+                        levels.set_mute(session, muted);
                         Ok(())
                     }
                     ConnectionCommand::SetLocalVolume { session, volume } => {
-                        local_audio.set_volume(session, volume);
+                        levels.set_volume(session, volume);
                         Ok(())
                     }
                     ConnectionCommand::SetForceTcp(force_tcp) => match voice_path.as_mut() {
@@ -2093,42 +2135,27 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     removed.unwrap_or(DisconnectCause::Lost(reason))
 }
 
-/// STEP 8.1's Local Mute (sessions whose incoming voice `Mixer::render` skips) and Local Volume
-/// (per-session gain; a session absent here plays at unity, only non-default entries are stored), owned
-/// entirely by one connection task (no `Arc<Mutex<_>>`, see `ConnectionCommand::SetLocalMute`'s doc).
-/// Reset implicitly on reconnect (a fresh `drive_connection` starts a fresh value): it's keyed by
-/// session, valid only for the connection it was assigned in, and the UI re-applies the persisted
-/// per-certificate prefs as `UserState` hashes arrive.
-#[derive(Debug, Default)]
-struct LocalAudioPrefs {
-    muted: std::collections::HashSet<u32>,
-    volumes: std::collections::HashMap<u32, f32>,
+/// Keeps who is a priority speaker, for whom the others are lowered.
+fn note_priority(levels: &mut VoiceLevels, user_state: &UserState) {
+    if let (Some(session), Some(priority)) = (user_state.session, user_state.priority_speaker) {
+        levels.set_priority(session, priority);
+    }
 }
 
-impl LocalAudioPrefs {
-    fn set_mute(&mut self, session: u32, muted: bool) {
-        if muted {
-            self.muted.insert(session);
-        } else {
-            self.muted.remove(&session);
-        }
+/// Tells once that the server's limit lowers the quality the user chose: `reported` is the last limit and bitrate told.
+async fn report_voice_limit(
+    options: &VoiceOptions,
+    limit: Option<u32>,
+    reported: &mut Option<(u32, u32)>,
+    events: &async_channel::Sender<NetEvent>,
+) {
+    let limited = options.within_bandwidth(limit);
+    let bitrate = limited.effective_bitrate_and_frame_ms().0.unsigned_abs();
+    let now = limit.filter(|_| limited != *options).map(|limit| (limit, bitrate));
+    if let Some((limit, bitrate)) = now.filter(|_| now != *reported) {
+        let _ = events.send(NetEvent::VoiceLimited { limit, bitrate }).await;
     }
-
-    fn set_volume(&mut self, session: u32, volume: f32) {
-        if (volume - 1.0).abs() < f32::EPSILON {
-            self.volumes.remove(&session);
-        } else {
-            self.volumes.insert(session, volume);
-        }
-    }
-
-    /// Drops everything stored for a departed session. Mirrors upstream Mumble PR #7402 (commit
-    /// `4e90a996`, "Drop listener vol adj of disconnected users"): the server recycles session ids, so
-    /// without this the next user given the same id starts locally muted or volume-adjusted.
-    fn forget_session(&mut self, session: u32) {
-        self.muted.remove(&session);
-        self.volumes.remove(&session);
-    }
+    *reported = now;
 }
 
 /// Sends `NetEvent::VoiceTransportChanged` for an automatic transition, or when the shown state (the
@@ -2284,33 +2311,6 @@ mod tests {
         assert!(!refuse_outgoing_voice(&VoiceSessionError::UnrecognizedPacket, &mut refused, &tx).await);
     }
 
-    #[test]
-    fn local_audio_prefs_forget_a_departed_session_so_a_recycled_id_starts_clean() {
-        let mut prefs = LocalAudioPrefs::default();
-        prefs.set_mute(7, true);
-        prefs.set_volume(7, 0.25);
-        prefs.set_mute(8, true);
-        prefs.set_volume(8, 2.0);
-
-        prefs.forget_session(7);
-
-        assert!(!prefs.muted.contains(&7));
-        assert!(!prefs.volumes.contains_key(&7));
-        assert!(prefs.muted.contains(&8), "other sessions are untouched");
-        assert_eq!(prefs.volumes.get(&8), Some(&2.0));
-    }
-
-    #[test]
-    fn local_audio_prefs_store_only_non_default_volumes() {
-        let mut prefs = LocalAudioPrefs::default();
-        prefs.set_volume(7, 0.5);
-        prefs.set_volume(7, 1.0);
-        assert!(prefs.volumes.is_empty());
-        prefs.set_mute(7, true);
-        prefs.set_mute(7, false);
-        assert!(prefs.muted.is_empty());
-    }
-
     fn test_client_info() -> handshake::ClientInfo {
         handshake::ClientInfo { release: "rumble-test".into(), os: "Linux".into(), os_version: "6.0".into(), ..Default::default() }
     }
@@ -2436,7 +2436,7 @@ mod tests {
     }
 
     fn no_audio() -> AudioHandles {
-        AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }
+        AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }
     }
 
     /// A temporary pin store (review R3-03): no test reads or moves the developer's own trust file.
@@ -2734,7 +2734,7 @@ mod tests {
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
         let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
-        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -2919,7 +2919,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
@@ -2956,7 +2956,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::WelcomeText("<b>hi</b>".to_string()));
@@ -2989,7 +2989,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         // No WelcomeText in between — straight to InitialSyncComplete.
@@ -3028,7 +3028,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3072,7 +3072,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
 
         assert_eq!(
             events_rx.recv().await.unwrap(),
@@ -3133,7 +3133,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         match events_rx.recv().await.unwrap() {
@@ -3199,7 +3199,7 @@ mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
@@ -3270,7 +3270,7 @@ mod tests {
             auto_reconnect: false,
             ..Carried::test()
         };
-        let audio = AudioHandles { endpoints: None, level_stats: std::sync::Arc::default() };
+        let audio = AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() };
         drive_connection(connection, outcome, &events_tx, commands_rx, None, local, audio).await;
         drop(events_tx);
         let mut events = Vec::new();
@@ -3524,7 +3524,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::MoveToChannel(12)).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3627,7 +3627,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SendTextMessage { channel_id: 3, html: "<b>hi</b>".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3670,7 +3670,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::KickUser { session: 9, reason: "spamming".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3713,7 +3713,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::MoveUserToChannel { session: 9, channel_id: 0 }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3755,7 +3755,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::BanUser { session: 9, reason: "abuse".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3799,7 +3799,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SetUserMute { session: 9, change: MuteChange::Mute }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3843,7 +3843,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::ToggleChannelListening { channel_id: 12, listening: true }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3887,7 +3887,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SendPrivateMessage { sessions: vec![9], html: "hi there".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3933,7 +3933,7 @@ mod tests {
             .await
             .unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -3986,7 +3986,7 @@ mod tests {
             .unwrap();
 
         let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
-        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), Carried { options: VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()) }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), Carried { options: VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -4157,7 +4157,8 @@ mod tests {
         let endpoints = crate::audio::VoiceEndpoints { playback, playback_channels: 1, capture: capture_rx, capture_channels: 1 };
         let audio = AudioHandles {
             endpoints: Some(std::sync::Arc::new(std::sync::Mutex::new(endpoints))),
-            level_stats: std::sync::Arc::new(crate::audio::meter::LevelStats::default()),
+            level_stats: std::sync::Arc::default(),
+            output: OutputVolume::default(),
         };
         let local = Carried {
             options: VoiceOptions { transmit_mode: TransmitMode::Continuous, aec_enabled: false, ..Default::default() },

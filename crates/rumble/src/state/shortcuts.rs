@@ -20,7 +20,7 @@ pub enum TriggerKind {
 /// Every locally-bindable action (PLAN.md STEP 9). Deliberately scoped to actions that already have a
 /// real feature behind them in `rumble` today — see PLAN.md's STEP 9 entry and `MISSING_FEATURES.md`
 /// for the actions from the original client's `GlobalShortcutType` left out because the underlying
-/// feature doesn't exist yet (master volume, search, whisper, listen-to-channel, quick-send presets,
+/// feature doesn't exist yet (search, whisper, listen-to-channel, quick-send presets,
 /// tray).
 ///
 /// `Ord`/`PartialOrd` (derived from declaration order) only matter for `BTreeMap` iteration order on
@@ -37,11 +37,15 @@ pub enum ShortcutAction {
     /// STEP 9.8: the chat log's "Clear" (its context menu item, STEP 8.1) as a bindable action. Unbound by
     /// default, like every action but push-to-talk. Declared last so existing settings keep their order.
     ClearLog,
+    /// Silences the microphone while held.
+    PushToMute,
+    VolumeUp,
+    VolumeDown,
 }
 
 impl ShortcutAction {
     /// Every action, in the order they should list on the Shortcuts settings page.
-    pub const ALL: [ShortcutAction; 8] = [
+    pub const ALL: [ShortcutAction; 11] = [
         ShortcutAction::PushToTalk,
         ShortcutAction::MuteSelf,
         ShortcutAction::DeafenSelf,
@@ -50,18 +54,23 @@ impl ShortcutAction {
         ShortcutAction::OpenSettings,
         ShortcutAction::CycleTransmitMode,
         ShortcutAction::ClearLog,
+        ShortcutAction::PushToMute,
+        ShortcutAction::VolumeUp,
+        ShortcutAction::VolumeDown,
     ];
 
     pub fn trigger_kind(self) -> TriggerKind {
         match self {
-            ShortcutAction::PushToTalk => TriggerKind::Hold,
+            ShortcutAction::PushToTalk | ShortcutAction::PushToMute => TriggerKind::Hold,
             ShortcutAction::MuteSelf
             | ShortcutAction::DeafenSelf
             | ShortcutAction::ToggleTalkingUi
             | ShortcutAction::ServerDisconnect
             | ShortcutAction::OpenSettings
             | ShortcutAction::CycleTransmitMode
-            | ShortcutAction::ClearLog => TriggerKind::Press,
+            | ShortcutAction::ClearLog
+            | ShortcutAction::VolumeUp
+            | ShortcutAction::VolumeDown => TriggerKind::Press,
         }
     }
 
@@ -76,6 +85,9 @@ impl ShortcutAction {
             ShortcutAction::OpenSettings => "Open Settings",
             ShortcutAction::CycleTransmitMode => "Cycle transmit mode",
             ShortcutAction::ClearLog => "Clear chat log",
+            ShortcutAction::PushToMute => "Push-to-mute",
+            ShortcutAction::VolumeUp => "Volume up",
+            ShortcutAction::VolumeDown => "Volume down",
         }
     }
 }
@@ -85,9 +97,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn push_to_talk_is_the_only_hold_action() {
+    fn only_talking_and_muting_act_while_held() {
         for action in ShortcutAction::ALL {
-            let expected = if action == ShortcutAction::PushToTalk { TriggerKind::Hold } else { TriggerKind::Press };
+            let expected = if matches!(action, ShortcutAction::PushToTalk | ShortcutAction::PushToMute) { TriggerKind::Hold } else { TriggerKind::Press };
             assert_eq!(action.trigger_kind(), expected, "{action:?}");
         }
     }

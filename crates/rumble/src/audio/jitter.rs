@@ -14,17 +14,12 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crate::audio::SAMPLES_PER_10MS;
-
-/// A session with no entry in a `volumes` map (`render_into`'s parameter) plays at unchanged (`1.0`)
-/// gain — see `state::settings::LocalUserPrefs::local_volume`'s doc for why `1.0`, not `0.0`, is the
-/// meaningful default here.
-const UNITY_GAIN: f32 = 1.0;
+use crate::audio::levels::VoiceLevels;
 
 /// A gap this large between the next expected `frame_number` and one just received is treated as
 /// upstream's `iFrameCounter` reset after 500 silent 10ms frames (`AudioInput.cpp:1004`) — a restart,
@@ -103,6 +98,8 @@ struct SpeakerStream {
     /// recently, the one evicted at the stream cap (a counter, not `last_arrival`, so packets that
     /// arrive within the same instant still have an order).
     heard: u64,
+    /// How loud the latest block ended; `None` before the first one.
+    gain: Option<f32>,
     /// The `frame_number` the next contiguous sample belongs to — the render cursor. `None` until the
     /// first sample has actually been consumed: a brand-new speaker's very first packets can arrive in
     /// any order (there's nothing yet to be "late" relative to), so the cursor is seeded from whichever
@@ -127,6 +124,7 @@ impl SpeakerStream {
             residual: VecDeque::new(),
             state: SpeakerState::Buffering,
             heard: 0,
+            gain: None,
             next_frame_number: None,
             target_samples: config.target_samples,
             last_arrival: now,
@@ -236,6 +234,31 @@ impl SpeakerStream {
                 }
             }
         }
+    }
+}
+
+/// Takes a gain from one value to another in equal steps.
+pub(super) struct Ramp {
+    gain: f32,
+    target: f32,
+    step: f32,
+}
+
+impl Ramp {
+    /// Without a `from`, everything plays at `target`.
+    pub(super) fn new(from: Option<f32>, target: f32, samples: usize) -> Self {
+        let from = from.unwrap_or(target);
+        Self { gain: from, target, step: (target - from) / samples.max(1) as f32 }
+    }
+
+    /// The gain of the next sample. The last one is exactly the target.
+    pub(super) fn next_gain(&mut self) -> f32 {
+        self.gain += self.step;
+        // Rounding must not carry it past the target.
+        if (self.target - self.gain) * self.step <= 0.0 {
+            self.gain = self.target;
+        }
+        self.gain
     }
 }
 
@@ -356,17 +379,16 @@ impl JitterBuffer {
     /// i16::MAX` as `audio::mixer`'s doc promises), applying the spurt timeout and removing any
     /// speaker that finishes. Returns how many speakers actually contributed audio this call.
     ///
-    /// STEP 8.1: `muted` (Local Mute, `net::bridge::ConnectionCommand::SetLocalMute`) still drains a
-    /// muted speaker's queue/residual exactly as normal — only the final add into `out` is skipped —
+    /// `levels` says how loud each speaker plays. A muted one's queue/residual still drains exactly as normal,
     /// so a muted speaker's buffer never backs up and their talk-spurt boundaries (`take_talking_changes`)
     /// keep firing correctly; the same "still render, just discard" shape `drive_connection`'s own
-    /// `self_deaf` handling already uses for the local user's own deafen. `volumes` (Local Volume,
-    /// `ConnectionCommand::SetLocalVolume`) scales a non-muted speaker's samples before summing; a
-    /// session absent from `volumes` plays at [`UNITY_GAIN`]. Muted takes priority over volume — a
-    /// muted speaker at any `volumes` entry still contributes nothing, rather than the two multiplying.
-    pub fn render_into(&mut self, out: &mut [f32], now: Instant, muted: &HashSet<u32>, volumes: &HashMap<u32, f32>) -> usize {
+    /// `self_deaf` handling already uses for the local user's own deafen. A speaker's gain that changes gets to
+    /// its new value across the block, because a jump is heard as a click.
+    pub fn render_into(&mut self, out: &mut [f32], now: Instant, levels: &VoiceLevels) -> usize {
         let mut contributors = 0;
         let mut finished = Vec::new();
+        let playing = self.speakers.iter().filter(|(_, speaker)| speaker.state == SpeakerState::Playing);
+        let others_lowered = levels.lowers_others(playing.map(|(&session, _)| session));
 
         for (&session, speaker) in self.speakers.iter_mut() {
             if !speaker.terminated && speaker.queue.is_empty() && now.duration_since(speaker.last_arrival) > self.config.spurt_timeout {
@@ -382,15 +404,12 @@ impl JitterBuffer {
                     speaker.fill_residual(out.len(), &mut self.config, &mut self.spare_pcm);
 
                     let took = speaker.residual.len().min(out.len());
-                    let is_muted = muted.contains(&session);
-                    let gain = volumes.get(&session).copied().unwrap_or(UNITY_GAIN);
-                    for slot in out.iter_mut().take(took) {
-                        let sample = crate::audio::convert::i16_to_f32(speaker.residual.pop_front().unwrap());
-                        if !is_muted {
-                            *slot += sample * gain;
-                        }
+                    let gain = levels.gain(session, others_lowered);
+                    let mut ramp = Ramp::new(speaker.gain.replace(gain), gain, took);
+                    for (slot, sample) in out.iter_mut().zip(speaker.residual.drain(..took)) {
+                        *slot += crate::audio::convert::i16_to_f32(sample) * ramp.next_gain();
                     }
-                    if took > 0 && !is_muted {
+                    if took > 0 && !levels.is_muted(session) {
                         contributors += 1;
                     }
                     if speaker.terminated && speaker.queue.is_empty() && speaker.residual.is_empty() {
@@ -466,7 +485,7 @@ mod tests {
 
     fn render(buffer: &mut JitterBuffer, n: usize, now: Instant) -> Vec<f32> {
         let mut out = vec![0.0f32; n];
-        buffer.render_into(&mut out, now, &HashSet::new(), &HashMap::new());
+        buffer.render_into(&mut out, now, &VoiceLevels::default());
         out
     }
 
@@ -797,7 +816,7 @@ mod tests {
         buffer.push(2, 0, frame(1, 1), false, t0);
 
         let mut out = vec![0.0f32; SAMPLES_PER_10MS];
-        let contributors = buffer.render_into(&mut out, t0, &HashSet::new(), &HashMap::new());
+        let contributors = buffer.render_into(&mut out, t0, &VoiceLevels::default());
         assert_eq!(contributors, 2);
     }
 
@@ -813,17 +832,18 @@ mod tests {
         buffer.push(1, 0, frame(1, 100), false, t0); // muted
         buffer.push(2, 0, frame(1, 50), false, t0); // not muted
 
-        let muted = HashSet::from([1u32]);
+        let mut levels = VoiceLevels::default();
+        levels.set_mute(1, true);
         let mut out = vec![0.0f32; SAMPLES_PER_10MS];
-        let contributors = buffer.render_into(&mut out, t0, &muted, &HashMap::new());
+        let contributors = buffer.render_into(&mut out, t0, &levels);
 
         assert!(out.iter().all(|&s| s == norm(50)), "only the unmuted speaker's samples should be in the mix");
         assert_eq!(contributors, 1, "a muted speaker must not count as a contributor");
         assert!(buffer.speakers.get(&1).unwrap().residual.is_empty(), "the muted speaker's queue must still drain normally");
     }
 
-    /// STEP 8.1: Local Volume — a session absent from `volumes` plays at unity gain (`UNITY_GAIN`), a
-    /// session present is scaled before summing.
+    /// STEP 8.1: Local Volume — a session without a volume plays unchanged, a
+    /// session with one is scaled before summing.
     #[test]
     fn a_speakers_local_volume_scales_their_contribution_to_the_mix() {
         let mut config = test_config();
@@ -833,9 +853,10 @@ mod tests {
         buffer.push(1, 0, frame(1, 100), false, t0); // half volume
         buffer.push(2, 0, frame(1, 100), false, t0); // unchanged (absent from the map)
 
-        let volumes = HashMap::from([(1u32, 0.5)]);
+        let mut levels = VoiceLevels::default();
+        levels.set_volume(1, 0.5);
         let mut out = vec![0.0f32; SAMPLES_PER_10MS];
-        buffer.render_into(&mut out, t0, &HashSet::new(), &volumes);
+        buffer.render_into(&mut out, t0, &levels);
 
         assert!(out.iter().all(|&s| s == norm(100) * 0.5 + norm(100)), "session 1 must be halved, session 2 unchanged");
     }
@@ -850,12 +871,57 @@ mod tests {
         let t0 = Instant::now();
         buffer.push(1, 0, frame(1, 100), false, t0);
 
-        let muted = HashSet::from([1u32]);
-        let volumes = HashMap::from([(1u32, 2.0)]);
+        let mut levels = VoiceLevels::default();
+        levels.set_mute(1, true);
+        levels.set_volume(1, 2.0);
         let mut out = vec![0.0f32; SAMPLES_PER_10MS];
-        buffer.render_into(&mut out, t0, &muted, &volumes);
+        buffer.render_into(&mut out, t0, &levels);
 
         assert!(out.iter().all(|&s| s == 0.0), "muted must silence the speaker even with a volume entry present");
+    }
+
+    #[test]
+    fn a_new_volume_is_reached_across_one_block() {
+        let mut buffer = JitterBuffer::new(JitterConfig { target_samples: SAMPLES_PER_10MS, ..test_config() });
+        let t0 = Instant::now();
+        for i in 0..3 {
+            buffer.push(1, i, frame(1, i16::MAX), false, t0);
+        }
+        let mut levels = VoiceLevels::default();
+        let mut block = |levels: &VoiceLevels| {
+            let mut out = vec![0.0f32; SAMPLES_PER_10MS];
+            buffer.render_into(&mut out, t0, levels);
+            out
+        };
+        assert!(block(&levels).iter().all(|&s| s == 1.0));
+
+        levels.set_mute(1, true);
+        let falling = block(&levels);
+        assert!(falling.windows(2).all(|pair| pair[1] < pair[0] && pair[0] - pair[1] < 0.01), "no step");
+        assert_eq!(falling.last(), Some(&0.0));
+        assert!(block(&levels).iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn the_others_are_quieter_while_a_priority_speaker_talks() {
+        let mut buffer = JitterBuffer::new(JitterConfig { target_samples: SAMPLES_PER_10MS, ..test_config() });
+        let t0 = Instant::now();
+        for i in 0..3 {
+            buffer.push(1, i, frame(1, 10_000), false, t0);
+        }
+        let mut levels = VoiceLevels::default();
+        levels.set_priority(2, true);
+        let block = |buffer: &mut JitterBuffer| {
+            let mut out = vec![0.0f32; SAMPLES_PER_10MS];
+            buffer.render_into(&mut out, t0, &levels);
+            out
+        };
+        assert_eq!(block(&mut buffer)[0], norm(10_000), "nobody with priority talks");
+        // Silent but talking, so that the block holds only the other voice.
+        buffer.push(2, 0, frame(3, 0), false, t0);
+        block(&mut buffer);
+        let lowered = *block(&mut buffer).last().unwrap();
+        assert!((lowered - norm(10_000) * 0.1259).abs() < 1e-3, "{lowered}");
     }
 
     /// STEP 9.9 (WP-R03 D-5): with a cap of N, an (N+1)th speaker leaves N streams; the speaker heard
