@@ -59,6 +59,8 @@ impl ConnectionState {
             | NetEvent::PermissionsGranted { .. }
             | NetEvent::PermissionsDropped
             | NetEvent::UserStats { .. }
+            | NetEvent::BanList(_)
+            | NetEvent::RegisteredUsers(_)
             | NetEvent::TextMessage(_)
             | NetEvent::ServerConfig(_)
             | NetEvent::VoiceUnavailable { .. }

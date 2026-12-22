@@ -38,7 +38,7 @@ use gpui_component::{avatar::Avatar, ActiveTheme, Disableable, Icon, IconName, S
 use mumble_client::mumble_proto::tcp::ChannelState;
 use mumble_client::permissions::Permissions;
 
-use crate::net::{ContentRequest, FallbackReason, NetworkBridge, TransmitMode, TransportTransition, VoiceTransportState};
+use crate::net::{Ban, ContentRequest, FallbackReason, NetworkBridge, RegisteredUser, TransmitMode, TransportTransition, UserStats, VoiceTransportState};
 use crate::audio::levels::valid_volume;
 use crate::sound::{SoundEngine, SoundEvent};
 use crate::state::{
@@ -219,6 +219,27 @@ pub(crate) enum ChannelNews {
 }
 
 impl EventEmitter<ChannelNews> for RosterView {}
+
+/// The server told about the connection of a user.
+#[derive(Debug, Clone)]
+pub(crate) struct StatsArrived {
+    pub session: u32,
+    pub stats: UserStats,
+}
+
+impl EventEmitter<StatsArrived> for RosterView {}
+
+/// The server sent its list of bans.
+#[derive(Debug, Clone)]
+pub(crate) struct BansArrived(pub Vec<Ban>);
+
+impl EventEmitter<BansArrived> for RosterView {}
+
+/// The server sent the list of its registered users.
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredUsersArrived(pub Vec<RegisteredUser>);
+
+impl EventEmitter<RegisteredUsersArrived> for RosterView {}
 
 /// How much memory decoded avatars may take before those out of sight are dropped. They are asked for again when their
 /// row comes back.

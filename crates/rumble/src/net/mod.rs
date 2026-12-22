@@ -10,12 +10,14 @@
 //! presenting a `crate::identity::Identity` as a TLS client-authentication certificate (since STEP 9.6
 //! a thin adapter to `mumble_client::tls::client_config_with_client_auth`).
 
+mod bans;
 mod bridge;
 mod client_cert_tls;
 mod channel_edit;
 mod connection_report;
 pub mod listening;
 mod reconnect;
+mod registered_users;
 mod root_store;
 mod server_watch;
 pub mod trust_store;
@@ -24,12 +26,14 @@ mod voice;
 
 #[cfg(test)]
 pub use user_stats::ClientDetails;
+pub use bans::{Ban, BanChange, NewBan, LONGEST_BAN};
 pub use channel_edit::{ChannelEdit, NewChannel};
 pub use connection_report::ConnectionReport;
 pub use reconnect::DisconnectCause;
+pub use registered_users::{RegisteredUser, RegistrationChange};
 pub use server_watch::{ServerAddress, ServerStatus};
 pub use user_stats::{PacketCount, Packets, Ping, UserStats};
 pub use bridge::{
     server_key, ConnectParams, ContentRequest, FallbackReason, MuteChange, NetEvent, NetworkBridge, QualityPreset, SelfAudioState, StatsScope, TransmitMode, TransportTransition,
-    TrustDecision, UntrustedReason, VoiceOptions, VoiceTransportState,
+    TrustDecision, UntrustedReason, UserContent, VoiceOptions, VoiceTransportState,
 };
