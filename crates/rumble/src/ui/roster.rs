@@ -241,6 +241,12 @@ pub(crate) struct AccessRulesArrived(pub RulesAnswer);
 
 impl EventEmitter<AccessRulesArrived> for RosterView {}
 
+/// The server gave the names of registered users, by number.
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredNamesArrived(pub Vec<(u32, String)>);
+
+impl EventEmitter<RegisteredNamesArrived> for RosterView {}
+
 /// The server sent the list of its registered users.
 #[derive(Debug, Clone)]
 pub(crate) struct RegisteredUsersArrived(pub Vec<RegisteredUser>);

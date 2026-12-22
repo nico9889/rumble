@@ -27,7 +27,7 @@ mod voice;
 
 #[cfg(test)]
 pub use user_stats::ClientDetails;
-pub use access_rules::{AccessRules, RulesAnswer, RulesChange, Token};
+pub use access_rules::{Access, AccessRules, Group, Rule, RulesAnswer, RulesChange, Subject, Token};
 pub use bans::{Ban, BanChange, NewBan, LONGEST_BAN};
 pub use channel_edit::{ChannelEdit, NewChannel};
 pub use connection_report::ConnectionReport;

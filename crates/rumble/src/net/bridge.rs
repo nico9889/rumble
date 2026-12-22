@@ -8,7 +8,7 @@ use mumble_client::connection::{Connection, ConnectionOptions, Event};
 use mumble_client::handshake::{HandshakeError, HandshakeOutcome, RejectKind};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp::{
-    self, permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, RequestBlob, ServerConfig, TextMessage, UserList, UserRemove, UserState,
+    self, permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, QueryUsers, RequestBlob, ServerConfig, TextMessage, UserList, UserRemove, UserState,
 };
 use mumble_client::permissions::Permissions;
 use mumble_client::ping;
@@ -344,6 +344,8 @@ pub enum ConnectionCommand {
     /// The answer is a [`NetEvent::AccessRules`], or a permission error.
     RequestAccessRules(u32),
     ChangeAccessRules { channel_id: u32, change: RulesChange },
+    /// Asks for the number of the registered user with this name.
+    FindRegisteredUser(String),
     /// The answer is the new list.
     ChangeRegistration(RegistrationChange),
     /// Registers the user with the certificate they are connected with. The answer is a [`NetEvent::UserState`].
@@ -439,6 +441,8 @@ pub enum NetEvent {
     BanList(Vec<Ban>),
     /// The rules of a channel, asked for or after a change.
     AccessRules(RulesAnswer),
+    /// Registered users by number: those that the access rules name, or the one asked for by name if there is one.
+    RegisteredNames(Vec<(u32, String)>),
     /// The registered users, asked for or after a change.
     RegisteredUsers(Vec<RegisteredUser>),
     /// The answer to [`NetworkBridge::request_user_stats`].
@@ -917,6 +921,11 @@ impl NetworkBridge {
     /// Changes the access rules of a channel; the answer is a [`NetEvent::AccessRules`].
     pub fn change_access_rules(&self, channel_id: u32, change: RulesChange) {
         let _ = self.connection_commands.try_send(ConnectionCommand::ChangeAccessRules { channel_id, change });
+    }
+
+    /// Asks for the registered user called `name`; the answer is a [`NetEvent::RegisteredNames`].
+    pub fn find_registered_user(&self, name: String) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::FindRegisteredUser(name));
     }
 
     /// Asks for the registered users; the answer is a [`NetEvent::RegisteredUsers`].
@@ -1936,6 +1945,10 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         }
                     },
+                    Message::QueryUsers(answer) => {
+                        let names = answer.ids.into_iter().zip(answer.names).collect();
+                        let _ = events.send(NetEvent::RegisteredNames(names)).await;
+                    }
                     Message::UserList(list) => {
                         let users = list.users.into_iter().map(RegisteredUser::from).collect();
                         let _ = events.send(NetEvent::RegisteredUsers(users)).await;
@@ -2041,13 +2054,12 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // doc) but not yet something `rumble` itself has a use for:
                     // `ContextAction(Modify)`/`VoiceTarget`/`RequestBlob`/
                     // `SuggestConfig`/`PluginDataTransmission` are all later-STEP admin/plugin
-                    // territory, `QueryUsers`/`CodecVersion` have no current consumer
+                    // territory, `CodecVersion` has no current consumer
                     // either. `Other` is any wire type outside the known catalog.
                     Message::Version(_)
                     | Message::Authenticate(_)
                     | Message::Reject(_)
                     | Message::ServerSync(_)
-                    | Message::QueryUsers(_)
                     | Message::ContextActionModify(_)
                     | Message::ContextAction(_)
                     | Message::VoiceTarget(_)
@@ -2218,6 +2230,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     ConnectionCommand::RequestAccessRules(channel_id) => connection.send_raw(MessageType::Acl, &rules_questions.ask(channel_id)).await,
                     ConnectionCommand::ChangeAccessRules { channel_id, change } => {
                         connection.send_raw(MessageType::Acl, &rules_questions.change(channel_id, change)).await
+                    }
+                    ConnectionCommand::FindRegisteredUser(name) => {
+                        connection.send_raw(MessageType::QueryUsers, &QueryUsers { names: vec![name], ..Default::default() }).await
                     }
                     // An empty list is the question.
                     ConnectionCommand::RequestRegisteredUsers => connection.send_raw(MessageType::UserList, &UserList::default()).await,
@@ -3440,6 +3455,7 @@ mod tests {
         Stats(Box<tcp::UserStats>),
         Bans(BanList),
         Rules(tcp::Acl),
+        Names(tcp::QueryUsers),
         Users(UserList),
         Denied(PermissionDenied),
     }
@@ -3484,6 +3500,9 @@ mod tests {
                     }
                     ServerAnswer::Rules(answer) => {
                         mumble_client::message::write_message(&mut server_io, MessageType::Acl, &answer).await.unwrap();
+                    }
+                    ServerAnswer::Names(answer) => {
+                        mumble_client::message::write_message(&mut server_io, MessageType::QueryUsers, &answer).await.unwrap();
                     }
                     ServerAnswer::Users(answer) => {
                         mumble_client::message::write_message(&mut server_io, MessageType::UserList, &answer).await.unwrap();
@@ -3558,6 +3577,15 @@ mod tests {
         let (read, events) = exchange(sync(), vec![set()], vec![ServerAnswer::Denied(denied), ServerAnswer::Rules(present())]).await;
         assert_eq!(read.len(), 1);
         assert!(events.contains(&NetEvent::AccessRules(RulesAnswer::Present(present().into()))));
+    }
+
+    #[tokio::test]
+    async fn a_registered_user_is_found_by_name() {
+        let sync = tcp::ServerSync { session: Some(7), ..Default::default() };
+        let answer = tcp::QueryUsers { ids: vec![12], names: vec!["Bob".into()] };
+        let (read, events) = exchange(sync, vec![ConnectionCommand::FindRegisteredUser("bob".into())], vec![ServerAnswer::Names(answer)]).await;
+        assert_eq!(read, [Message::QueryUsers(tcp::QueryUsers { ids: Vec::new(), names: vec!["bob".into()] })]);
+        assert!(events.contains(&NetEvent::RegisteredNames(vec![(12, "Bob".into())])));
     }
 
     #[tokio::test]

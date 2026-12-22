@@ -42,6 +42,9 @@
 //! `strikethrough.svg`, `baseline.svg` for the colour, `link.svg`, `image.svg`, `remove-formatting.svg`), from the same source.
 //!
 //! STEP 9.21 adds `timer.svg` (latency) and `wifi-off.svg` (no answer) for the server list, from the same source.
+//!
+//! STEP 9.26 adds `user.svg` and `key.svg` (who an access rule is for), `slash.svg` (a permission that is not set),
+//! `arrow-up.svg` and `arrow-down.svg` (the order of the rules), from the same source.
 
 use std::borrow::Cow;
 
@@ -54,6 +57,11 @@ const HEADPHONES: &[u8] = include_bytes!("../../assets/icons/rumble/headphones.s
 const VOLUME_1: &[u8] = include_bytes!("../../assets/icons/rumble/volume-1.svg");
 const VOLUME_X: &[u8] = include_bytes!("../../assets/icons/rumble/volume-x.svg");
 const USERS: &[u8] = include_bytes!("../../assets/icons/rumble/users.svg");
+const USER: &[u8] = include_bytes!("../../assets/icons/rumble/user.svg");
+const KEY: &[u8] = include_bytes!("../../assets/icons/rumble/key.svg");
+const SLASH: &[u8] = include_bytes!("../../assets/icons/rumble/slash.svg");
+const ARROW_UP: &[u8] = include_bytes!("../../assets/icons/rumble/arrow-up.svg");
+const ARROW_DOWN: &[u8] = include_bytes!("../../assets/icons/rumble/arrow-down.svg");
 const DOWNLOAD: &[u8] = include_bytes!("../../assets/icons/rumble/download.svg");
 const KEYBOARD: &[u8] = include_bytes!("../../assets/icons/rumble/keyboard.svg");
 const LOG_OUT: &[u8] = include_bytes!("../../assets/icons/rumble/log-out.svg");
@@ -93,6 +101,11 @@ impl AssetSource for Assets {
             "icons/rumble/volume-1.svg" => Some(VOLUME_1),
             "icons/rumble/volume-x.svg" => Some(VOLUME_X),
             "icons/rumble/users.svg" => Some(USERS),
+            "icons/rumble/user.svg" => Some(USER),
+            "icons/rumble/key.svg" => Some(KEY),
+            "icons/rumble/slash.svg" => Some(SLASH),
+            "icons/rumble/arrow-up.svg" => Some(ARROW_UP),
+            "icons/rumble/arrow-down.svg" => Some(ARROW_DOWN),
             "icons/rumble/download.svg" => Some(DOWNLOAD),
             "icons/rumble/keyboard.svg" => Some(KEYBOARD),
             "icons/rumble/log-out.svg" => Some(LOG_OUT),
@@ -137,6 +150,11 @@ impl AssetSource for Assets {
             "icons/rumble/volume-1.svg",
             "icons/rumble/volume-x.svg",
             "icons/rumble/users.svg",
+            "icons/rumble/user.svg",
+            "icons/rumble/key.svg",
+            "icons/rumble/slash.svg",
+            "icons/rumble/arrow-up.svg",
+            "icons/rumble/arrow-down.svg",
             "icons/rumble/download.svg",
             "icons/rumble/keyboard.svg",
             "icons/rumble/log-out.svg",

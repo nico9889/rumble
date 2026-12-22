@@ -270,6 +270,15 @@ impl AccessRules {
         self.to_message() == other.to_message()
     }
 
+    /// Whether the server took all of `wanted`. It may have added a rule: whoever changes the rules stays able to.
+    pub fn include(&self, wanted: &Self) -> bool {
+        let (present, wanted) = (self.to_message(), wanted.to_message());
+        // `any` goes on from where the last one was found: the order has to be the same too.
+        let mut rules = present.acls.iter();
+        let has_rules = wanted.acls.iter().all(|wanted| rules.any(|rule| rule == wanted));
+        has_rules && present.inherit_acls == wanted.inherit_acls && present.groups == wanted.groups
+    }
+
     pub fn password(&self) -> Option<&Token> {
         self.rules.iter().rev().find(|rule| rule.is_password()).and_then(|rule| match &rule.subject {
             Subject::Token(token) => Some(token),
@@ -469,13 +478,26 @@ mod tests {
     }
 
     #[test]
+    fn rules_that_the_server_dropped_are_noticed() {
+        let [one, two] = ["one", "two"].map(|group| rule(group, Permissions::SPEAK, Permissions::NONE));
+        let rules = |acls: &[&acl::ChanAcl]| AccessRules::from(message(acls.iter().map(|rule| (*rule).clone()).collect(), Vec::new()));
+        let own = rule("$ab12", Permissions::WRITE, Permissions::NONE);
+        assert!(rules(&[&one, &two, &own]).include(&rules(&[&one, &two])));
+        assert!(!rules(&[&two]).include(&rules(&[&one, &two])));
+        assert!(!rules(&[&two, &one]).include(&rules(&[&one, &two])));
+        let member = acl::ChanGroup { name: "admin".into(), add: vec![4], ..Default::default() };
+        let wanted = AccessRules::from(message(Vec::new(), vec![member]));
+        assert!(wanted.include(&wanted) && !rules(&[]).include(&wanted));
+    }
+
+    #[test]
     fn a_permission_is_allowed_denied_or_neither() {
         let mut rule = Rule::new(Subject::Everyone);
         assert_eq!(rule.access(Permissions::ENTER), Access::NotSet);
         rule.set_access(Permissions::ENTER, Access::Allow);
         rule.set_access(Permissions::SPEAK, Access::Deny);
         assert_eq!((rule.access(Permissions::ENTER), rule.access(Permissions::SPEAK)), (Access::Allow, Access::Deny));
-        rule.allow = rule.allow | Permissions::SPEAK;
+        rule.allow |= Permissions::SPEAK;
         assert_eq!(rule.access(Permissions::SPEAK), Access::Deny, "both is denied");
         rule.set_access(Permissions::SPEAK, Access::NotSet);
         rule.set_access(Permissions::ENTER, Access::Deny);

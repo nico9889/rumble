@@ -61,6 +61,7 @@ pub(crate) enum ChannelEntry {
     UnlinkAll,
     Add,
     Edit,
+    AccessRules,
     Remove,
 }
 
@@ -181,6 +182,7 @@ pub(crate) fn channel_menu(roster: &Roster, channel_id: u32) -> Vec<Vec<ChannelE
     let administration = present(&[
         (ChannelEntry::Add, may_add_channel(roster, channel_id)),
         (ChannelEntry::Edit, may_administer(there, Permissions::WRITE)),
+        (ChannelEntry::AccessRules, may_change_rules(roster, channel_id)),
         (ChannelEntry::Remove, not_root && may_administer(there, Permissions::WRITE)),
     ]);
     let links = present(&[
@@ -189,6 +191,11 @@ pub(crate) fn channel_menu(roster: &Roster, channel_id: u32) -> Vec<Vec<ChannelE
         (ChannelEntry::UnlinkAll, !channel.links.is_empty() && may_administer(there, Permissions::LINK_CHANNEL)),
     ]);
     [everyday, display, links, administration].into_iter().filter(|group| !group.is_empty()).collect()
+}
+
+/// Whoever may change the root may change the rules everywhere: nobody can lock them out of a channel.
+fn may_change_rules(roster: &Roster, channel_id: u32) -> bool {
+    [channel_id, ROOT_CHANNEL].into_iter().any(|id| may_administer(roster.permissions_in(id), Permissions::WRITE))
 }
 
 fn may_link_in(roster: &Roster, channel_id: u32) -> bool {
@@ -359,7 +366,7 @@ mod tests {
     #[test]
     fn channels_are_administered_only_with_the_right_to() {
         let administration = |roster: &Roster, id| {
-            let all = [ChannelEntry::Add, ChannelEntry::Edit, ChannelEntry::Remove];
+            let all = [ChannelEntry::Add, ChannelEntry::Edit, ChannelEntry::AccessRules, ChannelEntry::Remove];
             all.into_iter().filter(|entry| channel_has(roster, id, *entry)).collect::<Vec<_>>()
         };
         let known = |mut roster: Roster| {
@@ -370,8 +377,10 @@ mod tests {
         assert!(administration(&known(roster_with(ordinary(), ordinary())), OTHER_CHANNEL).is_empty());
 
         let owner = known(roster_with(Permissions::WRITE, Permissions::WRITE));
-        assert_eq!(administration(&owner, OTHER_CHANNEL), [ChannelEntry::Add, ChannelEntry::Edit, ChannelEntry::Remove]);
-        assert_eq!(administration(&owner, ROOT_CHANNEL), [ChannelEntry::Add, ChannelEntry::Edit], "the root stays");
+        assert_eq!(administration(&owner, OTHER_CHANNEL), [ChannelEntry::Add, ChannelEntry::Edit, ChannelEntry::AccessRules, ChannelEntry::Remove]);
+        let locked_out = known(roster_with(Permissions::WRITE, Permissions::ENTER));
+        assert!(channel_has(&locked_out, OTHER_CHANNEL, ChannelEntry::AccessRules));
+        assert_eq!(administration(&owner, ROOT_CHANNEL), [ChannelEntry::Add, ChannelEntry::Edit, ChannelEntry::AccessRules], "the root stays");
         assert!(!temporary_only(&owner, OTHER_CHANNEL));
 
         let mut guest = known(roster_with(Permissions::NONE, Permissions::MAKE_TEMP_CHANNEL));

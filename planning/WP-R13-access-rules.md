@@ -1,6 +1,6 @@
 # WP-R13: access rules (wave 9, STEP 9.26)
 
-**Status: accepted** (owner, 2026-12-22): all as recommended. For D-2 the owner asked for a three-way switch like Discord's: for each
+**Status: done** (`STEP_9.26_access_rules.md`), accepted by the owner on 2026-12-22: all as recommended. For D-2 the owner asked for a three-way switch like Discord's: for each
 permission its name, the explanation below, and beside them one switch of three icons, deny (cross), not set (slash) and allow
 (check), with the chosen one filled.
 

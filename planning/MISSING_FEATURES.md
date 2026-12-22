@@ -83,8 +83,8 @@ list everything. Known gaps, beyond the sections above (several show as disabled
 menus, `ui/roster_actions.rs`):
 
 - **Removing another user's comment or avatar** (administrators): **done** in STEP 9.25.
-- **Channel administration**: adding, editing, moving and removing channels is **done** in STEP 9.24. Open: the channel password
-  and the **ACL and groups editor** ("ACL...").
+- **Channel administration**: adding, editing, moving and removing channels is **done** in STEP 9.24. The channel password and
+  the **access rules and groups** ("ACL...") are **done** in STEP 9.26.
 - **Channel links**: **done** in STEP 9.24.
 - **Registering another user**, the **registered users** and the **ban list**: **done** in STEP 9.25.
 - Other administrative features of the original not yet inventoried (e.g.
