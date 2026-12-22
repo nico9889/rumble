@@ -6,7 +6,7 @@ use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDo
 use gpui_component::{h_flex, ActiveTheme, Icon, IconName, Sizable, WindowExt};
 
 use super::RosterView;
-use crate::state::{find, Matches, RowKind};
+use crate::state::{find, Matches, Row, RowKind};
 
 pub(super) struct Finder {
     input: Entity<InputState>,
@@ -142,9 +142,10 @@ impl RosterView {
         cx.notify();
     }
 
-    pub(super) fn finder_element(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// The search field, if it is open, above the present `rows` of the tree.
+    pub(super) fn finder_element(&self, rows: &[Row], cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let finder = self.finder.as_ref()?;
-        let nothing_found = finder.matches.as_ref().is_some_and(|_| self.found_rows().is_empty());
+        let nothing_found = finder.matches.as_ref().is_some_and(|matches| !rows.iter().any(|row| matches.rows.contains(&row.kind)));
         let muted = crate::ui::colors::status_text_on(cx.theme().muted_foreground, cx.theme().sidebar, cx);
         Some(
             div()
@@ -179,7 +180,7 @@ impl RosterView {
                                 .on_click(cx.listener(|this, _, window, cx| this.close_finder(window, cx))),
                         ),
                 )
-                .when(nothing_found, |el| el.child(div().pt_2().px(px(4.)).text_sm().text_color(muted).child("No channel or user found"))),
+                .when(nothing_found, |el| el.child(div().debug_selector(|| "roster-finder-nothing".to_string()).pt_2().px(px(4.)).text_sm().text_color(muted).child("No channel or user found"))),
         )
     }
 }

@@ -19,7 +19,7 @@
 //! interleaving to guard against, and no equivalent of the original's `qmIgnore` counter/
 //! `NotificationSoundBlocker` is needed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use mumble_client::blob::BlobUpdate;
@@ -93,8 +93,8 @@ pub struct User {
     pub avatar: Blob<Avatar>,
     /// What the user says about themselves, as untrusted HTML.
     pub comment: Blob<Arc<str>>,
-    /// STEP 6b: whether this user is currently transmitting voice — for the local user, driven by the
-    /// push-to-talk edge itself; for everyone else, by their jitter buffer's talk-spurt boundaries
+    /// STEP 6b: whether this user is currently transmitting voice — for the local user, driven by the push-to-talk edge itself; for everyone else, by their
+    /// jitter buffer's talk-spurt boundaries
     /// (`JitterBuffer::take_talking_changes`). Not wire state (`UserState` has no such field), so
     /// `apply_user_state` never touches it.
     /// How the local user hears them, `None` while they are silent. For the local user, how the others do.
@@ -396,17 +396,35 @@ impl Roster {
         (subtree.len() - 1, self.users.values().filter(|user| subtree.contains(&user.channel_id)).count())
     }
 
+    /// The sub-channels of every channel that has some.
+    fn sub_channels(&self) -> HashMap<u32, Vec<&Channel>> {
+        let mut sub_channels: HashMap<u32, Vec<&Channel>> = HashMap::new();
+        for channel in self.channels.values() {
+            if let Some(parent) = channel.parent {
+                sub_channels.entry(parent).or_default().push(channel);
+            }
+        }
+        sub_channels
+    }
+
+    /// The channels with users, listeners or sub-channels: collapsing one of them hides something.
+    pub fn channels_with_contents(&self) -> HashSet<u32> {
+        let people = self.users.values().flat_map(|user| user.listening_channels.keys().copied().chain([user.channel_id]));
+        people.chain(self.channels.values().filter_map(|channel| channel.parent)).collect()
+    }
+
     /// `channel_id` plus every descendant channel, walked iteratively (an explicit stack, not
     /// recursion) — the channel tree's shape is server-controlled, same pathological-depth concern as
-    /// [`Self::push_channel_rows`]'s own doc, so this must not risk a stack overflow either.
+    /// [`Self::rows_from`]'s own doc, so this must not risk a stack overflow either.
     fn channel_subtree(&self, channel_id: u32) -> BTreeSet<u32> {
+        let sub_channels = self.sub_channels();
         let mut subtree = BTreeSet::new();
         let mut stack = vec![channel_id];
         while let Some(id) = stack.pop() {
             if !subtree.insert(id) {
                 continue; // already visited — cheap guard against a cyclical `parent` chain
             }
-            stack.extend(self.channels.values().filter(|c| c.parent == Some(id)).map(|c| c.id));
+            stack.extend(sub_channels.get(&id).into_iter().flatten().map(|channel| channel.id));
         }
         subtree
     }
@@ -561,9 +579,8 @@ impl Roster {
     pub fn possible_parents(&self, channel_id: u32) -> Vec<(u32, usize)> {
         let own = self.channel_subtree(channel_id);
         let filters = RowFilters { hidden: &own, ..Default::default() };
-        let mut rows = Vec::new();
-        self.push_channel_rows(0, 0, filters, &mut rows);
-        rows.into_iter()
+        self.rows_from(vec![0], filters)
+            .into_iter()
             .filter_map(|row| match row.kind {
                 RowKind::Channel(id) => self.channels.get(&id).filter(|channel| !channel.temporary).map(|_| (id, row.depth)),
                 RowKind::User(_) | RowKind::Listener { .. } => None,
@@ -894,20 +911,20 @@ impl Roster {
     /// everything under it) didn't exist; `pinned` (STEP 8.1's "Pin") sorts a channel before its unpinned
     /// siblings, otherwise preserving the normal position/name order.
     pub fn visible_rows(&self, filters: RowFilters) -> Vec<Row> {
-        let mut rows = Vec::new();
         let mut roots: Vec<&Channel> = self.channels.values().filter(|c| c.parent.is_none()).collect();
         roots.sort_by_cached_key(|c| channel_order_key(c, filters.pinned));
-        for root in roots {
-            self.push_channel_rows(root.id, 0, filters, &mut rows);
-        }
-        rows
+        self.rows_from(roots.into_iter().map(|root| root.id).collect(), filters)
     }
 
+    /// The rows of the channels `starts` and of everything below them.
+    ///
     /// Iterative (an explicit stack, not recursion): the channel tree's shape is entirely
     /// server-controlled (`apply_channel_state` never validates `parent`/depth), so unbounded
     /// call-stack recursion here would risk a stack overflow on a pathologically deep chain from a
-    /// malicious or buggy server — a real depth risk, distinct from (and not fixed by) the fact that a
-    /// true cycle can't happen since traversal only ever starts from root channels.
+    /// malicious or buggy server. For the same reason no channel is listed twice: one of `starts` can be
+    /// below itself.
+    ///
+    /// Who is where is gathered first, in one pass, so that a channel does not look through all the others.
     ///
     /// Pushing each channel's sorted children in *reverse* onto the stack is what keeps the output
     /// order identical to the naive recursive version: popping (LIFO) then visits them in ascending
@@ -915,16 +932,29 @@ impl Roster {
     /// stack before the next sibling is ever popped) before the next sibling is visited — exactly the
     /// "each channel's users before its sub-channels, one sub-channel's whole subtree before the next"
     /// depth-first shape [`Self::visible_rows`]'s doc describes.
-    fn push_channel_rows(&self, channel_id: u32, depth: usize, filters: RowFilters, rows: &mut Vec<Row>) {
+    fn rows_from(&self, starts: Vec<u32>, filters: RowFilters) -> Vec<Row> {
         let in_use = match (filters.matches, filters.empty) {
             (None, EmptyChannels::Hidden { except }) => Some(self.channels_in_use(filters.pinned.iter().copied().chain(except))),
             _ => None,
         };
         let shown = filters.matches.map(|matches| &matches.channels).or(in_use.as_ref());
         let matches = |kind| filters.matches.is_none_or(|matches| matches.rows.contains(&kind));
-        let mut stack = vec![(channel_id, depth)];
+
+        let mut sub_channels = self.sub_channels();
+        let mut listeners: HashMap<u32, Vec<&User>> = HashMap::new();
+        let mut users: HashMap<u32, Vec<&User>> = HashMap::new();
+        for user in self.users.values() {
+            users.entry(user.channel_id).or_default().push(user);
+            for channel_id in user.listening_channels.keys() {
+                listeners.entry(*channel_id).or_default().push(user);
+            }
+        }
+
+        let mut rows = Vec::new();
+        let mut listed = HashSet::new();
+        let mut stack: Vec<(u32, usize)> = starts.into_iter().rev().map(|id| (id, 0)).collect();
         while let Some((channel_id, depth)) = stack.pop() {
-            if filters.hidden.contains(&channel_id) || shown.is_some_and(|shown| !shown.contains(&channel_id)) {
+            if filters.hidden.contains(&channel_id) || shown.is_some_and(|shown| !shown.contains(&channel_id)) || !listed.insert(channel_id) {
                 continue;
             }
             rows.push(Row { depth, kind: RowKind::Channel(channel_id) });
@@ -932,20 +962,21 @@ impl Roster {
                 continue;
             }
 
-            let mut listeners: Vec<&User> = self.users.values().filter(|u| u.listening_channels.contains_key(&channel_id)).collect();
+            let mut listeners = listeners.remove(&channel_id).unwrap_or_default();
             listeners.sort_by_cached_key(|u| user_order_key(u));
             let listeners = listeners.into_iter().map(|user| RowKind::Listener { session: user.session, channel_id });
             rows.extend(listeners.filter(|kind| matches(*kind)).map(|kind| Row { depth: depth + 1, kind }));
 
-            let mut users: Vec<&User> = self.users.values().filter(|u| u.channel_id == channel_id).collect();
+            let mut users = users.remove(&channel_id).unwrap_or_default();
             users.sort_by_cached_key(|u| user_order_key(u));
             let users = users.into_iter().map(|user| RowKind::User(user.session));
             rows.extend(users.filter(|kind| matches(*kind)).map(|kind| Row { depth: depth + 1, kind }));
 
-            let mut children: Vec<&Channel> = self.channels.values().filter(|c| c.parent == Some(channel_id)).collect();
+            let mut children = sub_channels.remove(&channel_id).unwrap_or_default();
             children.sort_by_cached_key(|c| channel_order_key(c, filters.pinned));
             stack.extend(children.into_iter().rev().map(|c| (c.id, depth + 1)));
         }
+        rows
     }
 }
 
@@ -1412,8 +1443,8 @@ mod tests {
     fn visible_rows_does_not_stack_overflow_on_a_pathologically_deep_channel_chain() {
         // Nothing in the wire protocol bounds channel-tree depth — `apply_channel_state` never
         // validates `parent` either, so a malicious/buggy server could send a chain this deep for real.
-        // `push_channel_rows` used to recurse one call-stack frame per level; this depth is well past
-        // where that would have overflowed the thread stack before the iterative rewrite.
+        // A walk that recurses would use one call-stack frame per level, and this depth is well past
+        // what the thread's stack holds.
         let mut roster = Roster::default();
         const DEPTH: u32 = 20_000;
         for id in 0..DEPTH {
@@ -2055,5 +2086,96 @@ mod tests {
         roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(1), ..Default::default() });
         let events = roster.apply_user_remove_with_events(&UserRemove { session: 2, ..Default::default() });
         assert_eq!(messages_of(&events), vec!["bob disconnected."]);
+    }
+
+    /// The rows, found by looking through everybody for each channel.
+    fn expected_rows(roster: &Roster, id: u32, depth: usize, filters: RowFilters, shown: Option<&BTreeSet<u32>>, rows: &mut Vec<Row>) {
+        if filters.hidden.contains(&id) || shown.is_some_and(|shown| !shown.contains(&id)) {
+            return;
+        }
+        rows.push(Row { depth, kind: RowKind::Channel(id) });
+        if filters.matches.is_none() && filters.collapsed.contains(&id) {
+            return;
+        }
+        let mut users: Vec<&User> = roster.users.values().collect();
+        users.sort_by_key(|user| user_order_key(user));
+        let listeners = users.iter().filter(|user| user.listening_channels.contains_key(&id)).map(|user| RowKind::Listener { session: user.session, channel_id: id });
+        let present = users.iter().filter(|user| user.channel_id == id).map(|user| RowKind::User(user.session));
+        let found = |kind: &RowKind| filters.matches.is_none_or(|matches| matches.rows.contains(kind));
+        rows.extend(listeners.chain(present).filter(found).map(|kind| Row { depth: depth + 1, kind }));
+        let mut below: Vec<&Channel> = roster.channels.values().filter(|channel| channel.parent == Some(id)).collect();
+        below.sort_by_key(|channel| channel_order_key(channel, filters.pinned));
+        for channel in below {
+            expected_rows(roster, channel.id, depth + 1, filters, shown, rows);
+        }
+    }
+
+    #[test]
+    fn the_rows_are_those_of_each_channel_in_turn_whatever_is_left_out() {
+        // Numbers without a pattern, but the same at each run.
+        let mut seed = 1_u32;
+        let mut pick = move |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % below
+        };
+        for _ in 0..30 {
+            let mut roster = Roster { my_session: Some(0), ..Default::default() };
+            for id in 0..25 {
+                // A few more channels without one above, and a few below one that nobody has heard of.
+                let parent = if id == 0 || pick(10) == 0 { None } else if pick(10) == 0 { Some(99) } else { Some(pick(id)) };
+                let name = Some(format!("{}{}", ["a", "B", "c"][pick(3) as usize], pick(4)));
+                roster.apply_channel_state(&ChannelState { channel_id: Some(id), parent, name, position: Some(pick(3) as i32), ..Default::default() });
+            }
+            for session in 0..30 {
+                let name = Some(format!("{}{}", ["x", "Y"][pick(2) as usize], pick(9)));
+                roster.apply_user_state(&UserState { session: Some(session), name, channel_id: Some(pick(27)), ..Default::default() });
+                if pick(3) == 0 {
+                    roster.users.get_mut(&session).unwrap().listening_channels = (0..pick(4)).map(|_| (pick(27), 1.0)).collect();
+                }
+            }
+            let mut some = |count| (0..count).map(|_| pick(25)).collect::<BTreeSet<u32>>();
+            let (collapsed, hidden, pinned) = (some(4), some(2), some(3));
+            let matches = crate::state::find(&roster, "1", |_| None);
+            let nothing_left_out = RowFilters::default();
+            let some_left_out = RowFilters { collapsed: &collapsed, hidden: &hidden, pinned: &pinned, ..Default::default() };
+            let without_empty = RowFilters { empty: EmptyChannels::Hidden { except: Some(7) }, ..some_left_out };
+            let searching = RowFilters { matches: matches.as_ref(), ..some_left_out };
+            for filters in [nothing_left_out, some_left_out, without_empty, searching] {
+                let in_use = roster.channels_in_use(filters.pinned.iter().copied().chain([7]));
+                let shown = match (filters.matches, filters.empty) {
+                    (Some(matches), _) => Some(&matches.channels),
+                    (None, EmptyChannels::Hidden { .. }) => Some(&in_use),
+                    (None, EmptyChannels::Shown) => None,
+                };
+                let mut roots: Vec<&Channel> = roster.channels.values().filter(|channel| channel.parent.is_none()).collect();
+                roots.sort_by_key(|channel| channel_order_key(channel, filters.pinned));
+                let mut expected = Vec::new();
+                for root in roots {
+                    expected_rows(&roster, root.id, 0, filters, shown, &mut expected);
+                }
+                assert_eq!(roster.visible_rows(filters), expected, "{filters:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_channel_below_itself_does_not_make_the_walk_endless() {
+        let mut roster = synced_roster();
+        roster.apply_channel_state(&ChannelState { channel_id: Some(2), name: Some("Mine".into()), parent: Some(0), ..Default::default() });
+        // The root is now below "Other", which is below the root.
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), parent: Some(1), ..Default::default() });
+        assert_eq!(roster.possible_parents(2), [(0, 0), (1, 1)]);
+        assert_eq!(roster.contents_of(0), (2, 1));
+        assert!(roster.visible_rows(RowFilters::default()).is_empty(), "there is no channel to start from");
+    }
+
+    #[test]
+    fn a_channel_has_contents_with_a_user_a_listener_or_a_sub_channel() {
+        let mut roster = synced_roster();
+        for id in [2, 3, 4] {
+            roster.apply_channel_state(&ChannelState { channel_id: Some(id), parent: Some(1), ..Default::default() });
+        }
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(2), listening_channel_add: vec![3], ..Default::default() });
+        assert_eq!(roster.channels_with_contents(), HashSet::from([0, 1, 2, 3]));
     }
 }

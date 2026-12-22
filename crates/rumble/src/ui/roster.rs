@@ -24,7 +24,7 @@
 
 mod finder;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -335,10 +335,6 @@ impl RosterView {
         self.selected
     }
 
-    fn channel_has_children(&self, channel_id: u32) -> bool {
-        channel_has_children(&self.roster, channel_id)
-    }
-
     fn visible_rows(&self) -> Vec<crate::state::Row> {
         let none = BTreeSet::new();
         let hidden = if self.show_hidden_channels { &none } else { &self.hidden_channels };
@@ -358,7 +354,7 @@ impl RosterView {
             self.selected,
             key,
             &self.collapsed,
-            |id| self.channel_has_children(id),
+            |id| self.roster.channels_with_contents().contains(&id),
             |kind| match kind {
                 RowKind::Channel(id) => self.roster.channels.get(&id).and_then(|c| c.parent),
                 RowKind::User(session) => self.roster.users.get(&session).map(|u| u.channel_id),
@@ -838,13 +834,11 @@ impl Render for RosterView {
         self.leave_ended_listening();
         self.search(cx);
         let rows = self.visible_rows();
-        let state = Rc::new(RowRenderState {
-            roster: self.roster.clone(),
-            selected: self.selected,
-            // A search looks into collapsed channels.
-            collapsed: if self.matches().is_some() { BTreeSet::new() } else { self.collapsed.clone() },
-            row_focus: self.row_focus.clone(),
-        });
+        let finder = self.finder_element(&rows, cx);
+        let tree = TreeFacts {
+            with_contents: self.roster.channels_with_contents(),
+            linked: self.roster.my_channel_id().map(|mine| self.roster.linked_with(mine)).unwrap_or_default(),
+        };
         let view = cx.entity();
 
         v_flex()
@@ -873,7 +867,7 @@ impl Render for RosterView {
             // F34 (STEP 9.8): no channel yet (not connected, connecting, or joining) shows what is going on
             // instead of a blank sidebar.
             .when(self.roster.channels.is_empty(), |el| el.child(empty_state_element(&crate::ui::connection_status::current(cx), cx)))
-            .children(self.finder_element(cx))
+            .children(finder)
             .when(!self.roster.channels.is_empty(), |el| el.child({
                 let net = self.net.clone();
                 // F06 (STEP 9.5): the list is keyboard-operable — see `init`'s bindings and `roster_nav`.
@@ -904,7 +898,7 @@ impl Render for RosterView {
                     });
                     let users = users.collect();
                     view.update(cx, |view, _| view.show_users(users));
-                    range.map(|ix| render_row(rows[ix], &state, view.clone(), net.clone(), cx)).collect::<Vec<_>>()
+                    range.map(|ix| render_row(rows[ix], &tree, view.clone(), net.clone(), cx)).collect::<Vec<_>>()
                 })
                 .track_scroll(&self.scroll_handle)
                 .flex_1()
@@ -1135,18 +1129,12 @@ fn disconnect_button(connected: bool, net: Rc<NetworkBridge>) -> Button {
         .on_click(move |_, _, _cx| net.disconnect())
 }
 
-/// Whether `channel_id` has users, listeners or sub-channels — i.e. whether collapsing it hides anything (F26).
-fn channel_has_children(roster: &Roster, channel_id: u32) -> bool {
-    roster.users.values().any(|u| u.channel_id == channel_id || u.listening_channels.contains_key(&channel_id)) || roster.channels.values().any(|c| c.parent == Some(channel_id))
-}
-
-/// Everything `render_row` reads from `RosterView`, snapshotted once per render (shared by every row of
-/// the `uniform_list` closure).
-struct RowRenderState {
-    roster: Roster,
-    selected: Option<RowKind>,
-    collapsed: BTreeSet<u32>,
-    row_focus: FocusHandle,
+/// What the rows need to know about the whole tree, found once for all of them.
+struct TreeFacts {
+    /// See [`Roster::channels_with_contents`].
+    with_contents: HashSet<u32>,
+    /// The channels linked with the local user's own.
+    linked: BTreeSet<u32>,
 }
 
 /// The accessible name of a channel row, with the states it shows.
@@ -1281,24 +1269,26 @@ fn transport_spoken(state: VoiceTransportState) -> Option<&'static str> {
     }
 }
 
-fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<RosterView>, net: Rc<NetworkBridge>, cx: &mut App) -> AnyElement {
-    let roster = &state.roster;
-    let is_selected = state.selected == Some(row.kind);
+fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>, net: Rc<NetworkBridge>, cx: &App) -> AnyElement {
+    let this = view.read(cx);
+    let roster = &this.roster;
+    let is_selected = this.selected == Some(row.kind);
     let indent = px(16.0 * row.depth as f32);
     let row_kind = row.kind;
-    let row_focus = is_selected.then(|| state.row_focus.clone());
+    let row_focus = is_selected.then(|| this.row_focus.clone());
 
     match row_kind {
-        RowKind::Listener { session, channel_id } => render_listener((session, channel_id), indent, state, view, net, cx),
+        RowKind::Listener { session, channel_id } => render_listener((session, channel_id), indent, view, net, cx),
         RowKind::Channel(channel_id) => {
             let name = roster.channel_display_name(channel_id).unwrap_or_default().to_string();
-            let has_children = channel_has_children(roster, channel_id);
-            let collapsed = state.collapsed.contains(&channel_id);
+            let has_children = tree.with_contents.contains(&channel_id);
+            // A search looks into collapsed channels.
+            let collapsed = this.matches().is_none() && this.collapsed.contains(&channel_id);
             // Only listed while "Show hidden channels" is on.
-            let hidden = view.read(cx).is_channel_hidden(channel_id);
+            let hidden = this.is_channel_hidden(channel_id);
             let channel = roster.channels.get(&channel_id);
             let locked = channel.is_some_and(Channel::is_locked);
-            let linked = roster.my_channel_id().is_some_and(|mine| roster.linked_with(mine).contains(&channel_id));
+            let linked = tree.linked.contains(&channel_id);
             let has_description = channel.is_some_and(|channel| channel.description.exists());
             let foreground = if hidden { cx.theme().muted_foreground } else { cx.theme().secondary_foreground };
             let list_item = ListItem::new(("roster-channel", channel_id as u64))
@@ -1385,7 +1375,7 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             let talking = user.is_some_and(|u| u.talking.is_some());
             let voice_icon = user.and_then(|u| super::voice_icon(u.talking, roster.my_session == Some(session)));
             let status_icon = user.and_then(super::user_status_icon_path);
-            let prefs = view.read(cx).effective_local_prefs(cx, session, user.and_then(|u| u.cert_hash.as_deref()));
+            let prefs = this.effective_local_prefs(cx, session, user.and_then(|u| u.cert_hash.as_deref()));
             let row_label = user.map(|u| user_row_label(u, roster.my_session == Some(session), &prefs, roster.voice_transport)).unwrap_or_default();
             let avatar = user.and_then(|u| u.avatar.value()).map(|avatar| avatar.image().clone());
             let is_self = roster.my_session == Some(session);
@@ -1494,18 +1484,19 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
 fn render_listener(
     (session, channel_id): (u32, u32),
     indent: gpui::Pixels,
-    state: &RowRenderState,
     view: Entity<RosterView>,
     net: Rc<NetworkBridge>,
-    cx: &mut App,
+    cx: &App,
 ) -> AnyElement {
+    let this = view.read(cx);
+    let roster = &this.roster;
     let kind = RowKind::Listener { session, channel_id };
-    let is_selected = state.selected == Some(kind);
-    let is_self = state.roster.my_session == Some(session);
-    let name = state.roster.user_display_name(session).unwrap_or_default().to_string();
-    let channel = state.roster.channel_display_name(channel_id).unwrap_or_default();
+    let is_selected = this.selected == Some(kind);
+    let is_self = roster.my_session == Some(session);
+    let name = roster.user_display_name(session).unwrap_or_default().to_string();
+    let channel = roster.channel_display_name(channel_id).unwrap_or_default();
     // The server tells the volume of one's own listening only.
-    let volume = state.roster.my_listening_volume(channel_id).filter(|volume| is_self && *volume != 1.0);
+    let volume = roster.my_listening_volume(channel_id).filter(|volume| is_self && *volume != 1.0);
     let foreground = cx.theme().muted_foreground;
     let id = gpui::ElementId::Name(format!("roster-listener-{channel_id}-{session}").into());
     let list_item = ListItem::new(id.clone())
@@ -1540,7 +1531,7 @@ fn render_listener(
                 .child(div().italic().child(name))
                 .children(volume.map(|volume| super::volume_tag(volume, "Volume of this channel for me", cx))),
         );
-    let row_focus = is_selected.then(|| state.row_focus.clone());
+    let row_focus = is_selected.then(|| this.row_focus.clone());
     wrap_with_context_menu((id, "menu"), list_item, row_focus, move |menu, window, cx| {
         if is_self {
             roster_actions::listener_menu(menu, view.read(cx), &net, channel_id)
@@ -1645,7 +1636,7 @@ mod tests {
 
     fn nav(roster: &Roster, collapsed: &BTreeSet<u32>, selected: Option<RowKind>, key: RosterKey) -> NavOutcome {
         let rows: Vec<Row> = roster.visible_rows(RowFilters { collapsed, ..Default::default() });
-        roster_nav(&rows, selected, key, collapsed, |id| channel_has_children(roster, id), |kind| match kind {
+        roster_nav(&rows, selected, key, collapsed, |id| roster.channels_with_contents().contains(&id), |kind| match kind {
             RowKind::Channel(id) => roster.channels.get(&id).and_then(|c| c.parent),
             RowKind::User(session) => roster.users.get(&session).map(|u| u.channel_id),
             RowKind::Listener { channel_id, .. } => Some(channel_id),
@@ -2036,5 +2027,41 @@ mod tests {
 
         let anna = Reach { users: names(&["Anna"]), ..Default::default() };
         assert_eq!(transmit_indicator(TransmitMode::Ptt, None, Silence::Muted, Some(&anna), false).label, "Muted");
+    }
+
+    /// A search shows the rows in collapsed channels too, and says when there is nothing to show.
+    #[gpui::test]
+    async fn a_search_opens_collapsed_channels_and_says_when_it_finds_nothing(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(crate::ui::init);
+        let dir = std::env::temp_dir().join(format!("rumble-roster-search-test-{}", std::process::id()));
+        cx.update(|cx| cx.set_global(SettingsStore::at(dir.join("settings.toml"))));
+        let holder: Rc<RefCell<Option<Entity<RosterView>>>> = Rc::new(RefCell::new(None));
+        let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
+        let (_root, cx) = {
+            let holder = holder.clone();
+            cx.add_window_view(move |window, cx| {
+                let view = cx.new(|cx| {
+                    let mut view = RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx);
+                    view.roster = roster();
+                    view.roster.apply_user_state(&UserState { session: Some(2), comment: Some("hi".into()), ..Default::default() });
+                    view.set_collapsed(1, true);
+                    view
+                });
+                *holder.borrow_mut() = Some(view.clone());
+                Root::new(view, window, cx)
+            })
+        };
+        let view = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let bob = "details-icon-User(2)";
+        assert!(cx.debug_bounds(bob).is_none(), "his channel is collapsed");
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_finder(window, cx)));
+        cx.simulate_input("bob");
+        assert!(cx.debug_bounds(bob).is_some());
+        assert!(cx.debug_bounds("roster-finder-nothing").is_none());
+        cx.simulate_input("x");
+        assert!(cx.debug_bounds("roster-finder-nothing").is_some());
+        assert!(cx.debug_bounds("roster-collapse-0").is_none());
     }
 }
