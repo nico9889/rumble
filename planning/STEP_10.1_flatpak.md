@@ -1,7 +1,7 @@
 # STEP 10.1: a Flatpak for Linux
 
-The first part of STEP 10, planned in `WP-R17-flatpak.md`. Built and tried on 2026-12-22; the release 1.0.0 waits for the owner's check on
-Fedora.
+The first part of STEP 10, planned in `WP-R17-flatpak.md`. Built and tried on 2026-12-22.
+The owner tried it on Fedora and released it as 1.0.0 the same day.
 
 ## What there is now
 
@@ -27,6 +27,9 @@ Fedora.
   use the Image button.
 - Notifications need `xdg-dbus-proxy` 0.1.6 (August 2024) or newer on the system. With 0.1.5, as on Ubuntu 24.04, none is shown:
   `zbus` 6, used by gpui, no longer has the exception for older ones.
+- GNOME Software shows no licence and no links for a `.flatpak` file, though the file has them: for files it loads the AppStream data
+  without those fields (`gs_flatpak_file_to_app_bundle`). It says "potentially unsafe" also because of the X11 permission, which copying
+  an image needs on Wayland: gpui 0.3.0 offers only text there.
 
 ## Checks
 
@@ -34,4 +37,4 @@ Fedora.
 - In the sandbox, with the official server 1.5.517: a call between two Flatpaks, a tone without gaps over UDP; an identity moved to
   GNOME Keyring; an identity exported and an image chosen through the system's dialogs; an image copied and
   pasted; a notification and its click.
-- Not checked: a real desktop, Wayland, a graphics card, a device unplugged, the themes folder.
+- On Fedora, by the owner: approved for the release. GNOME Software shows the licence and the site once it is installed.
