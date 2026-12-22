@@ -96,7 +96,7 @@ pub enum NetEvent {
     /// already decoded by `librumble`, just never read by `rumble`) or `ServerConfig.welcome_text`
     /// (may arrive instead/again shortly after, same as the original client's own `MainWindow::
     /// msgServerSync`/`msgServerConfig`, both of which log it if present) actually carries a non-empty
-    /// value first. Admins often put rich HTML in this field, so `main.rs` sanitizes it the same way an
+    /// value first. Admins often put rich HTML in this field, so `event_loop.rs` sanitizes it the same way an
     /// incoming chat message is, rather than showing raw tags.
     WelcomeText(String),
     /// The server lets a user take less than the voice settings ask for (`limit`, bits per second), so voice is sent

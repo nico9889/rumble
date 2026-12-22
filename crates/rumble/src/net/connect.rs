@@ -286,7 +286,7 @@ async fn connect_once_with_deadline(
 /// `msg.reason()`.
 ///
 /// **The bug this exists to fix**: before this, a wrong password (or any other handshake rejection)
-/// wasn't shown to the user *at all* — `main.rs`'s `NetEvent::ServerDisconnected` handling discarded
+/// wasn't shown to the user *at all* — `event_loop.rs`'s `NetEvent::ServerDisconnected` handling discarded
 /// `reason` entirely (`{ .. }`), and even the string this produces was a bare Rust-`Debug`-formatted
 /// `Reject { type: Some(WrongServerPw), reason: Some("...") }` blob, not something a user reading it
 /// would recognize as "wrong password". Diagnosed by reading `HandshakeError`'s `Display` impl and

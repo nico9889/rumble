@@ -127,7 +127,7 @@ pub struct Settings {
     pub self_deaf: bool,
     /// STEP 9: the picked theme's registry name (`gpui_component::ThemeRegistry::themes()`'s key), or
     /// `None` to keep following the OS light/dark appearance automatically (STEP 5.1's existing
-    /// `sync_system_appearance` behavior, unchanged) — see `main.rs::apply_theme_preference`'s doc for
+    /// `sync_system_appearance` behavior, unchanged) — see `ui::settings::apply_theme_preference`'s doc for
     /// how a pinned theme interacts with that observer.
     pub theme_name: Option<String>,
     /// STEP 9: the main window's last known size/position, restored on next launch — `None` before the
