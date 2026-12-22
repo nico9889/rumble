@@ -21,6 +21,8 @@ mod window_geometry;
 pub(crate) use avatar::test_support as avatar_test_support;
 pub use avatar::Avatar;
 pub use blob::Blob;
+#[cfg(test)]
+pub(crate) use chat::MAX_MESSAGES;
 pub use chat::{format_permission_denied, format_timestamp, ChatLog, ChatMessage, MessageScope};
 pub use find::{find, Matches};
 pub use key_combo::KeyCombo;

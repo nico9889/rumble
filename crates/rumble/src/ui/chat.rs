@@ -14,21 +14,21 @@
 //! scoping. This mirrors STEP 4's `RosterView`, which similarly skipped a `gpui-component` widget
 //! (`Tree`) for a concrete, documented reason rather than as a blanket policy.
 //!
-//! Chat scrollback is a plain scrollable `v_flex`, not `gpui::uniform_list`/`gpui-component`'s virtualized
-//! list — those assume uniform or externally-measured row heights, and a chat message's height varies
-//! wildly (a one-line reply vs. a pasted image). Fine for a live session's scrollback; revisit if a
-//! STEP ever needs to load/display very long history.
+//! The log is a virtual list (`gpui::list`, for rows of different heights): only the messages in view are laid out and
+//! drawn. Whatever must cover all messages therefore works on the log and not on what is on screen: the selection is kept
+//! as places in the text ([`SelectionState`]), and screen readers get their nodes from [`ChatView::accessible_messages`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    actions, div, img, point, prelude::*, px, quad, App, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Edges, Element,
-    Entity, FocusHandle, FontStyle, FontWeight, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle, Styled,
-    SharedString, StrikethroughStyle, StyledText, Subscription, TextLayout, TextStyle, Window,
+    accesskit, actions, canvas, div, img, list, point, prelude::*, px, quad, App, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Edges,
+    Element, Entity, FocusHandle, FollowMode, FontStyle, FontWeight, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    IntoElement, KeyBinding, LayoutId, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, Point, Render, Styled, SharedString, StrikethroughStyle, StyledText, Subscription, Task, TextLayout, TextStyle, Window,
 };
 use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
@@ -42,8 +42,9 @@ use crate::chat::rich_text::HtmlLength;
 use crate::chat::{sanitize, Block, Document, Image as ChatImage, Inline, List, TextRun as ChatTextRun};
 use crate::net::NetworkBridge;
 use crate::sound::SoundEvent;
-use crate::state::{format_timestamp, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, RowKind, TooLong};
+use crate::state::{format_timestamp, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, Roster, RowKind, TooLong};
 use crate::ui::colors;
+use crate::ui::decoded_images::DecodedImages;
 use crate::ui::image_actions;
 use crate::ui::image_viewer;
 use crate::ui::message_box::{MessageBox, MessageBoxEvent};
@@ -145,88 +146,144 @@ struct FlowLook {
     link: Hsla,
     /// What the text stands on. The colours a sender chose are made readable against it.
     background: Hsla,
+    border: Hsla,
     max_image_size: f32,
 }
 
 impl From<MessageLook> for FlowLook {
     fn from(look: MessageLook) -> Self {
-        Self { link: look.link, background: look.background, max_image_size: look.max_image_size }
+        Self { link: look.link, background: look.background, border: look.border, max_image_size: look.max_image_size }
     }
 }
 
-/// Shared drag-to-select state for the chat log (STEP 5.5 — real feature request: message text wasn't
-/// selectable/copyable at all). Cloned (cheaply, `Rc`-backed) into every [`SelectableTextRow`] on a
-/// render pass so each row can independently work out which of its own characters fall inside the
-/// current selection rectangle, paint the matching highlight, and contribute its selected substring to
-/// the log's overall selection — and so [`ChatView`]'s copy action can read that combined text back out.
+/// A place in the text of the log: a row and a byte offset in its text. Rows are numbered in reading order (see [`row_id`]),
+/// so places are ordered as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TextPosition {
+    row: u64,
+    offset: usize,
+}
+
+/// The id of one row of a message: the message's own id, then the row's place in it. Every row counts, also images and the
+/// frame of a code block; [`Rows`] and [`selectable_rows`] number them alike.
+fn row_id(message: u32, row: u32) -> u64 {
+    (u64::from(message) << 32) | u64::from(row)
+}
+
+fn message_of_row(row: u64) -> u32 {
+    (row >> 32) as u32
+}
+
+/// The text selected by dragging, shared by a view and every [`SelectableTextRow`] it draws.
 ///
-/// Modeled on `gpui-component`'s own `TextViewState`/`Inline` selection machinery
-/// (`gpui-component-0.5.1/src/text/{text_view,inline}.rs`, read directly from the vendored dependency
-/// source — not assumed) — investigated first as something to reuse directly, but its selection state
-/// and geometry helpers are `pub(crate)`/`pub(super)`-scoped to that crate and driven by its own AST
-/// (`Node`/`Inline`), which also can't render `<span style="color">` (used by real incoming messages,
-/// see `chat::sanitize`'s doc) — adopting `TextView` wholesale would be a rendering regression. This is
-/// a from-scratch reimplementation of the same geometry algorithm (`point_in_text_selection`'s doc has
-/// the attribution) over `rumble`'s own `StyledText`-based row rendering instead.
+/// Both ends are places in the text, not on the screen, so the selection stays on the same words while the log scrolls,
+/// grows, or drops old messages, and can reach messages that are not drawn. Its text is read from the messages when it is
+/// copied ([`Self::selected_text`]).
 #[derive(Clone, Default)]
 struct SelectionState(Rc<RefCell<SelectionInner>>);
 
 #[derive(Default)]
 struct SelectionInner {
     dragging: bool,
-    anchor: Option<Point<Pixels>>,
-    current: Option<Point<Pixels>>,
-    /// STEP 8.1: set by the log context menu's "Select All" — while `true`, [`SelectionState::range_in`]
-    /// reports every row's full text as selected regardless of `anchor`/`current`, independent of any
-    /// actual drag. Cleared by [`SelectionState::start`], so beginning a fresh drag exits select-all mode.
+    /// Where the mouse button went down, and where the pointer was last during the drag.
+    pressed_at: Option<Point<Pixels>>,
+    pointer: Option<Point<Pixels>>,
+    /// Where the drag began. `None` as long as there was no text to begin at.
+    anchor: Option<TextPosition>,
+    /// Where it is now. `None` until the pointer has moved far enough to be a drag.
+    head: Option<TextPosition>,
+    /// Everything is selected, also what is added later. Beginning a drag ends it.
     select_all: bool,
-    /// Every currently-selected row's substring, keyed by the same row id `ui::chat` already uses
-    /// elsewhere (`next_row_id`: `(message_index << 32) | row_counter`) — a `BTreeMap`'s key order
-    /// visits rows in document order for free, which is exactly what reconstructing the copied text
-    /// needs, without this module tracking document order a second time itself.
-    selected_text: BTreeMap<u64, String>,
+    /// The rows on screen, from top to bottom.
+    drawn: Vec<DrawnRow>,
+}
+
+struct DrawnRow {
+    row: u64,
+    text: SharedString,
+    layout: TextLayout,
+    bounds: Bounds<Pixels>,
+}
+
+impl DrawnRow {
+    /// The character boundary nearest to `position`.
+    fn offset_at(&self, position: Point<Pixels>) -> usize {
+        let offset = match self.layout.index_for_position(position) {
+            Ok(offset) => offset,
+            Err(offset) => return offset.min(self.text.len()),
+        };
+        let Some(character) = self.text.get(offset..).and_then(|rest| rest.chars().next()) else { return offset.min(self.text.len()) };
+        let next = offset + character.len_utf8();
+        let (Some(start), Some(end)) = (self.layout.position_for_index(offset), self.layout.position_for_index(next)) else { return offset };
+        // The last character of a wrapped line ends on the next one.
+        let width = if end.y == start.y { end.x - start.x } else { self.layout.line_height().half() };
+        if position.x > start.x + width.half() { next } else { offset }
+    }
 }
 
 /// Below this many pixels of movement, a mouse-down/mouse-up pair is treated as a plain click (open a
-/// link, if any) rather than the start/end of a selection drag — otherwise every ordinary click would
-/// register as a (zero-width, invisible, but still clipboard-worthy) selection.
+/// link, if any) rather than the start/end of a selection drag.
 const SELECTION_DRAG_TOLERANCE: Pixels = px(3.0);
 
+impl SelectionInner {
+    /// The place nearest to `position`: between two rows, the start of the lower one.
+    fn place_at(&self, position: Point<Pixels>) -> Option<TextPosition> {
+        match self.drawn.iter().find(|row| position.y < row.bounds.bottom()) {
+            Some(row) if position.y < row.bounds.top() => Some(TextPosition { row: row.row, offset: 0 }),
+            Some(row) => Some(TextPosition { row: row.row, offset: row.offset_at(position) }),
+            None => self.drawn.last().map(|row| TextPosition { row: row.row, offset: row.text.len() }),
+        }
+    }
+
+    /// The two ends in reading order, unless everything is selected.
+    fn ends(&self) -> Option<(TextPosition, TextPosition)> {
+        let (anchor, head) = (self.anchor?, self.head?);
+        Some((anchor.min(head), anchor.max(head)))
+    }
+}
+
 impl SelectionState {
+    /// Forgets the rows on screen: they are about to be drawn again.
+    fn start_frame(&self) {
+        self.0.borrow_mut().drawn.clear();
+    }
+
     fn start(&self, position: Point<Pixels>) {
         let mut inner = self.0.borrow_mut();
         inner.dragging = true;
         inner.select_all = false;
-        inner.anchor = Some(position);
-        inner.current = Some(position);
-        inner.selected_text.clear();
+        inner.pressed_at = Some(position);
+        inner.pointer = Some(position);
+        inner.anchor = inner.place_at(position);
+        inner.head = None;
     }
 
-    /// STEP 8.1: the log context menu's "Select All" — see [`SelectionInner::select_all`]'s doc.
-    /// `selected_text` isn't refilled here directly: the next paint pass calls `range_in`/
-    /// `set_row_selection` for every row exactly as an ordinary drag would, so this only needs to flip
-    /// the flag and let that machinery run (the caller still needs its own `cx.notify()` to trigger it).
+    /// Selects everything ("Select All" of the log's context menu).
     fn select_all(&self) {
         let mut inner = self.0.borrow_mut();
         inner.select_all = true;
         inner.dragging = false;
     }
 
-    /// STEP 8.1: resets all selection state — called when the log itself is cleared, so a stale
-    /// selection referencing now-deleted rows can't be "copied" after the fact.
+    /// Selects nothing and ends a drag.
     fn clear(&self) {
         let mut inner = self.0.borrow_mut();
-        inner.dragging = false;
-        inner.select_all = false;
-        inner.anchor = None;
-        inner.current = None;
-        inner.selected_text.clear();
+        *inner = SelectionInner { drawn: std::mem::take(&mut inner.drawn), ..Default::default() };
     }
 
+    /// The pointer is at `position` now, or the rows below it have moved.
     fn update(&self, position: Point<Pixels>) {
         let mut inner = self.0.borrow_mut();
-        if inner.dragging {
-            inner.current = Some(position);
+        if !inner.dragging {
+            return;
+        }
+        inner.pointer = Some(position);
+        let place = inner.place_at(position);
+        if inner.anchor.is_none() {
+            inner.anchor = place;
+        }
+        if inner.head.is_some() || inner.pressed_at.is_some_and(|pressed_at| Self::is_meaningful_drag(pressed_at, position)) {
+            inner.head = place;
         }
     }
 
@@ -238,6 +295,12 @@ impl SelectionState {
         self.0.borrow().dragging
     }
 
+    /// Where the pointer is, during a drag.
+    fn dragged_to(&self) -> Option<Point<Pixels>> {
+        let inner = self.0.borrow();
+        inner.pointer.filter(|_| inner.dragging)
+    }
+
     fn is_meaningful_drag(anchor: Point<Pixels>, current: Point<Pixels>) -> bool {
         let dx = if anchor.x > current.x { anchor.x - current.x } else { current.x - anchor.x };
         let dy = if anchor.y > current.y { anchor.y - current.y } else { current.y - anchor.y };
@@ -247,142 +310,102 @@ impl SelectionState {
     /// `true` if a mouse-up at `position` should be treated as a plain click (e.g. open a link) rather
     /// than the end of a selection drag.
     fn is_click(&self, position: Point<Pixels>) -> bool {
-        match self.0.borrow().anchor {
-            Some(anchor) => !Self::is_meaningful_drag(anchor, position),
-            None => true,
-        }
+        let inner = self.0.borrow();
+        inner.pressed_at.is_none_or(|pressed_at| !Self::is_meaningful_drag(pressed_at, position))
     }
 
-    /// Computes the selected character range within one row's own text, given that row's layout —
-    /// ported from `gpui-component`'s `Inline::layout_selections` (`text/inline.rs`), minus the parts
-    /// tied to its own `GlobalState`/multi-node document (this only ever needs one row's plain text).
-    /// `None` when nothing in this row is selected, including "no drag in progress at all".
-    fn range_in(&self, text: &str, text_layout: &TextLayout, window: &Window) -> Option<Range<usize>> {
+    /// The selected part of a row's text. `None` if nothing in it is selected.
+    fn range_in(&self, row: u64, text: &str) -> Option<Range<usize>> {
+        let inner = self.0.borrow();
+        let mut range = 0..text.len();
+        if !inner.select_all {
+            let (start, end) = inner.ends()?;
+            if row < start.row || row > end.row {
+                return None;
+            }
+            if row == start.row {
+                range.start = start.offset;
+            }
+            if row == end.row {
+                range.end = end.offset.min(range.end);
+            }
+        }
+        (range.start < range.end).then_some(range)
+    }
+
+    /// The messages of `all` the selection may touch.
+    fn messages(&self, all: Range<u32>) -> Range<u32> {
         let inner = self.0.borrow();
         if inner.select_all {
-            return if text.is_empty() { None } else { Some(0..text.len()) };
+            return all;
         }
-        let (anchor, current) = (inner.anchor?, inner.current?);
-        if !Self::is_meaningful_drag(anchor, current) {
-            return None;
-        }
-        let selection_bounds = Bounds::from_corners(
-            point(anchor.x.min(current.x), anchor.y.min(current.y)),
-            point(anchor.x.max(current.x), anchor.y.max(current.y)),
-        );
-        let line_height = window.line_height();
-
-        let mut range: Option<Range<usize>> = None;
-        let mut offset = 0usize;
-        for c in text.chars() {
-            let Some(pos) = text_layout.position_for_index(offset) else {
-                offset += c.len_utf8();
-                continue;
-            };
-            let mut char_width = line_height.half();
-            if let Some(next_pos) = text_layout.position_for_index(offset + c.len_utf8()) {
-                if next_pos.y == pos.y {
-                    char_width = next_pos.x - pos.x;
-                }
-            }
-            if point_in_text_selection(pos, char_width, &selection_bounds, line_height) {
-                let r = range.get_or_insert(offset..offset);
-                r.end = offset + c.len_utf8();
-            }
-            offset += c.len_utf8();
-        }
-        range
+        let Some((start, end)) = inner.ends() else { return 0..0 };
+        message_of_row(start.row).max(all.start)..(message_of_row(end.row) + 1).min(all.end)
     }
 
-    /// Called from a row's `paint` with whatever it just computed for itself — `None` clears a row that
-    /// was selected on a previous frame but no longer is (the drag shrank, or was cleared/restarted).
-    fn set_row_selection(&self, row_id: u64, text: &str, range: &Option<Range<usize>>) {
-        let mut inner = self.0.borrow_mut();
-        match range {
-            Some(r) => {
-                inner.selected_text.insert(row_id, text[r.clone()].to_string());
-            }
-            None => {
-                inner.selected_text.remove(&row_id);
-            }
-        }
+    /// The selected text of one message, its rows on lines of their own. `None` if nothing in it is selected.
+    fn selected_text(&self, message: u32, document: &Document) -> Option<String> {
+        let rows = selectable_rows(document);
+        let selected = rows.iter().filter_map(|(row, text)| text.get(self.range_in(row_id(message, *row), text)?));
+        let text = selected.collect::<Vec<_>>().join("\n");
+        (!text.is_empty()).then_some(text)
     }
 
-    /// The full current selection as plain text, rows joined by newlines in document order, with none of
-    /// [`ChatView::format_selected_text`]'s per-message header formatting.
-    fn selected_text(&self) -> String {
-        self.0.borrow().selected_text.values().cloned().collect::<Vec<_>>().join("\n")
-    }
-
-    /// Bugfix: the selection, grouped by which message each row belongs to (decoded from the row
-    /// id's upper 32 bits — see [`next_row_id`]'s doc), same-message rows still newline-joined same
-    /// as [`Self::selected_text`] — used by [`ChatView::format_selected_text`] to prefix each
-    /// message's own selected text with a sender/recipient header, so a selection spanning multiple
-    /// messages reads like a transcript instead of an undifferentiated wall of text with no way to
-    /// tell who said what.
-    fn selected_text_by_message(&self) -> Vec<(usize, String)> {
-        let inner = self.0.borrow();
-        let mut groups: Vec<(usize, String)> = Vec::new();
-        for (&row_id, text) in inner.selected_text.iter() {
-            let message_index = (row_id >> 32) as usize;
-            match groups.last_mut() {
-                Some((last_index, buffer)) if *last_index == message_index => {
-                    buffer.push('\n');
-                    buffer.push_str(text);
-                }
-                _ => groups.push((message_index, text.clone())),
-            }
-        }
-        groups
-    }
-
-    fn has_selection(&self) -> bool {
-        !self.0.borrow().selected_text.is_empty()
+    /// Notes a row that is on screen now, for finding the text below the pointer.
+    fn row_drawn(&self, row: DrawnRow) {
+        self.0.borrow_mut().drawn.push(row);
     }
 }
 
-/// Checks whether a glyph at `pos` (with on-screen width `char_width`) falls inside `bounds`, treating
-/// the first/last selected line specially (a multi-line selection covers a whole line's width between
-/// its first and last lines, but only from/to the actual anchor/current x-position on those two edge
-/// lines) — ported verbatim from `gpui-component`'s `text::inline::point_in_text_selection`
-/// (`gpui-component-0.5.1/src/text/inline.rs`, MIT-licensed, read directly from the vendored dependency
-/// source), which isn't reachable from outside that crate (`pub(super)`) — see [`SelectionState`]'s doc.
-fn point_in_text_selection(pos: Point<Pixels>, char_width: Pixels, bounds: &Bounds<Pixels>, line_height: Pixels) -> bool {
-    let top = bounds.top();
-    let bottom = bounds.bottom();
-    let left = bounds.left();
-    let right = bounds.right();
-
-    if pos.y + line_height < top || pos.y >= bottom {
-        return false;
-    }
-
-    let single_line = (bottom - top) <= line_height;
-    if single_line {
-        return pos.x + char_width.half() >= left && pos.x + char_width.half() <= right;
-    }
-
-    let is_above = pos.y <= top;
-    let is_below = pos.y + line_height >= bottom;
-
-    if is_above {
-        pos.x + char_width.half() >= left
-    } else if is_below {
-        pos.x + char_width.half() <= right
-    } else {
-        true
-    }
+/// Follows the mouse, wherever it is, while text is being selected in the view this is part of. `on_move` runs after each
+/// move.
+fn follow_drag(selection: SelectionState, on_move: impl Fn(&mut App) + 'static) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            if !selection.is_dragging() {
+                return;
+            }
+            // Listeners last for one frame, so they are set again whenever the view is drawn during the drag.
+            let view = window.current_view();
+            window.on_mouse_event({
+                let selection = selection.clone();
+                move |event: &MouseMoveEvent, phase, _, cx| {
+                    if !phase.bubble() {
+                        return;
+                    }
+                    if event.dragging() {
+                        selection.update(event.position);
+                        on_move(cx);
+                    } else {
+                        // The button was released where the window did not see it.
+                        selection.end();
+                    }
+                    cx.notify(view);
+                }
+            });
+            // Before the other listeners: a click on a link goes no further than the link.
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase.capture() {
+                    selection.update(event.position);
+                    selection.end();
+                    cx.notify(view);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// A single row of chat text (STEP 5.5): renders like a plain `StyledText`, optionally with clickable
 /// link ranges (replacing what used to be `InteractiveText`), and additionally participates in the
-/// chat log's shared drag-to-select — see [`SelectionState`]'s doc for why this couldn't just wrap
-/// `gpui-component`'s own selectable text widget instead. A thin custom [`Element`] (not a builder-style
+/// view's drag-to-select ([`SelectionState`]). A thin custom [`Element`] (not a builder-style
 /// composition) because painting a selection highlight *and* hit-testing clicks against character
 /// ranges both need the row's resolved `TextLayout`, which only exists inside `paint`/after `prepaint`.
 struct SelectableTextRow {
     id: gpui::ElementId,
-    text: String,
+    text: SharedString,
     styled_text: StyledText,
     click_ranges: Rc<Vec<Range<usize>>>,
     click_hrefs: Rc<Vec<String>>,
@@ -393,12 +416,13 @@ struct SelectableTextRow {
 impl SelectableTextRow {
     fn new(
         row_id: u64,
-        text: String,
+        text: impl Into<SharedString>,
         runs: Vec<gpui::TextRun>,
         click_ranges: Vec<Range<usize>>,
         click_hrefs: Vec<String>,
         selection: SelectionState,
     ) -> Self {
+        let text = text.into();
         let styled_text = StyledText::new(text.clone()).with_runs(runs);
         Self {
             id: ("chat-row", row_id).into(),
@@ -465,37 +489,13 @@ impl Element for SelectableTextRow {
         let text_layout = self.styled_text.layout().clone();
         self.styled_text.paint(global_id, None, bounds, &mut (), &mut (), window, cx);
 
-        let range = self.selection.range_in(&self.text, &text_layout, window);
-        if let Some(range) = &range {
-            paint_selection_highlight(range, &text_layout, &bounds, window, cx);
+        if let Some(range) = self.selection.range_in(self.row_id, &self.text) {
+            paint_selection_highlight(&range, &text_layout, &bounds, window, cx);
         }
-        self.selection.set_row_selection(self.row_id, &self.text, &range);
+        self.selection.row_drawn(DrawnRow { row: self.row_id, text: self.text.clone(), layout: text_layout.clone(), bounds });
 
         if self.selection.is_dragging() {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
-            // Re-registered fresh every paint (the idiom `gpui`/`gpui-component` custom elements use for
-            // raw window-level input hooks — see `Window::on_mouse_event`'s doc: it only asserts the
-            // frame currently being painted, not later ones) so the drag keeps tracking the mouse even
-            // once it leaves this particular row's own bounds. `current_view` is this `ChatView`
-            // entity's id (`Window::current_view`) — `App::notify(EntityId)` is the raw-context
-            // counterpart of `Context::notify()`, needed since these closures only get `&mut App`.
-            let current_view = window.current_view();
-            let selection = self.selection.clone();
-            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _window, cx| {
-                if !phase.bubble() {
-                    return;
-                }
-                selection.update(event.position);
-                cx.notify(current_view);
-            });
-            let selection = self.selection.clone();
-            window.on_mouse_event(move |_event: &MouseUpEvent, phase, _window, cx| {
-                if !phase.bubble() {
-                    return;
-                }
-                selection.end();
-                cx.notify(current_view);
-            });
         } else {
             let mouse_position = window.mouse_position();
             if let Ok(ix) = text_layout.index_for_position(mouse_position) {
@@ -505,16 +505,7 @@ impl Element for SelectableTextRow {
             }
         }
 
-        // Bugfix (user-reported): this used to live inside the `else` branch above (i.e. only
-        // registered while `!self.selection.is_dragging()`), which meant it was never actually reached
-        // by a real click — the *container's* own `on_mouse_down` (`ChatView::render`) sets `dragging =
-        // true` and calls `cx.notify()` on every left mouse-down, including one that lands on a link,
-        // which triggers a repaint *before* the matching mouse-up arrives; that repaint took the `if`
-        // branch instead and never re-registered this listener, so no mouse-up handler capable of
-        // opening a link was left installed by the time the click actually completed. Registered
-        // unconditionally now — `SelectionState::is_click` below (computed from the mouse-*up*
-        // position's actual delta from the mouse-down anchor, not paint-time drag state) is what
-        // correctly tells a real drag apart from a plain click, same as it always did.
+        // Also while dragging: every press begins a drag, and only `is_click` tells a click from it.
         if !self.click_ranges.is_empty() {
             let text_layout = text_layout.clone();
             let click_ranges = self.click_ranges.clone();
@@ -595,9 +586,8 @@ fn paint_selection_highlight(range: &Range<usize>, text_layout: &TextLayout, bou
 /// `magnet:`). Clicking any of those is a silent no-op rather than guessing at OS-registered-handler
 /// behavior this port can't verify.
 ///
-/// STEP 5.2: acted-on links now open behind a confirmation dialog (`LinkWarningPreference`, an in-memory
-/// global — no persisted settings system exists yet, PLAN.md STEP 9's job) with a "don't ask me again"
-/// checkbox, rather than opening immediately.
+/// The others open behind a confirmation dialog with a "don't ask me again" checkbox (`LinkWarningPreference`, which
+/// lasts until rumble is closed).
 fn handle_link_click(href: &str, window: &mut Window, cx: &mut App) {
     let scheme = href.split(':').next().unwrap_or("").to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "mumble" | "gemini" | "ftp") {
@@ -653,12 +643,19 @@ pub struct ChatView {
     net: Rc<NetworkBridge>,
     roster: Entity<RosterView>,
     my_name: String,
-    /// STEP 5.2: tracks the log's scroll position so a sent message can jump it to the bottom
-    /// immediately, and so the floating "scroll to bottom" button has something to act on.
-    scroll_handle: ScrollHandle,
-    /// STEP 5.5: drag-to-select state shared with every [`SelectableTextRow`] rendered this frame — see
-    /// [`SelectionState`]'s doc.
+    /// The scroll position and the heights of the messages drawn so far. While it follows the tail, the end of the log stays
+    /// in view; scrolling up ends that and scrolling back to the end resumes it.
+    list: ListState,
+    /// The ids of the messages `list` knows about.
+    listed: Range<u32>,
+    /// The text style the heights in `list` were measured with.
+    measured_style: Option<(TextStyle, Pixels)>,
+    /// Whether the end of the log was out of view when it was last drawn: the "Scroll to bottom" button is shown.
+    scrolled_up: bool,
+    images: DecodedImages,
     selection: SelectionState,
+    /// Scrolls the log while a selection is dragged beyond its edge.
+    auto_scroll: Option<Task<()>>,
     /// STEP 5.5: lets the log itself (as opposed to the compose `Input`) hold keyboard focus, which
     /// [`CopySelection`]'s `"ChatLog"`-scoped keybinding needs to fire at all.
     focus_handle: FocusHandle,
@@ -667,11 +664,11 @@ pub struct ChatView {
     /// bubble and one on its ancestor, both fire — `gpui-component`'s vendored `ContextMenu` element
     /// never calls `stop_propagation`), showing two overlapping popups where the bottom one was
     /// unreachable/unresponsive. Fixed by having only *one* context menu (the container's) and letting
-    /// a bubble's own `on_mouse_down(Right, ..)` just record which message was clicked here (its index
-    /// into `log.messages`, not the formatted text itself — see `format_message_for_clipboard`'s doc);
+    /// a bubble's own `on_mouse_down(Right, ..)` just record which message was clicked here (its id, not
+    /// the formatted text itself — see `format_message_for_clipboard`'s doc);
     /// the container's builder reads (and clears, via `Option::take`) this to decide whether to prepend
     /// a "Copy message" item, so a later right-click elsewhere doesn't stick to a stale message.
-    right_clicked_message: Option<usize>,
+    right_clicked_message: Option<u32>,
     /// Why the last Enter did not send (UX-01, STEP 9.5), shown above the message box until it no longer holds. The
     /// text is kept.
     not_sent: Option<NotSent>,
@@ -748,14 +745,20 @@ impl ChatView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, net: Rc<NetworkBridge>, roster: Entity<RosterView>) -> Self {
         let message_box = cx.new(|cx| MessageBox::new(&roster, window, cx));
         let subscription = cx.subscribe_in(&message_box, window, Self::on_message_box_event);
+        cx.on_release(|view, cx| view.images.clear(cx)).detach();
         Self {
             log: ChatLog::default(),
             message_box,
             net,
             roster,
             my_name: String::new(),
-            scroll_handle: ScrollHandle::new(),
+            list: Self::new_list(),
+            listed: 0..0,
+            measured_style: None,
+            scrolled_up: false,
+            images: DecodedImages::default(),
             selection: SelectionState::default(),
+            auto_scroll: None,
             focus_handle: cx.focus_handle(),
             right_clicked_message: None,
             not_sent: None,
@@ -765,43 +768,28 @@ impl ChatView {
         }
     }
 
-    /// Read-only escape hatch for `main.rs`'s own cross-module test, which asserts on
-    /// `.messages.len()` — every real push goes through `push_incoming`/`push_system_message` instead,
-    /// so this never needs to hand out mutable access (which would let a caller bypass their
-    /// stick-to-bottom check). `#[allow(dead_code)]`: the only caller is in `main.rs`'s `#[cfg(test)]`
-    /// module, invisible to the plain `--bin` build.
-    #[allow(dead_code)]
+    /// Read-only: messages are added with the `push_…` methods and `log_outgoing`, which also decide whether to scroll.
     pub fn log(&self) -> &ChatLog {
         &self.log
     }
 
-    /// `true` if the log's last rendered frame had the viewport pinned to the bottom — same
-    /// "already at the bottom" computation `Render::render` uses to decide whether to show the
-    /// floating scroll-to-bottom button, factored out so [`follow_bottom`](Self::follow_bottom) can
-    /// decide whether to auto-follow.
-    fn is_scrolled_to_bottom(&self) -> bool {
-        let max_offset = self.scroll_handle.max_offset().y;
-        max_offset <= px(0.) || self.scroll_handle.offset().y <= -max_offset + px(1.0)
+    fn new_list() -> ListState {
+        let list = ListState::new(0, ListAlignment::Top, LIST_OVERDRAW);
+        list.set_follow_mode(FollowMode::Tail);
+        list
     }
 
-    /// Runs `f` against the log, then auto-follows to the bottom if the reader was already there
-    /// beforehand — matching standard chat UX (Discord/Slack: stay pinned to the bottom as new
-    /// messages arrive, but never yank someone's position while they're scrolled up reading history).
-    /// Shared by [`push_incoming`](Self::push_incoming)/[`push_system_message`](Self::push_system_message)
-    /// so the same check isn't duplicated at each call site.
+    /// Runs `f`, which adds a message to the log. The log follows if its end is in view (as in other chat programs), and
+    /// stays where it is for somebody who scrolled up to read.
     fn follow_bottom<T>(&mut self, f: impl FnOnce(&mut ChatLog) -> T) -> T {
-        let was_at_bottom = self.is_scrolled_to_bottom();
-        let result = f(&mut self.log);
-        if was_at_bottom {
+        // The list resumes following only when it is drawn, which may still be to come.
+        if self.list.is_scrolled_to_end() == Some(true) {
             self.scroll_to_bottom_now();
         }
-        result
+        f(&mut self.log)
     }
 
-    /// Folds an incoming `TextMessage` into the log (STEP 5.5 round 2: previously never scrolled at
-    /// all) — see [`follow_bottom`](Self::follow_bottom) for the auto-scroll behavior (STEP 5.2's
-    /// original rationale for *not* auto-scrolling incoming messages unconditionally still holds, this
-    /// only adds the "already at the bottom" case that rationale didn't cover).
+    /// Folds an incoming `TextMessage` into the log, see [`follow_bottom`](Self::follow_bottom).
     pub fn push_incoming(&mut self, message: &TextMessage, sender_name: Option<String>) -> SoundEvent {
         self.follow_bottom(|log| log.push_incoming(message, sender_name))
     }
@@ -817,14 +805,8 @@ impl ChatView {
         self.follow_bottom(|log| log.push_sanitized_system_message(html));
     }
 
-    /// STEP 8.1: local echo for a private/arbitrary-channel message sent via the roster's user/channel
-    /// context menu (`ui::roster_actions`) — as opposed to `on_input_event`, which only ever targets the
-    /// local user's *current* channel and echoes itself directly. Same necessity as that method's own
-    /// `push_outgoing` call: the server never echoes a `TextMessage` back to its sender. Always jumps to
-    /// the bottom (not just `follow_bottom`'s "only if already there") — mirrors `on_input_event`'s own
-    /// "a message you just sent should never leave you scrolled away from it" behavior. The caller is
-    /// responsible for its own `cx.notify()`, same convention as `push_incoming`/`push_system_message`.
-    #[allow(clippy::too_many_arguments)]
+    /// Shows a message the user sent, which the server does not send back. Always goes to the end of the log: whoever sends
+    /// wants to see it there. The caller notifies the view, as after `push_incoming`.
     pub fn log_outgoing(
         &mut self,
         scope: MessageScope,
@@ -838,19 +820,72 @@ impl ChatView {
         self.scroll_to_bottom_now();
     }
 
-    /// Jumps the log to the bottom immediately and robustly (STEP 5.5 — real bug, reported as "the
-    /// scroll-to-bottom button needs two clicks to work"). `ScrollHandle::scroll_to_bottom` alone sets
-    /// a one-shot flag that `gpui` consumes on the *next* prepaint against *that* frame's content
-    /// height — if a message bubble's image is still decoding (near-zero height that frame), the flag
-    /// gets consumed against a content height shorter than the real one, landing above the true bottom,
-    /// and the button reappears until a second click lands on a frame where the height has settled.
-    /// Writing a deliberately huge overscroll offset directly is self-correcting instead: `gpui`'s own
-    /// scroll-clamping (`div.rs`'s `clamp_scroll_position`) pins any out-of-range offset to the exact
-    /// bottom on every layout pass, using that pass's real (possibly still-growing) content height, not
-    /// a value computed once and thrown away.
+    /// Goes to the end of the log and follows it.
     fn scroll_to_bottom_now(&self) {
-        self.scroll_handle.set_offset(point(px(0.), -px(f32::MAX / 2.0)));
-        self.scroll_handle.scroll_to_bottom();
+        self.list.set_follow_mode(FollowMode::Tail);
+    }
+
+    /// Tells the list and the image cache what happened to the log since the last frame.
+    fn follow_log(&mut self, cx: &mut App) {
+        let ids = self.log.ids();
+        if ids == self.listed {
+            return;
+        }
+        let known = self.listed.len();
+        let dropped = (ids.start - self.listed.start).min(known as u32) as usize;
+        let added = ids.end - ids.start.max(self.listed.end);
+        self.list.splice(0..dropped, 0);
+        self.list.splice(known - dropped..known - dropped, added as usize);
+        self.listed = ids;
+        if !self.images.is_empty() {
+            let kept: BTreeSet<u64> = self.log.messages.iter().flat_map(|message| message.document.images()).map(|image| image.source.id()).collect();
+            self.images.retain(|image| kept.contains(&image.id()), cx);
+        }
+    }
+
+    /// Runs after each move of the mouse during a drag.
+    fn on_drag(&mut self, cx: &mut Context<Self>) {
+        if self.auto_scroll.is_some() || self.auto_scroll_distance() == px(0.) {
+            return;
+        }
+        self.auto_scroll = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor().timer(AUTO_SCROLL_INTERVAL).await;
+                if !view.update(cx, Self::auto_scroll_step).unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// How far the log scrolls in one step: further the further the pointer is outside it, nothing when it is inside.
+    fn auto_scroll_distance(&self) -> Pixels {
+        let Some(pointer) = self.selection.dragged_to() else { return px(0.) };
+        let view = self.list.viewport_bounds();
+        let step = |outside: Pixels| (outside / 4.).clamp(px(2.), px(60.));
+        if pointer.y < view.top() {
+            -step(view.top() - pointer.y)
+        } else if pointer.y > view.bottom() {
+            step(pointer.y - view.bottom())
+        } else {
+            px(0.)
+        }
+    }
+
+    /// Returns whether to go on.
+    fn auto_scroll_step(&mut self, cx: &mut Context<Self>) -> bool {
+        // The rows drawn after the previous step are below the pointer now.
+        if let Some(pointer) = self.selection.dragged_to() {
+            self.selection.update(pointer);
+            cx.notify();
+        }
+        let distance = self.auto_scroll_distance();
+        if distance == px(0.) {
+            self.auto_scroll = None;
+            return false;
+        }
+        self.list.scroll_by(distance);
+        true
     }
 
     /// The local user's display name, used to label their own outgoing messages in the scrollback (the
@@ -884,7 +919,6 @@ impl ChatView {
         let (None, ComposeTarget::Channel { id: channel_id, .. }) = (self.not_sent, target) else { return };
         let my_session = roster.my_session;
         self.net.send_text_message(channel_id, html.clone());
-        // Goes to the end of the log: whoever sends wants to see it there (STEP 5.2).
         self.log_outgoing(MessageScope::Channel, self.my_name.clone(), my_session, Some(channel_id), None, &html);
         message_box.update(cx, |message_box, cx| message_box.sent(window, cx));
     }
@@ -900,126 +934,127 @@ impl ChatView {
     /// `Context<Self>`, so it can't fire the `CopySelection` action directly and instead calls this
     /// through the view entity (see `render`'s context-menu closure).
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        if self.selection.has_selection() {
-            let text = self.format_selected_text(cx);
+        let text = self.format_selected_text(cx);
+        if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
-    /// Bugfix (user-reported: copying a selection spanning several messages produced an
-    /// undifferentiated wall of text — no sender, no recipient, no boundary between messages) —
-    /// reconstructs the clipboard text from [`SelectionState::selected_text_by_message`], prefixing
-    /// each message's own selected text with [`format_message_line`]'s header and joining messages
-    /// with a blank line so multiple messages read like a transcript. A row whose message has since
-    /// been removed from the log (`clear_log` already resets the selection outright, but a future
-    /// caller might not) is silently dropped rather than panicking on an out-of-bounds index.
-    fn format_selected_text(&self, cx: &Context<Self>) -> String {
-        let (channel_names, user_names) = self.roster_name_maps(cx);
-        self.selection
-            .selected_text_by_message()
-            .into_iter()
-            .filter_map(|(message_index, text)| {
-                let message = self.log.messages.get(message_index)?;
-                Some(format_message_line(message, &user_names, &channel_names, &text))
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    }
-
-    /// The per-message "Copy message" item's text — `None` if `index` no longer names a real message
-    /// (the log could have been cleared, or trimmed, between the right-click and the menu actually
-    /// opening). Built lazily here, at menu-open time, rather than eagerly for every message on every
-    /// render — see `right_clicked_message`'s doc for why only the index is recorded up front.
-    fn format_message_for_clipboard(&self, index: usize, cx: &Context<Self>) -> Option<String> {
-        let message = self.log.messages.get(index)?;
-        let (channel_names, user_names) = self.roster_name_maps(cx);
-        Some(format_message_line(message, &user_names, &channel_names, &message.document.to_plain_text()))
-    }
-
-    /// Snapshot of channel/user display names keyed by id — shared by `render`'s on-screen message
-    /// headers and both clipboard-formatting paths above, which used to each rebuild this same pair of
-    /// maps independently. Only names are copied (not a full `Roster` clone, which would also
-    /// deep-copy every user's avatar bytes) since that's all any of these callers ever look up.
-    fn roster_name_maps(&self, cx: &Context<Self>) -> (BTreeMap<u32, String>, BTreeMap<u32, String>) {
+    /// The selected text for the clipboard: per message a line as [`format_message_line`] writes it, with a blank line
+    /// between messages, so that a selection of several reads like a transcript.
+    fn format_selected_text(&self, cx: &App) -> String {
         let roster = self.roster.read(cx).roster();
-        let channel_names = roster.channels.iter().map(|(id, channel)| (*id, channel.name.clone())).collect();
-        let user_names = roster.users.iter().map(|(id, user)| (*id, user.name.clone())).collect();
-        (channel_names, user_names)
+        let selected = self.selection.messages(self.log.ids()).filter_map(|id| {
+            let message = self.log.get(id)?;
+            Some(format_message_line(message, roster, &self.selection.selected_text(id, &message.document)?))
+        });
+        selected.collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// The per-message "Copy message" item's text — `None` if there is no message `id` any more
+    /// (it was cleared or dropped between the right-click and the menu actually
+    /// opening). Built lazily here, at menu-open time, rather than eagerly for every message on every
+    /// render — see `right_clicked_message`'s doc for why only the id is recorded up front.
+    fn format_message_for_clipboard(&self, id: u32, cx: &App) -> Option<String> {
+        let message = self.log.get(id)?;
+        Some(format_message_line(message, self.roster.read(cx).roster(), &message.document.to_plain_text()))
+    }
+
+    /// The nodes of all messages for screen readers, as children of the log's node: one per message, named "Alice, 12:03:
+    /// text". They cannot come from the drawn rows: a message would be missing while it is out of view, and be announced
+    /// as new when it comes back. A new message is announced by its name, because the log is a live region; the user's own
+    /// are not, they would only repeat what was just typed.
+    fn accessible_messages(&self, scale: f32, cx: &App) -> impl FnOnce(&mut gpui::A11ySubtreeBuilder) + 'static {
+        let roster = self.roster.read(cx).roster();
+        let first = self.log.ids().start;
+        let messages: Vec<_> = self.log.messages.iter().map(|message| (message.own, message_accessible_name(message, roster))).collect();
+        let list = self.list.clone();
+        move |tree| {
+            for (index, (own, name)) in messages.into_iter().enumerate() {
+                let mut node = accesskit::Node::new(gpui::Role::ListItem);
+                node.set_label(name);
+                if own {
+                    node.set_live(accesskit::Live::Off);
+                }
+                if let Some(bounds) = list.bounds_for_item(index) {
+                    let bounds = bounds.scale(scale);
+                    node.set_bounds(accesskit::Rect {
+                        x0: f64::from(bounds.left().as_f32()),
+                        y0: f64::from(bounds.top().as_f32()),
+                        x1: f64::from(bounds.right().as_f32()),
+                        y1: f64::from(bounds.bottom().as_f32()),
+                    });
+                }
+                tree.push_child(tree.synthetic_node_id(first + index as u32), node);
+            }
+        }
     }
 
     /// STEP 8.1: the log context menu's "Clear" — see `state::ChatLog::clear`'s doc for why this needs
-    /// no confirmation. Also resets any in-progress/select-all selection, which would otherwise still
-    /// reference now-deleted rows. `pub(crate)` since STEP 9.8: also the `ClearLog` shortcut (`main.rs`).
+    /// no confirmation. Also ends the selection. `pub(crate)` for the `ClearLog` shortcut (`main.rs`).
     pub(crate) fn clear_log(&mut self, cx: &mut Context<Self>) {
         self.log.clear();
         self.selection.clear();
+        self.scroll_to_bottom_now();
         cx.notify();
     }
 
     /// Bugfix: called by a message bubble's `on_mouse_down(Right, ..)` — see
     /// `right_clicked_message`'s doc for why a bubble no longer opens its own menu directly, and
-    /// records only its index rather than pre-formatting its clipboard text right away.
-    fn record_right_clicked_message(&mut self, index: usize) {
-        self.right_clicked_message = Some(index);
+    /// records only its id rather than pre-formatting its clipboard text right away.
+    fn record_right_clicked_message(&mut self, id: u32) {
+        self.right_clicked_message = Some(id);
     }
 
     /// Bugfix: called once by the log's single `.context_menu(...)` builder each time it opens — see
     /// `right_clicked_message`'s doc. `Option::take` both answers "was a bubble right-clicked?" and
     /// resets the flag so it can't leak into a later right-click elsewhere in the log.
-    fn take_right_clicked_message(&mut self) -> Option<usize> {
+    fn take_right_clicked_message(&mut self) -> Option<u32> {
         self.right_clicked_message.take()
     }
+
+    /// One row of the list.
+    fn render_row(&mut self, index: usize, base_style: &TextStyle, look: MessageLook, cx: &mut Context<Self>) -> AnyElement {
+        let id = self.log.ids().start + index as u32;
+        let Some(message) = self.log.get(id) else { return div().into_any_element() };
+        let mut rows = Rows::new(id, &self.selection, &mut self.images);
+        // The space to the next message, which also ends the log.
+        div().w_full().pb_2().child(render_message(message, &mut rows, base_style, look, &self.roster, cx)).into_any_element()
+    }
+
+    /// Runs once the messages of a frame are laid out.
+    fn after_layout(&mut self, cx: &mut Context<Self>) {
+        self.images.end_frame(cx);
+        let scrolled_up = !self.list.is_following_tail();
+        if scrolled_up != self.scrolled_up {
+            self.scrolled_up = scrolled_up;
+            // A notification while drawing asks for no new frame.
+            let view = cx.entity_id();
+            cx.defer(move |cx| cx.notify(view));
+        }
+    }
 }
+
+/// How far beyond the edges of the log messages are laid out, so that their heights are known before they scroll into view.
+const LIST_OVERDRAW: Pixels = px(1000.);
+
+const AUTO_SCROLL_INTERVAL: Duration = Duration::from_millis(16);
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let base_style = message_text_style(window);
         let look = MessageLook::new(cx.theme(), MAX_IMAGE_DISPLAY_SIZE);
-        // STEP 5.5: snapshotted once per render (not re-read per message) — dispatching a header/badge
-        // click needs the live `RosterView` entity, not this snapshot. See `roster_name_maps`'s doc.
-        let (channel_names, user_names) = self.roster_name_maps(cx);
-        let roster_entity = self.roster.clone();
         let view = cx.entity();
-        let messages: Vec<AnyElement> = self
-            .log
-            .messages
-            .iter()
-            .enumerate()
-            .map(|(ix, message)| {
-                // F07 (STEP 9.8): one accessibility node per message, named "Alice, 12:03: text". The text
-                // itself is drawn by `SelectableTextRow`, which GPUI does not expose, so the name carries it.
-                // The log is a polite live region (below), so a new message is announced by this name; the
-                // user's own messages are excluded, they would only repeat what was just typed.
-                let name = message_accessible_name(message, &user_names, &channel_names);
-                let own = message.own;
-                div()
-                    .id(("chat-message", ix as u64))
-                    .w_full()
-                    .role(gpui::Role::ListItem)
-                    .aria_label(name)
-                    .when(own, |el| el.a11y_synthetic_children(|tree| tree.parent_node().set_live(gpui::accesskit::Live::Off)))
-                    .child(render_message(
-                        ix,
-                        message,
-                        &base_style,
-                        look,
-                        &channel_names,
-                        &user_names,
-                        roster_entity.clone(),
-                        view.clone(),
-                        &self.selection,
-                    ))
-                    .into_any_element()
-            })
-            .collect();
-
-        // STEP 5.5: the button should only appear when there's actually somewhere to scroll *to* — it
-        // used to show unconditionally, even with an empty/short log or already at the bottom.
-        // `max_offset().y` is 0 (never negative — `gpui` clamps it) when the content fits the
-        // viewport, which both correctly hides the button here and reads as "at the bottom" for
-        // `is_scrolled_to_bottom`'s auto-follow check (both read as their zero defaults before the
-        // first paint too, same correct-by-construction default).
-        let show_scroll_to_bottom = self.scroll_handle.max_offset().y > px(0.) && !self.is_scrolled_to_bottom();
+        self.follow_log(cx);
+        let measured_style = Some((base_style.clone(), window.rem_size()));
+        if self.measured_style != measured_style {
+            self.measured_style = measured_style;
+            self.list.remeasure();
+        }
+        self.images.start_frame();
+        self.selection.start_frame();
+        let messages = list(self.list.clone(), cx.processor(move |view, index, _, cx| view.render_row(index, &base_style, look, cx)));
+        let accessible_messages = window.is_a11y_active().then(|| self.accessible_messages(window.scale_factor(), cx));
 
         // UX-01/F14: keep the placeholder naming the current target, and drop a "not sent" notice once a
         // channel is available again (the kept text can now be sent with Enter).
@@ -1047,7 +1082,6 @@ impl Render for ChatView {
                             .key_context(CHAT_LOG_CONTEXT)
                             .track_focus(&self.focus_handle)
                             .on_action(cx.listener(Self::on_copy_selection))
-                            .track_scroll(&self.scroll_handle)
                             // F07 (STEP 9.8): the transcript is a `Log` (the role GPUI Kit's own
                             // `MessageScroller` uses) and a polite live region, so a screen reader announces
                             // each new message by its accessible name. GPUI has no API for the `live`
@@ -1056,16 +1090,15 @@ impl Render for ChatView {
                             // inherit it (AccessKit's `live` is inherited from the parent).
                             .role(gpui::Role::Log)
                             .aria_label("Messages")
-                            .a11y_synthetic_children(|tree| tree.parent_node().set_live(gpui::accesskit::Live::Polite))
+                            .when_some(accessible_messages, |el, messages| {
+                                el.a11y_synthetic_children(|tree| {
+                                    tree.parent_node().set_live(accesskit::Live::Polite);
+                                    messages(tree);
+                                })
+                            })
                             .size_full()
-                            .overflow_y_scroll()
-                            .p_2()
-                            // STEP 5.5: starts a text-selection drag — `SelectableTextRow::paint` takes
-                            // over from here (tracking the actual mouse-move/mouse-up while dragging,
-                            // painting the highlight, and collecting the selected text), see that type's
-                            // doc. Individual interactive children (links, images, the sender name/
-                            // channel badge) call `cx.stop_propagation()` so a plain click on those
-                            // doesn't also arm a (invisible, zero-width, but still real) selection.
+                            // Begins a selection, which `follow_drag` continues and `SelectableTextRow` paints. Images, the
+                            // sender's name and the channel badge stop the event: a press on them begins none.
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
@@ -1088,7 +1121,7 @@ impl Render for ChatView {
                                 let view = view.clone();
                                 move |menu, _window, cx| {
                                     let clicked_message = view.update(cx, |view, cx| {
-                                        view.take_right_clicked_message().and_then(|index| view.format_message_for_clipboard(index, cx))
+                                        view.take_right_clicked_message().and_then(|id| view.format_message_for_clipboard(id, cx))
                                     });
                                     let view_for_copy = view.clone();
                                     let view_for_select_all = view.clone();
@@ -1116,21 +1149,34 @@ impl Render for ChatView {
                                     }))
                                 }
                             })
-                            .child(v_flex().gap_2().children(messages)),
+                            .child(messages.size_full().pt_2().px_2())
+                            // After the list, so that it finds it laid out.
+                            .child(
+                                canvas(
+                                    {
+                                        let view = view.clone();
+                                        move |_, _, cx| view.update(cx, Self::after_layout)
+                                    },
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .size_0(),
+                            )
+                            .child(follow_drag(self.selection.clone(), {
+                                let view = view.clone();
+                                move |cx| view.update(cx, Self::on_drag)
+                            })),
                     )
                     .child(
                         // STEP 5.2: floating "scroll to bottom" button — the log had no way to jump back
                         // down after scrolling up to read history.
-                        div().absolute().bottom_3().right_3().when(show_scroll_to_bottom, |el| {
-                            el.child(
+                        div().absolute().bottom_3().right_3().when(self.scrolled_up, |el| {
+                            el.debug_selector(|| "chat-scroll-to-bottom".to_string()).child(
                                 Button::new("scroll-to-bottom")
                                     .icon(Icon::new(IconName::ArrowDown))
                                     .tooltip("Scroll to bottom")
                                     .accessibility_label("Scroll to bottom")
                                     .on_click(move |_, _window, cx| {
-                                        // STEP 5.5: real bug — used to need two clicks (see
-                                        // `scroll_to_bottom_now`'s doc for why `window.refresh()` alone
-                                        // wasn't enough).
                                         view.update(cx, |view, cx| {
                                             view.scroll_to_bottom_now();
                                             cx.notify();
@@ -1163,33 +1209,12 @@ impl Render for ChatView {
     }
 }
 
-/// Renders one message as a themed, padded bubble (STEP 5.1 — the log used to be a flat, undecorated
-/// list: no timestamp, no visual grouping, sender name the only thing distinguishing one message from the
-/// next). Own outgoing messages get the theme's accent tint, everyone else's (and server-originated system
-/// messages, `sender_name: None`) get a neutral one — `message.own` is set explicitly at push time (see
-/// `state::chat`'s doc) rather than compared against the local display name, to sidestep a false positive
-/// if another user happens to share it.
-///
-/// STEP 5.2: wrapped in a full-width `h_flex` (own → `justify_end`, other → `justify_start`) instead of
-/// being a direct child of the message-list `v_flex`. That list is a column container, whose *default*
-/// cross-axis alignment stretches every child to the same width (`gpui`'s `Style::default()` has
-/// `align_items: None`, which resolves like CSS's `stretch`) — the direct-child bubble used to be forced
-/// to a uniform width regardless of content, wasting the other half of the log for every message and (via
-/// the same stretch reaching the header row inside) leaving the timestamp's on-screen position dependent
-/// on the *previous* messages' widths rather than its own bubble's edge. Nesting inside an `h_flex` (row;
-/// `align_items` only affects its *cross* axis, i.e. vertical, so the bubble's width is governed by
-/// ordinary flex-basis/content sizing instead) lets the bubble shrink to its own content up to `max_w`,
-/// and an explicit `w_full()` on the header row inside pins the timestamp to that bubble's own right edge.
-///
-/// Bugfix (user-reported: sender/recipient weren't included in anything copied to the clipboard,
-/// making a multi-message selection unreadable) — the sender/recipient header text is factored out
-/// here so it can be reused by both the on-screen bubble header below and the plain-text copy paths
-/// (`ChatView::format_selected_text`, and this function's own per-message "Copy message" item).
-fn message_sender_header(message: &ChatMessage, user_names: &BTreeMap<u32, String>) -> String {
+/// Who a message is from, or to whom it went, as the bubble's header and the copied text say it.
+fn message_sender_header(message: &ChatMessage, roster: &Roster) -> String {
     let sender = message.sender_name.as_deref().unwrap_or("Server");
     if message.scope == MessageScope::Private {
         if message.own {
-            let name = message.target_session.and_then(|session| user_names.get(&session).cloned()).unwrap_or_else(|| "someone".to_string());
+            let name = message.target_session.and_then(|session| roster.users.get(&session)).map_or("someone", |user| &user.name);
             format!("To {name}")
         } else {
             format!("From {sender}")
@@ -1203,9 +1228,9 @@ fn message_sender_header(message: &ChatMessage, user_names: &BTreeMap<u32, Strin
 /// header (see [`message_sender_header`]'s doc) — `None` under the same conditions the on-screen
 /// channel badge below also has nothing to show (private/unscoped message, or a channel no longer
 /// known locally).
-fn message_channel_suffix(message: &ChatMessage, channel_names: &BTreeMap<u32, String>) -> Option<String> {
+fn message_channel_suffix(message: &ChatMessage, roster: &Roster) -> Option<String> {
     let channel_id = message.channel_id?;
-    let name = channel_names.get(&channel_id)?;
+    let name = &roster.channels.get(&channel_id)?.name;
     Some(if message.scope == MessageScope::Tree { format!(" (to #{name}, tree)") } else { format!(" (to #{name})") })
 }
 
@@ -1214,9 +1239,9 @@ fn message_channel_suffix(message: &ChatMessage, channel_names: &BTreeMap<u32, S
 /// `ChatView::format_selected_text` (one call per selected message) and
 /// `ChatView::format_message_for_clipboard` (the per-message "Copy message" item), so the two copy
 /// paths can't drift on how a message's header is assembled.
-fn format_message_line(message: &ChatMessage, user_names: &BTreeMap<u32, String>, channel_names: &BTreeMap<u32, String>, body: &str) -> String {
-    let header = message_sender_header(message, user_names);
-    let channel_suffix = message_channel_suffix(message, channel_names).unwrap_or_default();
+fn format_message_line(message: &ChatMessage, roster: &Roster, body: &str) -> String {
+    let header = message_sender_header(message, roster);
+    let channel_suffix = message_channel_suffix(message, roster).unwrap_or_default();
     let timestamp = format_timestamp(message.timestamp);
     format!("[{timestamp}] {header}{channel_suffix}: {body}")
 }
@@ -1224,30 +1249,38 @@ fn format_message_line(message: &ChatMessage, user_names: &BTreeMap<u32, String>
 /// F07 (STEP 9.8): what a screen reader says for one message: "Alice, 12:03: text", "To Bob, 12:03: text",
 /// "Alice (to #Lobby), 12:03: text" for a message with a channel badge, and "12:03: text" for a notice
 /// (shown without a sender on screen, F13). The text is the plain-text form the clipboard copy uses.
-fn message_accessible_name(message: &ChatMessage, user_names: &BTreeMap<u32, String>, channel_names: &BTreeMap<u32, String>) -> String {
+fn message_accessible_name(message: &ChatMessage, roster: &Roster) -> String {
     let time = format_timestamp(message.timestamp);
     let body = message.document.to_plain_text();
     let body = body.trim();
     if message.is_system {
         return format!("{time}: {body}");
     }
-    let header = message_sender_header(message, user_names);
-    let channel_suffix = message_channel_suffix(message, channel_names).unwrap_or_default();
+    let header = message_sender_header(message, roster);
+    let channel_suffix = message_channel_suffix(message, roster).unwrap_or_default();
     format!("{header}{channel_suffix}, {time}: {body}")
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Renders one message as a themed, padded bubble (STEP 5.1 — the log used to be a flat, undecorated
+/// list: no timestamp, no visual grouping, sender name the only thing distinguishing one message from the
+/// next). Own outgoing messages get the theme's accent tint, everyone else's (and server-originated system
+/// messages, `sender_name: None`) get a neutral one — `message.own` is set explicitly at push time (see
+/// `state::chat`'s doc) rather than compared against the local display name, to sidestep a false positive
+/// if another user happens to share it.
+///
+/// The bubble is in a full-width `h_flex` (own messages at the end, others at the start) and not a direct child of the
+/// row: in a column it would be stretched to the full width, here it is as wide as its content, up to `max_w`. `w_full()`
+/// on the header row inside keeps the time at the bubble's right edge.
 fn render_message(
-    index: usize,
     message: &ChatMessage,
+    rows: &mut Rows,
     base_style: &TextStyle,
     look: MessageLook,
-    channel_names: &BTreeMap<u32, String>,
-    user_names: &BTreeMap<u32, String>,
-    roster_entity: Entity<RosterView>,
-    view: Entity<ChatView>,
-    selection: &SelectionState,
+    roster_entity: &Entity<RosterView>,
+    cx: &Context<ChatView>,
 ) -> AnyElement {
+    let id = rows.message;
+    let roster = roster_entity.read(cx).roster();
     // STEP 5.5 (round 2 of feedback): a server-originated notice (`push_system_message` — connection
     // lifecycle, permission denials, roster activity) reads as a real chat message in a bubble, just
     // italicized, which puts it visually on par with something an actual person said. Rendered as a
@@ -1257,11 +1290,10 @@ fn render_message(
     // whose actor isn't yet resolved in the roster also has `sender_name: None` and must still render
     // as a normal message, not an anonymized "Server:" line.
     if message.is_system {
-        return render_system_message(index, message, base_style, look, selection);
+        return render_system_message(message, rows, base_style, look);
     }
 
     let sender = message.sender_name.as_deref().unwrap_or("Server");
-    let mut row_counter = 0usize;
     let (bg, fg) = if message.own { (look.own_bubble_bg, look.own_bubble_fg) } else { (look.other_bubble_bg, look.other_bubble_fg) };
     let look = look.for_bubble(message.own);
     // Sender name color (STEP 5.2): a deterministic hash→hue for *other* users' names, an intentional
@@ -1281,7 +1313,7 @@ fn render_message(
     } else {
         message.sender_session.map(RowKind::User)
     };
-    let header_text = message_sender_header(message, user_names);
+    let header_text = message_sender_header(message, roster);
 
     // STEP 5.5: clicking the header name selects `click_target` in the roster tree, mirroring the
     // original's `clientid:` log links (`Log::formatClientUser`) — only wired when a session is
@@ -1291,7 +1323,7 @@ fn render_message(
         Some(target) => {
             let roster_entity = roster_entity.clone();
             sender_name_el
-                .id(("chat-sender", index as u64))
+                .id(("chat-sender", id))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
                     // STEP 5.5: without this, the container's own `on_mouse_down` (which starts a text
@@ -1313,12 +1345,12 @@ fn render_message(
     // `channelid:` log links. `None` for private/unscoped messages (no single channel to point at) or
     // if the channel is no longer known locally (e.g. the sender's channel was since removed).
     let channel_badge = message.channel_id.and_then(|channel_id| {
-        let name = channel_names.get(&channel_id)?.clone();
+        let name = &roster.channels.get(&channel_id)?.name;
         let label = if message.scope == MessageScope::Tree { format!("To #{name} (Tree)") } else { format!("To #{name}") };
         let roster_entity = roster_entity.clone();
         Some(
             div()
-                .id(("chat-channel-badge", index as u64))
+                .id(("chat-channel-badge", id))
                 .cursor_pointer()
                 .text_xs()
                 .text_color(look.muted_fg)
@@ -1339,7 +1371,7 @@ fn render_message(
     // All/Clear, see `ChatView::render`'s doc), which only ever worked when text was already
     // selected. This bubble used to have its *own* `.context_menu(...)`, nested inside the log
     // container's — both fired on the same right-click (see `ChatView::right_clicked_message`'s
-    // doc), so a right-click here just records this message's index (not its formatted clipboard
+    // doc), so a right-click here just records this message's id (not its formatted clipboard
     // text — see `ChatView::format_message_for_clipboard`'s doc for why that's built lazily, only for
     // whichever single message actually gets right-clicked) for the container's single menu to use.
     let bubble = div()
@@ -1357,10 +1389,8 @@ fn render_message(
         // this bubble's real rendered width via `cx.debug_bounds`, the same technique already used for
         // `chat-input` — needed because the wrap-vs-overflow-vs-collapse behavior this fixes can only be
         // told apart by an actual computed layout, not by reading source.
-        .debug_selector(move || format!("chat-bubble-{index}"))
-        .on_mouse_down(MouseButton::Right, move |_event, _window, cx| {
-            view.update(cx, |view, _cx| view.record_right_clicked_message(index));
-        })
+        .debug_selector(move || format!("chat-bubble-{id}"))
+        .on_mouse_down(MouseButton::Right, cx.listener(move |view, _event, _window, _cx| view.record_right_clicked_message(id)))
         .child(
             v_flex()
                 .w_full()
@@ -1373,7 +1403,7 @@ fn render_message(
                         .child(h_flex().gap_1().items_center().child(sender_name_el).children(channel_badge))
                         .child(div().text_xs().text_color(look.muted_fg).child(format_timestamp(message.timestamp))),
                 )
-                .child(render_document(index, &mut row_counter, &message.document, base_style, look, selection)),
+                .child(render_document(rows, &message.document, base_style, look)),
         );
 
     h_flex()
@@ -1390,13 +1420,11 @@ fn render_message(
 /// than relying on the container's `.text_color()` to cascade into already-built `TextRun`s, which
 /// carry their own baked-in color once constructed).
 fn render_system_message(
-    index: usize,
     message: &ChatMessage,
+    rows: &mut Rows,
     base_style: &TextStyle,
     look: MessageLook,
-    selection: &SelectionState,
 ) -> AnyElement {
-    let mut row_counter = 0usize;
     let mut muted_style = base_style.clone();
     muted_style.color = look.muted_fg;
 
@@ -1414,37 +1442,83 @@ fn render_system_message(
         // belongs on *this* element specifically (see `render_list`'s doc for why: only the element
         // that actually carries `flex_1()` needs it — putting it on an ancestor too, instead of just
         // here, is what caused a real live regression there).
-        .child(div().flex_1().min_w_0().child(render_document(index, &mut row_counter, &message.document, &muted_style, look, selection)))
+        .child(div().flex_1().min_w_0().child(render_document(rows, &message.document, &muted_style, look)))
         .into_any_element()
 }
 
-fn render_document(
-    message_index: usize,
-    row_counter: &mut usize,
-    document: &Document,
-    base_style: &TextStyle,
-    look: MessageLook,
-    selection: &SelectionState,
-) -> AnyElement {
+/// What the rows of one message have in common while they are drawn.
+struct Rows<'a> {
+    message: u32,
+    /// The number of the next row.
+    next: u32,
+    selection: &'a SelectionState,
+    images: &'a mut DecodedImages,
+}
+
+impl<'a> Rows<'a> {
+    fn new(message: u32, selection: &'a SelectionState, images: &'a mut DecodedImages) -> Self {
+        Self { message, next: 0, selection, images }
+    }
+
+    /// The id of the next row, see [`row_id`].
+    fn next_id(&mut self) -> u64 {
+        let id = row_id(self.message, self.next);
+        self.next += 1;
+        id
+    }
+}
+
+/// The rows of `document` that hold text, by their number, as [`render_document`] draws them.
+fn selectable_rows(document: &Document) -> Vec<(u32, String)> {
+    fn flow(inlines: &[Inline], next: &mut u32, rows: &mut Vec<(u32, String)>) {
+        for row in flow_rows(inlines) {
+            if let FlowRow::Text(inlines) = row {
+                rows.push((*next, row_text(&inlines)));
+            }
+            *next += 1;
+        }
+    }
+    fn list(items: &List, next: &mut u32, rows: &mut Vec<(u32, String)>) {
+        for item in &items.items {
+            flow(&item.inlines, next, rows);
+            if let Some(sublist) = &item.sublist {
+                list(sublist, next, rows);
+            }
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut next = 0;
+    for block in &document.0 {
+        match block {
+            Block::Paragraph(inlines) | Block::Header(_, inlines) | Block::Blockquote(inlines) => flow(inlines, &mut next, &mut rows),
+            Block::CodeBlock(code) => {
+                // The frame.
+                next += 1;
+                for line in code.split('\n') {
+                    rows.push((next, line.to_string()));
+                    next += 1;
+                }
+            }
+            Block::List(items) => list(items, &mut next, &mut rows),
+        }
+    }
+    rows
+}
+
+fn render_document(rows: &mut Rows, document: &Document, base_style: &TextStyle, look: MessageLook) -> AnyElement {
     v_flex()
         .gap_1()
-        .children(document.0.iter().map(|block| render_block(message_index, row_counter, block, base_style, look, selection)))
+        .children(document.0.iter().map(|block| render_block(rows, block, base_style, look)))
         .into_any_element()
 }
 
-fn render_block(
-    message_index: usize,
-    row_counter: &mut usize,
-    block: &Block,
-    base_style: &TextStyle,
-    look: MessageLook,
-    selection: &SelectionState,
-) -> AnyElement {
+fn render_block(rows: &mut Rows, block: &Block, base_style: &TextStyle, look: MessageLook) -> AnyElement {
     match block {
         Block::Paragraph(inlines) => {
             v_flex()
                 .gap_0()
-                .children(render_inline_flow(message_index, row_counter, inlines, base_style, look.into(), selection))
+                .children(render_inline_flow(rows, inlines, base_style, look.into()))
                 .into_any_element()
         }
         Block::Header(level, inlines) => {
@@ -1453,7 +1527,7 @@ fn render_block(
             let mut style = base_style.clone();
             style.font_weight = FontWeight::BOLD;
             style.font_size = gpui::AbsoluteLength::Pixels(px(size));
-            v_flex().children(render_inline_flow(message_index, row_counter, inlines, &style, look.into(), selection)).into_any_element()
+            v_flex().children(render_inline_flow(rows, inlines, &style, look.into())).into_any_element()
         }
         Block::Blockquote(inlines) => {
             let mut style = base_style.clone();
@@ -1462,7 +1536,7 @@ fn render_block(
                 .pl_2()
                 .border_l_2()
                 .border_color(look.border)
-                .child(v_flex().children(render_inline_flow(message_index, row_counter, inlines, &style, look.into(), selection)))
+                .child(v_flex().children(render_inline_flow(rows, inlines, &style, look.into())))
                 .into_any_element()
         }
         // Deliberately not wrapped like the other blocks: code is monospace and often meaningfully
@@ -1472,11 +1546,9 @@ fn render_block(
         Block::CodeBlock(code) => {
             let mut style = base_style.clone();
             style.font_family = "monospace".into();
-            let container_id = next_row_id(message_index, row_counter);
+            let container_id = rows.next_id();
             v_flex()
-                // `overflow_x_scroll()` lives on `StatefulInteractiveElement`, which plain `Div`
-                // doesn't implement — needs `.id(..)` first (same requirement `ChatLog`'s own
-                // `overflow_y_scroll()` already has), hence the otherwise-unused id here.
+                // Scrolling needs an id.
                 .id(("code-block", container_id))
                 .max_w_full()
                 .overflow_x_scroll()
@@ -1484,26 +1556,18 @@ fn render_block(
                 .rounded_md()
                 .p_1()
                 .children(code.split('\n').map(|line| {
-                    let id = next_row_id(message_index, row_counter);
-                    SelectableTextRow::new(id, line.to_string(), vec![style.to_run(line.len())], Vec::new(), Vec::new(), selection.clone())
+                    SelectableTextRow::new(rows.next_id(), line.to_string(), vec![style.to_run(line.len())], Vec::new(), Vec::new(), rows.selection.clone())
                 }))
                 .into_any_element()
         }
-        Block::List(list) => render_list(message_index, row_counter, list, base_style, look, selection).into_any_element(),
+        Block::List(list) => render_list(rows, list, base_style, look).into_any_element(),
     }
 }
 
 /// Recursive: a list item's own `sublist` (real bug fix — a `<ul>` nested inside an `<li>`, the shape
 /// Qt's rich-text serializer emits for a "category: sub-items" list, e.g. a channel followed by its
 /// users) renders indented directly under that item, not flattened into it with no separator.
-fn render_list(
-    message_index: usize,
-    row_counter: &mut usize,
-    list: &List,
-    base_style: &TextStyle,
-    look: MessageLook,
-    selection: &SelectionState,
-) -> impl IntoElement {
+fn render_list(rows: &mut Rows, list: &List, base_style: &TextStyle, look: MessageLook) -> impl IntoElement + use<> {
     // `min_w_0()` on the `flex_1()` text column *only* — not on the marker+text `h_flex` row that owns
     // it, and not on the plain vertical-stacking `v_flex`s around that row. A *row* flex item with
     // `flex_1()` still defaults to `min-width: auto` (`gpui`/taffy's automatic minimum size for flex
@@ -1539,125 +1603,117 @@ fn render_list(
                                 .flex_1()
                                 .min_w_0()
                                 .gap_0()
-                                .children(render_inline_flow(message_index, row_counter, &item.inlines, base_style, look.into(), selection)),
+                                .children(render_inline_flow(rows, &item.inlines, base_style, look.into())),
                         ),
                 )
                 .when_some(item.sublist.as_deref(), |parent, sublist| {
                     parent.child(
                         div()
                             .pl_4()
-                            .child(render_list(message_index, row_counter, sublist, base_style, look, selection).into_any_element()),
+                            .child(render_list(rows, sublist, base_style, look).into_any_element()),
                     )
                 })
         }))
 }
 
-/// Splits a block's inlines into rows: a run of `Text`/`Link` items flows into one combined
-/// [`SelectableTextRow`] (so wrapping works across adjacent runs), while [`Inline::Break`] ends the
-/// current row and [`Inline::Image`] gets a row of its own — see this module's doc for why images
-/// aren't laid out inline with surrounding text.
-fn render_inline_flow(
-    message_index: usize,
-    row_counter: &mut usize,
-    inlines: &[Inline],
-    base_style: &TextStyle,
-    flow: FlowLook,
-    selection: &SelectionState,
-) -> Vec<AnyElement> {
-    let mut rows: Vec<AnyElement> = Vec::new();
-    let mut text = String::new();
-    let mut runs: Vec<gpui::TextRun> = Vec::new();
-    let mut click_ranges: Vec<Range<usize>> = Vec::new();
-    let mut click_hrefs: Vec<String> = Vec::new();
-    // Bugfix (user-reported), see `flush_text_row!`'s own doc for the two-round history: whether an
-    // `Inline::Break` should force an empty row through depends on "has this flow emitted anything yet
-    // at all" — tracked directly here (set once, monotonic for the rest of this flow) rather than
-    // re-derived at each break from `text`/`rows`' own emptiness, which stood in for the same fact via
-    // two unrelated proxies.
+/// One row of a run of text and images.
+enum FlowRow<'a> {
+    /// Text and links that wrap together.
+    Text(Vec<&'a Inline>),
+    Image(&'a ChatImage),
+}
+
+/// Splits a block's inlines into rows: a run of `Text`/`Link` items flows into one combined row (so wrapping works across
+/// adjacent runs), while [`Inline::Break`] ends the current row and [`Inline::Image`] gets a row of its own.
+///
+/// A blank line (two breaks in a row) is an empty row, but only between content: breaks at the start of a block, such as
+/// the blank line after a header, add nothing to the gap [`render_document`] puts between blocks, and neither does the end.
+fn flow_rows(inlines: &[Inline]) -> Vec<FlowRow<'_>> {
+    let mut rows = Vec::new();
+    let mut row: Vec<&Inline> = Vec::new();
     let mut has_content = false;
-
-    // Bugfix (user-reported): a blank line between paragraphs (two consecutive `\n`, i.e. two adjacent
-    // `Inline::Break`s with no text between them — see `markdown_to_html`'s own "every `\n` becomes a
-    // `<br/>`" deviation) used to vanish entirely. `flush_text_row!()`'s own "only if there's something
-    // to flush" guard is correct for the *final* flush after the whole loop (a message that doesn't end
-    // in a break must not get a bogus trailing empty row) but was wrongly applied to every `Inline::
-    // Break` too, silently dropping the empty row a genuine blank line needs. `flush_text_row!(true)` at
-    // an explicit break forces the row even when empty; the plain `flush_text_row!()` at the end of the
-    // loop keeps the original guarded behavior.
-    //
-    // Second bugfix, found live right after the first: forcing *every* break blindly over-corrected —
-    // a block whose own inline flow *starts* with a break (e.g. a header followed by "\n\n" before the
-    // next paragraph: the blank line ends up as leading breaks in the *next* block's own inlines, since
-    // blocks are split at the header boundary) produced a spurious leading empty row on top of the
-    // `gap_1()` `render_document` already puts between blocks, doubling the visual gap. A break should
-    // only force an empty row when it's genuinely *between* two pieces of content already seen in this
-    // same flow (`has_content`) — not when nothing has been emitted yet.
-    macro_rules! flush_text_row {
-        () => {
-            flush_text_row!(false)
-        };
-        ($force:expr) => {
-            if $force || !text.is_empty() {
-                let id = next_row_id(message_index, row_counter);
-                rows.push(
-                    SelectableTextRow::new(
-                        id,
-                        std::mem::take(&mut text),
-                        std::mem::take(&mut runs),
-                        std::mem::take(&mut click_ranges),
-                        std::mem::take(&mut click_hrefs),
-                        selection.clone(),
-                    )
-                    .into_any_element(),
-                );
-            }
-        };
-    }
-
+    let mut is_empty = true;
     for inline in inlines {
         match inline {
             Inline::Text(run) => {
-                runs.push(text_run_for(base_style, run, flow.background));
-                text.push_str(&run.text);
+                row.push(inline);
+                is_empty &= run.text.is_empty();
                 has_content = true;
             }
-            Inline::Link { href, runs: link_runs } => {
-                let start = text.len();
-                for run in link_runs {
-                    // Bugfix (user-reported): link text used to render identically to plain text —
-                    // `text_run_for` only applies bold/italic/color/etc. from the HTML formatting
-                    // itself, nothing marked "this is a link". Colored + underlined here on top of
-                    // whatever `text_run_for` produced, mirroring the conventional link affordance
-                    // (and `PopupMenu`'s own `link` item styling elsewhere in `gpui-component`).
-                    let mut text_run = text_run_for(base_style, run, flow.background);
-                    text_run.color = flow.link;
-                    text_run.underline = Some(gpui::UnderlineStyle { thickness: px(1.0), color: None, wavy: false });
-                    runs.push(text_run);
-                    text.push_str(&run.text);
-                }
-                if text.len() > start {
-                    click_ranges.push(start..text.len());
-                    click_hrefs.push(href.clone());
-                    has_content = true;
+            Inline::Link { runs, .. } => {
+                row.push(inline);
+                let link_is_empty = runs.iter().all(|run| run.text.is_empty());
+                is_empty &= link_is_empty;
+                has_content |= !link_is_empty;
+            }
+            Inline::Break => {
+                if has_content {
+                    rows.push(FlowRow::Text(std::mem::take(&mut row)));
+                    is_empty = true;
                 }
             }
-            Inline::Break => flush_text_row!(has_content),
             Inline::Image(image) => {
-                flush_text_row!();
-                let id = next_row_id(message_index, row_counter);
-                rows.push(render_image(id, image, flow.max_image_size));
+                if !is_empty {
+                    rows.push(FlowRow::Text(std::mem::take(&mut row)));
+                    is_empty = true;
+                }
+                rows.push(FlowRow::Image(image));
                 has_content = true;
             }
         }
     }
-    flush_text_row!();
+    if !is_empty {
+        rows.push(FlowRow::Text(row));
+    }
     rows
 }
 
-fn next_row_id(message_index: usize, row_counter: &mut usize) -> u64 {
-    let id = ((message_index as u64) << 32) | (*row_counter as u64);
-    *row_counter += 1;
-    id
+/// The text runs of a row, which hold all its text.
+fn row_runs<'a, 'r>(row: &'r [&'a Inline]) -> impl Iterator<Item = &'a ChatTextRun> + use<'a, 'r> {
+    row.iter().flat_map(|inline| match inline {
+        Inline::Text(run) => std::slice::from_ref(run),
+        Inline::Link { runs, .. } => runs,
+        Inline::Image(_) | Inline::Break => &[],
+    })
+}
+
+fn row_text(row: &[&Inline]) -> String {
+    row_runs(row).map(|run| run.text.as_str()).collect()
+}
+
+/// Draws the rows of [`flow_rows`].
+fn render_inline_flow(rows: &mut Rows, inlines: &[Inline], base_style: &TextStyle, flow: FlowLook) -> Vec<AnyElement> {
+    let render = |row| match row {
+        FlowRow::Text(inlines) => render_text_row(rows, &inlines, base_style, flow).into_any_element(),
+        FlowRow::Image(image) => render_image(rows, image, flow),
+    };
+    flow_rows(inlines).into_iter().map(render).collect()
+}
+
+fn render_text_row(rows: &mut Rows, inlines: &[&Inline], base_style: &TextStyle, flow: FlowLook) -> SelectableTextRow {
+    let mut runs: Vec<gpui::TextRun> = Vec::new();
+    let mut click_ranges: Vec<Range<usize>> = Vec::new();
+    let mut click_hrefs: Vec<String> = Vec::new();
+    let mut length = 0;
+    for inline in inlines {
+        let start = length;
+        for run in row_runs(&[inline]) {
+            let mut text_run = text_run_for(base_style, run, flow.background);
+            if matches!(inline, Inline::Link { .. }) {
+                text_run.color = flow.link;
+                text_run.underline = Some(gpui::UnderlineStyle { thickness: px(1.0), color: None, wavy: false });
+            }
+            runs.push(text_run);
+            length += run.text.len();
+        }
+        if let Inline::Link { href, .. } = inline {
+            if length > start {
+                click_ranges.push(start..length);
+                click_hrefs.push(href.clone());
+            }
+        }
+    }
+    SelectableTextRow::new(rows.next_id(), row_text(inlines), runs, click_ranges, click_hrefs, rows.selection.clone())
 }
 
 /// The text style of message content.
@@ -1731,7 +1787,12 @@ const MAX_IMAGE_DISPLAY_SIZE: f32 = 480.0;
 /// `<a>` handling) opens that link instead — through the same confirmation flow as a text link
 /// (`handle_link_click`) — matching Qt's own behavior of treating a clickable image exactly like the
 /// hyperlink it's wrapped in, rather than the zoom viewer a plain unlinked image gets.
-fn render_image(id: u64, image: &ChatImage, max_size: f32) -> AnyElement {
+///
+/// An empty frame of the same size stands for an image that is no longer kept (see `ChatLog`), and for one there is no
+/// memory to draw beside the others in view (see [`DecodedImages`]), which the viewer still shows.
+fn render_image(rows: &mut Rows, image: &ChatImage, flow: FlowLook) -> AnyElement {
+    let id = rows.next_id();
+    let max_size = flow.max_image_size;
     let image_for_click = image.clone();
     let image_for_menu = image.clone();
     let link = image.link.clone();
@@ -1756,31 +1817,61 @@ fn render_image(id: u64, image: &ChatImage, max_size: f32) -> AnyElement {
         "rendering chat image"
     );
 
+    let missing = if image.is_forgotten() {
+        Some("Image no longer kept")
+    } else if !rows.images.draw(image) {
+        Some("Too large to show here")
+    } else {
+        None
+    };
+    let picture = match missing {
+        None => img(image.source.clone()).w(px(rendered_width)).max_w_full().aspect_ratio(rendered_width / rendered_height).into_any_element(),
+        Some(text) => div()
+            .w(px(rendered_width))
+            .max_w_full()
+            .aspect_ratio(rendered_width / rendered_height)
+            .overflow_hidden()
+            .border_1()
+            .border_color(flow.border)
+            .text_xs()
+            .child(text)
+            .into_any_element(),
+    };
+    let is_forgotten = image.is_forgotten();
+
     div()
         .id(("chat-image", id))
-        .cursor_pointer()
+        .when(!is_forgotten || link.is_some(), |el| el.cursor_pointer())
         .debug_selector(move || format!("chat-image-{id}"))
         // Narrower when the bubble is, and then lower as well.
         .max_w_full()
-        .child(img(image.source.clone()).w(px(rendered_width)).max_w_full().aspect_ratio(rendered_width / rendered_height))
+        .child(picture)
         .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
             // STEP 5.5: without this, the container's own `on_mouse_down` (which starts a text
             // selection drag, see `ChatView::render`) would also see this same press.
             cx.stop_propagation();
             match &link {
                 Some(href) => handle_link_click(href, window, cx),
+                None if is_forgotten => {}
                 None => image_viewer::open(&image_for_click, window, cx),
             }
         })
         // STEP 5.8: right-click to save/copy, same menu as the fullscreen viewer (`ui::image_actions`).
-        .context_menu(move |menu, window, _cx| image_actions::context_menu_items(menu, &image_for_menu, window.window_handle()))
-        .into_any_element()
+        .map(|el| match is_forgotten {
+            true => el.into_any_element(),
+            false => el
+                .context_menu(move |menu, window, _cx| image_actions::context_menu_items(menu, &image_for_menu, window.window_handle()))
+                .into_any_element(),
+        })
 }
 
 /// A formatted text outside the chat log (a comment, a channel description), with a text selection of its own.
 pub(crate) struct DocumentView {
     document: Document,
+    /// Its text. GPUI does not expose the text rows to screen readers, so it is the name of the whole.
+    text: SharedString,
     max_image_size: f32,
+    images: DecodedImages,
     selection: SelectionState,
     focus_handle: FocusHandle,
 }
@@ -1788,7 +1879,11 @@ pub(crate) struct DocumentView {
 impl DocumentView {
     /// Reads untrusted `html` as a chat message is read: nothing is loaded from the network.
     pub(crate) fn new(html: &str, max_image_size: f32, cx: &mut Context<Self>) -> Self {
-        Self { document: sanitize(html), max_image_size, selection: SelectionState::default(), focus_handle: cx.focus_handle() }
+        cx.on_release(|view, cx| view.images.clear(cx)).detach();
+        let document = sanitize(html);
+        let text = document.to_plain_text().into();
+        let images = DecodedImages::default();
+        Self { document, text, max_image_size, images, selection: SelectionState::default(), focus_handle: cx.focus_handle() }
     }
 
     #[cfg(test)]
@@ -1797,8 +1892,7 @@ impl DocumentView {
     }
 
     fn on_copy_selection(&mut self, _action: &CopySelection, _window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.selection.selected_text();
-        if !text.is_empty() {
+        if let Some(text) = self.selection.selected_text(0, &self.document) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -1807,6 +1901,11 @@ impl DocumentView {
 impl Render for DocumentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = MessageLook::new(cx.theme(), self.max_image_size);
+        self.selection.start_frame();
+        self.images.start_frame();
+        let mut rows = Rows::new(0, &self.selection, &mut self.images);
+        let content = render_document(&mut rows, &self.document, &message_text_style(window), look);
+        self.images.end_frame(cx);
         div()
             .id("document")
             .key_context(CHAT_LOG_CONTEXT)
@@ -1820,17 +1919,18 @@ impl Render for DocumentView {
                     cx.notify();
                 }),
             )
-            // GPUI does not expose the text rows to screen readers: the name carries the text, as in the log.
             .role(gpui::Role::Document)
-            .aria_label(self.document.to_plain_text())
+            .aria_label(self.text.clone())
             .w_full()
-            .child(render_document(0, &mut 0, &self.document, &message_text_style(window), look, &self.selection))
+            .child(content)
+            .child(follow_drag(self.selection.clone(), |_| {}))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::sync::Arc;
     use std::time::SystemTime;
 
     use gpui_component::Root;
@@ -2311,11 +2411,11 @@ mod tests {
     /// Bugfix regression test: `format_message_for_clipboard` (the per-message "Copy message" item's
     /// text, built lazily at menu-open time from just the recorded index — see
     /// `right_clicked_message`'s doc for why it's an index and not pre-formatted text) resolves to the
-    /// same header format `format_selected_text` uses, and `None`s out gracefully for a stale index
+    /// same header format `format_selected_text` uses, and `None`s out gracefully for a stale id
     /// (e.g. the log was cleared between the right-click and the menu actually opening) instead of
     /// panicking.
     #[gpui::test]
-    async fn format_message_for_clipboard_resolves_the_recorded_index_lazily(cx: &mut gpui::TestAppContext) {
+    async fn format_message_for_clipboard_resolves_the_recorded_id_lazily(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
 
@@ -2333,11 +2433,23 @@ mod tests {
         chat.update(cx, |chat, cx| {
             let mut message = test_message(MessageScope::Channel, false, Some("Alice"), Some(1), None, None);
             message.timestamp = instant;
-            chat.log.messages.push(message);
+            chat.log.push(message);
 
             assert_eq!(chat.format_message_for_clipboard(0, cx), Some(format!("[{time}] Alice: ")));
-            assert_eq!(chat.format_message_for_clipboard(1, cx), None, "index 1 names no message — must not panic");
+            assert_eq!(chat.format_message_for_clipboard(1, cx), None, "id 1 names no message — must not panic");
         });
+    }
+
+    /// A roster with one user and one channel, by id and name.
+    fn known(user: Option<(u32, &str)>, channel: Option<(u32, &str)>) -> Roster {
+        let mut roster = Roster::default();
+        if let Some((id, name)) = channel {
+            roster.apply_channel_state(&ChannelState { channel_id: Some(id), name: Some(name.into()), ..Default::default() });
+        }
+        if let Some((session, name)) = user {
+            roster.apply_user_state(&UserState { session: Some(session), name: Some(name.into()), ..Default::default() });
+        }
+        roster
     }
 
     // -- message_accessible_name (F07, STEP 9.8) ---------------------------------------------------------
@@ -2345,96 +2457,92 @@ mod tests {
     #[test]
     fn a_message_is_named_by_sender_time_and_text() {
         let time = format_timestamp(SystemTime::UNIX_EPOCH);
-        let users = BTreeMap::from([(2, "Bob".to_string())]);
-        let channels = BTreeMap::from([(7, "Lobby".to_string())]);
+        let roster = known(Some((2, "Bob")), Some((7, "Lobby")));
 
         let mut message = test_message(MessageScope::Channel, false, Some("Alice"), Some(1), None, None);
         message.document = crate::chat::sanitize::sanitize("hello <b>there</b>");
-        assert_eq!(message_accessible_name(&message, &users, &channels), format!("Alice, {time}: hello there"));
+        assert_eq!(message_accessible_name(&message, &roster), format!("Alice, {time}: hello there"));
 
         message.channel_id = Some(7);
-        assert_eq!(message_accessible_name(&message, &users, &channels), format!("Alice (to #Lobby), {time}: hello there"));
+        assert_eq!(message_accessible_name(&message, &roster), format!("Alice (to #Lobby), {time}: hello there"));
 
         let mut private = test_message(MessageScope::Private, true, Some("me"), Some(1), Some(2), None);
         private.document = crate::chat::sanitize::sanitize("hi");
-        assert_eq!(message_accessible_name(&private, &users, &channels), format!("To Bob, {time}: hi"));
+        assert_eq!(message_accessible_name(&private, &roster), format!("To Bob, {time}: hi"));
 
         // A notice has no sender on screen (F13), so none is spoken either.
         let mut notice = test_message(MessageScope::Unscoped, false, None, None, None, None);
         notice.is_system = true;
         notice.document = crate::chat::sanitize::sanitize("Connected.");
-        assert_eq!(message_accessible_name(&notice, &users, &channels), format!("{time}: Connected."));
+        assert_eq!(message_accessible_name(&notice, &roster), format!("{time}: Connected."));
     }
 
     // -- message_sender_header / message_channel_suffix (bugfix: sender/recipient missing from copy) --
 
     #[test]
     fn a_channel_message_headers_with_just_the_sender_name() {
-        let names = BTreeMap::new();
+        let roster = Roster::default();
         let message = test_message(MessageScope::Channel, false, Some("Alice"), Some(1), None, None);
-        assert_eq!(message_sender_header(&message, &names), "Alice");
+        assert_eq!(message_sender_header(&message, &roster), "Alice");
     }
 
     #[test]
     fn an_own_private_message_headers_as_to_the_recipient() {
-        let names = BTreeMap::from([(42, "Bob".to_string())]);
+        let roster = known(Some((42, "Bob")), None);
         let message = test_message(MessageScope::Private, true, Some("me"), Some(1), Some(42), None);
-        assert_eq!(message_sender_header(&message, &names), "To Bob");
+        assert_eq!(message_sender_header(&message, &roster), "To Bob");
     }
 
     #[test]
     fn an_own_private_message_to_an_unknown_session_falls_back_to_someone() {
-        let names = BTreeMap::new();
+        let roster = Roster::default();
         let message = test_message(MessageScope::Private, true, Some("me"), Some(1), Some(42), None);
-        assert_eq!(message_sender_header(&message, &names), "To someone");
+        assert_eq!(message_sender_header(&message, &roster), "To someone");
     }
 
     #[test]
     fn an_incoming_private_message_headers_as_from_the_sender() {
-        let names = BTreeMap::new();
+        let roster = Roster::default();
         let message = test_message(MessageScope::Private, false, Some("Alice"), Some(1), None, None);
-        assert_eq!(message_sender_header(&message, &names), "From Alice");
+        assert_eq!(message_sender_header(&message, &roster), "From Alice");
     }
 
     #[test]
     fn a_channel_scoped_message_has_a_to_channel_suffix() {
-        let names = BTreeMap::from([(7, "general".to_string())]);
+        let roster = known(None, Some((7, "general")));
         let message = test_message(MessageScope::Channel, false, Some("Alice"), Some(1), None, Some(7));
-        assert_eq!(message_channel_suffix(&message, &names), Some(" (to #general)".to_string()));
+        assert_eq!(message_channel_suffix(&message, &roster), Some(" (to #general)".to_string()));
     }
 
     #[test]
     fn a_tree_scoped_message_notes_the_tree_send_in_its_suffix() {
-        let names = BTreeMap::from([(7, "general".to_string())]);
+        let roster = known(None, Some((7, "general")));
         let message = test_message(MessageScope::Tree, false, Some("Alice"), Some(1), None, Some(7));
-        assert_eq!(message_channel_suffix(&message, &names), Some(" (to #general, tree)".to_string()));
+        assert_eq!(message_channel_suffix(&message, &roster), Some(" (to #general, tree)".to_string()));
     }
 
     #[test]
     fn a_private_message_has_no_channel_suffix() {
-        let names = BTreeMap::new();
+        let roster = Roster::default();
         let message = test_message(MessageScope::Private, false, Some("Alice"), Some(1), None, None);
-        assert_eq!(message_channel_suffix(&message, &names), None);
+        assert_eq!(message_channel_suffix(&message, &roster), None);
     }
 
     #[test]
     fn a_channel_no_longer_known_locally_has_no_suffix_rather_than_a_stale_name() {
-        let names = BTreeMap::new();
+        let roster = Roster::default();
         let message = test_message(MessageScope::Channel, false, Some("Alice"), Some(1), None, Some(7));
-        assert_eq!(message_channel_suffix(&message, &names), None);
+        assert_eq!(message_channel_suffix(&message, &roster), None);
     }
 
-    // -- render_inline_flow (bugfix: a blank line between paragraphs used to vanish) --
+    // -- flow_rows (bugfix: a blank line between paragraphs used to vanish) --
 
     /// Regression test for the reported bug: a blank line between two paragraphs (two consecutive
     /// `Inline::Break`s with no text between them — see `markdown_to_html`'s "every `\n` becomes a
     /// `<br/>`" doc) used to be silently dropped, collapsing every paragraph together with no visible
-    /// gap. `render_inline_flow` takes no `Window`/`cx` at all, so this exercises the real row-splitting
-    /// logic directly, no gpui test harness needed.
+    /// gap.
     #[test]
     fn a_blank_line_between_paragraphs_produces_a_row_not_a_dropped_one() {
-        let base_style = TextStyle::default();
-        let selection = SelectionState::default();
         let inlines = vec![
             Inline::Text(ChatTextRun::plain("para one")),
             Inline::Break,
@@ -2442,7 +2550,7 @@ mod tests {
             Inline::Text(ChatTextRun::plain("para two")),
         ];
 
-        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, FlowLook::default(), &selection);
+        let rows = flow_rows(&inlines);
 
         assert_eq!(rows.len(), 3, "expected a row each for \"para one\", the blank line, and \"para two\"");
     }
@@ -2452,11 +2560,9 @@ mod tests {
     /// correct.
     #[test]
     fn a_single_break_between_two_lines_still_produces_exactly_two_rows() {
-        let base_style = TextStyle::default();
-        let selection = SelectionState::default();
         let inlines = vec![Inline::Text(ChatTextRun::plain("line one")), Inline::Break, Inline::Text(ChatTextRun::plain("line two"))];
 
-        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, FlowLook::default(), &selection);
+        let rows = flow_rows(&inlines);
 
         assert_eq!(rows.len(), 2);
     }
@@ -2469,11 +2575,9 @@ mod tests {
     /// same flow should force a row.
     #[test]
     fn leading_breaks_before_any_content_produce_no_empty_rows() {
-        let base_style = TextStyle::default();
-        let selection = SelectionState::default();
         let inlines = vec![Inline::Break, Inline::Break, Inline::Text(ChatTextRun::plain("Bold"))];
 
-        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, FlowLook::default(), &selection);
+        let rows = flow_rows(&inlines);
 
         assert_eq!(rows.len(), 1, "leading breaks before any content must not produce empty rows");
     }
@@ -2483,42 +2587,18 @@ mod tests {
     /// the row through even when empty).
     #[test]
     fn a_message_not_ending_in_a_break_has_no_trailing_empty_row() {
-        let base_style = TextStyle::default();
-        let selection = SelectionState::default();
         let inlines = vec![Inline::Text(ChatTextRun::plain("just one line"))];
 
-        let rows = render_inline_flow(0, &mut 0, &inlines, &base_style, FlowLook::default(), &selection);
+        let rows = flow_rows(&inlines);
 
         assert_eq!(rows.len(), 1);
-    }
-
-    // -- SelectionState::selected_text_by_message (bugfix: multi-message copy was undifferentiated) --
-
-    #[test]
-    fn rows_from_the_same_message_are_joined_into_one_group() {
-        let selection = SelectionState::default();
-        selection.set_row_selection(next_row_id(0, &mut 0), "first row", &Some(0.."first row".len()));
-        selection.set_row_selection(next_row_id(0, &mut 1), "second row", &Some(0.."second row".len()));
-        assert_eq!(selection.selected_text_by_message(), vec![(0, "first row\nsecond row".to_string())]);
-    }
-
-    #[test]
-    fn rows_from_different_messages_stay_in_separate_groups_in_document_order() {
-        let selection = SelectionState::default();
-        selection.set_row_selection(next_row_id(0, &mut 0), "from message zero", &Some(0.."from message zero".len()));
-        selection.set_row_selection(next_row_id(1, &mut 0), "from message one", &Some(0.."from message one".len()));
-        assert_eq!(
-            selection.selected_text_by_message(),
-            vec![(0, "from message zero".to_string()), (1, "from message one".to_string())]
-        );
     }
 
     // -- ChatView::format_selected_text (bugfix, end to end) --
 
     /// Regression test for the reported bug: selecting text across a channel message and a private
     /// message used to copy as a bare, undifferentiated wall of text — no way to tell who said what
-    /// or who a private message was to. Directly seeds `chat.log`/`chat.selection` (bypassing the
-    /// real mouse-drag geometry, which `range_in`'s own tests already cover) to isolate the actual
+    /// or who a private message was to. Selects everything without the mouse, to isolate the actual
     /// text-formatting logic under test.
     #[gpui::test]
     async fn format_selected_text_prefixes_each_message_with_its_sender_and_recipient(cx: &mut gpui::TestAppContext) {
@@ -2548,10 +2628,11 @@ mod tests {
             channel_message.timestamp = instant;
             let mut private_message = test_message(MessageScope::Private, true, Some("me"), Some(1), Some(42), None);
             private_message.timestamp = instant;
-            chat.log.messages.push(channel_message);
-            chat.log.messages.push(private_message);
-            chat.selection.set_row_selection(next_row_id(0, &mut 0), "hello everyone", &Some(0.."hello everyone".len()));
-            chat.selection.set_row_selection(next_row_id(1, &mut 0), "hey Bob", &Some(0.."hey Bob".len()));
+            channel_message.document = sanitize("hello everyone");
+            chat.log.push(channel_message);
+            private_message.document = sanitize("hey Bob");
+            chat.log.push(private_message);
+            chat.selection.select_all();
 
             let text = chat.format_selected_text(cx);
             assert_eq!(text, format!("[{time}] Alice (to #general): hello everyone\n\n[{time}] To Bob: hey Bob"));
@@ -2593,48 +2674,6 @@ mod tests {
         assert!(!pref.warn_on_external_link);
     }
 
-    // -- selection geometry (STEP 5.5) ---------------------------------------------------------------
-    //
-    // `point_in_text_selection` is pure (no `Window`/`App` needed) — ported test cases from
-    // `gpui-component`'s own `text::inline::tests::test_point_in_text_selection`
-    // (`gpui-component-0.5.1/src/text/inline.rs`), read directly from the vendored dependency source,
-    // covering first/middle/last line and above/below-bounds cases for a multi-line selection.
-
-    #[test]
-    fn point_in_text_selection_multi_line_cases() {
-        let line_height = px(20.);
-        let char_width = px(10.);
-        let bounds = Bounds { origin: point(px(50.), px(50.)), size: gpui::size(px(100.), px(100.)) };
-
-        // First line, at the top edge: in bounds.
-        assert!(point_in_text_selection(point(px(50.), px(50.)), char_width, &bounds, line_height));
-        // First line, left of the selection: out.
-        assert!(!point_in_text_selection(point(px(40.), px(50.)), char_width, &bounds, line_height));
-        // First line, right of the selection start (still within the row, which spans to the far
-        // right on a multi-line selection): in.
-        assert!(point_in_text_selection(point(px(160.), px(50.)), char_width, &bounds, line_height));
-        // A middle line: unconditionally in, regardless of x.
-        assert!(point_in_text_selection(point(px(40.), px(70.)), char_width, &bounds, line_height));
-        assert!(point_in_text_selection(point(px(160.), px(70.)), char_width, &bounds, line_height));
-        // Last line, within the selection's end x: in.
-        assert!(point_in_text_selection(point(px(100.), px(140.)), char_width, &bounds, line_height));
-        // Last line, past the selection's end x: out.
-        assert!(!point_in_text_selection(point(px(160.), px(140.)), char_width, &bounds, line_height));
-        // Above the whole selection: out.
-        assert!(!point_in_text_selection(point(px(100.), px(20.)), char_width, &bounds, line_height));
-        // Below the whole selection: out.
-        assert!(!point_in_text_selection(point(px(100.), px(160.)), char_width, &bounds, line_height));
-    }
-
-    #[test]
-    fn point_in_text_selection_single_line_only_checks_horizontal_bounds() {
-        let line_height = px(20.);
-        let char_width = px(10.);
-        let bounds = Bounds { origin: point(px(50.), px(50.)), size: gpui::size(px(100.), px(20.)) };
-        assert!(point_in_text_selection(point(px(100.), px(55.)), char_width, &bounds, line_height));
-        assert!(!point_in_text_selection(point(px(30.), px(55.)), char_width, &bounds, line_height));
-    }
-
     // -- SelectionState click-vs-drag threshold --------------------------------------------------------
 
     #[test]
@@ -2664,71 +2703,449 @@ mod tests {
         assert!(selection.is_click(point(px(10.), px(10.))));
     }
 
-    // -- SelectionState row bookkeeping / copy text ----------------------------------------------------
+    // -- SelectionState places -------------------------------------------------------------------------
 
-    #[test]
-    fn selected_text_joins_rows_in_row_id_order_regardless_of_insertion_order() {
+    fn place(message: u32, row: u32, offset: usize) -> TextPosition {
+        TextPosition { row: row_id(message, row), offset }
+    }
+
+    fn selected(anchor: TextPosition, head: TextPosition) -> SelectionState {
         let selection = SelectionState::default();
-        selection.set_row_selection(2, "second row", &Some(0..6));
-        selection.set_row_selection(1, "first row", &Some(0..5));
-        assert!(selection.has_selection());
-        assert_eq!(selection.selected_text(), "first\nsecond");
+        *selection.0.borrow_mut() = SelectionInner { anchor: Some(anchor), head: Some(head), ..Default::default() };
+        selection
+    }
+
+    /// Every kind of block, with images between the rows of text.
+    fn mixed_document() -> Document {
+        let image = crate::chat::rich_text::image_html(&crate::chat::model::test_support::image(8, 8));
+        sanitize(&format!(
+            "<h2>title</h2><p>before{image}after<br/><br/>last</p><pre>code 1\n\ncode 3</pre>\
+             <ul><li>one{image}</li><li>two<ul><li>two <b>a</b></li><li>{image}</li></ul></li><li>three</li></ul>\
+             <blockquote>quote <a href=\"https://example.com\">link</a></blockquote><p>end</p>"
+        ))
     }
 
     #[test]
-    fn clearing_a_rows_selection_removes_it_from_the_copied_text() {
-        let selection = SelectionState::default();
-        selection.set_row_selection(1, "first row", &Some(0..5));
-        selection.set_row_selection(2, "second row", &Some(0..6));
-        selection.set_row_selection(2, "second row", &None);
-        assert_eq!(selection.selected_text(), "first");
+    fn a_selection_is_the_same_text_in_both_directions() {
+        let document = sanitize("first row<br/>second row<br/>third row");
+        for (anchor, head) in [(place(3, 0, 6), place(3, 2, 5)), (place(3, 2, 5), place(3, 0, 6))] {
+            let selection = selected(anchor, head);
+            assert_eq!(selection.selected_text(3, &document).as_deref(), Some("row\nsecond row\nthird"));
+            assert_eq!(selection.selected_text(2, &document), None);
+            assert_eq!(selection.selected_text(4, &document), None);
+            assert_eq!(selection.messages(0..10), 3..4);
+        }
     }
 
     #[test]
-    fn no_rows_selected_means_no_selection() {
-        let selection = SelectionState::default();
-        assert!(!selection.has_selection());
-        assert_eq!(selection.selected_text(), "");
+    fn a_selection_across_messages_takes_the_ones_between_whole() {
+        let document = sanitize("some text");
+        let selection = selected(place(1, 0, 5), place(3, 0, 4));
+        let texts: Vec<_> = (0..5).map(|message| selection.selected_text(message, &document)).collect();
+        assert_eq!(texts.iter().map(Option::as_deref).collect::<Vec<_>>(), [None, Some("text"), Some("some text"), Some("some"), None]);
+        assert_eq!(selection.messages(0..10), 1..4);
+        assert_eq!(selection.messages(2..10), 2..4, "the first message was dropped");
+        assert_eq!(selection.messages(5..10).count(), 0, "all of them were dropped");
     }
 
-    // -- SelectionState select-all / clear (STEP 8.1) ---------------------------------------------------
-
     #[test]
-    fn select_all_sets_the_flag_and_starting_a_new_drag_clears_it_again() {
+    fn select_all_covers_every_message_until_a_new_drag_begins() {
+        let document = sanitize("text");
         let selection = SelectionState::default();
+        assert_eq!(selection.selected_text(0, &document), None);
+        assert_eq!(selection.messages(2..10).count(), 0);
         selection.select_all();
-        assert!(selection.0.borrow().select_all);
+        assert_eq!(selection.selected_text(7, &document).as_deref(), Some("text"));
+        assert_eq!(selection.messages(2..10), 2..10);
 
         selection.start(point(px(10.), px(10.)));
-        assert!(!selection.0.borrow().select_all, "beginning a fresh drag must exit select-all mode");
-    }
+        assert_eq!(selection.selected_text(7, &document), None);
 
-    #[test]
-    fn select_all_does_not_itself_populate_selected_text() {
-        // `select_all` only flips the flag — `range_in`/`set_row_selection` refilling `selected_text`
-        // for every row happens on the next paint pass, driven by the caller's own `cx.notify()`
-        // (documented on `select_all`'s own doc); this proves the flag alone isn't mistaken for content.
-        let selection = SelectionState::default();
-        selection.select_all();
-        assert!(!selection.has_selection());
-    }
-
-    #[test]
-    fn clear_resets_a_populated_selection() {
-        let selection = SelectionState::default();
-        selection.set_row_selection(1, "first row", &Some(0..5));
-        assert!(selection.has_selection());
-
-        selection.clear();
-        assert!(!selection.has_selection());
-        assert_eq!(selection.selected_text(), "");
-    }
-
-    #[test]
-    fn clear_also_exits_select_all_mode() {
-        let selection = SelectionState::default();
         selection.select_all();
         selection.clear();
-        assert!(!selection.0.borrow().select_all);
+        assert_eq!(selection.selected_text(7, &document), None);
+    }
+
+    // -- the log on screen -------------------------------------------------------------------------------
+
+    /// A chat in a window of 800 by 600 pixels.
+    fn chat_window(cx: &mut gpui::TestAppContext) -> (Entity<ChatView>, &mut gpui::VisualTestContext) {
+        let (chat, cx) = connected_chat(cx, ServerLimits::default());
+        cx.simulate_resize(gpui::size(px(800.), px(600.)));
+        cx.run_until_parked();
+        (chat, cx)
+    }
+
+    fn receive(chat: &Entity<ChatView>, html: impl Into<String>, cx: &mut gpui::VisualTestContext) {
+        let message = TextMessage { actor: Some(2), channel_id: vec![0], message: html.into(), ..Default::default() };
+        chat.update(cx, |chat, cx| {
+            chat.push_incoming(&message, Some("alice".into()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// `count` messages "message 0", "message 1"…, drawn together.
+    fn receive_many(chat: &Entity<ChatView>, count: u32, cx: &mut gpui::VisualTestContext) {
+        chat.update(cx, |chat, cx| {
+            for n in 0..count {
+                let message = TextMessage { actor: Some(2), channel_id: vec![0], message: format!("message {n}"), ..Default::default() };
+                chat.push_incoming(&message, Some("alice".into()));
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// The rows of text on screen.
+    fn drawn_rows(chat: &Entity<ChatView>, cx: &mut gpui::VisualTestContext) -> Vec<(u64, String)> {
+        chat.read_with(cx, |chat, _| chat.selection.0.borrow().drawn.iter().map(|row| (row.row, row.text.to_string())).collect())
+    }
+
+    fn row_bounds(chat: &Entity<ChatView>, text: &str, cx: &mut gpui::VisualTestContext) -> Option<Bounds<Pixels>> {
+        chat.read_with(cx, |chat, _| chat.selection.0.borrow().drawn.iter().find(|row| row.text == text).map(|row| row.bounds))
+    }
+
+    /// Where the middle of `text` is on screen, vertically, and its left end.
+    fn start_of(chat: &Entity<ChatView>, text: &str, cx: &mut gpui::VisualTestContext) -> Point<Pixels> {
+        let bounds = row_bounds(chat, text, cx).unwrap_or_else(|| panic!("{text} is not drawn"));
+        point(bounds.left(), bounds.center().y)
+    }
+
+    fn log_bounds(cx: &mut gpui::VisualTestContext) -> Bounds<Pixels> {
+        cx.debug_bounds("chat-log").expect("the log is drawn")
+    }
+
+    fn wheel(lines: Pixels, cx: &mut gpui::VisualTestContext) {
+        let position = log_bounds(cx).center();
+        cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Pixels(point(px(0.), lines)), ..Default::default() });
+    }
+
+    fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: &mut gpui::VisualTestContext) {
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+    }
+
+    /// The copied text without the "[12:03] alice (to #…): " before each message.
+    fn copied_texts(chat: &Entity<ChatView>, cx: &mut gpui::VisualTestContext) -> Vec<String> {
+        chat.read_with(cx, |chat, cx| {
+            let text = chat.format_selected_text(cx);
+            text.split("\n\n").filter(|text| !text.is_empty()).map(|text| text.split_once(": ").expect("a header").1.to_string()).collect()
+        })
+    }
+
+    fn scrolled_up(chat: &Entity<ChatView>, cx: &mut gpui::VisualTestContext) -> bool {
+        chat.read_with(cx, |chat, _| chat.scrolled_up)
+    }
+
+    #[gpui::test]
+    async fn only_the_messages_in_view_are_drawn(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        receive_many(&chat, 500, cx);
+        let rows = drawn_rows(&chat, cx);
+        assert!((5..50).contains(&rows.len()), "{} rows", rows.len());
+        assert_eq!(rows.last().map(|(_, text)| text.as_str()), Some("message 499"));
+        assert!(cx.debug_bounds("chat-bubble-499").is_some());
+        assert!(cx.debug_bounds("chat-bubble-0").is_none());
+    }
+
+    /// The selected text comes from [`selectable_rows`], what is highlighted from the rows drawn: both must number alike.
+    #[gpui::test]
+    async fn the_rows_drawn_are_the_rows_that_can_be_copied(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        chat.update(cx, |chat, _| {
+            let message = test_message(MessageScope::Channel, false, Some("alice"), None, None, None);
+            chat.log.push(ChatMessage { document: mixed_document(), ..message });
+        });
+        cx.simulate_resize(gpui::size(px(800.), px(2000.)));
+        cx.run_until_parked();
+        let expected: Vec<_> = selectable_rows(&mixed_document()).into_iter().map(|(row, text)| (row_id(0, row), text)).collect();
+        assert_eq!(expected.len(), 14, "{expected:?}");
+        assert_eq!(drawn_rows(&chat, cx), expected);
+    }
+
+    #[gpui::test]
+    async fn the_log_follows_its_end_unless_scrolled_up(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        receive_many(&chat, 100, cx);
+        assert!(row_bounds(&chat, "message 99", cx).is_some());
+        assert!(!scrolled_up(&chat, cx));
+
+        wheel(px(500.), cx);
+        assert!(scrolled_up(&chat, cx));
+        let before = drawn_rows(&chat, cx);
+        let place = row_bounds(&chat, &before[3].1, cx);
+        receive(&chat, "new", cx);
+        assert_eq!(drawn_rows(&chat, cx), before, "nothing moves for somebody who reads");
+        assert_eq!(row_bounds(&chat, &before[3].1, cx), place);
+
+        wheel(px(-5000.), cx);
+        assert!(!scrolled_up(&chat, cx));
+        receive(&chat, "newer", cx);
+        assert!(row_bounds(&chat, "newer", cx).is_some(), "back at the end, the log follows again");
+    }
+
+    #[gpui::test]
+    async fn one_click_on_the_button_goes_to_the_end(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        receive_many(&chat, 100, cx);
+        assert!(cx.debug_bounds("chat-scroll-to-bottom").is_none());
+        wheel(px(2000.), cx);
+        let button = cx.debug_bounds("chat-scroll-to-bottom").expect("shown when scrolled up");
+        cx.simulate_click(button.center(), Default::default());
+        assert!(row_bounds(&chat, "message 99", cx).is_some());
+        assert!(cx.debug_bounds("chat-scroll-to-bottom").is_none());
+        receive(&chat, "new", cx);
+        assert!(row_bounds(&chat, "new", cx).is_some());
+    }
+
+    #[gpui::test]
+    async fn an_own_message_goes_to_the_end_also_when_scrolled_up(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        receive_many(&chat, 100, cx);
+        wheel(px(2000.), cx);
+        chat.update(cx, |chat, cx| {
+            chat.log_outgoing(MessageScope::Channel, "me".into(), Some(1), Some(0), None, "mine");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(row_bounds(&chat, "mine", cx).is_some());
+    }
+
+    #[gpui::test]
+    async fn dropping_old_messages_moves_nothing_in_view(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        let max = crate::state::MAX_MESSAGES as u32;
+        receive_many(&chat, max, cx);
+        wheel(px(1000.), cx);
+        let before = drawn_rows(&chat, cx);
+        let place = row_bounds(&chat, &before[3].1, cx);
+        for _ in 0..3 {
+            receive(&chat, "new", cx);
+        }
+        assert_eq!(chat.read_with(cx, |chat, _| chat.log.ids()), 3..max + 3);
+        assert_eq!(drawn_rows(&chat, cx), before);
+        assert_eq!(row_bounds(&chat, &before[3].1, cx), place);
+        assert!(scrolled_up(&chat, cx));
+    }
+
+    #[gpui::test]
+    async fn more_messages_than_are_kept_can_come_between_two_frames(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        receive_many(&chat, 10, cx);
+        let max = crate::state::MAX_MESSAGES as u32;
+        receive_many(&chat, 2 * max + 5, cx);
+        assert_eq!(drawn_rows(&chat, cx).last().map(|(_, text)| text.clone()), Some(format!("message {}", 2 * max + 4)));
+        assert_eq!(chat.read_with(cx, |chat, _| chat.list.item_count()), max as usize);
+    }
+
+    #[gpui::test]
+    async fn dragging_selects_across_messages_in_either_direction(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        for text in ["first message", "second message", "third message"] {
+            receive(&chat, text, cx);
+        }
+        let (first, third) = (start_of(&chat, "first message", cx), start_of(&chat, "third message", cx));
+        let end = row_bounds(&chat, "third message", cx).unwrap().right() + px(50.);
+        drag(first, point(end, third.y), cx);
+        assert_eq!(copied_texts(&chat, cx), ["first message", "second message", "third message"]);
+        drag(third, first, cx);
+        assert_eq!(copied_texts(&chat, cx), ["first message", "second message"]);
+        // Within one message.
+        drag(point(end, third.y), third, cx);
+        assert_eq!(copied_texts(&chat, cx), ["third message"]);
+        // A click selects nothing.
+        cx.simulate_click(first, Default::default());
+        assert_eq!(copied_texts(&chat, cx), [""; 0]);
+    }
+
+    #[gpui::test]
+    async fn a_selection_stays_on_its_text_while_the_log_moves_and_drops_messages(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        for text in ["first message", "second message", "third message"] {
+            receive(&chat, text, cx);
+        }
+        let end = row_bounds(&chat, "third message", cx).unwrap().bottom_right();
+        drag(start_of(&chat, "first message", cx), end, cx);
+        receive_many(&chat, 100, cx);
+        assert!(row_bounds(&chat, "third message", cx).is_none(), "out of view");
+        assert_eq!(copied_texts(&chat, cx), ["first message", "second message", "third message"]);
+        receive_many(&chat, crate::state::MAX_MESSAGES as u32 - 102, cx);
+        assert_eq!(copied_texts(&chat, cx), ["second message", "third message"]);
+        receive_many(&chat, 2, cx);
+        assert_eq!(copied_texts(&chat, cx), [""; 0]);
+    }
+
+    #[gpui::test]
+    async fn dragging_beyond_the_edge_scrolls_and_selects_on(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        receive_many(&chat, 200, cx);
+        let log = log_bounds(cx);
+        let last = row_bounds(&chat, "message 199", cx).unwrap();
+        let in_view = drawn_rows(&chat, cx).len();
+        cx.simulate_mouse_down(last.bottom_right(), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(point(last.left(), log.top() - px(40.)), MouseButton::Left, Default::default());
+        // The pointer stays where it is, and the log goes on scrolling below it.
+        for _ in 0..60 {
+            cx.executor().advance_clock(AUTO_SCROLL_INTERVAL);
+            cx.run_until_parked();
+        }
+        assert!(row_bounds(&chat, "message 199", cx).is_none());
+        cx.simulate_mouse_up(point(last.left(), log.top() - px(40.)), MouseButton::Left, Default::default());
+        let copied = copied_texts(&chat, cx);
+        assert!(copied.len() > in_view + 5, "{} messages", copied.len());
+        let expected: Vec<_> = (200 - copied.len()..200).map(|n| format!("message {n}")).collect();
+        assert_eq!(copied, expected);
+
+        let before = drawn_rows(&chat, cx);
+        cx.executor().advance_clock(AUTO_SCROLL_INTERVAL * 20);
+        cx.run_until_parked();
+        assert_eq!(drawn_rows(&chat, cx), before, "it stops with the drag");
+        assert!(chat.read_with(cx, |chat, _| chat.auto_scroll.is_none()));
+    }
+
+    #[gpui::test]
+    async fn a_drag_ends_when_the_button_was_released_elsewhere(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        for text in ["first message", "second message", "third message"] {
+            receive(&chat, text, cx);
+        }
+        let [first, second, third] = ["first message", "second message", "third message"].map(|text| start_of(&chat, text, cx));
+        cx.simulate_mouse_down(first, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(second, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(third, None, Default::default());
+        assert_eq!(copied_texts(&chat, cx), ["first message"]);
+    }
+
+    #[gpui::test]
+    async fn a_link_in_the_log_opens_by_a_click_but_not_by_a_drag(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        cx.update(|_, cx| cx.set_global(LinkWarningPreference::default()));
+        receive_many(&chat, 100, cx);
+        receive(&chat, "<a href=\"https://example.com\">a link to click</a>", cx);
+        let link = start_of(&chat, "a link to click", cx) + point(px(5.), px(0.));
+        drag(link, link + point(px(30.), px(0.)), cx);
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_click(link, Default::default());
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    #[gpui::test]
+    async fn clear_empties_the_log_and_it_follows_again(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        receive_many(&chat, 100, cx);
+        wheel(px(1000.), cx);
+        chat.update(cx, |chat, cx| {
+            chat.record_right_clicked_message(50);
+            chat.selection.select_all();
+            chat.clear_log(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(drawn_rows(&chat, cx), []);
+        assert!(!scrolled_up(&chat, cx));
+        receive_many(&chat, 100, cx);
+        assert!(row_bounds(&chat, "message 99", cx).is_some());
+        chat.read_with(cx, |chat, cx| {
+            assert_eq!(chat.format_selected_text(cx), "", "nothing is selected any more");
+            assert_eq!(chat.format_message_for_clipboard(50, cx), None, "a new message does not take the place of the clicked one");
+        });
+    }
+
+    #[gpui::test]
+    async fn the_end_stays_in_view_when_the_window_changes_size(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        chat.update(cx, |chat, _| {
+            for n in 0..60 {
+                chat.push_system_message(format!("{n} {}", "a long line that wraps ".repeat(12)));
+            }
+            chat.push_system_message("the end");
+        });
+        for (width, height) in [(500., 600.), (500., 300.), (1200., 700.)] {
+            cx.simulate_resize(gpui::size(px(width), px(height)));
+            cx.run_until_parked();
+            let (end, log) = (row_bounds(&chat, "the end", cx).expect("drawn"), log_bounds(cx));
+            assert!(end.bottom() <= log.bottom() && end.bottom() > log.bottom() - px(40.), "{width} by {height}: {end:?} in {log:?}");
+            assert!(!scrolled_up(&chat, cx));
+        }
+    }
+
+    #[gpui::test]
+    async fn screen_readers_get_all_messages_in_order(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        cx.simulate_accessibility_activation();
+        receive_many(&chat, 100, cx);
+        chat.update(cx, |chat, cx| {
+            chat.log_outgoing(MessageScope::Channel, "me".into(), Some(1), Some(0), None, "mine");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json()).expect("the tree is built");
+        let places: Vec<_> = (0..100).map(|n| tree.find(&format!(": message {n}\"")).unwrap_or_else(|| panic!("message {n}: {tree}"))).collect();
+        assert!(places.is_sorted());
+        assert!(tree.contains("me, ") && tree.contains(": mine\""));
+        assert_eq!(tree.matches(": message 99\"").count(), 1, "a drawn message has no second node");
+    }
+
+    // -- images ------------------------------------------------------------------------------------------
+
+    fn image_message(width: u32, height: u32) -> String {
+        crate::chat::rich_text::image_html(&crate::chat::model::test_support::image(width, height))
+    }
+
+    /// The images of the log.
+    fn images(chat: &Entity<ChatView>, cx: &mut gpui::VisualTestContext) -> Vec<Arc<gpui::Image>> {
+        chat.read_with(cx, |chat, _| {
+            chat.log.messages.iter().flat_map(|message| message.document.images()).map(|image| image.source.clone()).collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn a_decoded_image_is_freed_with_its_message(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        receive(&chat, image_message(30, 20), cx);
+        let image = images(&chat, cx).remove(0);
+        assert!(cx.update(|_, cx| image.is_asset_cached(cx)));
+        receive_many(&chat, crate::state::MAX_MESSAGES as u32 - 1, cx);
+        assert!(cx.update(|_, cx| image.is_asset_cached(cx)), "it may be scrolled back to");
+        receive(&chat, "one more", cx);
+        assert!(!cx.update(|_, cx| image.is_asset_cached(cx)));
+
+        receive(&chat, image_message(30, 20), cx);
+        assert!(cx.update(|_, cx| image.is_asset_cached(cx)));
+        chat.update(cx, |chat, cx| chat.clear_log(cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| image.is_asset_cached(cx)));
+    }
+
+    #[gpui::test]
+    async fn decoded_images_out_of_view_are_freed_beyond_the_limit_and_come_back(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        // Room for two of the three.
+        chat.update(cx, |chat, _| chat.images = DecodedImages::within(2 * 300 * 200 * 4 + 1000));
+        for shorter in 0..3 {
+            receive(&chat, image_message(300, 200 - shorter), cx);
+            receive_many(&chat, 60, cx);
+        }
+        let images = images(&chat, cx);
+        let cached = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| images.iter().map(|image| image.is_asset_cached(cx)).collect::<Vec<_>>());
+        assert_eq!(cached(cx), [false, true, true]);
+        wheel(px(100_000.), cx);
+        assert_eq!(cached(cx), [true, false, true]);
+    }
+
+    #[gpui::test]
+    async fn an_image_no_longer_kept_leaves_a_frame_of_its_size(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        receive(&chat, image_message(120, 80), cx);
+        let before = cx.debug_bounds("chat-image-0").expect("drawn");
+        chat.update(cx, |chat, cx| {
+            chat.log.messages[0].document.forget_images();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("chat-image-0"), Some(before));
+        cx.simulate_click(before.center(), Default::default());
+        assert_eq!(cx.windows().len(), 1, "there is nothing to view");
     }
 }
