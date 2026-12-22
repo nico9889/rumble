@@ -159,12 +159,8 @@ impl EventLoop {
         }
     }
 
-    /// Adds a line of rumble's own to the chat.
     fn say(&self, line: String, cx: &mut AsyncApp) {
-        self.chat.update(cx, |view, cx| {
-            view.push_system_message(line);
-            cx.notify();
-        });
+        cx.update(|cx| say(&self.chat, line, cx));
     }
 
     fn server_connected(&mut self, session: u32, reconnecting: bool, cx: &mut AsyncApp) -> Notice {
@@ -426,16 +422,21 @@ fn voice_limited_text(limit: u32, bitrate: u32) -> String {
     )
 }
 
+/// Adds a line of rumble's own to the chat.
+pub(crate) fn say(chat: &Entity<ChatView>, line: String, cx: &mut App) {
+    chat.update(cx, |view, cx| {
+        view.push_system_message(line);
+        cx.notify();
+    });
+}
+
 /// Tells the user about `notice` in the ways they chose.
 pub(crate) fn tell(notice: Notice, roster: &Entity<RosterView>, chat: &Entity<ChatView>, sound_engine: &Option<SoundEngine>, cx: &mut App) {
     let notices = &cx.global::<state::SettingsStore>().settings().notices;
     let ways = notices.ways_for(&notice, roster.read(cx).roster().users.len());
     let volume = notices.volume;
     if let Some(line) = notice.line.filter(|_| ways.chat) {
-        chat.update(cx, |view, cx| {
-            view.push_system_message(line);
-            cx.notify();
-        });
+        say(chat, line, cx);
     }
     if let (Some(sound), Some(engine), true) = (notice.sound, sound_engine, ways.sound) {
         engine.play(sound, volume);

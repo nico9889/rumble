@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{App, Bounds, Entity, WindowBounds, WindowDecorations, WindowOptions, prelude::*, px, size};
-use gpui_component::{Root, ThemeRegistry, TitleBar};
+use gpui::{App, Entity, WindowHandle, prelude::*};
+use gpui_component::{Root, ThemeRegistry};
 
 #[cfg(test)]
 mod alloc_count;
@@ -23,11 +23,11 @@ mod sound;
 mod state;
 mod ui;
 
-use event_loop::EventLoop;
+use audio::AudioController;
+use event_loop::{EventLoop, say};
 use net::NetworkBridge;
 use sound::SoundEngine;
-use ui::main_window::{RumbleWindow, close_requested};
-use ui::{RosterView, assets::Assets};
+use ui::{ChatView, RosterView, assets::Assets};
 
 /// STEP 7.1: mirrors the original client's own silent `CertWizard::generateNewCert()` fallback
 /// (`main.cpp`) — if `IdentityStore::list()` is completely empty (first launch, or every identity was
@@ -57,6 +57,105 @@ fn ensure_default_identity(cx: &mut App) {
     }
 }
 
+/// Loads the built-in themes and the user's own, and applies the one chosen.
+fn load_themes(cx: &mut App) {
+    // Makes gpui-component's 22 non-default built-in themes (vendored from its `themes/` folder,
+    // not shipped in the crates.io package — see STEP 5.1 notes) available in `ThemeRegistry` for
+    // STEP 9's theme picker (`ui::settings`'s new "Appearance" page). STEP 9 fix: loaded from
+    // compile-time-embedded strings (`ui::assets::BUILTIN_THEME_JSONS`), not `ThemeRegistry::
+    // watch_dir` (a runtime filesystem path resolved from `env!("CARGO_MANIFEST_DIR")`, wrong the
+    // moment the binary runs somewhere other than where it was built — see that const's own doc for
+    // the real, live-caught bug this replaces: only the 2 built-in defaults ever showed up).
+    for theme_json in ui::assets::BUILTIN_THEME_JSONS {
+        if let Err(e) = ThemeRegistry::global_mut(cx).load_themes_from_str(theme_json) {
+            tracing::warn!("failed to parse a built-in theme: {e}");
+        }
+    }
+    // STEP 9 follow-up: snapshots which names count as "bundled" (for the Appearance page's
+    // "Bundled themes"/"User themes" sections) before loading anything from the user's own themes
+    // folder — order matters here, see `snapshot_bundled_theme_names`'s own doc.
+    ui::settings::snapshot_bundled_theme_names(cx);
+    ui::settings::load_user_themes(cx);
+    // STEP 9: applies whatever the user last picked (or keeps following the OS light/dark
+    // appearance, unchanged from STEP 5.1, if nothing was ever picked) now that every built-in and
+    // user theme is loaded to pick from.
+    let theme_name = cx.global::<state::SettingsStore>().settings().theme_name.clone();
+    ui::settings::apply_theme_preference(theme_name.as_deref(), None, cx);
+}
+
+/// Opens the backend and the devices chosen in the settings, or the default ones. `None` if there are none: rumble starts
+/// without voice then. The settings window changes the devices of the controller, and the event loop keeps it alive. It stays
+/// on the interface thread.
+fn open_audio(settings: &state::Settings) -> Option<Rc<RefCell<AudioController>>> {
+    match AudioController::open(
+        settings.audio_backend.clone(),
+        settings.input_device.clone(),
+        settings.output_device.clone(),
+        settings.capture_channels,
+    ) {
+        Ok(controller) => Some(Rc::new(RefCell::new(controller))),
+        Err(e) => {
+            tracing::warn!("no voice I/O device available: {e}");
+            None
+        }
+    }
+}
+
+/// Polls the audio controller for lost streams (USB unplug, default device change, a stream the backend invalidated), which
+/// reopens them itself, and shows what happened in the chat. See `audio::recovery` for why this polls instead of listening
+/// for events.
+fn recover_audio_devices(controller: Rc<RefCell<AudioController>>, chat: Entity<ChatView>, cx: &mut App) {
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(audio::recovery::RECOVERY_POLL_INTERVAL).await;
+        let events = controller.borrow_mut().poll_recovery(std::time::Instant::now());
+        for event in events {
+            cx.update(|cx| say(&chat, event.to_string(), cx));
+        }
+    })
+    .detach();
+}
+
+/// A click on a notification of the desktop shows the window, and the user it is from in the tree.
+fn show_sender_on_click(window: WindowHandle<Root>, roster: Entity<RosterView>, cx: &mut App) {
+    notify::init(
+        move |from, cx| {
+            // The window may be gone by now.
+            let _ = window.update(cx, |_, window, cx| {
+                window.activate_window();
+                roster.update(cx, |view, cx| {
+                    if let Some(session) = from.filter(|session| view.roster().users.contains_key(session)) {
+                        view.reveal(state::RowKind::User(session), window, cx);
+                    }
+                });
+            });
+        },
+        cx,
+    );
+}
+
+/// What opens over the main window at start: the audio wizard the first time, and the server list.
+fn open_first_windows(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, cx: &mut App) {
+    // STEP 7.2: forced first-run audio setup wizard, mirroring the original client's own
+    // unconditional `if (!Global::get().s.audioWizardShown) { wizard->exec(); ... }` in `main.cpp`
+    // (see `ui::audio_wizard`'s own doc for the exact source quote). Gated on a genuine first run
+    // (`SettingsStore::had_existing_config`, not just `audio_wizard_shown` itself — see that
+    // method's doc for why a pre-STEP-7.2 settings file that merely predates the field must not
+    // retrigger this) — opened right after the main window, same ordering as the original's own
+    // `mw->showRaiseWindow()` before `wizard->exec()`.
+    let settings_store = cx.global::<state::SettingsStore>();
+    if !settings_store.had_existing_config() && !settings_store.settings().audio_wizard_shown {
+        ui::audio_wizard::open(net_bridge.clone(), audio_controller, cx);
+    }
+
+    // STEP 8 fix: opens the Server List automatically right after the main window (and after the
+    // first-run audio wizard, same ordering), mirroring the original client's own unconditional
+    // `mw->on_qaServerConnect_triggered(true)` call in `main.cpp` right after `mw->showRaiseWindow()`
+    // — connecting to a saved server never costs an extra "Server > Connect..." click. Unlike the
+    // original, this always opens (no "start hidden in tray"/"autoconnect on startup" concept exists
+    // in `rumble` yet to gate it on).
+    ui::server_list::open(net_bridge, cx);
+}
+
 fn main() {
     // STEP 5.4: was completely silent before this — no subscriber meant `tracing` calls anywhere in
     // the app or its dependencies (gpui-component logs a few things internally, e.g. theme reload)
@@ -80,54 +179,11 @@ fn main() {
         // STEP 7: first persisted setting `rumble` has — loaded once here, before anything that reads
         // it (the menu build below, and the Talking UI's initial visibility).
         state::SettingsStore::open().install(cx);
-        // STEP 7.1: silently provisions a default identity on a genuinely first run — see the
-        // function's own doc for why this mirrors the original client's behavior instead of leaving
-        // `rumble` anonymous forever.
         ensure_default_identity(cx);
+        load_themes(cx);
 
-        // Makes gpui-component's 22 non-default built-in themes (vendored from its `themes/` folder,
-        // not shipped in the crates.io package — see STEP 5.1 notes) available in `ThemeRegistry` for
-        // STEP 9's theme picker (`ui::settings`'s new "Appearance" page). STEP 9 fix: loaded from
-        // compile-time-embedded strings (`ui::assets::BUILTIN_THEME_JSONS`), not `ThemeRegistry::
-        // watch_dir` (a runtime filesystem path resolved from `env!("CARGO_MANIFEST_DIR")`, wrong the
-        // moment the binary runs somewhere other than where it was built — see that const's own doc for
-        // the real, live-caught bug this replaces: only the 2 built-in defaults ever showed up).
-        for theme_json in ui::assets::BUILTIN_THEME_JSONS {
-            if let Err(e) = ThemeRegistry::global_mut(cx).load_themes_from_str(theme_json) {
-                tracing::warn!("failed to parse a built-in theme: {e}");
-            }
-        }
-        // STEP 9 follow-up: snapshots which names count as "bundled" (for the Appearance page's
-        // "Bundled themes"/"User themes" sections) before loading anything from the user's own themes
-        // folder — order matters here, see `snapshot_bundled_theme_names`'s own doc.
-        ui::settings::snapshot_bundled_theme_names(cx);
-        ui::settings::load_user_themes(cx);
-        // STEP 9: applies whatever the user last picked (or keeps following the OS light/dark
-        // appearance, unchanged from STEP 5.1, if nothing was ever picked) now that every built-in and
-        // user theme is loaded to pick from.
-        let theme_name = cx.global::<state::SettingsStore>().settings().theme_name.clone();
-        ui::settings::apply_theme_preference(theme_name.as_deref(), None, cx);
-
-        // STEP 7.1: `AudioController` (superseding STEP 6b's plain `open_voice_io`/`VoiceIo` tuple) opens
-        // whichever backend/devices `ui::settings`'s "Audio Devices" page last persisted (`None` = the
-        // default/only host and system-default devices, same as before STEP 7.1/7.4 ever existed) — same
-        // "best-effort, never blocks app start" precedent as `SoundEngine` below. `Rc<RefCell<_>>`-shared
-        // (not `Arc`: this stays on the gpui main thread only, see `audio::AudioController`'s own doc for
-        // the one `Arc` this path does need) between the event loop below (keeps the streams alive) and
-        // the settings window (device/backend hot-swap).
         let settings_snapshot = cx.global::<state::SettingsStore>().settings().clone();
-        let audio_controller = match audio::AudioController::open(
-            settings_snapshot.audio_backend.clone(),
-            settings_snapshot.input_device.clone(),
-            settings_snapshot.output_device.clone(),
-            settings_snapshot.capture_channels,
-        ) {
-            Ok(controller) => Some(Rc::new(RefCell::new(controller))),
-            Err(e) => {
-                tracing::warn!("no voice I/O device available: {e}");
-                None
-            }
-        };
+        let audio_controller = open_audio(&settings_snapshot);
         let voice_endpoints = audio_controller.as_ref().map(|c| c.borrow().endpoints());
         // STEP 7.2 (VU-meter): the same `AudioController` clone pattern as `voice_endpoints` above --
         // `None` only when no audio device was available at startup (see `audio::meter`'s doc for why
@@ -141,7 +197,7 @@ fn main() {
         net_bridge.output_volume().set(settings_snapshot.output_volume);
         let net_bridge = Rc::new(net_bridge);
         // Best-effort: a missing/unavailable audio output device must not prevent the app from
-        // starting, only silence notification sounds. `Rc`-wrapped so both this event loop and
+        // starting, only silence notification sounds. `Rc`-wrapped so both the event loop and
         // `RosterView`'s mute/deafen toolbar (which plays its `SelfMute`/`SelfDeaf`-family sounds
         // optimistically from the click itself, not from the server echo — see that module's doc) share
         // the one output stream.
@@ -149,183 +205,37 @@ fn main() {
 
         let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), sound_engine.clone(), settings_snapshot.self_mute, settings_snapshot.self_deaf, cx));
 
-        // STEP 7: builds the "Settings" menu (Settings.../Talking UI toggle — see
-        // `ui::app_menu`'s doc) and, as a side effect of its own init, opens the Talking UI window
-        // right away if the persisted setting says it should already be visible.
         let app_menu_bar = ui::app_menu::init(roster.clone(), net_bridge.clone(), audio_controller.clone(), cx);
 
-        // STEP 9: restores the size/position captured at the last close (`on_window_should_close`
-        // below), falling back to the original centered-on-screen default before the first close ever
-        // happens.
-        let bounds = cx
-            .global::<state::SettingsStore>()
-            .settings()
-            .window_geometry
-            .map(state::WindowGeometry::to_bounds)
-            .unwrap_or_else(|| Bounds::centered(None, size(px(1024.0), px(768.0)), cx));
-        // `gpui-component` widgets (STEP 5's `Input`, at least) reach for the window's root view as a
-        // `gpui_component::Root` internally (its own notification/dialog/sheet overlay machinery lives
-        // there) and panic if it isn't one — so `RumbleWindow` itself can't be the window's root entity,
-        // it has to be `Root`'s wrapped `view`. `rumble_window_holder` recovers the actual
-        // `Entity<RumbleWindow>` out of the `open_window` callback (which has run by the time its
-        // task completes, so the `.expect` below never actually sees `None`) for the event loop below to update.
-        let rumble_window_holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
-        // STEP 5.9: captured (was discarded via a bare `.unwrap()`) — `Entity::update` on a strong
-        // handle is now unconditionally infallible at `git` HEAD, so the event loop below can no
-        // longer detect "the window was closed" through `root.update(...)` failing. `WindowHandle::
-        // update` is the one API that stays fallible specifically for that case (`Result`, "fails if
-        // the window has been closed"), so it's threaded into the loop purely for that check.
-        let main_window = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitleBar::title_bar_options()),
-                // Client-side decorations: without this, `Root`'s `window_border()` wrapper (which always
-                // renders — see `gpui_component::root::Root::render`) skips its resize-edge hitboxes and
-                // shadow/border, and the platform draws no window chrome at all on setups without
-                // server-side decoration support (observed on this project's dev environment) — no
-                // titlebar, no resize. `TitleBar` (added to `RumbleWindow::render` above) supplies the
-                // minimize/maximize/close buttons and drag-to-move that used to come from the OS.
-                window_decorations: Some(WindowDecorations::Client),
-                ..Default::default()
-            },
-            {
-                let roster = roster.clone();
-                let net_bridge = net_bridge.clone();
-                let sound_engine = sound_engine.clone();
-                let app_menu_bar = app_menu_bar.clone();
-                let holder = rumble_window_holder.clone();
-                move |window, cx| {
-                    let rumble_window = cx.new(|cx| {
-                        RumbleWindow::new(window, cx, roster.clone(), net_bridge.clone(), sound_engine.clone(), app_menu_bar.clone())
-                    });
-                    *holder.borrow_mut() = Some(rumble_window.clone());
-                    cx.new(|cx| Root::new(rumble_window, window, cx))
-                }
-            },
-        );
-
+        let main_window = ui::main_window::open(roster.clone(), net_bridge.clone(), sound_engine, app_menu_bar.clone(), cx);
         // `gpui` opens the window from a task, so everything that needs it waits here.
         cx.spawn(async move |cx| {
-            let window_handle = match main_window.await {
-                Ok(handle) => handle,
+            let (window, root) = match main_window.await {
+                Ok(opened) => opened,
                 Err(e) => {
                     tracing::error!("failed to open the main window: {e}");
                     cx.update(|cx| cx.quit());
                     return;
                 }
             };
-            let root = rumble_window_holder.borrow_mut().take().expect("the window's builder has run");
             cx.update(|cx| {
                 let chat = root.read(cx).chat.clone();
                 if let Some(problem) = cx.global::<state::SettingsStore>().load_problem().map(ToString::to_string) {
-                    chat.update(cx, |view, cx| {
-                        view.push_system_message(problem);
-                        cx.notify();
-                    });
+                    say(&chat, problem, cx);
                 }
-
-                // Upstream Mumble PR #7134 port: a lost audio device (USB unplug, default device change, a
-                // stream the backend invalidated) used to leave voice dead until a restart. Polls the audio
-                // controller for lost streams, which reopens them itself, and shows what happened in the chat
-                // log. See `audio::recovery`'s module doc for why this polls instead of listening for events.
                 if let Some(controller) = audio_controller.clone() {
-                    let chat = chat.clone();
-                    cx.spawn(async move |cx| loop {
-                        cx.background_executor().timer(audio::recovery::RECOVERY_POLL_INTERVAL).await;
-                        let events = controller.borrow_mut().poll_recovery(std::time::Instant::now());
-                        for event in events {
-                            chat.update(cx, |view, cx| {
-                                view.push_system_message(event.to_string());
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .detach();
+                    recover_audio_devices(controller, chat, cx);
                 }
+                show_sender_on_click(window, roster.clone(), cx);
+                ui::main_window::handle_closing(window, root.clone(), cx);
 
-                notify::init(
-                    {
-                        let roster = roster.clone();
-                        move |from, cx| {
-                            // The window may be gone by now.
-                            let _ = window_handle.update(cx, |_, window, cx| {
-                                window.activate_window();
-                                roster.update(cx, |view, cx| {
-                                    if let Some(session) = from.filter(|session| view.roster().users.contains_key(session)) {
-                                        view.reveal(state::RowKind::User(session), window, cx);
-                                    }
-                                });
-                            });
-                        }
-                    },
-                    cx,
-                );
-
-                // STEP 9: captures the window's current size/position on every close attempt (regardless of
-                // how it's answered below — a canceled close still means the user was looking at *this* size a
-                // moment ago) and, while connected, asks for confirmation before actually disconnecting and
-                // quitting — simplified from the original's 5-way "Quit behavior" (see `Settings::
-                // confirm_quit_while_connected`'s own doc for why). `gpui`'s `on_should_close` is
-                // synchronous (`Fn(&mut Window, &mut App) -> bool`, no room for an async dialog round-trip
-                // inside it) — the actual pattern is cancel-then-reopen-via-dialog: return `false` here to stop
-                // this close attempt, open a confirmation `AlertDialog` as a side effect, and let its own
-                // `on_ok` call `Window::remove_window()` directly (a real, unconditional close, not another
-                // `on_should_close` round-trip) once the user confirms.
-                {
-                    let root = root.clone();
-                    let net_bridge = net_bridge.clone();
-                    let _ = window_handle.update(cx, |_, window, cx| {
-                        window.on_window_should_close(cx, move |window, cx| close_requested(&root, &net_bridge, window, cx));
-                    });
-                }
-
-                // STEP 7 fix: without this, closing the main window never actually quit the app as long as any
-                // *other* window (Talking UI, `ui::image_viewer`) was still open — `gpui`'s default `QuitMode`
-                // (`LastWindowClosed` on Linux/Windows) only quits once *every* window is gone, and
-                // `ui::image_viewer`'s window is never parented to this one either (`WindowKind::Normal`, no
-                // `WM_TRANSIENT_FOR`/`xdg_toplevel::set_parent`). Reported live by the user for the Talking UI
-                // specifically, but `ui::image_viewer` had the exact same latent gap — just less likely to be
-                // noticed, since an image viewer is usually closed long before the main window is. Fixed once,
-                // for every current and future secondary window, instead of teaching each one to close itself in
-                // lockstep with the main window.
-                let main_window_id: gpui::WindowId = gpui::AnyWindowHandle::from(window_handle).window_id();
-                cx.on_window_closed(move |cx, closed_window_id| {
-                    if closed_window_id == main_window_id {
-                        cx.quit();
-                    }
-                })
-                .detach();
-
-                // STEP 7: applies the persisted Talking UI visibility now, not from `ui::app_menu::init` above
-                // (which ran before this window existed) — see `ui::app_menu::restore_startup_visibility`'s own
-                // doc for why the ordering is load-bearing (`WindowKind::Floating` needs a focused window to
-                // parent to).
+                // Not in `ui::app_menu::init`: the Talking UI needs a focused window to belong to.
                 ui::app_menu::restore_startup_visibility(roster.clone(), app_menu_bar.clone(), cx);
-
-                // STEP 7.2: forced first-run audio setup wizard, mirroring the original client's own
-                // unconditional `if (!Global::get().s.audioWizardShown) { wizard->exec(); ... }` in `main.cpp`
-                // (see `ui::audio_wizard`'s own doc for the exact source quote). Gated on a genuine first run
-                // (`SettingsStore::had_existing_config`, not just `audio_wizard_shown` itself — see that
-                // method's doc for why a pre-STEP-7.2 settings file that merely predates the field must not
-                // retrigger this) — opened right after the main window, same ordering as the original's own
-                // `mw->showRaiseWindow()` before `wizard->exec()`.
-                let settings_store = cx.global::<state::SettingsStore>();
-                if !settings_store.had_existing_config() && !settings_store.settings().audio_wizard_shown {
-                    ui::audio_wizard::open(net_bridge.clone(), audio_controller.clone(), cx);
-                }
-
-                // STEP 8 fix: opens the Server List automatically right after the main window (and after the
-                // first-run audio wizard, same ordering), mirroring the original client's own unconditional
-                // `mw->on_qaServerConnect_triggered(true)` call in `main.cpp` right after `mw->showRaiseWindow()`
-                // — connecting to a saved server never costs an extra "Server > Connect..." click. Unlike the
-                // original, this always opens (no "start hidden in tray"/"autoconnect on startup" concept exists
-                // in `rumble` yet to gate it on).
-                ui::server_list::open(net_bridge.clone(), cx);
-
+                open_first_windows(net_bridge.clone(), audio_controller.clone(), cx);
                 cx.activate(true);
             });
 
-            let events = cx.update(|cx| EventLoop::new(window_handle, root, audio_controller, net_events, cx));
+            let events = cx.update(|cx| EventLoop::new(window, root, audio_controller, net_events, cx));
             events.run(cx).await;
         })
         .detach();
