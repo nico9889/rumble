@@ -7,11 +7,14 @@ pub mod audio_wizard;
 pub mod cert_trust;
 mod chat;
 pub mod colors;
+mod comment_dialog;
 pub mod connection_status;
 mod details;
 mod image_actions;
 pub mod image_viewer;
 pub mod keystroke_capture;
+mod pick_image;
+mod rich_text_editor;
 mod roster;
 mod roster_actions;
 mod roster_menu;
@@ -30,6 +33,7 @@ pub(crate) use roster::transport_chat_line;
 pub fn init(cx: &mut gpui::App) {
     chat::init(cx);
     roster::init(cx);
+    rich_text_editor::init(cx);
 }
 
 use gpui::{px, App, IntoElement, ParentElement, Styled};

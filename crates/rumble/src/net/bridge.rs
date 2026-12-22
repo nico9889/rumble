@@ -215,6 +215,8 @@ pub enum ConnectionCommand {
     MoveToChannel(u32),
     /// Sets the local user's avatar; no bytes remove it. The server answers with the new [`NetEvent::UserState`].
     SetMyAvatar(Vec<u8>),
+    /// Sets the local user's comment, as HTML; an empty text removes it.
+    SetMyComment(String),
     /// Ties the local user's name to their certificate on this server. A client cannot undo it.
     RegisterMyself,
     SetSelfMute(bool),
@@ -721,6 +723,11 @@ impl NetworkBridge {
     /// Sets the local user's avatar to a PNG or JPEG the server accepts, or removes it when `image` is empty.
     pub fn set_my_avatar(&self, image: Vec<u8>) {
         let _ = self.connection_commands.try_send(ConnectionCommand::SetMyAvatar(image));
+    }
+
+    /// Sets the local user's comment to `html`, or removes it when `html` is empty.
+    pub fn set_my_comment(&self, html: String) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetMyComment(html));
     }
 
     /// Registers the local user on this server.
@@ -1824,6 +1831,10 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     ConnectionCommand::SetMyAvatar(image) => {
                         let user_state = UserState { session: Some(my_session), texture: Some(image), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::SetMyComment(html) => {
+                        let user_state = UserState { session: Some(my_session), comment: Some(html), ..Default::default() };
                         connection.send_raw(MessageType::UserState, &user_state).await
                     }
                     ConnectionCommand::RegisterMyself => {
@@ -3061,9 +3072,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn my_avatar_and_registration_are_sent_about_myself() {
+    async fn my_avatar_comment_and_registration_are_sent_about_myself() {
         let sync = tcp::ServerSync { session: Some(7), ..Default::default() };
-        let commands = vec![ConnectionCommand::SetMyAvatar(vec![1, 2]), ConnectionCommand::SetMyAvatar(Vec::new()), ConnectionCommand::RegisterMyself];
+        let commands = vec![ConnectionCommand::SetMyAvatar(vec![1, 2]), ConnectionCommand::SetMyAvatar(Vec::new()), ConnectionCommand::SetMyComment("<b>hi</b>".into()), ConnectionCommand::RegisterMyself];
         let (read, _) = exchange(sync, commands, Vec::new()).await;
         let about_me = |state| Message::UserState(UserState { session: Some(7), ..state });
         assert_eq!(
@@ -3071,6 +3082,7 @@ mod tests {
             [
                 about_me(UserState { texture: Some(vec![1, 2]), ..Default::default() }),
                 about_me(UserState { texture: Some(Vec::new()), ..Default::default() }),
+                about_me(UserState { comment: Some("<b>hi</b>".into()), ..Default::default() }),
                 about_me(UserState { user_id: Some(0), ..Default::default() }),
             ]
         );

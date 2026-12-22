@@ -34,7 +34,8 @@
 //! STEP 9.19 adds `lock.svg` (a channel one may not enter) and `message-square-text.svg` (a comment or a
 //! description to read), from the same source.
 //!
-//! STEP 9.20 adds `star.svg` (a friend), from the same source.
+//! STEP 9.20 adds `star.svg` (a friend) and the toolbar of the rich text editor (`bold.svg`, `italic.svg`, `underline.svg`,
+//! `strikethrough.svg`, `baseline.svg` for the colour, `link.svg`, `image.svg`, `remove-formatting.svg`), from the same source.
 
 use std::borrow::Cow;
 
@@ -54,6 +55,14 @@ const CALENDAR: &[u8] = include_bytes!("../../assets/icons/rumble/calendar.svg")
 const FINGERPRINT: &[u8] = include_bytes!("../../assets/icons/rumble/fingerprint.svg");
 const LOCK: &[u8] = include_bytes!("../../assets/icons/rumble/lock.svg");
 const MESSAGE_SQUARE_TEXT: &[u8] = include_bytes!("../../assets/icons/rumble/message-square-text.svg");
+const BASELINE: &[u8] = include_bytes!("../../assets/icons/rumble/baseline.svg");
+const BOLD: &[u8] = include_bytes!("../../assets/icons/rumble/bold.svg");
+const IMAGE: &[u8] = include_bytes!("../../assets/icons/rumble/image.svg");
+const ITALIC: &[u8] = include_bytes!("../../assets/icons/rumble/italic.svg");
+const LINK: &[u8] = include_bytes!("../../assets/icons/rumble/link.svg");
+const REMOVE_FORMATTING: &[u8] = include_bytes!("../../assets/icons/rumble/remove-formatting.svg");
+const STRIKETHROUGH: &[u8] = include_bytes!("../../assets/icons/rumble/strikethrough.svg");
+const UNDERLINE: &[u8] = include_bytes!("../../assets/icons/rumble/underline.svg");
 const STAR: &[u8] = include_bytes!("../../assets/icons/rumble/star.svg");
 const EAR_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/ear-off.svg");
 const MESSAGE_SQUARE_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/message-square-off.svg");
@@ -77,6 +86,14 @@ impl AssetSource for Assets {
             "icons/rumble/fingerprint.svg" => Some(FINGERPRINT),
             "icons/rumble/lock.svg" => Some(LOCK),
             "icons/rumble/message-square-text.svg" => Some(MESSAGE_SQUARE_TEXT),
+            "icons/rumble/baseline.svg" => Some(BASELINE),
+            "icons/rumble/bold.svg" => Some(BOLD),
+            "icons/rumble/image.svg" => Some(IMAGE),
+            "icons/rumble/italic.svg" => Some(ITALIC),
+            "icons/rumble/link.svg" => Some(LINK),
+            "icons/rumble/remove-formatting.svg" => Some(REMOVE_FORMATTING),
+            "icons/rumble/strikethrough.svg" => Some(STRIKETHROUGH),
+            "icons/rumble/underline.svg" => Some(UNDERLINE),
             "icons/rumble/star.svg" => Some(STAR),
             "icons/rumble/ear-off.svg" => Some(EAR_OFF),
             "icons/rumble/message-square-off.svg" => Some(MESSAGE_SQUARE_OFF),
@@ -105,6 +122,14 @@ impl AssetSource for Assets {
             "icons/rumble/fingerprint.svg",
             "icons/rumble/lock.svg",
             "icons/rumble/message-square-text.svg",
+            "icons/rumble/baseline.svg",
+            "icons/rumble/bold.svg",
+            "icons/rumble/image.svg",
+            "icons/rumble/italic.svg",
+            "icons/rumble/link.svg",
+            "icons/rumble/remove-formatting.svg",
+            "icons/rumble/strikethrough.svg",
+            "icons/rumble/underline.svg",
             "icons/rumble/star.svg",
             "icons/rumble/ear-off.svg",
             "icons/rumble/message-square-off.svg",

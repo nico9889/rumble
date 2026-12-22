@@ -4,20 +4,20 @@
 //! Every action goes to the server as a command and the server decides: a refusal shows up in the chat log like any
 //! other `PermissionDenied`.
 
-use std::path::Path;
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, App, AsyncWindowContext, Context, Entity, PathPromptOptions, Window};
+use gpui::{div, prelude::*, px, App, Context, Entity, Window};
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderState};
 use gpui_component::{v_flex, WindowExt};
 
-use crate::chat::fit_image::{fit_image, FitImageError, ImageLimit, MAX_FILE_BYTES};
 use crate::chat::markdown_to_html;
 use crate::net::NetworkBridge;
 use crate::state::{LocalUserPrefs, MessageScope, RowKind};
+use crate::ui::comment_dialog::open_comment_dialog;
+use crate::ui::pick_image::{pick_image, room_for_image};
 use crate::ui::roster::PermissionsChanged;
 use crate::ui::roster_menu::{self, ChannelEntry, ModerationEntry, UserEntry, UserMenu};
 use crate::ui::RosterView;
@@ -105,9 +105,14 @@ fn user_item(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge
                 cx.notify();
             });
         }),
+        UserEntry::Comment => PopupMenuItem::new("Comment…").on_click(move |_, window, cx| open_comment_dialog(window, cx, view.clone(), net.clone())),
         UserEntry::ChooseAvatar => PopupMenuItem::new("Choose avatar…").on_click(move |_, window, cx| choose_avatar(window, cx, view.clone(), net.clone())),
         UserEntry::RemoveAvatar => PopupMenuItem::new("Remove avatar").on_click(move |_, _window, _cx| net.set_my_avatar(Vec::new())),
-        UserEntry::Register => PopupMenuItem::new("Register…").on_click(move |_, window, cx| open_register_dialog(window, cx, &name, net.clone())),
+        UserEntry::Register => PopupMenuItem::new("Register…").on_click(move |_, window, cx| {
+            // Both are sent again after registering (see `main`), so they have to be here by then.
+            view.update(cx, |view, _| view.request_user_content(session));
+            open_register_dialog(window, cx, &name, net.clone());
+        }),
         UserEntry::SendMessage => PopupMenuItem::new("Send message…").on_click(move |_, window, cx| {
             open_private_message_dialog(window, cx, name.clone(), view.clone(), net.clone(), session);
         }),
@@ -280,55 +285,16 @@ fn channel_url(channel_id: u32, name: &str) -> String {
 const CHANNEL_URL_ENCODE_SET: &percent_encoding::AsciiSet =
     &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
-/// The longest side of an avatar, as in the official client.
-const AVATAR_SIDE: u32 = 1024;
-/// The size of an avatar on a server that states no limit: the one servers have by default.
-const DEFAULT_AVATAR_BYTES: usize = 128 * 1024;
-
 /// Lets the user pick a file and sends it as their avatar, made to fit the server's limit.
 fn choose_avatar(window: &mut Window, cx: &mut App, view: Entity<RosterView>, net: Rc<NetworkBridge>) {
     let my_session = view.read(cx).roster().my_session;
-    let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
-    window
-        .spawn(cx, async move |cx: &mut AsyncWindowContext| {
-            let prepared = match picked.await {
-                Ok(Ok(Some(paths))) => {
-                    let Some(path) = paths.into_iter().next() else { return };
-                    let bytes = view.read_with(cx, |view, _| view.roster().image_limit).unwrap_or(DEFAULT_AVATAR_BYTES);
-                    let limit = ImageLimit { side: AVATAR_SIDE, bytes };
-                    cx.background_executor().spawn(async move { avatar_from_file(&path, limit) }).await
-                }
-                Ok(Err(e)) => Err(format!("Unable to open the file chooser: {e}.")),
-                // Cancelled.
-                Ok(Ok(None)) | Err(_) => return,
-            };
-            // The window may be gone by now.
-            let _ = cx.update(|window, cx| match prepared {
-                // The user left while choosing: the picture was not meant for the next server.
-                Ok(_) if view.read(cx).roster().my_session != my_session => {}
-                Ok(image) => net.set_my_avatar(image),
-                Err(reason) => {
-                    window.open_alert_dialog(cx, move |alert, _window, _cx| {
-                        alert.title("Unable to set the avatar").description(reason.clone())
-                    });
-                }
-            });
-        })
-        .detach();
-}
-
-/// Reads and prepares the picked file; the error is a sentence for the user.
-fn avatar_from_file(path: &Path, limit: ImageLimit) -> Result<Vec<u8>, String> {
-    let size = std::fs::metadata(path).map_err(|e| format!("Unable to read the file: {e}."))?.len();
-    if size > MAX_FILE_BYTES {
-        return Err(format!("The file is larger than {} MB.", MAX_FILE_BYTES / (1024 * 1024)));
-    }
-    let file = std::fs::read(path).map_err(|e| format!("Unable to read the file: {e}."))?;
-    fit_image(&file, limit).map_err(|e| match e {
-        FitImageError::Unreadable(_) => "The file is not an image rumble can read, or it is damaged.".to_string(),
-        FitImageError::LimitTooSmall { .. } => "The server's limit is too low for any image.".to_string(),
-        FitImageError::Unwritable(_) => format!("{e}."),
-    })
+    let limits_of = view.clone();
+    pick_image(window, cx, "Unable to set the avatar", move |cx| room_for_image(limits_of.read(cx).roster().limits), move |image, _window, cx| {
+        // Whoever left while choosing did not mean the picture for the next server.
+        if view.read(cx).roster().my_session == my_session {
+            net.set_my_avatar(image);
+        }
+    });
 }
 
 /// Registering cannot be undone by the user, so the dialog says what it means.

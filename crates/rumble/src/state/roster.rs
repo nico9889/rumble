@@ -23,12 +23,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mumble_client::blob::BlobUpdate;
-use mumble_client::mumble_proto::tcp::{ChannelState, ServerConfig, UserRemove, UserState};
+use mumble_client::mumble_proto::tcp::{ChannelState, UserRemove, UserState};
 use mumble_client::permissions::Permissions;
 
 use crate::net::VoiceTransportState;
 use crate::sound::SoundEvent;
-use crate::state::{Avatar, Blob, KnownPermissions};
+use crate::state::{Avatar, Blob, KnownPermissions, ServerLimits};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Channel {
@@ -176,8 +176,7 @@ pub struct Roster {
     pub voice_transport: Option<VoiceTransportState>,
     /// What the server lets the local user do, as far as it has said. Read it through [`Self::permissions_in`].
     pub permissions: KnownPermissions,
-    /// The largest image the server accepts, in bytes. `None` when it sets no limit or has not said.
-    pub image_limit: Option<usize>,
+    pub limits: ServerLimits,
 }
 
 impl Roster {
@@ -189,14 +188,6 @@ impl Roster {
         self.users.get(&self.my_session?).map(|u| u.channel_id)
     }
 
-    /// Takes the limits the server states. It may send only what changed.
-    pub fn apply_server_config(&mut self, config: &ServerConfig) {
-        if let Some(length) = config.image_message_length {
-            // The server uses zero for "no limit".
-            self.image_limit = usize::try_from(length).ok().filter(|length| *length > 0);
-        }
-    }
-
     fn me(&self) -> Option<&User> {
         self.users.get(&self.my_session?)
     }
@@ -204,6 +195,11 @@ impl Roster {
     /// Whether the local user is registered on this server.
     pub fn i_am_registered(&self) -> bool {
         self.me().is_some_and(|user| user.user_id.is_some())
+    }
+
+    /// The HTML of the local user's comment, if there is one and it is in memory.
+    pub fn my_comment(&self) -> Option<&Arc<str>> {
+        self.me()?.comment.value()
     }
 
     /// The local user's avatar, if there is one and it is in memory.
@@ -898,18 +894,6 @@ mod tests {
         let texture = Some(crate::state::avatar_test_support::png(4, 4));
         roster.apply_user_state(&UserState { session: Some(1), user_id: Some(6), texture, ..Default::default() });
         assert!(roster.i_am_registered() && roster.my_avatar().is_some());
-    }
-
-    #[test]
-    fn the_image_limit_follows_what_the_server_states() {
-        let mut roster = Roster::default();
-        let config = |image_message_length| ServerConfig { image_message_length, ..Default::default() };
-        assert_eq!(roster.image_limit, None);
-        roster.apply_server_config(&config(Some(1000)));
-        roster.apply_server_config(&config(None));
-        assert_eq!(roster.image_limit, Some(1000), "a message about something else changes nothing");
-        roster.apply_server_config(&config(Some(0)));
-        assert_eq!(roster.image_limit, None, "zero means no limit");
     }
 
     #[test]

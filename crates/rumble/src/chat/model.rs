@@ -136,6 +136,7 @@ pub struct TextRun {
     pub text: String,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
     pub strikethrough: bool,
     /// Inline `<code>`, not a fenced block — monospace, no other styling implied.
     pub code: bool,

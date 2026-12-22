@@ -14,6 +14,8 @@
 use gpui::{App, Hsla, Rgba};
 use gpui_component::ActiveTheme;
 
+use crate::chat::model::Rgb;
+
 /// WCAG 2.x minimum for normal text (1.4.3).
 pub const TEXT: f32 = 4.5;
 /// WCAG 2.x minimum for user-interface components and graphical objects (1.4.11).
@@ -88,6 +90,12 @@ pub fn readable_on_all(fg: Hsla, bgs: &[Hsla], min: f32) -> Hsla {
 /// [`readable_on_all`] for a single surface.
 pub fn readable_on(fg: Hsla, bg: Hsla, min: f32) -> Hsla {
     readable_on_all(fg, &[bg], min)
+}
+
+/// A text colour someone chose for their own theme, made readable on `background`. Nobody can hide a text by writing it in
+/// the colour of what is behind it.
+pub fn chosen_text(color: Rgb, background: Hsla) -> Hsla {
+    readable_on(gpui::rgb(u32::from_be_bytes([0, color.r, color.g, color.b])).into(), background, TEXT)
 }
 
 /// A surface for your own chat bubbles (F09): `base` (other people's bubble) mixed toward `toward` (the

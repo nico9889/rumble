@@ -7,7 +7,8 @@
 //! - The original relies on `QTextDocument::setHtml` for tag support (whatever Qt's rich-text HTML4
 //!   subset renders) and only additionally restricts link schemes, `<img>` source, and overall document
 //!   pixel area. This port has no such renderer to defer to, so the *tag* allowlist here is explicit:
-//!   `b`/`strong`, `i`/`em`, `s`/`del`, `code`, `span[style=color]`, `a[href]`, `img[src]`, `br`,
+//!   `b`/`strong`, `i`/`em`, `u`/`ins`, `s`/`del`, `code`, `span` (colour, bold, italic, underline and strikethrough
+//!   from its `style`), `a[href]`, `img[src]`, `br`,
 //!   `h1`-`h6`, `blockquote`, `pre`, `ul`/`ol`/`li` — exactly the set `compose`'s Markdown engine can
 //!   itself produce, plus `span`/`img`/`ul`/`ol`/`li` which only ever arrive from other clients or bots
 //!   (see `chat::model`'s doc — neither `Markdown.cpp` nor the original compose box can produce a list
@@ -56,6 +57,7 @@ struct Style {
     depth: usize,
     bold: bool,
     italic: bool,
+    underline: bool,
     strikethrough: bool,
     code: bool,
     color: Option<Rgb>,
@@ -63,7 +65,15 @@ struct Style {
 
 impl Style {
     fn to_run(self, text: String) -> TextRun {
-        TextRun { text, bold: self.bold, italic: self.italic, strikethrough: self.strikethrough, code: self.code, color: self.color }
+        TextRun {
+            text,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strikethrough: self.strikethrough,
+            code: self.code,
+            color: self.color,
+        }
     }
 }
 
@@ -190,7 +200,11 @@ fn collapse_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last_was_space = false;
     for ch in text.chars() {
-        if ch.is_whitespace() {
+        if ch == '\u{a0}' {
+            // A fixed space is there to be seen. Drawn as an ordinary one, so that a line can still break at it.
+            out.push(' ');
+            last_was_space = false;
+        } else if ch.is_whitespace() {
             if !last_was_space {
                 out.push(' ');
             }
@@ -319,13 +333,28 @@ fn style_for_tag(name: &str, attr_style: Option<&str>, style: Style) -> Option<S
     match name {
         "b" | "strong" => Some(Style { bold: true, ..style }),
         "i" | "em" => Some(Style { italic: true, ..style }),
+        "u" | "ins" => Some(Style { underline: true, ..style }),
         "s" | "del" => Some(Style { strikethrough: true, ..style }),
         "code" => Some(Style { code: true, ..style }),
         "span" => {
-            let color = attr_style.and_then(parse_css_color);
-            Some(Style { color: color.or(style.color), ..style })
+            Some(attr_style.map_or(style, |css| style_with_css(css, style)))
         }
         _ => None,
+    }
+}
+
+/// The address a user typed as a link the other clients follow: without a scheme it is a web page. `None` when it leads
+/// nowhere rumble or the official client would go.
+pub(crate) fn link_address(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    if typed.is_empty() || typed.contains(char::is_whitespace) {
+        return None;
+    }
+    match extract_scheme(typed) {
+        Some(scheme) if ALLOWED_LINK_SCHEMES.contains(&scheme.as_str()) => Some(typed.to_string()),
+        // `example.org:8080` has a port there, not a scheme.
+        Some(scheme) if !scheme.contains('.') && scheme != "localhost" => None,
+        _ => Some(format!("https://{typed}")),
     }
 }
 
@@ -416,10 +445,54 @@ fn single_image_child<'a>(el: ElementRef<'a>) -> Option<&'a str> {
     src
 }
 
-fn parse_css_color(style_attr: &str) -> Option<Rgb> {
-    style_attr.split(';').find_map(|decl| {
-        let (prop, value) = decl.split_once(':')?;
-        prop.trim().eq_ignore_ascii_case("color").then(|| parse_color_value(value.trim())).flatten()
+/// The declarations of a `style` attribute, in lower case.
+fn css_declarations(css: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    let lower = |text: &str| text.trim().to_ascii_lowercase();
+    css.split(';').filter_map(move |declaration| declaration.split_once(':').map(|(property, value)| (lower(property), lower(value))))
+}
+
+/// The official client and many other programs write bold, italic and underline as CSS instead of tags.
+fn style_with_css(css: &str, mut style: Style) -> Style {
+    for (property, value) in css_declarations(css) {
+        match property.as_str() {
+            "color" => style.color = parse_color_value(&value).or(style.color),
+            "font-weight" => {
+                // From 600 on a font shows its bold face.
+                style.bold = value.parse::<u32>().map_or(matches!(value.as_str(), "bold" | "bolder"), |weight| weight >= 600);
+            }
+            "font-style" => style.italic = value.starts_with("italic") || value.starts_with("oblique"),
+            "text-decoration" | "text-decoration-line" => {
+                style.underline |= value.contains("underline");
+                style.strikethrough |= value.contains("line-through");
+            }
+            _ => {}
+        }
+    }
+    style
+}
+
+/// Whether `html` holds only what an editor of [`super::rich_text::RichText`] shows: text with the formatting it knows,
+/// links and embedded images. The check errs on the side of saying no.
+pub(crate) fn keeps_everything(html: &str) -> bool {
+    let fragment = Html::parse_fragment(html);
+    fragment.tree.root().descendants().filter_map(ElementRef::wrap).all(|el| {
+        let attribute = |name| el.value().attr(name);
+        let known = match el.value().name() {
+            "html" | "body" | "p" | "div" | "br" | "b" | "strong" | "i" | "em" | "u" | "ins" | "s" | "del" | "span" => true,
+            "a" => attribute("href").and_then(extract_scheme).is_some_and(|scheme| ALLOWED_LINK_SCHEMES.contains(&scheme.as_str())),
+            "img" => attribute("src").and_then(decode_data_image).is_some() && attribute("width").or(attribute("height")).is_none(),
+            _ => false,
+        };
+        let css_is_known = attribute("style").is_none_or(|css| {
+            css_declarations(css).all(|(property, value)| match property.as_str() {
+                "color" => parse_color_value(&value).is_some(),
+                "font-weight" | "font-style" | "text-decoration" | "text-decoration-line" => el.value().name() == "span",
+                // The official client writes these on every paragraph; they change nothing to be seen.
+                "text-indent" | "white-space" => true,
+                other => other.starts_with("margin") || other.starts_with("-qt-"),
+            })
+        });
+        known && css_is_known && attribute("align").is_none() && el.ancestors().count() < MAX_NESTING
     })
 }
 
@@ -680,6 +753,42 @@ mod tests {
     fn header_level_beyond_six_is_clamped() {
         let doc = sanitize("<h1>ok</h1>");
         assert_eq!(doc, Document(vec![Block::Header(1, vec![text("ok")])]));
+    }
+
+    #[test]
+    fn underline_and_formatting_written_as_css_are_recognized() {
+        let run = |html: &str| match sanitize(html).0.as_slice() {
+            [Block::Paragraph(inlines)] => match inlines.as_slice() {
+                [Inline::Text(run)] => run.clone(),
+                other => panic!("one text expected for {html}, got {other:?}"),
+            },
+            other => panic!("one paragraph expected for {html}, got {other:?}"),
+        };
+        let plain = TextRun::plain("a");
+        assert_eq!(run("<u>a</u>"), TextRun { underline: true, ..plain.clone() });
+        assert_eq!(run("<ins>a</ins>"), TextRun { underline: true, ..plain.clone() });
+        let css = "<span style=\" FONT-WEIGHT:600; font-style: italic; text-decoration: underline line-through;\">a</span>";
+        assert_eq!(run(css), TextRun { bold: true, italic: true, underline: true, strikethrough: true, ..plain.clone() });
+        assert_eq!(run("<b><span style=\"font-weight:400\">a</span></b>"), plain);
+        assert_eq!(run("<span style=\"font-weight:heavy; font-size:90pt; background:red\">a</span>"), plain);
+    }
+
+    #[test]
+    fn a_typed_address_becomes_a_link_that_can_be_followed() {
+        let same = |address: &str| assert_eq!(link_address(address).as_deref(), Some(address));
+        same("https://example.org/a?b=c");
+        same("mumble://example.org");
+        same("mailto:a@example.org");
+        assert_eq!(link_address(" example.org ").unwrap(), "https://example.org");
+        assert_eq!(link_address("example.org:8080/a").unwrap(), "https://example.org:8080/a");
+        for refused in ["", " ", "javascript:alert(1)", "file:///etc/passwd", "two words"] {
+            assert_eq!(link_address(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn fixed_spaces_are_kept_and_others_collapse() {
+        assert_eq!(sanitize("a&nbsp;&nbsp;b \n c").to_plain_text(), "a  b c");
     }
 
     #[test]

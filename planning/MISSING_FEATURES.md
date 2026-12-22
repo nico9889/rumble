@@ -81,7 +81,6 @@ The owner noted that rumble is still far from parity with the original client, a
 list everything. Known gaps, beyond the sections above (several show as disabled entries in the roster context
 menus, `ui/roster_actions.rs`):
 
-- **Setting one's own comment.** Reading comments, descriptions and a user's information is done (STEP 9.19).
 - **Resetting another user's avatar** (administrators). One's own avatar is done (STEP 9.20).
 - **Channel administration**: the channel edit window (name, description, position, password, max users),
   "Add Channel", "Remove Channel", and the **ACL and groups editor** ("ACL...").
