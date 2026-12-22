@@ -188,6 +188,14 @@ impl Carried {
     }
 }
 
+/// How many events may wait for the interface before a connection stops reading from the server. TCP then holds the server
+/// back. The channel itself has no limit: a full one would stop the voice and the pings, and for good if the interface was
+/// waiting for the network thread to end.
+const MAX_WAITING_EVENTS: usize = 256;
+
+/// How often a connection that stopped reading looks whether the interface has caught up.
+const CATCH_UP_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// Where the voice for `audience` goes, and what the server must be told first.
 fn destination_for(audience: Option<Audience>, targets: &mut VoiceTargets) -> (Destination, Option<VoiceTarget>) {
     match audience {
@@ -1788,6 +1796,11 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     voice_pump_timer.tick().await;
 
     let reason = 'connection: loop {
+        let interface_is_behind = events.len() >= MAX_WAITING_EVENTS;
+        if interface_is_behind {
+            // A pong could be among what is not read now: its absence says nothing about the server.
+            keepalive.on_pong();
+        }
         // `biased;`: the arms are polled in the order written, not at random. The two periodic voice
         // timers come first: each is ready at most once per period, so they cannot starve the others,
         // and a busy TCP stream can no longer delay the 20 ms voice pump. `next_event` comes before the
@@ -1934,11 +1947,15 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 // Remote speakers' talk-spurt boundaries -- accumulated by `JitterBuffer::push`
                 // independently of whether a render happened to run this tick (see its own doc), so
                 // this drains every tick regardless of the `voice_endpoints`/`mixer` branch above.
-                for (session, talking) in path.jitter_mut().take_talking_changes() {
-                    let _ = events.send(NetEvent::TalkingChanged { session, talking }).await;
+                // They wait there while the interface is behind.
+                if !interface_is_behind {
+                    for (session, talking) in path.jitter_mut().take_talking_changes() {
+                        let _ = events.send(NetEvent::TalkingChanged { session, talking }).await;
+                    }
                 }
             }
-            event = connection.next_event() => match event {
+            () = tokio::time::sleep(CATCH_UP_POLL), if interface_is_behind => {}
+            event = connection.next_event(), if !interface_is_behind => match event {
                 Ok(Event::Message(message)) => match *message {
                     Message::ChannelState(channel_state) => {
                         own_channels.channel_state(&channel_state);
@@ -4860,6 +4877,51 @@ mod tests {
         let aborted = tokio::spawn(std::future::pending::<()>());
         aborted.abort();
         assert_eq!(unannounced_end(aborted.await), None);
+    }
+
+    /// While the interface does nothing, the server is held back and the connection stays up, however long it takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_interface_holds_the_server_back_and_loses_nothing() {
+        const SENT: u32 = 2_000;
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
+            let sync = mumble_client::mumble_proto::tcp::ServerSync { session: Some(7), ..Default::default() };
+            mumble_client::message::write_message(&mut server_io, MessageType::ServerSync, &sync).await.unwrap();
+            let (mut from_client, mut to_client) = tokio::io::split(server_io);
+            let read = tokio::spawn(async move {
+                let mut pings = 0;
+                while let Ok(frame) = mumble_client::tcp::read_frame(&mut from_client).await {
+                    pings += u32::from(frame.type_id == MessageType::Ping as u16);
+                }
+                pings
+            });
+            for id in 0..SENT {
+                let user = UserState { session: Some(100 + id), ..Default::default() };
+                mumble_client::message::write_message(&mut to_client, MessageType::UserState, &user).await.unwrap();
+            }
+            tokio::io::AsyncWriteExt::shutdown(&mut to_client).await.unwrap();
+            read.await.unwrap()
+        });
+        let (connection, outcome) = Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        let (events_tx, events) = async_channel::unbounded();
+        let (_commands, commands_rx) = test_connection_commands();
+        let interface = async {
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            assert_eq!(events.len(), MAX_WAITING_EVENTS);
+            let mut users = 0;
+            while !matches!(events.recv().await.unwrap(), NetEvent::ServerDisconnected { .. }) {
+                users += 1;
+                assert!(events.len() <= MAX_WAITING_EVENTS);
+            }
+            users - 2 // `ServerConnected` and `InitialSyncComplete`
+        };
+        let connected = drive_connection(connection, outcome, &events_tx, commands_rx, None, test_carried(), no_audio());
+        let ((), users) = tokio::join!(connected, interface);
+        assert_eq!(users, SENT);
+        let pings = server.await.unwrap();
+        assert!(pings >= 23, "one every 5 s of the 120 s: {pings}");
     }
 
     /// The UDP ping goes with the TCP keep-alive ping: one right before each TCP ping, every 5 s, and
