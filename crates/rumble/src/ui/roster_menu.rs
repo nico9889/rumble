@@ -18,6 +18,7 @@ pub(crate) const ROOT_CHANNEL: u32 = 0;
 pub(crate) enum UserEntry {
     MuteMyself,
     DeafenMyself,
+    Comment,
     ChooseAvatar,
     RemoveAvatar,
     Register,
@@ -95,6 +96,7 @@ pub(crate) fn user_menu(roster: &Roster, session: u32) -> UserMenu {
             (UserEntry::Moderate(ModerationEntry::PrioritySpeaker), moderates_there),
         ]);
         let profile = present(&[
+            (UserEntry::Comment, true),
             // The server drops an avatar of the SuperUser without a word.
             (UserEntry::ChooseAvatar, !user.is_superuser()),
             (UserEntry::RemoveAvatar, !user.is_superuser() && user.avatar.exists()),
@@ -339,7 +341,7 @@ mod tests {
     #[test]
     fn my_own_menu_has_my_switches_and_lifts_what_the_server_did() {
         let switches = vec![UserEntry::MuteMyself, UserEntry::DeafenMyself];
-        let profile = vec![UserEntry::ChooseAvatar];
+        let profile = vec![UserEntry::Comment, UserEntry::ChooseAvatar];
         let information = vec![UserEntry::Information];
         assert_eq!(user_menu(&roster_with(ordinary(), ordinary()), ME).groups, vec![switches.clone(), profile.clone(), information.clone()]);
 

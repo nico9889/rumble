@@ -12,6 +12,7 @@ mod escape;
 pub(crate) mod fit_image;
 pub mod markdown;
 pub mod model;
+pub(crate) mod rich_text;
 pub mod sanitize;
 
 pub use compose::plain_to_html;

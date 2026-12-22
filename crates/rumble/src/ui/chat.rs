@@ -25,7 +25,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    actions, div, img, point, prelude::*, px, quad, rgb, App, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Edges, Element,
+    actions, div, img, point, prelude::*, px, quad, App, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Edges, Element,
     Entity, FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
     IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle, Styled,
     StrikethroughStyle, StyledText, Subscription, TextLayout, TextStyle, Window,
@@ -83,6 +83,8 @@ pub fn init(cx: &mut App) {
 struct MessageLook {
     border: Hsla,
     code_block_bg: Hsla,
+    /// What the content stands on: the log here, the bubble after [`MessageLook::for_bubble`].
+    background: Hsla,
     own_bubble_bg: Hsla,
     own_bubble_fg: Hsla,
     other_bubble_bg: Hsla,
@@ -119,6 +121,7 @@ impl MessageLook {
         Self {
             border: theme.border,
             code_block_bg: theme.muted,
+            background,
             own_bubble_bg,
             own_bubble_fg: colors::readable_on(theme.foreground, own_bubble_bg, colors::TEXT),
             other_bubble_bg,
@@ -136,8 +139,12 @@ impl MessageLook {
 
     /// The colours to draw inside one bubble: secondary text and links checked against that bubble.
     fn for_bubble(self, own: bool) -> Self {
-        let (muted_fg, link) = if own { (self.own_muted_fg, self.own_link) } else { (self.other_muted_fg, self.other_link) };
-        Self { muted_fg, link, ..self }
+        let (muted_fg, link, background) = if own {
+            (self.own_muted_fg, self.own_link, self.own_bubble_bg)
+        } else {
+            (self.other_muted_fg, self.other_link, self.other_bubble_bg)
+        };
+        Self { muted_fg, link, background, ..self }
     }
 }
 
@@ -145,12 +152,14 @@ impl MessageLook {
 #[derive(Clone, Copy, Default)]
 struct FlowLook {
     link: Hsla,
+    /// What the text stands on. The colours a sender chose are made readable against it.
+    background: Hsla,
     max_image_size: f32,
 }
 
 impl From<MessageLook> for FlowLook {
     fn from(look: MessageLook) -> Self {
-        Self { link: look.link, max_image_size: look.max_image_size }
+        Self { link: look.link, background: look.background, max_image_size: look.max_image_size }
     }
 }
 
@@ -1658,7 +1667,7 @@ fn render_inline_flow(
     for inline in inlines {
         match inline {
             Inline::Text(run) => {
-                runs.push(text_run_for(base_style, run));
+                runs.push(text_run_for(base_style, run, flow.background));
                 text.push_str(&run.text);
                 has_content = true;
             }
@@ -1670,7 +1679,7 @@ fn render_inline_flow(
                     // itself, nothing marked "this is a link". Colored + underlined here on top of
                     // whatever `text_run_for` produced, mirroring the conventional link affordance
                     // (and `PopupMenu`'s own `link` item styling elsewhere in `gpui-component`).
-                    let mut text_run = text_run_for(base_style, run);
+                    let mut text_run = text_run_for(base_style, run, flow.background);
                     text_run.color = flow.link;
                     text_run.underline = Some(gpui::UnderlineStyle { thickness: px(1.0), color: None, wavy: false });
                     runs.push(text_run);
@@ -1737,13 +1746,16 @@ fn default_chat_font_family() -> &'static str {
     }
 }
 
-fn text_run_for(base_style: &TextStyle, run: &ChatTextRun) -> gpui::TextRun {
+fn text_run_for(base_style: &TextStyle, run: &ChatTextRun, background: Hsla) -> gpui::TextRun {
     let mut style = base_style.clone();
     if run.bold {
         style.font_weight = FontWeight::BOLD;
     }
     if run.italic {
         style.font_style = FontStyle::Italic;
+    }
+    if run.underline {
+        style.underline = Some(gpui::UnderlineStyle { thickness: px(1.0), color: None, wavy: false });
     }
     if run.strikethrough {
         style.strikethrough = Some(StrikethroughStyle { thickness: px(1.0), color: None });
@@ -1752,7 +1764,7 @@ fn text_run_for(base_style: &TextStyle, run: &ChatTextRun) -> gpui::TextRun {
         style.font_family = "monospace".into();
     }
     if let Some(color) = run.color {
-        style.color = rgb(((color.r as u32) << 16) | ((color.g as u32) << 8) | color.b as u32).into();
+        style.color = colors::chosen_text(color, background);
     }
     style.to_run(run.text.len())
 }

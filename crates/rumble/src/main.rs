@@ -757,10 +757,17 @@ fn main() {
                                     view.push_system_message("You are now registered on this server.");
                                     cx.notify();
                                 });
-                                // The server keeps only what a registered user sends: an avatar chosen before would be
-                                // gone at the next connection.
-                                if let Some(image) = roster.read_with(cx, |view, _| view.roster().my_avatar().map(|avatar| avatar.image().clone())) {
+                                // The server keeps only what a registered user sends: an avatar and a comment set before
+                                // would be gone at the next connection.
+                                let (avatar, comment) = roster.read_with(cx, |view, _| {
+                                    let me = view.roster();
+                                    (me.my_avatar().map(|avatar| avatar.image().clone()), me.my_comment().cloned())
+                                });
+                                if let Some(image) = avatar {
                                     net_bridge.set_my_avatar(image.bytes().to_vec());
+                                }
+                                if let Some(comment) = comment {
+                                    net_bridge.set_my_comment(comment.to_string());
                                 }
                             }
                             // Perhaps a move: the new channel has permissions of its own.
@@ -800,14 +807,9 @@ fn main() {
                         initial_sync_done = true;
                         roster.update(cx, |view, _cx| view.request_own_channel_permissions());
                     }
-                    // STEP 5.7: no UI/state consumer yet — `net::bridge.rs` already logs `allow_html`
-                    // at the point of receipt (`tracing::debug!("server config received", ...)`),
-                    // which is what the current live diagnosis needs. Surfacing this into the compose
-                    // box (disable/warn when the server disallows HTML) is future work once there's an
-                    // actual UI decision to hang it off, not before.
                     NetEvent::ServerConfig(config) => {
                         let config = config.clone();
-                        roster.update(cx, |view, _cx| view.roster_mut().apply_server_config(&config));
+                        roster.update(cx, |view, _cx| view.roster_mut().limits.apply(&config));
                     }
                     NetEvent::VoiceUnavailable { reason } => {
                         let reason = reason.clone();
