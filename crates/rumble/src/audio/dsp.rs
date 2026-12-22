@@ -7,7 +7,7 @@
 //! suppression touches it, and both need to live in the same instance the render call informs.
 //!
 //! STEP 6c phase 4 turns the echo canceller on (`Config.echo_canceller`), gated by the `aec_enabled`
-//! constructor parameter — on by default, toggleable from `ui::settings`'s "Voce" page since STEP 7.1
+//! constructor parameter — on by default, toggleable from `ui::settings`'s "Voice" page since STEP 7.1
 //! (was the `RUMBLE_AEC` env var before then). AEC's effectiveness can only be judged by ear (real
 //! speakers, never headphones — there's no echo to cancel without one), so this escape hatch exists in
 //! case a live session finds it not worth keeping on by default without touching phases 1-3 at all.
@@ -35,7 +35,7 @@ use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::audio::SAMPLES_PER_10MS;
 
-/// Noise-suppression aggressiveness, exposed to the user (STEP 7.1's "Voce" settings page) instead of
+/// Noise-suppression aggressiveness, exposed to the user (STEP 7.1's "Voice" settings page) instead of
 /// the previous hardcoded [`NoiseSuppressionLevel::High`]. A thin wrapper around `sonora`'s own enum
 /// (`Off` has no `sonora` equivalent — it means "don't enable noise suppression at all", see
 /// [`Self::to_sonora`]) so `sonora` stays an implementation detail of this module, not something

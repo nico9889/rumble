@@ -373,8 +373,7 @@ impl Render for RumbleWindow {
                 }
             })
             // STEP 9: general local-shortcut dispatch, only while this window has keyboard focus —
-            // `gpui` 0.2.2 has no global-hotkey API (verified: no `global_shortcut`/`hotkey` anywhere in
-            // its source), so true system-wide bindings are out of scope (PLAN.md's STEP 12).
+            // `gpui` has no global-hotkey API, so true system-wide bindings are out of scope (PLAN.md's STEP 12).
             // **Confirmed live on Wayland** (STEP 6b, still true): a key genuinely isn't delivered at
             // all while the window is unfocused — not a `rumble`/`gpui` bug but Wayland's own security
             // model. Every binding is read fresh from `SettingsStore` on every event (not cached) so a
@@ -725,7 +724,7 @@ fn main() {
             },
         );
 
-        // `gpui-pre` 0.3.16 opens the window from a task, so everything that needs it waits here.
+        // `gpui` opens the window from a task, so everything that needs it waits here.
         cx.spawn(async move |cx| {
             let window_handle = match main_window.await {
                 Ok(handle) => handle,
@@ -786,7 +785,7 @@ fn main() {
                 // how it's answered below — a canceled close still means the user was looking at *this* size a
                 // moment ago) and, while connected, asks for confirmation before actually disconnecting and
                 // quitting — simplified from the original's 5-way "Quit behavior" (see `Settings::
-                // confirm_quit_while_connected`'s own doc for why). `gpui` 0.2.2's `on_should_close` is
+                // confirm_quit_while_connected`'s own doc for why). `gpui`'s `on_should_close` is
                 // synchronous (`Fn(&mut Window, &mut App) -> bool`, no room for an async dialog round-trip
                 // inside it) — the actual pattern is cancel-then-reopen-via-dialog: return `false` here to stop
                 // this close attempt, open a confirmation `AlertDialog` as a side effect, and let its own

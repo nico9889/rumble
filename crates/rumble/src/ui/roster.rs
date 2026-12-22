@@ -597,9 +597,8 @@ impl RosterView {
     /// Selects a row in the tree (STEP 5.5) — `ui::chat` calls this when a user clicks a sender's name
     /// or a channel badge in a message header, mirroring the original's `clientid:`/`channelid:` log
     /// links (`MainWindow::handleSpecialContextMenu`, `mumble/src/mumble/MainWindow.cpp`), which move
-    /// the tree's current index to the linked user/channel. Does *not* scroll the tree to reveal the
-    /// row — `visible_rows`/`uniform_list` have no such scroll-into-view hook yet, same limitation the
-    /// tree's own row clicks already have.
+    /// the tree's current index to the linked user/channel. Does *not* scroll the tree to the row, which
+    /// [`Self::reveal`] does.
     pub fn select(&mut self, kind: RowKind) {
         self.selected = Some(kind);
         // Asked now, so the row's context menu usually has its answer when it opens.
@@ -1358,11 +1357,7 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Hidden").build(window, cx))
                         })),
                 );
-            // STEP 8.1: right-click context menu. `ListItem` doesn't implement `InteractiveElement` (the
-            // git-pinned `gpui-component` revision's `ContextMenuExt` requires it, unlike the crates.io
-            // release — confirmed reading the vendored source directly), so the menu is attached to a
-            // wrapping `div()` instead, with the `ListItem` as its only child — see `ui::roster_actions::
-            // channel_menu`'s doc for the menu content itself.
+            // STEP 8.1: right-click context menu — see `ui::roster_actions::channel_menu`'s doc for its content.
             wrap_with_context_menu(("roster-channel-menu", channel_id as u64), list_item, row_focus, {
                 let view = view.clone();
                 let net = net.clone();
@@ -1453,9 +1448,7 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                             )
                         }),
                 );
-            // STEP 8.1: right-click context menu — see the channel branch's own comment just above for
-            // why this wraps in a `div()` rather than chaining `.context_menu(...)` on the `ListItem`
-            // itself, and `ui::roster_actions::user_menu`'s doc for the menu content.
+            // STEP 8.1: right-click context menu — see `ui::roster_actions::user_menu`'s doc for its content.
             let row = wrap_with_context_menu(("roster-user-menu", session as u64), list_item, row_focus, {
                 let view = view.clone();
                 let net = net.clone();
@@ -1548,10 +1541,7 @@ fn listener_row_label(name: &str, is_self: bool, channel: &str, volume: Option<f
     format!("{name}{you}, listening to {channel}{volume}")
 }
 
-/// The `div().id(...).w_full().context_menu(menu_fn).child(list_item)` shell both branches of
-/// `render_row` need — `ListItem` doesn't implement `InteractiveElement` (see either branch's own
-/// comment for why), so the menu has to attach to a wrapping `div()` instead of chaining
-/// `.context_menu(...)` directly on the `ListItem`.
+/// The shell around the `ListItem` of every row, which has the row's context menu.
 ///
 /// F06 (STEP 9.5): the selected row's shell also tracks `row_focus`, so the keyboard focus sits on the row
 /// whose menu Shift+F10 opens (GPUI Kit's `ShowContextMenu` acts on the focused element or its ancestors).

@@ -337,7 +337,7 @@ pub enum ConnectionCommand {
     SetSelfDeaf(bool),
     SendTextMessage { channel_id: u32, html: String },
     /// STEP 6b: push-to-talk edge from the UI (a key held/released while the rumble window has
-    /// focus — gpui 0.2.2 has no global-hotkey API, verified by reading its source, so this only
+    /// focus — gpui has no global-hotkey API, so this only
     /// works while the window is focused). The network thread, not the UI, owns the consequences:
     /// `frame_number` sequencing and the terminator frame that ends a talk spurt on release (see
     /// `net::voice::VoicePath::drain_capture`). A no-op if disconnected or if no capture device was
@@ -354,15 +354,13 @@ pub enum ConnectionCommand {
     /// disconnected or if no voice path is active (same as every other `ConnectionCommand`).
     UpdateVoiceOptions(VoiceOptions),
     /// STEP 8.1: kicks `session` off the server with `reason` (`UserRemove`, `ban: Some(false)`). The
-    /// server, not this client, enforces the `Kick|Ban|Write` ACL permission this requires — no local
-    /// permission-tracking exists yet (PLAN.md's STEP 8.1 entry: "no-silent-degradation," a rejected
-    /// action surfaces as a visible chat error the same way `PermissionDenied` already does).
+    /// server, not this client, enforces the `Kick|Ban|Write` ACL permission this requires; a rejected
+    /// action shows as an error in the chat, like every `PermissionDenied`.
     KickUser { session: u32, reason: String },
     /// STEP 8.1: "Move Here" — moves *another* user (`session`) into `channel_id` (in practice, always
     /// the local user's own current channel). Distinct from `MoveToChannel`, which only ever targets
     /// `my_session`; this needs its own variant since the target session differs from the sender.
-    /// Requires the `Move` ACL permission — same no-tracking, server-rejects-with-visible-error
-    /// approach as every other admin action here.
+    /// Requires the `Move` ACL permission, which the server enforces as for every other admin action here.
     MoveUserToChannel { session: u32, channel_id: u32 },
     /// Kicks `session` and bans certificate and address for ever, all that the server's own message can say.
     BanUser { session: u32, reason: String },
@@ -391,9 +389,7 @@ pub enum ConnectionCommand {
     SetPrioritySpeaker { session: u32, enabled: bool },
     /// STEP 8.1: starts/stops listening to `channel_id` from the local user's own session
     /// (`UserState.listening_channel_add`/`listening_channel_remove`, always targeting `my_session` —
-    /// this is "I am now listening," never something done to another user). No dedicated tree node for
-    /// listened channels yet (PLAN.md's STEP 8.1 entry defers that) — just the roster channel menu's
-    /// checkmark toggle.
+    /// this is "I am now listening," never something done to another user).
     ToggleChannelListening { channel_id: u32, listening: bool },
     /// How loud a listened channel plays. The server keeps it and sends it with the voices of that channel, from Mumble
     /// 1.5; its answer is what the UI shows.
@@ -1040,12 +1036,12 @@ impl NetworkBridge {
         let _ = self.connection_commands.try_send(ConnectionCommand::SetPrioritySpeaker { session, enabled });
     }
 
-    /// STEP 8.1: starts/stops listening to `channel_id` from the local user's own session.
     /// See [`ConnectionCommand::SetListeningVolume`].
     pub fn set_listening_volume(&self, channel_id: u32, volume: f32) {
         let _ = self.connection_commands.try_send(ConnectionCommand::SetListeningVolume { channel_id, volume });
     }
 
+    /// STEP 8.1: starts/stops listening to `channel_id` from the local user's own session.
     pub fn toggle_channel_listening(&self, channel_id: u32, listening: bool) {
         let _ = self.connection_commands.try_send(ConnectionCommand::ToggleChannelListening { channel_id, listening });
     }

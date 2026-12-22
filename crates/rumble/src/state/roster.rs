@@ -93,11 +93,12 @@ pub struct User {
     pub avatar: Blob<Avatar>,
     /// What the user says about themselves, as untrusted HTML.
     pub comment: Blob<Arc<str>>,
-    /// STEP 6b: whether this user is currently transmitting voice — for the local user, driven by the push-to-talk edge itself; for everyone else, by their
+    /// How the local user hears them, `None` while they are silent. For the local user, how the others do.
+    ///
+    /// STEP 6b: for the local user, driven by the push-to-talk edge itself; for everyone else, by their
     /// jitter buffer's talk-spurt boundaries
     /// (`JitterBuffer::take_talking_changes`). Not wire state (`UserState` has no such field), so
     /// `apply_user_state` never touches it.
-    /// How the local user hears them, `None` while they are silent. For the local user, how the others do.
     pub talking: Option<HeardAs>,
     /// STEP 8.1: the user's certificate hash (`UserState.hash` on the wire), `None` for a certificate-less
     /// (anonymous) connection. Keys `state::Settings::local_user_prefs` — Local Mute/Ignore/Nickname are
@@ -750,8 +751,7 @@ impl Roster {
             // `assumed` reads the *new* value (`us.priority_speaker`) — the original instead reads the
             // (at that point still pre-update) `pDst->bPrioritySpeaker`, i.e. the *old* value; since the
             // update always flips the flag, "new value is true" and "old value was false" are the same
-            // condition, so this is equivalent without needing `before`'s own priority-speaker bit
-            // (which this port doesn't even track — see `User`'s fields).
+            // condition, so this is equivalent without needing `before`'s own priority-speaker bit.
             let assumed = us.priority_speaker == Some(true);
             let (sound, message) = if acted_on_self && is_src_self {
                 let text =

@@ -380,11 +380,9 @@ fn channel_item(entry: ChannelEntry, view: &Entity<RosterView>, net: &Rc<Network
 
 /// `mumble://` URL for `channel_id` — mirrors the original client's own `on_qaChannelCopyURL_triggered`
 /// (`mumble/src/mumble/MainWindow.cpp`), minus the host/port/username query parameters that method adds
-/// from `ServerHandler`'s live connection info: `rumble` has no equivalent single place holding "the
-/// currently connected server's host/port" reachable from the roster view today, and a channel-name-only
-/// `mumble://` URL is still a genuinely useful "paste this to point someone at this channel" link within
-/// the same server. Percent-encodes the channel name (spaces and `/` in particular) so a link with either
-/// still round-trips through `net::bridge`'s own `parse_mumble_url` (STEP 8).
+/// from `ServerHandler`'s live connection info: the link points someone who is on the same server at
+/// this channel. Percent-encodes the channel name (spaces and `/` in particular) so a link with either
+/// still round-trips through `servers::parse_mumble_url` (STEP 8).
 fn channel_url(channel_id: u32, name: &str) -> String {
     let encoded = percent_encoding::percent_encode(name.as_bytes(), CHANNEL_URL_ENCODE_SET);
     format!("mumble:///{encoded}?channel_id={channel_id}")
@@ -393,7 +391,7 @@ fn channel_url(channel_id: u32, name: &str) -> String {
 /// RFC 3986 unreserved characters — everything else in a channel name gets percent-encoded for
 /// `channel_url`. `percent-encoding` is already a direct dependency, used the same way by
 /// `servers::percent_decode`/`chat::sanitize` for the other end of this same round trip
-/// (`net::bridge`'s `parse_mumble_url`).
+/// (`servers::parse_mumble_url`).
 const CHANNEL_URL_ENCODE_SET: &percent_encoding::AsciiSet =
     &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 

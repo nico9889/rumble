@@ -88,8 +88,8 @@
 //!
 //! **Known gap, deliberately out of scope**: the original persists the window's on-screen *position*
 //! across restarts (`Settings::qpTalkingUI_Position`, saved once from `MainWindow`'s close handler).
-//! `rumble` has no equivalent "on app close" hook yet and the user's actual ask for this STEP was only
-//! "the on/off setting must be persisted" — position always resets to centered on the primary display.
+//! The user's actual ask for this STEP was only "the on/off setting must be persisted" — position always
+//! resets to centered on the primary display.
 //! Revisit if a future STEP wants full parity here.
 //!
 //! **Known gap, deliberately out of scope**: the window doesn't resize to fit its content the way the

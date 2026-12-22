@@ -105,7 +105,7 @@ pub(super) fn udp_bind_addr_for(peer: std::net::SocketAddr) -> std::net::SocketA
 /// How a connection decides whether a captured frame is actually sent. `Ptt`/`Continuous` are
 /// content-independent (the key edge, or always); `Voice` gates on [`crate::audio::vad::Vad`]'s
 /// per-frame speech probability (against [`VoiceOptions::vad_threshold`]) through a [`VadGate`],
-/// ignored by the other two variants. STEP 7.1: settable from the "Voce" settings page
+/// ignored by the other two variants. STEP 7.1: settable from the "Voice" settings page
 /// (`state::settings::Settings`, `Serialize`/`Deserialize` for persistence) instead of the retired
 /// `RUMBLE_TRANSMIT_MODE`/`RUMBLE_VAD_THRESHOLD` env vars; `#[default]` matches those env vars' own
 /// former default.
@@ -113,22 +113,9 @@ pub(super) fn udp_bind_addr_for(peer: std::net::SocketAddr) -> std::net::SocketA
 /// STEP 7.6: `Voice` no longer carries the threshold as a payload — see [`VoiceOptions::vad_threshold`]'s
 /// doc for the real bug this fixes (the threshold was silently un-editable outside `Voice` mode).
 ///
-/// STEP 7.6 hotfix: a live-tested crash (a `RefCell` reentrancy panic inside gpui's Wayland backend,
-/// hit while opening a *second* window during startup — see `main.rs`'s forced first-run Audio Wizard
-/// call) turned out to have a deterministic trigger rooted here. This enum's `Deserialize` impl is
-/// hand-written, not derived, specifically to still accept an on-disk `voice_options` blob written by
-/// any pre-STEP-7.6 build (`Voice(f32)`'s old newtype-variant TOML shape, `{ Voice = <threshold> }`) —
-/// a plain derive would make that one field fail to parse, and `toml::from_str`'s all-or-nothing struct
-/// deserialization then wipes the *entire* `Settings` file back to `Settings::default()`, not just this
-/// field (same "old shape can't parse, degrade to defaults" precedent already accepted for `Settings::
-/// ptt_key`'s STEP 7.2 `String` -> `KeyCombo` migration — the difference is what else rides along with
-/// that fallback here). Losing `Settings::audio_wizard_shown` this way silently re-satisfies
-/// `SettingsStore::had_existing_config`'s "genuinely fresh install" check on every subsequent launch
-/// (that method can't distinguish "no file" from "a file that failed to parse", by design — see its own
-/// doc), which forces the Audio Wizard back open — exactly the second-window-during-startup condition
-/// the crash needs. The legacy threshold payload itself is still dropped (falls back to `VoiceOptions::
-/// vad_threshold`'s own default) — an accepted, already-precedented loss; what must never silently
-/// disappear again is `audio_wizard_shown`, not a once-tweaked slider.
+/// `Deserialize` is hand-written, not derived, to still accept the older shape of this value in `settings.toml`
+/// (`{ Voice = <threshold> }`): one value that cannot be read would set the whole file back to the defaults. The
+/// threshold in it is dropped (falls back to `VoiceOptions::vad_threshold`'s own default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum TransmitMode {
     #[default]
@@ -216,6 +203,13 @@ fn normalize_frame_duration_ms(ms: u64) -> u64 {
     *VALID_FRAME_DURATIONS_MS.iter().min_by_key(|&&valid| (valid as i64 - ms as i64).abs()).expect("non-empty")
 }
 
+/// Shared by [`VoiceOptions::vad_threshold`]'s `#[serde(default = ...)]` and `VoiceOptions::default`'s own
+/// struct literal, so the "field absent from disk" and "field never persisted at all" cases can never
+/// drift to two different fallback values.
+fn default_vad_threshold() -> f32 {
+    0.5
+}
+
 /// Bundles the voice options threaded through the connection-setup call chain (`NetworkBridge::spawn`
 /// -> `command_loop` -> `run_connection` -> `drive_connection` -> `VoicePath::start`) — keeps that
 /// chain's parameter count from growing every time a new toggle is added. STEP 7.1: no longer read
@@ -224,13 +218,6 @@ fn normalize_frame_duration_ms(ms: u64) -> u64 {
 /// UpdateVoiceOptions`), so this type deliberately stays a plain `Copy` value passed over the existing
 /// command channels rather than wrapped in `Arc<Mutex<_>>` — nothing here needs shared *mutable* state,
 /// only a fresh value delivered to whoever is listening.
-/// Shared by [`VoiceOptions::vad_threshold`]'s `#[serde(default = ...)]` and `VoiceOptions::default`'s own
-/// struct literal, so the "field absent from disk" and "field never persisted at all" cases can never
-/// drift to two different fallback values.
-fn default_vad_threshold() -> f32 {
-    0.5
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VoiceOptions {
     pub transmit_mode: TransmitMode,
@@ -1132,7 +1119,7 @@ impl VoicePath {
                 let probability = self.vad.as_mut().expect("Voice mode always builds a Vad").analyze_20ms_frame(mono_pcm);
                 self.level_stats.set_vad(Some(probability));
                 let active = self.vad_gate.as_mut().expect("Voice mode always builds a VadGate").update(probability, Instant::now());
-                // Diagnostic trace for calibrating the VAD threshold (`ui::settings`'s "Voce" page
+                // Diagnostic trace for calibrating the VAD threshold (`ui::settings`'s "Voice" page
                 // since STEP 7.1) against real hardware/room noise (`RUST_LOG=rumble=debug`) — a
                 // stuck-open gate against real background noise
                 // was traced to an over-cranked OS-level mic input gain clipping the captured signal

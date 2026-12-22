@@ -20,8 +20,8 @@ pub enum TriggerKind {
 /// Every locally-bindable action (PLAN.md STEP 9). Deliberately scoped to actions that already have a
 /// real feature behind them in `rumble` today — see PLAN.md's STEP 9 entry and `MISSING_FEATURES.md`
 /// for the actions from the original client's `GlobalShortcutType` left out because the underlying
-/// feature doesn't exist yet (search, whisper, listen-to-channel, quick-send presets,
-/// tray).
+/// feature doesn't exist (quick-send presets, tray). The keys to whisper, shout, listen and join are
+/// [`TargetKey`](crate::state::TargetKey)s.
 ///
 /// `Ord`/`PartialOrd` (derived from declaration order) only matter for `BTreeMap` iteration order on
 /// the Shortcuts settings page — not a meaningful ranking otherwise.

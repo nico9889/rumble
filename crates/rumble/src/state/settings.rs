@@ -176,9 +176,8 @@ pub struct LocalUserPrefs {
     /// Drops this user's chat messages as they arrive (`main.rs`'s `NetEvent::TextMessage` handler); the ones
     /// already in the log stay.
     pub local_ignore: bool,
-    /// Stub (STEP 11, not STEP 8.1 — kept as a disabled menu entry per explicit design decision even
-    /// though TTS itself doesn't exist yet, see PLAN.md's STEP 8.1 entry): would suppress
-    /// text-to-speech readout of this user's messages once TTS exists (STEP 14).
+    /// Not used: `rumble` has no text-to-speech and nothing sets this. Saved so that the messages of this user
+    /// can be left out of it once it exists (STEP 14).
     pub local_ignore_tts: bool,
     /// A local name for this user, shown beside their real one in the roster and the Talking UI, as upstream does
     /// by default. The chat keeps the real name.
