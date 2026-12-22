@@ -25,8 +25,8 @@
 //! - `<img>`: only `data:` URIs, same as the original. Unlike the original (which accepts anything Qt's
 //!   image loader decodes and only caps *aggregate rendered document area* at 2048×2048px), this port
 //!   sniffs the actual image format from the decoded bytes (ignoring any claimed MIME type) and caps
-//!   each image individually at [`MAX_IMAGE_BYTES`] encoded / [`MAX_IMAGE_DIMENSION`] per side — an
-//!   aggregate-layout check doesn't translate cleanly to a widget tree we haven't laid out yet, and a
+//!   each image individually at [`MAX_IMAGE_BYTES`] encoded / [`MAX_IMAGE_DIMENSION`] per side /
+//!   [`MAX_DECODED_BYTES`] for all its frames together — an aggregate-layout check doesn't translate cleanly to a widget tree we haven't laid out yet, and a
 //!   per-image cap is the more useful failure boundary for "one huge pasted image" than "many small
 //!   ones". A rejected image is dropped silently, same as the original's fallback.
 
@@ -35,6 +35,7 @@ use std::sync::Arc;
 use ego_tree::NodeRef;
 use scraper::{ElementRef, Html, Node};
 
+use crate::chat::animation;
 use crate::chat::model::{Block, Document, Image, ImageMime, Inline, List, ListItem, Rgb, TextRun};
 
 /// Same set as the original's `Log::allowedSchemes()` (`mumble/src/mumble/Log.cpp`).
@@ -45,6 +46,9 @@ pub const ALLOWED_LINK_SCHEMES: &[&str] = &[
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 4096;
+/// What an image may take once decoded, all its frames together: gpui keeps each one as a full picture of four bytes a
+/// pixel. This is ten seconds of 640x360 at 14 frames a second, and twice the largest still image.
+const MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
 
 /// How deep tags may nest before what is inside is taken as plain text. The walk is recursive, and a message of a few
 /// thousand nested tags would otherwise overflow the stack. Real messages stay well below it.
@@ -407,20 +411,39 @@ fn decode_data_image(src: &str) -> Option<Image> {
 fn decode_base64_image(unwrapped: &str) -> Option<Image> {
     let decoded_str = percent_encoding::percent_decode_str(unwrapped).decode_utf8().ok()?;
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, decoded_str.as_ref()).ok()?;
-    let (mime, width, height) = check_image(&bytes)?;
+    let CheckedImage { mime, width, height, .. } = check_image(&bytes)?;
     Some(Image { mime, bytes: Arc::from(bytes), width, height, link: None })
 }
 
-/// The format and dimensions of an image from the network, read from its header without decoding it. `None` when it is
-/// no supported image or is too large. Every untrusted image goes through this: chat images and avatars.
-pub(crate) fn check_image(bytes: &[u8]) -> Option<(ImageMime, u32, u32)> {
+/// What [`check_image`] found out about an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CheckedImage {
+    pub mime: ImageMime,
+    pub width: u32,
+    pub height: u32,
+    /// The memory it takes once decoded, all its frames together.
+    pub decoded_bytes: usize,
+}
+
+/// Checks an image from the network without decoding it. `None` when it is no supported image, is too large, or is an
+/// animation gpui cannot safely decode. Every untrusted image goes through this: chat images and avatars.
+pub(crate) fn check_image(bytes: &[u8]) -> Option<CheckedImage> {
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return None;
     }
     let format = image::guess_format(bytes).ok()?;
     let mime = ImageMime::from_image_format(format)?;
     let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format).into_dimensions().ok()?;
-    (width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION).then_some((mime, width, height))
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return None;
+    }
+    let decoded_bytes = match mime {
+        ImageMime::Gif => animation::gif_decoded_bytes(bytes, MAX_DECODED_BYTES)?,
+        ImageMime::Webp => animation::webp_decoded_bytes(bytes, (width, height), MAX_DECODED_BYTES)?,
+        // Only the first picture of an animated PNG is decoded.
+        ImageMime::Png | ImageMime::Jpeg | ImageMime::Bmp => animation::picture_bytes(width, height),
+    };
+    Some(CheckedImage { mime, width, height, decoded_bytes })
 }
 
 /// Returns the `src` of `el`'s sole child, if `el`'s children are exactly one `<img>` element
@@ -550,6 +573,7 @@ fn named_color(name: &str) -> Option<Rgb> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::animation::test_support::{gif, webp};
     use crate::state::avatar_test_support::png;
 
     fn text(s: &str) -> Inline {
@@ -989,5 +1013,16 @@ mod tests {
             let html = format!(r#"<span style="color:{color}">a</span>"#);
             assert_eq!(sanitize(&html), Document(vec![Block::Paragraph(vec![text("a")])]), "{color}");
         }
+    }
+
+    #[test]
+    fn an_animation_is_kept_only_if_its_frames_fit_in_memory() {
+        // A few seconds of an ordinary size.
+        let decoded = check_image(&gif(480, 270, 100)).expect("an ordinary animation is accepted").decoded_bytes;
+        assert_eq!(decoded, 480 * 270 * 4 * 100);
+        // A few kilobytes that would take 1.6 GB.
+        assert_eq!(check_image(&gif(2048, 2048, 100)), None);
+        assert_eq!(check_image(&webp(2048, 2048, 100)), None);
+        assert_eq!(check_image(&webp(480, 270, 100)).map(|image| image.decoded_bytes), Some(decoded));
     }
 }

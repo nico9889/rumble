@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::chat::sanitize::check_image;
+use crate::chat::sanitize::{check_image, CheckedImage};
 
 /// An image the server sent for a user, known to have a supported format and a reasonable size.
 #[derive(Clone, PartialEq, Eq)]
@@ -10,6 +10,7 @@ pub struct Avatar {
     image: Arc<gpui::Image>,
     width: u32,
     height: u32,
+    decoded_size: usize,
 }
 
 /// Prints the size, not the bytes.
@@ -23,8 +24,8 @@ impl Avatar {
     /// Reads the format and the dimensions from the image's own header; `None` if it is not an image rumble shows.
     /// The pixels are decoded later, by gpui, off the main thread.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (mime, width, height) = check_image(bytes)?;
-        Some(Self { image: Arc::new(gpui::Image::from_bytes(mime.into(), bytes.to_vec())), width, height })
+        let CheckedImage { mime, width, height, decoded_bytes } = check_image(bytes)?;
+        Some(Self { image: Arc::new(gpui::Image::from_bytes(mime.into(), bytes.to_vec())), width, height, decoded_size: decoded_bytes })
     }
 
     pub fn image(&self) -> &Arc<gpui::Image> {
@@ -39,9 +40,9 @@ impl Avatar {
         self.height
     }
 
-    /// The memory the image takes once decoded, which is much more than its compressed bytes.
+    /// The memory the image takes once decoded, all its frames together, which is much more than its compressed bytes.
     pub fn decoded_size(&self) -> usize {
-        self.width as usize * self.height as usize * 4
+        self.decoded_size
     }
 }
 
@@ -58,11 +59,18 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::animation::test_support::gif;
 
     #[test]
     fn an_image_is_read_with_its_dimensions() {
         let avatar = Avatar::from_bytes(&test_support::png(20, 10)).unwrap();
         assert_eq!((avatar.width(), avatar.height(), avatar.decoded_size()), (20, 10, 800));
+    }
+
+    #[test]
+    fn every_frame_of_an_animation_counts() {
+        let avatar = Avatar::from_bytes(&gif(20, 10, 3)).unwrap();
+        assert_eq!((avatar.width(), avatar.height(), avatar.decoded_size()), (20, 10, 2400));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::chat::markdown::{self, MarkdownStyle};
 use crate::chat::markdown_edit::{self, Command, Link, Replacement};
 use crate::chat::model::Image;
 use crate::chat::rich_text::{image_bytes_for, image_html, HtmlLength};
-use crate::chat::sanitize::{check_image, link_address};
+use crate::chat::sanitize::{check_image, link_address, CheckedImage};
 use crate::chat::suggestions::{self, Suggestion};
 use crate::chat::{markdown_to_html, plain_to_html};
 use crate::state::{ServerLimits, SettingsStore};
@@ -391,7 +391,7 @@ impl MessageBox {
     }
 
     fn attach(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        let Some((mime, width, height)) = check_image(&bytes) else {
+        let Some(CheckedImage { mime, width, height, .. }) = check_image(&bytes) else {
             tracing::warn!("an image rumble wrote itself is not one it can read");
             return;
         };
