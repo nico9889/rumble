@@ -26,6 +26,12 @@ read while its server was edited.
 | 2C Keychain | BR-18 (the rest): Keychain calls away from the interface thread | `secret_store.rs`, `servers.rs`, `identity/store.rs`, `ui/server_list.rs`, `ui/connecting.rs`, the two switches in `ui/settings.rs` |
 | 2B Roster and settings page | BR-17, BR-28 and BR-24 (the rest) | `state/roster.rs`, `ui/roster.rs`, `ui/settings.rs`, comments elsewhere |
 
+**Done** on 2026-12-22 (1009 tests). The chat keeps the last 1000 messages, 64 MiB of image files and 256 MiB of decoded images,
+and draws only what is in view. In a test build a chat of 1000 messages is drawn in 6 ms instead of 340, a tree of 1000 channels in
+25 instead of 320. All Keychain calls run one after the other away from the interface (`keychain.rs`). Tried on the official server
+1.5.517 and with GNOME Keyring, stopped in the middle of a request: the windows go on, Cancel works, and what was asked is done once
+it answers. Corrected after that: buttons outside the row of a server while connecting, and a text cut off in the edit dialog.
+
 ## Round 3: the two largest functions
 
 | Task | Findings | Files |

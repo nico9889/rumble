@@ -24,7 +24,7 @@ pub use generate::CertificateSubject;
 #[cfg(test)]
 pub use generate::generate_identity;
 pub use mumble_compat::{find_official_backup, import_official_backup};
-pub use store::{current_path, IdentityStore, MigratedIdentity, MigrationOutcome, StoredIdentity};
+pub use store::{current_path, is_keychain_backed, IdentityStore, Migrate, MigratedIdentity, StagedMigration, StoredIdentity};
 #[cfg(test)]
 pub use summary::CertificateSummary;
 pub use summary::{bounded, format_local, UserCertificate};

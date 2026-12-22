@@ -24,7 +24,7 @@
 
 mod finder;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -335,10 +335,6 @@ impl RosterView {
         self.selected
     }
 
-    fn channel_has_children(&self, channel_id: u32) -> bool {
-        channel_has_children(&self.roster, channel_id)
-    }
-
     fn visible_rows(&self) -> Vec<crate::state::Row> {
         let none = BTreeSet::new();
         let hidden = if self.show_hidden_channels { &none } else { &self.hidden_channels };
@@ -358,7 +354,7 @@ impl RosterView {
             self.selected,
             key,
             &self.collapsed,
-            |id| self.channel_has_children(id),
+            |id| self.roster.channels_with_contents().contains(&id),
             |kind| match kind {
                 RowKind::Channel(id) => self.roster.channels.get(&id).and_then(|c| c.parent),
                 RowKind::User(session) => self.roster.users.get(&session).map(|u| u.channel_id),
@@ -601,9 +597,8 @@ impl RosterView {
     /// Selects a row in the tree (STEP 5.5) — `ui::chat` calls this when a user clicks a sender's name
     /// or a channel badge in a message header, mirroring the original's `clientid:`/`channelid:` log
     /// links (`MainWindow::handleSpecialContextMenu`, `mumble/src/mumble/MainWindow.cpp`), which move
-    /// the tree's current index to the linked user/channel. Does *not* scroll the tree to reveal the
-    /// row — `visible_rows`/`uniform_list` have no such scroll-into-view hook yet, same limitation the
-    /// tree's own row clicks already have.
+    /// the tree's current index to the linked user/channel. Does *not* scroll the tree to the row, which
+    /// [`Self::reveal`] does.
     pub fn select(&mut self, kind: RowKind) {
         self.selected = Some(kind);
         // Asked now, so the row's context menu usually has its answer when it opens.
@@ -838,13 +833,11 @@ impl Render for RosterView {
         self.leave_ended_listening();
         self.search(cx);
         let rows = self.visible_rows();
-        let state = Rc::new(RowRenderState {
-            roster: self.roster.clone(),
-            selected: self.selected,
-            // A search looks into collapsed channels.
-            collapsed: if self.matches().is_some() { BTreeSet::new() } else { self.collapsed.clone() },
-            row_focus: self.row_focus.clone(),
-        });
+        let finder = self.finder_element(&rows, cx);
+        let tree = TreeFacts {
+            with_contents: self.roster.channels_with_contents(),
+            linked: self.roster.my_channel_id().map(|mine| self.roster.linked_with(mine)).unwrap_or_default(),
+        };
         let view = cx.entity();
 
         v_flex()
@@ -873,7 +866,7 @@ impl Render for RosterView {
             // F34 (STEP 9.8): no channel yet (not connected, connecting, or joining) shows what is going on
             // instead of a blank sidebar.
             .when(self.roster.channels.is_empty(), |el| el.child(empty_state_element(&crate::ui::connection_status::current(cx), cx)))
-            .children(self.finder_element(cx))
+            .children(finder)
             .when(!self.roster.channels.is_empty(), |el| el.child({
                 let net = self.net.clone();
                 // F06 (STEP 9.5): the list is keyboard-operable — see `init`'s bindings and `roster_nav`.
@@ -904,7 +897,7 @@ impl Render for RosterView {
                     });
                     let users = users.collect();
                     view.update(cx, |view, _| view.show_users(users));
-                    range.map(|ix| render_row(rows[ix], &state, view.clone(), net.clone(), cx)).collect::<Vec<_>>()
+                    range.map(|ix| render_row(rows[ix], &tree, view.clone(), net.clone(), cx)).collect::<Vec<_>>()
                 })
                 .track_scroll(&self.scroll_handle)
                 .flex_1()
@@ -938,7 +931,7 @@ pub(crate) struct RosterEmptyState {
 pub(crate) fn roster_empty_state(status: &crate::ui::connection_status::ConnectionStatus) -> RosterEmptyState {
     use crate::ui::connection_status::Phase;
     let waiting = |title: String, detail| RosterEmptyState { title, detail, offer_connect: false };
-    match &status.phase {
+    match status.shown_phase() {
         // A failure keeps its reason in the title bar; here it is simply "not connected".
         Phase::Idle | Phase::ConnectFailed { .. } | Phase::ConnectionLost { .. } => RosterEmptyState {
             title: "Not connected".to_string(),
@@ -1132,21 +1125,15 @@ fn disconnect_button(connected: bool, net: Rc<NetworkBridge>) -> Button {
         .tooltip("Disconnect")
         .accessibility_label("Disconnect")
         .disabled(!connected)
-        .on_click(move |_, _, _cx| net.disconnect())
+        .on_click(move |_, _, cx| crate::ui::connecting::disconnect(&net, cx))
 }
 
-/// Whether `channel_id` has users, listeners or sub-channels — i.e. whether collapsing it hides anything (F26).
-fn channel_has_children(roster: &Roster, channel_id: u32) -> bool {
-    roster.users.values().any(|u| u.channel_id == channel_id || u.listening_channels.contains_key(&channel_id)) || roster.channels.values().any(|c| c.parent == Some(channel_id))
-}
-
-/// Everything `render_row` reads from `RosterView`, snapshotted once per render (shared by every row of
-/// the `uniform_list` closure).
-struct RowRenderState {
-    roster: Roster,
-    selected: Option<RowKind>,
-    collapsed: BTreeSet<u32>,
-    row_focus: FocusHandle,
+/// What the rows need to know about the whole tree, found once for all of them.
+struct TreeFacts {
+    /// See [`Roster::channels_with_contents`].
+    with_contents: HashSet<u32>,
+    /// The channels linked with the local user's own.
+    linked: BTreeSet<u32>,
 }
 
 /// The accessible name of a channel row, with the states it shows.
@@ -1281,24 +1268,26 @@ fn transport_spoken(state: VoiceTransportState) -> Option<&'static str> {
     }
 }
 
-fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<RosterView>, net: Rc<NetworkBridge>, cx: &mut App) -> AnyElement {
-    let roster = &state.roster;
-    let is_selected = state.selected == Some(row.kind);
+fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>, net: Rc<NetworkBridge>, cx: &App) -> AnyElement {
+    let this = view.read(cx);
+    let roster = &this.roster;
+    let is_selected = this.selected == Some(row.kind);
     let indent = px(16.0 * row.depth as f32);
     let row_kind = row.kind;
-    let row_focus = is_selected.then(|| state.row_focus.clone());
+    let row_focus = is_selected.then(|| this.row_focus.clone());
 
     match row_kind {
-        RowKind::Listener { session, channel_id } => render_listener((session, channel_id), indent, state, view, net, cx),
+        RowKind::Listener { session, channel_id } => render_listener((session, channel_id), indent, view, net, cx),
         RowKind::Channel(channel_id) => {
             let name = roster.channel_display_name(channel_id).unwrap_or_default().to_string();
-            let has_children = channel_has_children(roster, channel_id);
-            let collapsed = state.collapsed.contains(&channel_id);
+            let has_children = tree.with_contents.contains(&channel_id);
+            // A search looks into collapsed channels.
+            let collapsed = this.matches().is_none() && this.collapsed.contains(&channel_id);
             // Only listed while "Show hidden channels" is on.
-            let hidden = view.read(cx).is_channel_hidden(channel_id);
+            let hidden = this.is_channel_hidden(channel_id);
             let channel = roster.channels.get(&channel_id);
             let locked = channel.is_some_and(Channel::is_locked);
-            let linked = roster.my_channel_id().is_some_and(|mine| roster.linked_with(mine).contains(&channel_id));
+            let linked = tree.linked.contains(&channel_id);
             let has_description = channel.is_some_and(|channel| channel.description.exists());
             let foreground = if hidden { cx.theme().muted_foreground } else { cx.theme().secondary_foreground };
             let list_item = ListItem::new(("roster-channel", channel_id as u64))
@@ -1368,11 +1357,7 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Hidden").build(window, cx))
                         })),
                 );
-            // STEP 8.1: right-click context menu. `ListItem` doesn't implement `InteractiveElement` (the
-            // git-pinned `gpui-component` revision's `ContextMenuExt` requires it, unlike the crates.io
-            // release — confirmed reading the vendored source directly), so the menu is attached to a
-            // wrapping `div()` instead, with the `ListItem` as its only child — see `ui::roster_actions::
-            // channel_menu`'s doc for the menu content itself.
+            // STEP 8.1: right-click context menu — see `ui::roster_actions::channel_menu`'s doc for its content.
             wrap_with_context_menu(("roster-channel-menu", channel_id as u64), list_item, row_focus, {
                 let view = view.clone();
                 let net = net.clone();
@@ -1385,7 +1370,7 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
             let talking = user.is_some_and(|u| u.talking.is_some());
             let voice_icon = user.and_then(|u| super::voice_icon(u.talking, roster.my_session == Some(session)));
             let status_icon = user.and_then(super::user_status_icon_path);
-            let prefs = view.read(cx).effective_local_prefs(cx, session, user.and_then(|u| u.cert_hash.as_deref()));
+            let prefs = this.effective_local_prefs(cx, session, user.and_then(|u| u.cert_hash.as_deref()));
             let row_label = user.map(|u| user_row_label(u, roster.my_session == Some(session), &prefs, roster.voice_transport)).unwrap_or_default();
             let avatar = user.and_then(|u| u.avatar.value()).map(|avatar| avatar.image().clone());
             let is_self = roster.my_session == Some(session);
@@ -1463,9 +1448,7 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                             )
                         }),
                 );
-            // STEP 8.1: right-click context menu — see the channel branch's own comment just above for
-            // why this wraps in a `div()` rather than chaining `.context_menu(...)` on the `ListItem`
-            // itself, and `ui::roster_actions::user_menu`'s doc for the menu content.
+            // STEP 8.1: right-click context menu — see `ui::roster_actions::user_menu`'s doc for its content.
             let row = wrap_with_context_menu(("roster-user-menu", session as u64), list_item, row_focus, {
                 let view = view.clone();
                 let net = net.clone();
@@ -1494,18 +1477,19 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
 fn render_listener(
     (session, channel_id): (u32, u32),
     indent: gpui::Pixels,
-    state: &RowRenderState,
     view: Entity<RosterView>,
     net: Rc<NetworkBridge>,
-    cx: &mut App,
+    cx: &App,
 ) -> AnyElement {
+    let this = view.read(cx);
+    let roster = &this.roster;
     let kind = RowKind::Listener { session, channel_id };
-    let is_selected = state.selected == Some(kind);
-    let is_self = state.roster.my_session == Some(session);
-    let name = state.roster.user_display_name(session).unwrap_or_default().to_string();
-    let channel = state.roster.channel_display_name(channel_id).unwrap_or_default();
+    let is_selected = this.selected == Some(kind);
+    let is_self = roster.my_session == Some(session);
+    let name = roster.user_display_name(session).unwrap_or_default().to_string();
+    let channel = roster.channel_display_name(channel_id).unwrap_or_default();
     // The server tells the volume of one's own listening only.
-    let volume = state.roster.my_listening_volume(channel_id).filter(|volume| is_self && *volume != 1.0);
+    let volume = roster.my_listening_volume(channel_id).filter(|volume| is_self && *volume != 1.0);
     let foreground = cx.theme().muted_foreground;
     let id = gpui::ElementId::Name(format!("roster-listener-{channel_id}-{session}").into());
     let list_item = ListItem::new(id.clone())
@@ -1540,7 +1524,7 @@ fn render_listener(
                 .child(div().italic().child(name))
                 .children(volume.map(|volume| super::volume_tag(volume, "Volume of this channel for me", cx))),
         );
-    let row_focus = is_selected.then(|| state.row_focus.clone());
+    let row_focus = is_selected.then(|| this.row_focus.clone());
     wrap_with_context_menu((id, "menu"), list_item, row_focus, move |menu, window, cx| {
         if is_self {
             roster_actions::listener_menu(menu, view.read(cx), &net, channel_id)
@@ -1557,10 +1541,7 @@ fn listener_row_label(name: &str, is_self: bool, channel: &str, volume: Option<f
     format!("{name}{you}, listening to {channel}{volume}")
 }
 
-/// The `div().id(...).w_full().context_menu(menu_fn).child(list_item)` shell both branches of
-/// `render_row` need — `ListItem` doesn't implement `InteractiveElement` (see either branch's own
-/// comment for why), so the menu has to attach to a wrapping `div()` instead of chaining
-/// `.context_menu(...)` directly on the `ListItem`.
+/// The shell around the `ListItem` of every row, which has the row's context menu.
 ///
 /// F06 (STEP 9.5): the selected row's shell also tracks `row_focus`, so the keyboard focus sits on the row
 /// whose menu Shift+F10 opens (GPUI Kit's `ShowContextMenu` acts on the focused element or its ancestors).
@@ -1645,7 +1626,7 @@ mod tests {
 
     fn nav(roster: &Roster, collapsed: &BTreeSet<u32>, selected: Option<RowKind>, key: RosterKey) -> NavOutcome {
         let rows: Vec<Row> = roster.visible_rows(RowFilters { collapsed, ..Default::default() });
-        roster_nav(&rows, selected, key, collapsed, |id| channel_has_children(roster, id), |kind| match kind {
+        roster_nav(&rows, selected, key, collapsed, |id| roster.channels_with_contents().contains(&id), |kind| match kind {
             RowKind::Channel(id) => roster.channels.get(&id).and_then(|c| c.parent),
             RowKind::User(session) => roster.users.get(&session).map(|u| u.channel_id),
             RowKind::Listener { channel_id, .. } => Some(channel_id),
@@ -2036,5 +2017,41 @@ mod tests {
 
         let anna = Reach { users: names(&["Anna"]), ..Default::default() };
         assert_eq!(transmit_indicator(TransmitMode::Ptt, None, Silence::Muted, Some(&anna), false).label, "Muted");
+    }
+
+    /// A search shows the rows in collapsed channels too, and says when there is nothing to show.
+    #[gpui::test]
+    async fn a_search_opens_collapsed_channels_and_says_when_it_finds_nothing(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(crate::ui::init);
+        let dir = std::env::temp_dir().join(format!("rumble-roster-search-test-{}", std::process::id()));
+        cx.update(|cx| cx.set_global(SettingsStore::at(dir.join("settings.toml"))));
+        let holder: Rc<RefCell<Option<Entity<RosterView>>>> = Rc::new(RefCell::new(None));
+        let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
+        let (_root, cx) = {
+            let holder = holder.clone();
+            cx.add_window_view(move |window, cx| {
+                let view = cx.new(|cx| {
+                    let mut view = RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx);
+                    view.roster = roster();
+                    view.roster.apply_user_state(&UserState { session: Some(2), comment: Some("hi".into()), ..Default::default() });
+                    view.set_collapsed(1, true);
+                    view
+                });
+                *holder.borrow_mut() = Some(view.clone());
+                Root::new(view, window, cx)
+            })
+        };
+        let view = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let bob = "details-icon-User(2)";
+        assert!(cx.debug_bounds(bob).is_none(), "his channel is collapsed");
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_finder(window, cx)));
+        cx.simulate_input("bob");
+        assert!(cx.debug_bounds(bob).is_some());
+        assert!(cx.debug_bounds("roster-finder-nothing").is_none());
+        cx.simulate_input("x");
+        assert!(cx.debug_bounds("roster-finder-nothing").is_some());
+        assert!(cx.debug_bounds("roster-collapse-0").is_none());
     }
 }

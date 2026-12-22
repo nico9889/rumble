@@ -20,6 +20,7 @@ mod audio;
 mod chat;
 mod config_file;
 mod identity;
+mod keychain;
 mod migration;
 mod net;
 mod notify;
@@ -71,11 +72,14 @@ fn fires_while_writing(combo: &state::KeyCombo) -> bool {
 /// blocks startup: any failure (no home directory, a write error) is logged and otherwise ignored, same
 /// "never let setup fail the whole app" precedent as `SoundEngine::new`/`audio::AudioController::open`.
 fn ensure_default_identity(cx: &mut App) {
-    let Ok(store) = identity::IdentityStore::open() else { return };
+    let Ok(store) = keychain::identity_store(cx) else { return };
     let Ok(existing) = store.list() else { return };
     if !existing.is_empty() {
         return;
     }
+    // The Keychain could ask the user something before there is a window. When the Settings window opens, the key moves there
+    // if the user wants it there.
+    store.set_use_keychain(false);
     match store.generate("rumble", identity::CertificateSubject::default()) {
         Ok(stored) => {
             let settings = cx.global_mut::<state::SettingsStore>();
@@ -373,8 +377,7 @@ impl Render for RumbleWindow {
                 }
             })
             // STEP 9: general local-shortcut dispatch, only while this window has keyboard focus —
-            // `gpui` 0.2.2 has no global-hotkey API (verified: no `global_shortcut`/`hotkey` anywhere in
-            // its source), so true system-wide bindings are out of scope (PLAN.md's STEP 12).
+            // `gpui` has no global-hotkey API, so true system-wide bindings are out of scope (PLAN.md's STEP 12).
             // **Confirmed live on Wayland** (STEP 6b, still true): a key genuinely isn't delivered at
             // all while the window is unfocused — not a `rumble`/`gpui` bug but Wayland's own security
             // model. Every binding is read fresh from `SettingsStore` on every event (not cached) so a
@@ -484,9 +487,9 @@ fn connection_status_element(
     use gpui_component::{ActiveTheme, Icon, IconName, Sizable};
 
     let line = status.status_line(channel)?;
-    let connecting = status.phase == ui::connection_status::Phase::Connecting;
+    let connecting = *status.shown_phase() == ui::connection_status::Phase::Connecting;
     let reconnection = status.reconnection_line(std::time::Instant::now());
-    let waiting = matches!(status.phase, ui::connection_status::Phase::Reconnecting { next_attempt: Some(_), .. });
+    let waiting = matches!(status.shown_phase(), ui::connection_status::Phase::Reconnecting { next_attempt: Some(_), .. });
     let bridge_for_reconnect = net_bridge.clone();
     let error = status.error().map(str::to_string);
     Some(
@@ -525,11 +528,12 @@ fn connection_status_element(
             })
             .when(connecting || reconnection.is_some(), |this| {
                 this.child(Button::new("cancel-connect").small().label("Cancel").on_click(move |_, _, cx| {
-                    net_bridge.disconnect();
                     // A reconnection ends with the event that `disconnect` causes; without it, that event would sound
                     // like a second disconnection.
                     if connecting {
-                        ui::connection_status::cancel(cx);
+                        ui::connecting::cancel(&net_bridge, cx);
+                    } else {
+                        net_bridge.disconnect();
                     }
                 }))
             })
@@ -725,7 +729,7 @@ fn main() {
             },
         );
 
-        // `gpui-pre` 0.3.16 opens the window from a task, so everything that needs it waits here.
+        // `gpui` opens the window from a task, so everything that needs it waits here.
         cx.spawn(async move |cx| {
             let window_handle = match main_window.await {
                 Ok(handle) => handle,
@@ -786,7 +790,7 @@ fn main() {
                 // how it's answered below — a canceled close still means the user was looking at *this* size a
                 // moment ago) and, while connected, asks for confirmation before actually disconnecting and
                 // quitting — simplified from the original's 5-way "Quit behavior" (see `Settings::
-                // confirm_quit_while_connected`'s own doc for why). `gpui` 0.2.2's `on_should_close` is
+                // confirm_quit_while_connected`'s own doc for why). `gpui`'s `on_should_close` is
                 // synchronous (`Fn(&mut Window, &mut App) -> bool`, no room for an async dialog round-trip
                 // inside it) — the actual pattern is cancel-then-reopen-via-dialog: return `false` here to stop
                 // this close attempt, open a confirmation `AlertDialog` as a side effect, and let its own
@@ -1202,7 +1206,7 @@ fn main() {
                             let (sound, text) = chat.update(cx, |view, cx| {
                                 let sound = view.push_incoming(&text_message, sender_name.clone());
                                 cx.notify();
-                                (sound, view.log().messages.last().map(|message| message.document.to_plain_text()))
+                                (sound, view.log().messages.back().map(|message| message.document.to_plain_text()))
                             });
                             let kind = if sound == SoundEvent::PrivateTextMessage { NoticeKind::PrivateMessage } else { NoticeKind::ChannelMessage };
                             let place = text_message.channel_id.first().or(text_message.tree_id.first());

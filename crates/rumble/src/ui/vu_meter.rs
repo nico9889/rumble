@@ -42,10 +42,14 @@
 //! and threshold/peak-hold markers it doesn't support are composed on top as thin absolutely-positioned
 //! overlays, the smallest addition that covers what `Progress` alone doesn't.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{div, prelude::*, px, relative, Context, Hsla, IntoElement, Render, SharedString, Styled, Window};
+use gpui::{
+    canvas, div, prelude::*, px, relative, size, App, AvailableSpace, Bounds, ContentMask, Context, Entity, Hsla, IntoElement, Pixels, Render, SharedString, Styled, Window,
+};
 use gpui_component::progress::Progress;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 
@@ -183,6 +187,7 @@ impl Render for VuMeter {
         };
 
         v_flex()
+            .debug_selector(|| "vu-meter".to_string())
             .gap_2()
             .child(labeled_bar("Mic level", mic_level, bar_track("vu-mic", "Mic level".into(), mic_level, mic_color, Some(mic_hold), cx.theme().foreground)))
             .child(match (vad, vad_threshold) {
@@ -202,6 +207,72 @@ impl Render for VuMeter {
                     .child("Voice activity: only shown in \"Voice activation\" transmit mode.")
                     .into_any_element(),
             })
+    }
+}
+
+/// The place of a meter in a page that does not contain it.
+///
+/// gpui draws every view that contains a changed one, so a meter inside a page would have the whole page drawn at each
+/// tick. Instead the page only keeps the space ([`Self::reserve`]), and the view that contains the page draws the meter
+/// there, after it ([`Self::fill`]).
+#[derive(Clone, Default)]
+pub struct MeterPlace {
+    /// What the meter needed when it was last drawn.
+    height: Rc<Cell<Pixels>>,
+    spot: Rc<RefCell<Option<Spot>>>,
+}
+
+/// Where the page was last drawn with the space on screen, and how things look there.
+#[derive(Clone)]
+struct Spot {
+    bounds: Bounds<Pixels>,
+    mask: ContentMask<Pixels>,
+    text_color: Hsla,
+}
+
+impl MeterPlace {
+    /// The page is about to be drawn, perhaps without the space.
+    pub fn clear(&self) {
+        self.spot.take();
+    }
+
+    /// The space for the meter.
+    pub fn reserve(&self) -> impl IntoElement + use<> {
+        let spot = self.spot.clone();
+        let note_spot = canvas(
+            move |bounds, window, _| {
+                *spot.borrow_mut() = Some(Spot { bounds, mask: window.content_mask(), text_color: window.text_style().color });
+            },
+            |_, (), _, _| {},
+        );
+        div().debug_selector(|| "vu-meter-place".to_string()).w_full().h(self.height.get()).child(note_spot.size_full())
+    }
+
+    /// Draws `meter` in the space, if there is one on screen. `page` is told when it needs another height.
+    pub fn fill<Page: 'static>(&self, meter: Entity<VuMeter>, page: Entity<Page>) -> impl IntoElement + use<Page> {
+        let place = self.clone();
+        canvas(
+            move |_, window, cx| {
+                let Spot { bounds, mask, text_color } = place.spot.borrow().clone()?;
+                let mut meter = div().w_full().text_color(text_color).child(meter).into_any_element();
+                let needed = window.with_content_mask(Some(mask), |window| {
+                    let available = size(AvailableSpace::Definite(bounds.size.width), AvailableSpace::MinContent);
+                    let needed = meter.layout_as_root(available, window, cx);
+                    meter.prepaint_at(bounds.origin, window, cx);
+                    needed
+                });
+                if place.height.replace(needed.height) != needed.height {
+                    cx.defer(move |cx: &mut App| page.update(cx, |_, cx| cx.notify()));
+                }
+                Some((meter, mask))
+            },
+            |_, drawn, window, cx| {
+                if let Some((mut meter, mask)) = drawn {
+                    window.with_content_mask(Some(mask), |window| meter.paint(window, cx));
+                }
+            },
+        )
+        .absolute()
     }
 }
 

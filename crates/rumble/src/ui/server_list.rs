@@ -21,11 +21,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, size, AnyElement, App, Bounds, Context, Entity, IntoElement, Render, SharedString, Styled, Task, Window, WindowBounds,
+    div, prelude::*, px, size, AnyElement, AnyWindowHandle, App, Bounds, Context, Entity, IntoElement, Render, SharedString, Styled, Task, WeakEntity, Window, WindowBounds,
     WindowDecorations, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::dialog::{DialogButtonProps, DialogFooter};
+use gpui_component::dialog::DialogFooter;
 use gpui_component::input::{Input, InputState};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Root, Sizable, TitleBar, WindowExt};
@@ -34,10 +34,11 @@ use zeroize::Zeroizing;
 
 use crate::identity::StoredIdentity;
 use crate::net::{NetworkBridge, ServerAddress, ServerStatus};
-use crate::servers::{self, AccessTokens, Favorite, NewFavorite, PasswordChange};
+use crate::keychain;
+use crate::servers::{self, Favorite, NewFavorite, PasswordChange, SavedSecret};
 use crate::state::{Settings, SettingsStore};
-use crate::ui::connecting;
-use crate::ui::connection_status::{self, ConnectTarget};
+use crate::ui::connecting::{self, Change, Destination, OpenDialog, Withdrawal};
+use crate::ui::connection_status::{self, ConnectTarget, Preparation};
 use crate::ui::single_window::SingleWindow;
 
 type ServerListWindowState = SingleWindow<ServerListWindow, Root>;
@@ -83,6 +84,8 @@ pub(crate) fn window(cx: &mut App) -> Option<gpui::WindowHandle<Root>> {
 struct ServerListWindow {
     net_bridge: Rc<NetworkBridge>,
     last_error: Option<String>,
+    /// The favorites that wait for the Keychain to be removed.
+    removing: BTreeSet<String>,
     /// The servers being asked, and what they answered last. A server not in `answers` did not have the time yet.
     watched: BTreeSet<ServerAddress>,
     answers: HashMap<ServerAddress, ServerStatus>,
@@ -102,6 +105,7 @@ impl ServerListWindow {
         let mut this = Self {
             net_bridge,
             last_error: None,
+            removing: BTreeSet::new(),
             watched: BTreeSet::new(),
             answers: HashMap::new(),
             _watch: None,
@@ -134,12 +138,42 @@ impl ServerListWindow {
         });
         self.watched = servers;
     }
+}
 
-    /// UX-03: the row then shows "Connecting…" with a Cancel button until the attempt ends; a failure is shown at the
-    /// top of this window (where Connect was clicked), not only in the main chat log.
-    fn connect_to(&mut self, favorite: &Favorite, cx: &mut App) {
-        self.last_error = connect_favorite(favorite, &self.net_bridge, cx).err();
-    }
+/// UX-03: the row then shows "Connecting…" with a Cancel button until the attempt ends; a failure is shown at the
+/// top of this window (where Connect was clicked), not only in the main chat log.
+fn connect_to(list: &Entity<ServerListWindow>, id: String, cx: &mut App) {
+    let net_bridge = list.update(cx, |this, cx| {
+        this.last_error = None;
+        cx.notify();
+        this.net_bridge.clone()
+    });
+    let list = list.downgrade();
+    connecting::connect(Destination::Saved(id), &net_bridge, cx, move |started, cx| {
+        // The window may be closed by now; the status tells the main one.
+        let _ = list.update(cx, |this, cx| {
+            this.last_error = started.err();
+            cx.notify();
+        });
+    });
+}
+
+fn remove(list: &Entity<ServerListWindow>, id: String, cx: &mut App) {
+    list.update(cx, |this, cx| {
+        this.removing.insert(id.clone());
+        cx.notify();
+    });
+    let list = list.downgrade();
+    connecting::remove_favorite(&id.clone(), cx, move |removed, cx| {
+        if let Err(e) = &removed {
+            tracing::warn!("{e}");
+        }
+        let _ = list.update(cx, |this, cx| {
+            this.removing.remove(&id);
+            this.last_error = removed.err();
+            cx.notify();
+        });
+    });
 }
 
 /// The saved servers, unless the user does not want to show them their address. With Force TCP mode nothing is sent
@@ -147,17 +181,6 @@ impl ServerListWindow {
 fn servers_to_ask(settings: &Settings) -> BTreeSet<ServerAddress> {
     let favorites = settings.favorites.iter().filter(|_| settings.ping_saved_servers && !settings.force_tcp);
     favorites.map(|favorite| (favorite.host.clone(), favorite.port)).collect()
-}
-
-fn connect_favorite(favorite: &Favorite, net_bridge: &NetworkBridge, cx: &mut App) -> Result<(), String> {
-    let password = connecting::favorites_store(cx).resolve_password(favorite).map_err(|e| format!("Unable to read the saved password: {e}"))?;
-    // Without its tokens the server only keeps some channels closed, and the dialog to replace them needs a connection.
-    let tokens = connecting::favorites_store(cx).resolve_tokens(favorite).unwrap_or_else(|e| {
-        tracing::warn!("connecting without the saved access tokens, which cannot be read: {e}");
-        AccessTokens::default()
-    });
-    let server = favorite.clone().with_password(None);
-    connecting::connect(ConnectTarget { tokens, ..ConnectTarget::new(server) }, password, net_bridge, cx)
 }
 
 impl Render for ServerListWindow {
@@ -190,7 +213,8 @@ impl Render for ServerListWindow {
                             .children(sorted.into_iter().map(|favorite| {
                                 let connecting = status.is_connecting_to(&favorite.id);
                                 let answer = self.answers.get(&(favorite.host.clone(), favorite.port)).copied();
-                                favorite_row(favorite, answer, connecting, entity.clone(), cx)
+                                let removing = self.removing.contains(&favorite.id);
+                                favorite_row(favorite, answer, connecting, removing, entity.clone(), cx)
                             })),
                     )
                     .child(
@@ -205,7 +229,7 @@ impl Render for ServerListWindow {
 /// The failure of the last attempt started from this window, as one line for the top of the window (UX-03).
 /// A connection that was up and later lost is not shown here: this window is about connecting.
 fn connect_failure_message(status: &connection_status::ConnectionStatus) -> Option<String> {
-    match &status.phase {
+    match status.shown_phase() {
         connection_status::Phase::ConnectFailed { reason } => {
             let server = status.target.as_ref().map_or("the server", |t| t.server.name.as_str());
             Some(format!("Couldn't connect to {server}: {reason}"))
@@ -226,7 +250,7 @@ fn inline_error(message: String, cx: &App) -> impl IntoElement {
         .child(div().flex_1().min_w_0().text_color(cx.theme().foreground).child(message))
 }
 
-fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bool, entity: Entity<ServerListWindow>, cx: &App) -> impl IntoElement {
+fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bool, removing: bool, entity: Entity<ServerListWindow>, cx: &App) -> impl IntoElement {
     let id_for_remove = favorite.id.clone();
     let favorite_for_edit = favorite.clone();
     let entity_for_connect = entity.clone();
@@ -239,8 +263,11 @@ fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bo
         .justify_between()
         .child(
             v_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .gap_0p5()
-                .child(div().child(favorite.name.clone()))
+                .child(div().truncate().child(favorite.name.clone()))
                 .child(
                     h_flex()
                         .gap_3()
@@ -253,10 +280,10 @@ fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bo
         )
         .child(
             h_flex()
+                .flex_none()
                 .gap_1()
                 .when(connecting, |this| {
-                    // UX-03: while this favorite's attempt runs, the row says so and offers Cancel instead of
-                    // a second Connect.
+                    // UX-03: while this favorite's attempt runs, the row says so and offers only Cancel.
                     let entity_for_cancel = entity.clone();
                     this.child(
                         Button::new(format!("connecting-{}", favorite_for_edit.id))
@@ -267,48 +294,38 @@ fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bo
                             .disabled(true),
                     )
                     .child(Button::new(format!("cancel-{}", favorite_for_edit.id)).small().label("Cancel").on_click(move |_, _, cx| {
-                        entity_for_cancel.update(cx, |this, cx| {
-                            this.net_bridge.disconnect();
-                            connection_status::cancel(cx);
-                            cx.notify();
-                        });
+                        let net_bridge = entity_for_cancel.read(cx).net_bridge.clone();
+                        connecting::cancel(&net_bridge, cx);
                     }))
                 })
                 .when(!connecting, |this| {
-                    this.child(Button::new(format!("connect-{}", favorite.id)).small().primary().label("Connect").on_click(move |_, _, cx| {
-                        entity_for_connect.update(cx, |this, cx| {
-                            this.connect_to(&favorite, cx);
-                            cx.notify();
+                    this.child(Button::new(format!("connect-{}", favorite.id)).small().primary().label("Connect").disabled(removing).on_click(move |_, _, cx| {
+                        connect_to(&entity_for_connect, favorite.id.clone(), cx);
+                    }))
+                    .child(Button::new(format!("edit-{}", favorite_for_edit.id)).small().label("Edit").disabled(removing).on_click(move |_, window, cx| {
+                        let net_bridge = entity.read(cx).net_bridge.clone();
+                        open_favorite_dialog(FavoriteDialog::Edit(favorite_for_edit.clone()), net_bridge, window, cx);
+                    }))
+                    .child(Button::new(format!("remove-{id_for_remove}")).small().danger().label("Remove").loading(removing).disabled(removing).on_click(move |_, window, cx| {
+                        let id_for_remove = id_for_remove.clone();
+                        let name = name.clone();
+                        let entity_for_remove = entity_for_remove.clone();
+                        window.open_alert_dialog(cx, move |alert, _, _| {
+                            alert
+                                .title("Remove favorite?")
+                                .description(format!("This removes '{name}' and its saved password, if any. This cannot be undone."))
+                                .show_cancel(true)
+                                .on_ok({
+                                    let id_for_remove = id_for_remove.clone();
+                                    let entity_for_remove = entity_for_remove.clone();
+                                    move |_, _, cx| {
+                                        remove(&entity_for_remove, id_for_remove.clone(), cx);
+                                        true
+                                    }
+                                })
                         });
                     }))
-                })
-                .child(Button::new(format!("edit-{}", favorite_for_edit.id)).small().label("Edit").on_click(move |_, window, cx| {
-                    let net_bridge = entity.read(cx).net_bridge.clone();
-                    open_favorite_dialog(FavoriteDialog::Edit(favorite_for_edit.clone()), net_bridge, window, cx);
-                }))
-                .child(Button::new(format!("remove-{id_for_remove}")).small().danger().label("Remove").on_click(move |_, window, cx| {
-                    let id_for_remove = id_for_remove.clone();
-                    let name = name.clone();
-                    let entity_for_remove = entity_for_remove.clone();
-                    window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert
-                            .title("Remove favorite?")
-                            .description(format!("This removes '{name}' and its saved password, if any. This cannot be undone."))
-                            .show_cancel(true)
-                            .on_ok({
-                                let id_for_remove = id_for_remove.clone();
-                                let entity_for_remove = entity_for_remove.clone();
-                                move |_, _, cx| {
-                                    let removed = connecting::remove_favorite(&id_for_remove, cx);
-                                    entity_for_remove.update(cx, |this, cx| {
-                                        this.last_error = removed.err();
-                                        cx.notify();
-                                    });
-                                    true
-                                }
-                            })
-                    });
-                })),
+                }),
         )
 }
 
@@ -345,6 +362,23 @@ fn latency_text(latency: Duration) -> String {
 
 const DEFAULT_MUMBLE_PORT: u16 = 64738;
 
+/// What the form knows of the password that is saved.
+enum SavedPassword {
+    /// `None` if there is none.
+    Known(Option<Zeroizing<String>>),
+    /// The Keychain has not answered yet.
+    Reading,
+    /// It exists and could not be read: an empty field does not mean that it should go.
+    Unreadable,
+}
+
+/// What a submitted form waits for.
+enum Work {
+    Saving(Withdrawal),
+    /// Over when the connection status does not know this attempt any more.
+    Connecting(Preparation),
+}
+
 /// The add/edit favorite dialog's own state — a proper `Render` entity (not a bare closure) so its
 /// `Input` fields and the identity-picker row list can update themselves independently of the dialog's
 /// own re-render, same reasoning as `ui::keystroke_capture::KeystrokeCapture`/`ui::vu_meter::VuMeter`.
@@ -364,8 +398,10 @@ struct FavoriteForm {
     port_input: Entity<InputState>,
     username_input: Entity<InputState>,
     password_input: Entity<InputState>,
-    /// The saved password exists and could not be read: an empty field does not mean that it should go.
-    password_unreadable: bool,
+    saved_password: SavedPassword,
+    dialog: Option<OpenDialog>,
+    work: Option<Work>,
+    _status: gpui::Subscription,
     /// STEP 9.5 (review F15): why the last Add/Save was refused, shown under the field it is about.
     error: Option<FormError>,
 }
@@ -410,14 +446,19 @@ fn validate_favorite(name: &str, host: &str, port: &str) -> Result<(String, Stri
     Ok((name, host.to_string(), port))
 }
 
+/// What the empty password field says.
+fn password_placeholder(saved: &SavedPassword) -> &'static str {
+    if matches!(saved, SavedPassword::Reading) { "Waiting for the system Keychain" } else { "Password (optional)" }
+}
+
 impl FavoriteForm {
     /// `initial` fills the fields; `None` for an empty form.
-    fn new(identities: Vec<StoredIdentity>, initial: Option<NewFavorite>, password_unreadable: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(identities: Vec<StoredIdentity>, initial: Option<NewFavorite>, saved_password: SavedPassword, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let host_input = cx.new(|cx| InputState::new(window, cx).placeholder("Host"));
         let port_input = cx.new(|cx| InputState::new(window, cx).placeholder("Port"));
         let username_input = cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
-        let password_input = cx.new(|cx| InputState::new(window, cx).placeholder("Password (optional)").masked(true));
+        let password_input = cx.new(|cx| InputState::new(window, cx).placeholder(password_placeholder(&saved_password)).masked(true));
 
         if let Some(initial) = &initial {
             name_input.update(cx, |i, cx| i.set_value(SharedString::from(initial.name.clone()), window, cx));
@@ -441,7 +482,10 @@ impl FavoriteForm {
             port_input,
             username_input,
             password_input,
-            password_unreadable,
+            saved_password,
+            dialog: None,
+            work: None,
+            _status: connection_status::observe(cx),
             error: None,
         }
     }
@@ -465,25 +509,115 @@ impl FavoriteForm {
         })
     }
 
-    /// What saving `server`, from this form, does with the saved password.
+    /// What saving `server`, from this form, does with the saved password. One that the user did not touch stays: it may have
+    /// changed meanwhile, and there is no need to ask the Keychain.
     fn password_change(&self, server: &NewFavorite) -> PasswordChange {
-        if self.password_unreadable && server.password.is_none() { PasswordChange::Keep } else { PasswordChange::Replace }
+        let untouched = match &self.saved_password {
+            SavedPassword::Known(password) => server.id.is_some() && *password == server.password,
+            SavedPassword::Reading => true,
+            SavedPassword::Unreadable => server.password.is_none(),
+        };
+        if untouched { PasswordChange::Keep } else { PasswordChange::Replace }
     }
 
-    /// Runs `submit` with a valid form. Returns whether the dialog may close; if not, the form says what to fix.
-    fn submit(form: &Entity<Self>, cx: &mut App, submit: impl FnOnce(NewFavorite, &mut App) -> Result<(), String>) -> bool {
-        let error = match form.read(cx).values(cx) {
-            Ok(server) => match submit(server, cx) {
-                Ok(()) => return true,
-                Err(message) => FormError { field: FormField::Whole, message: message.into() },
-            },
-            Err(error) => error,
+    /// The Keychain answered.
+    fn password_read(&mut self, saved: SavedPassword, window: &mut Window, cx: &mut Context<Self>) {
+        self.password_input.update(cx, |input, cx| {
+            input.set_placeholder(password_placeholder(&saved), window, cx);
+            if let SavedPassword::Known(Some(password)) = &saved {
+                input.set_value(SharedString::from(password.to_string()), window, cx);
+            }
+        });
+        self.saved_password = saved;
+        cx.notify();
+    }
+
+    fn is_saving(&self) -> bool {
+        matches!(self.work, Some(Work::Saving(_)))
+    }
+
+    fn is_connecting(&self, cx: &App) -> bool {
+        matches!(self.work, Some(Work::Connecting(preparation)) if connection_status::current(cx).is_preparing(preparation))
+    }
+
+    /// The server in the form, if it is valid and nothing is being done with it already. An invalid form says what to fix
+    /// (STEP 9.5, F15).
+    fn submitted(form: &Entity<Self>, cx: &mut App) -> Option<NewFavorite> {
+        if form.read(cx).is_saving() || form.read(cx).is_connecting(cx) {
+            return None;
+        }
+        let server = form.read(cx).values(cx);
+        form.update(cx, |form, cx| {
+            cx.notify();
+            match server {
+                Ok(server) => {
+                    form.error = None;
+                    Some(server)
+                }
+                Err(error) => {
+                    form.error = Some(error);
+                    None
+                }
+            }
+        })
+    }
+
+    /// What was asked in the form is done, and it closes, or it says why not.
+    fn finished(form: &WeakEntity<Self>, result: Result<(), String>, cx: &mut App) {
+        let Some(form) = form.upgrade() else {
+            if let Err(e) = result {
+                tracing::warn!("after the dialog of a server was closed: {e}");
+            }
+            return;
         };
         form.update(cx, |form, cx| {
-            form.error = Some(error);
+            form.work = None;
+            match (result, form.dialog) {
+                (Ok(()), Some(dialog)) => dialog.close(cx),
+                (Ok(()), None) => {}
+                (Err(message), _) => form.error = Some(FormError { field: FormField::Whole, message: message.into() }),
+            }
             cx.notify();
         });
-        false
+    }
+
+    /// Saves the server. `kept` is the server the user is connected to, if it is about that one.
+    fn save(form: &Entity<Self>, kept: Option<Rc<NewFavorite>>, cx: &mut App) {
+        let Some(server) = Self::submitted(form, cx) else { return };
+        let password = form.read(cx).password_change(&server);
+        let tokens = kept.as_ref().and_then(|_| connection_status::current(cx).target).map(|target| target.tokens).filter(|tokens| !tokens.is_empty());
+        let withdrawal = Withdrawal::default();
+        form.update(cx, |form, _| form.work = Some(Work::Saving(withdrawal.clone())));
+        let weak = form.downgrade();
+        let change = Change::Save { server, password, tokens: tokens.clone() };
+        connecting::change_favorite(change, withdrawal, cx, move |saved, cx| {
+            if let (Ok(favorite), Some(kept)) = (&saved, kept) {
+                connecting::now_saved_as(favorite, &kept, &tokens.unwrap_or_default(), cx);
+            }
+            Self::finished(&weak, saved.map(|_| ()), cx);
+        });
+    }
+
+    /// Connects without saving the server.
+    fn connect(form: &Entity<Self>, net_bridge: &Rc<NetworkBridge>, cx: &mut App) {
+        let Some(server) = Self::submitted(form, cx) else { return };
+        let password = server.password.clone();
+        let weak = form.downgrade();
+        let destination = Destination::Entered(ConnectTarget::new(server), password);
+        let preparation = connecting::connect(destination, net_bridge, cx, move |started, cx| Self::finished(&weak, started, cx));
+        if let Some(preparation) = preparation {
+            form.update(cx, |form, _| form.work = Some(Work::Connecting(preparation)));
+        }
+    }
+
+    /// The user closes the dialog: what it waits for is not wanted any more.
+    fn give_up(form: &Entity<Self>, cx: &mut App) {
+        if form.read(cx).is_connecting(cx) {
+            connection_status::stop_preparing(cx);
+        }
+        if let Some(Work::Saving(withdrawal)) = &form.read(cx).work {
+            withdrawal.withdraw();
+        }
     }
 
     /// The validation message for `field`, if the last Add/Save was refused because of it.
@@ -565,6 +699,7 @@ impl Render for FavoriteForm {
             );
         }
 
+        let reading = matches!(self.saved_password, SavedPassword::Reading);
         form = form
             .child(v_flex().gap_1().child(div().text_sm().child("Name")).child(Input::new(&self.name_input)))
             .child(
@@ -583,11 +718,13 @@ impl Render for FavoriteForm {
             )
             .child(v_flex().gap_1().child(div().text_sm().child("Username")).child(Input::new(&self.username_input)))
             // UX-05 (STEP 9.5): GPUI Kit's own eye toggle, named "Show password"/"Hide password".
-            .child(v_flex().gap_1().child(div().text_sm().child("Password")).child(Input::new(&self.password_input).mask_toggle()).when(
-                self.password_unreadable,
-                |this| {
-                    let warning = "The saved password cannot be read from the system Keychain. It stays saved unless you enter another one.";
-                    this.child(div().text_sm().text_color(crate::ui::colors::status_text(cx.theme().danger, cx)).child(warning))
+            .child(v_flex().gap_1().child(div().text_sm().child("Password")).child(Input::new(&self.password_input).mask_toggle().disabled(reading)).map(
+                |this| match self.saved_password {
+                    SavedPassword::Known(_) | SavedPassword::Reading => this,
+                    SavedPassword::Unreadable => {
+                        let warning = "The saved password cannot be read from the system Keychain. It stays saved unless you enter another one.";
+                        this.child(div().text_sm().text_color(crate::ui::colors::status_text(cx.theme().danger, cx)).child(warning))
+                    }
                 },
             ));
 
@@ -610,29 +747,44 @@ pub(crate) enum FavoriteDialog {
 }
 
 pub(crate) fn open_favorite_dialog(purpose: FavoriteDialog, net_bridge: Rc<NetworkBridge>, window: &mut Window, cx: &mut App) {
+    open_favorite_form(purpose, net_bridge, window, cx);
+}
+
+fn open_favorite_form(purpose: FavoriteDialog, net_bridge: Rc<NetworkBridge>, window: &mut Window, cx: &mut App) -> Entity<FavoriteForm> {
     // Listed fresh every time: an identity may have been created since the window opened.
-    let identities = connecting::list_identities();
+    let identities = connecting::list_identities(cx);
     let (title, save_label) = match &purpose {
         FavoriteDialog::Edit(_) => ("Edit favorite", "Save"),
         FavoriteDialog::Add | FavoriteDialog::Keep(_) => ("Add favorite", "Add"),
     };
     // An empty form can also connect without saving, and looks for a link on the clipboard.
     let is_new = matches!(purpose, FavoriteDialog::Add);
-    let keeps_current = matches!(purpose, FavoriteDialog::Keep(_));
-    let mut password_unreadable = false;
+    let mut kept = None;
+    let mut saved_password = SavedPassword::Known(None);
+    let mut to_read = None;
     let initial = match purpose {
         FavoriteDialog::Add => None,
         FavoriteDialog::Edit(favorite) => {
-            let password = connecting::favorites_store(cx).resolve_password(&favorite).unwrap_or_else(|e| {
-                tracing::warn!("failed to resolve saved password while opening the edit dialog: {e}");
-                password_unreadable = true;
-                None
-            });
+            let password = match &favorite.password {
+                SavedSecret::None => None,
+                SavedSecret::Plaintext(password) => Some(Zeroizing::new(password.clone())),
+                SavedSecret::Keychain => {
+                    to_read = Some(favorite.id.clone());
+                    None
+                }
+            };
+            saved_password = if to_read.is_some() { SavedPassword::Reading } else { SavedPassword::Known(password.clone()) };
             Some(favorite.with_password(password))
         }
-        FavoriteDialog::Keep(server) => Some(NewFavorite::clone(&server)),
+        FavoriteDialog::Keep(server) => {
+            kept = Some(server.clone());
+            Some(NewFavorite::clone(&server))
+        }
     };
-    let form = cx.new(|cx| FavoriteForm::new(identities, initial, password_unreadable, window, cx));
+    let form = cx.new(|cx| FavoriteForm::new(identities, initial, saved_password, window, cx));
+    if let Some(id) = to_read {
+        read_password(id, form.downgrade(), window.window_handle(), cx);
+    }
 
     // STEP 8 fix: the clipboard check used to run synchronously inside `FavoriteForm::new`, i.e. before
     // "Add Favorite..." could open the dialog at all. `gpui_linux`'s Wayland clipboard read
@@ -659,66 +811,80 @@ pub(crate) fn open_favorite_dialog(purpose: FavoriteDialog, net_bridge: Rc<Netwo
         .detach();
     }
 
-    // An `AlertDialog`: a plain `Dialog` renders no visible button unless it is given a footer.
-    window.open_alert_dialog(cx, move |alert, _window, _cx| {
+    // An `AlertDialog` with buttons of its own, which show what the form waits for.
+    let id = window.open_alert_dialog(cx, {
         let form = form.clone();
-        let save = {
-            let form = form.clone();
-            // STEP 9.5 (F15): an invalid form keeps the dialog open and says what to fix.
-            move |cx: &mut App| {
-                FavoriteForm::submit(&form, cx, |server, cx| {
-                    let password = form.read(cx).password_change(&server);
-                    let favorite = connecting::save_favorite(server, password, cx)?;
-                    if keeps_current {
-                        let tokens = connection_status::current(cx).target.map(|target| target.tokens).unwrap_or_default();
-                        if !tokens.is_empty() {
-                            if let Err(error) = connecting::save_tokens(favorite.clone(), &tokens, cx) {
-                                // The form stays open, and saving it again adds the server again.
-                                let _ = connecting::remove_favorite(&favorite.id, cx);
-                                return Err(error);
-                            }
-                        }
-                        connection_status::saved_as(&favorite, cx);
-                    }
-                    Ok(())
+        move |alert, _window, cx| {
+            let (saving, connecting) = (form.read(cx).is_saving(), form.read(cx).is_connecting(cx));
+            let busy = saving || connecting;
+            let (cancelled, closed) = (form.clone(), form.clone());
+            let save = {
+                let (form, kept) = (form.clone(), kept.clone());
+                move |cx: &mut App| FavoriteForm::save(&form, kept.clone(), cx)
+            };
+            let save_by_key = save.clone();
+            let connect = is_new.then(|| {
+                let (form, net_bridge) = (form.clone(), net_bridge.clone());
+                Button::new("connect-once")
+                    .label("Connect")
+                    .tooltip("Connects without saving the server")
+                    .loading(connecting)
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| FavoriteForm::connect(&form, &net_bridge, cx))
+            });
+            alert
+                .title(title)
+                .close_button(true)
+                .child(form.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(Button::new("cancel").label("Cancel").on_click(move |_, window, cx| {
+                            FavoriteForm::give_up(&cancelled, cx);
+                            window.close_dialog(cx);
+                        }))
+                        .children(connect)
+                        .child(Button::new("save").primary().label(save_label).loading(saving).disabled(busy).on_click(move |_, _, cx| save(cx))),
+                )
+                .on_ok(move |_, _window, cx| {
+                    save_by_key(cx);
+                    false
                 })
+                .on_cancel(move |_, _window, cx| {
+                    FavoriteForm::give_up(&closed, cx);
+                    true
+                })
+        }
+    });
+    form.update(cx, |form, _| form.dialog = Some(OpenDialog { window: window.window_handle(), id }));
+    form
+}
+
+/// Asks the Keychain for the saved password of the favorite `id`, for a form that is open.
+fn read_password(id: String, form: WeakEntity<FavoriteForm>, window: AnyWindowHandle, cx: &mut App) {
+    keychain::take_turn(cx, async move |turn, cx| {
+        let wanted = cx.update(|cx| {
+            form.upgrade()?;
+            let favorite = connecting::saved_server(Some(&id), cx).cloned()?;
+            Some((favorite, keychain::favorites_store(cx)))
+        });
+        let Some((favorite, store)) = wanted else { return };
+        let saved = match turn.call(move || store.resolve_password(&favorite)).await {
+            Ok(password) => SavedPassword::Known(password),
+            Err(e) => {
+                tracing::warn!("failed to resolve saved password while opening the edit dialog: {e}");
+                SavedPassword::Unreadable
             }
         };
-        alert
-            .title(title)
-            .close_button(true)
-            .child(form.clone())
-            .button_props(DialogButtonProps::default().ok_text(save_label).show_cancel(true))
-            .when(is_new, |alert| {
-                let (save, net_bridge) = (save.clone(), net_bridge.clone());
-                alert.footer(
-                    DialogFooter::new()
-                        .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("connect-once").label("Connect").tooltip("Connects without saving the server").on_click(move |_, window, cx| {
-                            let connected = FavoriteForm::submit(&form, cx, |server, cx| {
-                                let password = server.password.clone();
-                                connecting::connect(ConnectTarget::new(server), password, &net_bridge, cx)
-                            });
-                            if connected {
-                                window.close_dialog(cx);
-                            }
-                        }))
-                        .child(Button::new("add").primary().label(save_label).on_click(move |_, window, cx| {
-                            if save(cx) {
-                                window.close_dialog(cx);
-                            }
-                        })),
-                )
-            })
-            .on_ok(move |_, _window, cx| save(cx))
+        // The dialog or its window may be closed by now.
+        let _ = window.update(cx, |_, window, cx| form.update(cx, |form, cx| form.password_read(saved, window, cx)));
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{servers_to_ask, validate_favorite, FormField, DEFAULT_MUMBLE_PORT};
-    use crate::servers::{Favorite, SavedSecret};
-    use crate::state::Settings;
+    use super::*;
+    use crate::ui::connecting::tests::{listed, password_id, Setup};
+    use gpui::{TestAppContext, WindowHandle};
 
     #[test]
     fn only_saved_servers_are_asked_and_only_if_wanted() {
@@ -755,5 +921,87 @@ mod tests {
             ("example.org".to_string(), "example.org".to_string(), DEFAULT_MUMBLE_PORT)
         );
         assert_eq!(validate_favorite("Home", "example.org", " 1234 ").unwrap(), ("Home".to_string(), "example.org".to_string(), 1234));
+    }
+
+    /// The dialog to edit `favorite`, in a window of its own.
+    fn edit(favorite: &Favorite, setup: &Setup, cx: &mut TestAppContext) -> (Entity<FavoriteForm>, WindowHandle<Root>) {
+        cx.update(gpui_component::init);
+        let window = cx.add_window(|window, cx| {
+            let content = cx.new(|_| gpui::Empty);
+            Root::new(content, window, cx)
+        });
+        let purpose = FavoriteDialog::Edit(favorite.clone());
+        // Not through the handle, which would keep `Root`, that opens the dialog, from being used.
+        let form = AnyWindowHandle::from(window).update(cx, |_, window, cx| open_favorite_form(purpose, setup.net.clone(), window, cx)).unwrap();
+        cx.run_until_parked();
+        (form, window)
+    }
+
+    fn is_open(window: WindowHandle<Root>, cx: &mut TestAppContext) -> bool {
+        AnyWindowHandle::from(window).update(cx, |_, window, cx| window.has_active_dialog(cx)).unwrap()
+    }
+
+    fn password(form: &Entity<FavoriteForm>, cx: &mut TestAppContext) -> String {
+        cx.update(|cx| form.read(cx).password_input.read(cx).value().to_string())
+    }
+
+    fn rename(form: &Entity<FavoriteForm>, window: WindowHandle<Root>, cx: &mut TestAppContext) {
+        let name = cx.update(|cx| form.read(cx).name_input.clone());
+        AnyWindowHandle::from(window).update(cx, |_, window, cx| name.update(cx, |name, cx| name.set_value("Renamed", window, cx))).unwrap();
+        cx.update(|cx| FavoriteForm::save(form, None, cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_edit_dialog_opens_before_the_keychain_answers(cx: &mut TestAppContext) {
+        let setup = Setup::new(cx);
+        let saved = setup.saved("Home", cx);
+        let (form, window) = edit(&saved, &setup, cx);
+        assert!(is_open(window, cx) && password(&form, cx).is_empty());
+        cx.update(|cx| assert!(matches!(form.read(cx).saved_password, SavedPassword::Reading)));
+
+        // Saved before the answer: the password stays, and the dialog waits.
+        rename(&form, window, cx);
+        assert!(is_open(window, cx) && cx.update(|cx| form.read(cx).is_saving()));
+        setup.calls.answer_all(cx);
+        assert!(!is_open(window, cx));
+        assert_eq!(listed(cx)[0].name, "Renamed");
+        assert_eq!(setup.secrets.peek(&password_id(&saved)).as_deref(), Some(b"old".as_slice()));
+
+        let (form, _) = edit(&saved, &setup, cx);
+        setup.calls.answer_all(cx);
+        assert_eq!(password(&form, cx), "old");
+    }
+
+    #[gpui::test]
+    fn a_form_that_could_not_be_saved_stays_open_and_says_why(cx: &mut TestAppContext) {
+        let setup = Setup::new(cx);
+        let saved = setup.saved("Home", cx);
+        let (form, window) = edit(&saved, &setup, cx);
+        setup.block_settings();
+        rename(&form, window, cx);
+        setup.calls.answer_all(cx);
+        assert!(is_open(window, cx));
+        cx.update(|cx| assert!(form.read(cx).error.is_some() && !form.read(cx).is_saving()));
+        assert_eq!(listed(cx), [saved]);
+    }
+
+    /// Closing the window while the server is being saved does not stop it; Cancel does.
+    #[gpui::test]
+    fn a_server_is_saved_without_its_window_unless_cancelled(cx: &mut TestAppContext) {
+        let setup = Setup::new(cx);
+        let saved = setup.saved("Home", cx);
+        let (form, window) = edit(&saved, &setup, cx);
+        rename(&form, window, cx);
+        cx.update(|cx| FavoriteForm::give_up(&form, cx));
+        setup.calls.answer_all(cx);
+        assert_eq!(listed(cx)[0].name, "Home");
+
+        let (form, window) = edit(&saved, &setup, cx);
+        rename(&form, window, cx);
+        AnyWindowHandle::from(window).update(cx, |_, window, _| window.remove_window()).unwrap();
+        drop(form);
+        setup.calls.answer_all(cx);
+        assert_eq!(listed(cx)[0].name, "Renamed");
     }
 }

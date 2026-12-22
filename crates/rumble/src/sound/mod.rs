@@ -12,9 +12,8 @@ use crate::audio::levels::{valid_volume, OutputVolume};
 /// two; STEP 4 adds the channel-tree/user-roster events PLAN.md lists for it (see `state::roster`'s
 /// sound-triage logic for exactly when each of these fires); STEP 5 adds `TextMessage`/
 /// `PrivateTextMessage` (see `state::chat`'s sound-triage logic). `Warning`/`Information`/`CriticalError`/
-/// `DebugInfo` are deliberately still missing — in the original client they're generic log severities
-/// used across dozens of unrelated call sites (cert errors, config warnings, …), none of which exist yet
-/// in `rumble`; PLAN.md's own phrasing for this STEP is "as the corresponding event becomes available".
+/// `DebugInfo` are deliberately missing: in the original client they're generic log severities used across
+/// dozens of unrelated call sites (cert errors, config warnings, …), and `rumble` plays no sound for those.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SoundEvent {
     ServerConnected,
@@ -52,7 +51,7 @@ pub enum SoundEvent {
 
 impl SoundEvent {
     /// The event's asset bytes, embedded at compile time so playback never depends on the shipped
-    /// binary's install layout (packaging lands in STEP 10).
+    /// binary's install layout.
     fn asset(self) -> &'static [u8] {
         match self {
             SoundEvent::ServerConnected => include_bytes!("../../assets/sounds/ServerConnected.ogg"),

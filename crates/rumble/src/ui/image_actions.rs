@@ -39,7 +39,7 @@ pub(crate) fn save_image(image: ChatImage, report_in: AnyWindowHandle, cx: &mut 
     cx.spawn(async move |cx| {
         let problem = match rx.await {
             Ok(Ok(Some(path))) => {
-                let written = cx.background_executor().spawn(async move { std::fs::write(&path, image.bytes.as_ref()) }).await;
+                let written = cx.background_executor().spawn(async move { std::fs::write(&path, image.bytes()) }).await;
                 written.err().map(|e| format!("Unable to write the file: {e}."))
             }
             Ok(Err(e)) => Some(format!("Unable to open the file chooser: {e}.")),
@@ -63,7 +63,7 @@ pub(crate) fn save_image(image: ChatImage, report_in: AnyWindowHandle, cx: &mut 
 /// `PLAN.md`. Decodes the already-validated bytes to RGBA8 since `arboard::ImageData` takes raw
 /// pixels, not an encoded blob.
 pub(crate) fn copy_image_to_clipboard(image: &ChatImage, _cx: &mut App) {
-    let decoded = match image::load_from_memory(&image.bytes) {
+    let decoded = match image::load_from_memory(image.bytes()) {
         Ok(decoded) => decoded.to_rgba8(),
         Err(e) => {
             tracing::warn!("failed to decode image for clipboard copy: {e}");
@@ -82,7 +82,6 @@ pub(crate) fn copy_image_to_clipboard(image: &ChatImage, _cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::model::ImageMime;
     use gpui::{div, prelude::*, Context, Render, TestAppContext, Window};
     use gpui_component::{Root, WindowExt};
 
@@ -105,8 +104,7 @@ mod tests {
         });
         let folder = std::env::temp_dir().join(format!("rumble-save-image-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let png = crate::state::avatar_test_support::png(4, 4);
-        let image = ChatImage { mime: ImageMime::Png, bytes: png.clone().into(), width: 4, height: 4, link: None };
+        let image = crate::chat::model::test_support::image(4, 4);
         let mut save_to = |path: std::path::PathBuf| {
             cx.update(|window, cx| save_image(image.clone(), window.window_handle(), cx));
             cx.simulate_new_path_selection(move |_| Some(path));
@@ -114,7 +112,7 @@ mod tests {
             cx.update(|window, cx| window.has_active_dialog(cx))
         };
         assert!(!save_to(folder.join("image.png")));
-        assert_eq!(std::fs::read(folder.join("image.png")).unwrap(), png);
+        assert_eq!(std::fs::read(folder.join("image.png")).unwrap(), image.bytes());
         assert!(save_to(folder.join("missing").join("image.png")), "the folder does not exist");
         std::fs::remove_dir_all(&folder).unwrap();
     }

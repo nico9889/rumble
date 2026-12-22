@@ -31,10 +31,11 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     div, prelude::*, px, size, Anchor, App, AsyncApp, Bounds, Context, Entity, Global, IntoElement, PathPromptOptions, Render, SharedString,
-    Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowOptions,
+    StyleRefinement, Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
@@ -54,15 +55,16 @@ use crate::audio::dsp::NsLevel;
 use crate::audio::levels::MAX_VOLUME;
 use crate::audio::loopback::LoopbackOptions;
 use crate::audio::{self, AudioController};
-use crate::identity::{self, IdentityError, IdentityStore, MigratedIdentity, MigrationOutcome, StoredIdentity};
+use crate::identity::{self, IdentityError, IdentityStore, Migrate, MigratedIdentity, StagedMigration, StoredIdentity};
+use crate::keychain::{self, Turn};
 use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
-use crate::servers::{Favorite, FavoritesStore};
+use crate::servers::Favorite;
 use crate::ui::number_field::{as_written, NumberField};
-use crate::state::{KeyCombo, KeyOwner, NoticeKind, NoticeSettings, ShortcutAction, SettingsStore, Ways};
+use crate::state::{KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
 use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
-use crate::ui::vu_meter::VuMeter;
+use crate::ui::vu_meter::{MeterPlace, VuMeter};
 use crate::ui::RosterView;
 
 type SettingsWindowState = SingleWindow<SettingsWindow, Root>;
@@ -85,9 +87,39 @@ pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<A
         },
         move |window, cx| {
             let settings_window = cx.new(|cx| SettingsWindow::new(net_bridge.clone(), audio_controller.clone(), roster.clone(), window, cx));
-            cx.new(|cx| Root::new(settings_window, window, cx))
+            let frame = cx.new(|_| SettingsFrame { pages: settings_window });
+            cx.new(|cx| Root::new(frame, window, cx))
         },
     );
+}
+
+/// The content of the window: the title bar, the pages and the level meter, which is drawn over its place on the "Voice"
+/// page (see [`MeterPlace`]).
+struct SettingsFrame {
+    pages: Entity<SettingsWindow>,
+}
+
+impl Render for SettingsFrame {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pages = if draws_pages_each_time(window) {
+            div().size_full().child(self.pages.clone()).into_any_element()
+        } else {
+            self.pages.clone().cached(StyleRefinement::default().size_full()).into_any_element()
+        };
+        let settings = self.pages.read(cx);
+        let meter = settings.vu_meter.clone().map(|meter| settings.meter_place.fill(meter, self.pages.clone()));
+
+        v_flex()
+            .size_full()
+            .child(TitleBar::new().child(div().text_sm().child("Settings")))
+            .child(div().relative().flex_1().overflow_hidden().child(pages).children(meter))
+    }
+}
+
+/// gpui leaves what it does not draw again out of the accessibility tree, so with a screen reader the pages are drawn each
+/// time, and contain the meter.
+fn draws_pages_each_time(window: &Window) -> bool {
+    window.is_a11y_active()
 }
 
 struct SettingsWindow {
@@ -95,14 +127,10 @@ struct SettingsWindow {
     /// The users and channels to choose from for a key.
     roster: Entity<RosterView>,
     audio_controller: Option<Rc<RefCell<AudioController>>>,
-    identity_store: Option<IdentityStore>,
+    identity_store: Option<Arc<IdentityStore>>,
     identities: Vec<StoredIdentity>,
-    /// STEP 8 fix: the "Use system Keychain for saved passwords" toggle used to live in
-    /// `ui::server_list` itself, the one place that also let a user pick which favorite to connect to —
-    /// moved here to match every other storage-location toggle (`use_keychain_for_identities` above),
-    /// none of which live next to the thing they protect either. The saved servers themselves are read from
-    /// `SettingsStore` when they are needed: the server list can change them while this window is open.
-    favorites_store: FavoritesStore,
+    /// How much of what was asked about the identities is not done yet.
+    identity_work: usize,
     /// A dedicated error slot for the "Servers" page's Keychain toggle — kept separate from
     /// `last_error` (identity/audio) so a failed favorites migration never shows up mislabeled on an
     /// unrelated page.
@@ -114,26 +142,24 @@ struct SettingsWindow {
     /// `ptt_capture` field now that every action (PTT included) binds through the same mechanism.
     shortcut_captures: BTreeMap<ShortcutAction, Entity<KeystrokeCapture>>,
     /// STEP 7.2 (VU-meter): live mic/VAD level widget, built once here (same "owns real entity state,
-    /// don't rebuild per render" reasoning as `ptt_capture` — this one owns a self-perpetuating polling
-    /// loop, see `ui::vu_meter`'s doc). Embedded once on the "Voice" page, in the "Transmission" group
-    /// near the VAD threshold field — that's what the meter's VAD bar is actually for. STEP 7.6 (Bug 3
-    /// fix): used to also be embedded a second time in the "Loopback test" group via `Entity::clone`, for
-    /// no reason (same live meter, same poll loop, just rendered twice) — removed from there, kept only
-    /// here. `None` when no audio device is available at all (`audio_controller` is `None`) — there's no
-    /// `LevelStats` to poll in that case.
+    /// don't rebuild per render" reasoning as the shortcut captures — this one owns a self-perpetuating polling
+    /// loop, see `ui::vu_meter`'s doc). Shown on the "Voice" page, in the "Transmission" group near the VAD
+    /// threshold field, but drawn by [`SettingsFrame`], over `meter_place`. `None` when no audio device is
+    /// available at all (`audio_controller` is `None`) — there's no `LevelStats` to poll in that case.
     vu_meter: Option<Entity<VuMeter>>,
+    /// Where the "Voice" page leaves the space for the meter.
+    meter_place: MeterPlace,
     /// Surfaced from the last failed identity/device action (a device that disappeared, a corrupt
     /// backup file, …) — shown at the top of the affected page rather than only logged, since this
     /// window is the one place a user actively troubleshooting audio/identity issues is looking.
     last_error: Option<String>,
     /// STEP 9 follow-up: the Appearance page's theme picker split into "Bundled"/"User" sections,
     /// computed once here rather than on every render — `SettingsWindow::render` re-runs every page
-    /// builder unconditionally on *any* re-render (including the Voice page's VU-meter ticking ~50
-    /// times a second while that tab is open), and neither list changes for the life of this window
+    /// builder unconditionally on *any* re-render, and neither list changes for the life of this window
     /// (`load_user_themes` above is itself only ever called once, at construction).
     theme_bundled: Vec<SharedString>,
     theme_user: Vec<SharedString>,
-    _settings_subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl SettingsWindow {
@@ -143,28 +169,18 @@ impl SettingsWindow {
         // page without needing to restart the app — see `load_user_themes`'s own doc.
         load_user_themes(cx);
 
-        Self::with_stores(IdentityStore::open().ok(), FavoritesStore::open(), net_bridge, audio_controller, roster, window, cx)
+        let identity_store = keychain::identity_store(cx).ok();
+        Self::with_store(identity_store, net_bridge, audio_controller, roster, window, cx)
     }
 
-    fn with_stores(
-        identity_store: Option<IdentityStore>,
-        favorites_store: FavoritesStore,
+    fn with_store(
+        identity_store: Option<Arc<IdentityStore>>,
         net_bridge: Rc<NetworkBridge>,
         audio_controller: Option<Rc<RefCell<AudioController>>>,
         roster: Entity<RosterView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut last_error = None;
-        let mut servers_error = None;
-        // Seeds the stores with the saved choices, and finishes a move that was interrupted. Not with the default choices of a
-        // session whose settings could not be loaded: they would move the secrets where the user does not want them.
-        if cx.global::<SettingsStore>().load_problem().is_none() {
-            let settings = cx.global::<SettingsStore>().settings();
-            let (identities_in_keychain, servers_in_keychain) = (settings.use_keychain_for_identities, settings.use_keychain_for_servers);
-            last_error = identity_store.as_ref().and_then(|store| finish_moving_identities(store, identities_in_keychain, cx).err());
-            servers_error = move_servers(&favorites_store, servers_in_keychain, cx).err();
-        }
         let identities = identity_store.as_ref().and_then(|s| s.list().ok()).unwrap_or_default();
 
         let entity = cx.entity();
@@ -199,20 +215,44 @@ impl SettingsWindow {
             cx.notify();
         });
 
-        Self {
+        let mut this = Self {
             net_bridge,
             roster,
             audio_controller,
             identity_store,
             identities,
-            favorites_store,
-            servers_error,
+            identity_work: 0,
+            servers_error: None,
             shortcut_captures,
             vu_meter,
-            last_error,
+            meter_place: MeterPlace::default(),
+            last_error: None,
             theme_bundled,
             theme_user,
-            _settings_subscription: settings_subscription,
+            _subscriptions: [settings_subscription, cx.observe_global::<Moving>(|_, cx| cx.notify())],
+        };
+        this.finish_moves(cx);
+        this
+    }
+
+    /// Finishes the moves between files and Keychain that were interrupted. Not with the default choices of a session whose
+    /// settings could not be loaded: they would move the secrets where the user does not want them.
+    fn finish_moves(&mut self, cx: &mut Context<Self>) {
+        if cx.global::<SettingsStore>().load_problem().is_some() {
+            return;
+        }
+        let settings = cx.global::<SettingsStore>().settings();
+        let (identities_in_keychain, servers_in_keychain) = (settings.use_keychain_for_identities, settings.use_keychain_for_servers);
+        let servers_left = settings.favorites.iter().any(|favorite| favorite.has_secret_to_move(servers_in_keychain));
+        let identities_left = self
+            .identity_store
+            .as_ref()
+            .is_some_and(|store| store.to_migrate(identities_in_keychain, Migrate::Unfinished).is_ok_and(|left| !left.is_empty()));
+        if identities_left && Moving::of(cx).identities.is_none() {
+            self.move_identities(Move::Unfinished, cx);
+        }
+        if servers_left && Moving::of(cx).servers.is_none() {
+            self.move_servers(Move::Unfinished, cx);
         }
     }
 
@@ -220,39 +260,158 @@ impl SettingsWindow {
         self.identities = self.identity_store.as_ref().and_then(|s| s.list().ok()).unwrap_or_default();
     }
 
+    /// Whether something changes the identities or their files, so that nothing else should be asked about them.
+    fn identities_busy(&self, cx: &App) -> bool {
+        self.identity_work > 0 || Moving::of(cx).identities.is_some()
+    }
+
+    /// Runs `work` with the store of the identities: at once if it does not ask the Keychain (`asks_keychain`) and no turn is
+    /// taken, otherwise in a turn. Then `then` runs, also if the window was closed meanwhile, and what it returns is shown as
+    /// an error.
+    fn with_identities<T: Send + 'static>(
+        &mut self,
+        asks_keychain: bool,
+        work: impl FnOnce(&IdentityStore) -> T + Send + 'static,
+        then: impl FnOnce(T, &mut App) -> Option<String> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.identity_store.clone() else { return };
+        // The switch can have changed since the window was opened.
+        let in_present_mode = |store: &IdentityStore, cx: &App| store.set_use_keychain(cx.global::<SettingsStore>().settings().use_keychain_for_identities);
+        if !asks_keychain && keychain::is_idle(cx) {
+            in_present_mode(&store, cx);
+            let result = work(&store);
+            self.last_error = then(result, cx);
+            self.refresh_identities();
+            return cx.notify();
+        }
+        self.identity_work += 1;
+        cx.notify();
+        let window = cx.entity().downgrade();
+        keychain::take_turn(cx, async move |turn, cx| {
+            cx.update(|cx| in_present_mode(&store, cx));
+            let result = turn.call(move || work(&store)).await;
+            cx.update(|cx| {
+                let error = then(result, cx);
+                let shown = window.update(cx, |this, cx| {
+                    this.identity_work -= 1;
+                    this.last_error = error.clone();
+                    this.refresh_identities();
+                    cx.notify();
+                });
+                if let (Err(_), Some(error)) = (shown, error) {
+                    tracing::warn!("after the Settings window was closed: {error}");
+                }
+            });
+        });
+    }
+
+    /// Whether a new identity goes to the Keychain.
+    fn new_identity_asks_keychain(cx: &App) -> bool {
+        cx.global::<SettingsStore>().settings().use_keychain_for_identities
+    }
+
+    /// Makes a new identity, and the active one of it, unless the user chooses another meanwhile.
+    fn create_identity(&mut self, subject: identity::CertificateSubject, cx: &mut Context<Self>) {
+        let label = format!("rumble-{}", chrono_like_label());
+        let active = cx.global::<SettingsStore>().settings().active_identity_path.clone();
+        let created = move |created: Result<StoredIdentity, IdentityError>, cx: &mut App| match created {
+            Ok(stored) => {
+                let settings = cx.global_mut::<SettingsStore>();
+                let present = settings.settings().active_identity_path.as_deref();
+                if present.map(same_identity) == active.as_deref().map(same_identity) {
+                    settings.set_active_identity_path(Some(stored.path));
+                }
+                None
+            }
+            Err(e) => Some(format!("Unable to generate identity: {e}")),
+        };
+        self.with_identities(Self::new_identity_asks_keychain(cx), move |store| store.generate(&label, subject), created, cx);
+    }
+
+    /// Copies the identity in the file at `path` to the store.
+    fn import_identity(
+        &mut self,
+        path: std::path::PathBuf,
+        password: Zeroizing<String>,
+        label: String,
+        then: impl FnOnce(Option<IdentityError>, &mut App) -> Option<String> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let import = move |store: &IdentityStore| identity::import_official_backup(store, &path, &password, &label).err();
+        self.with_identities(Self::new_identity_asks_keychain(cx), import, then, cx);
+    }
+
+    /// Writes a copy of the identity at `path` to `destination`.
+    fn export_identity(&mut self, path: std::path::PathBuf, destination: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.with_identities(
+            identity::is_keychain_backed(&identity::current_path(&path)),
+            move |store| store.export(&path, &destination),
+            |exported, _| exported.err().map(|e| format!("Unable to export identity: {e}")),
+            cx,
+        );
+    }
+
     /// Deletes the identity at `path` (after the UX-02 confirmation) and clears the active-identity setting
     /// if it pointed there.
     fn delete_identity(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
-        if let Some(store) = self.identity_store.as_ref() {
-            let deleted = store.delete(path);
-            let is_active = cx.global::<SettingsStore>().settings().active_identity_path.as_deref() == Some(path);
+        // It may move to another file before its turn comes.
+        let asked = path.to_path_buf();
+        let delete = move |store: &IdentityStore| {
+            let path = identity::current_path(&asked);
+            let deleted = store.delete(&path);
+            (deleted, path)
+        };
+        let deleted = |(deleted, path): (Result<(), IdentityError>, std::path::PathBuf), cx: &mut App| {
+            let settings = cx.global_mut::<SettingsStore>();
+            let active = settings.settings().active_identity_path.as_deref().filter(|active| same_identity(active) == same_identity(&path));
             // Also when only its key could not be deleted: the identity is gone.
-            if is_active && !path.exists() {
-                cx.global_mut::<SettingsStore>().set_active_identity_path(None);
+            if active.is_some_and(|active| !identity::current_path(active).exists()) {
+                settings.set_active_identity_path(None);
             }
-            self.last_error = deleted.err().map(|e| match e {
+            deleted.err().map(|e| match e {
                 IdentityError::KeyLeftInKeychain(_) => format!("The identity was deleted, but {e}"),
                 _ => format!("Unable to delete identity: {e}"),
-            });
-        }
-        self.refresh_identities();
-        cx.notify();
+            })
+        };
+        self.with_identities(identity::is_keychain_backed(&identity::current_path(path)), delete, deleted, cx);
     }
 
-    /// "Use system Keychain" for the identities. If it fails nothing changed, and the switch, which shows the setting, goes
-    /// back.
-    fn keep_identities_in_keychain(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if let Some(store) = self.identity_store.as_ref() {
-            self.last_error = move_identities(store, enabled, cx).err();
-        }
-        self.refresh_identities();
-        cx.notify();
+    /// "Use system Keychain" for the identities. If it fails nothing changed, and the switch, which shows the setting when
+    /// nothing is moving, goes back.
+    fn move_identities(&mut self, wanted: Move, cx: &mut Context<Self>) {
+        let Some(store) = self.identity_store.clone() else { return };
+        cx.default_global::<Moving>().identities = Some(wanted.shown(cx.global::<SettingsStore>().settings().use_keychain_for_identities));
+        let window = cx.entity().downgrade();
+        keychain::take_turn(cx, async move |turn, cx| {
+            let moved = move_identities(turn, store, wanted, cx).await;
+            cx.update(|cx| {
+                cx.default_global::<Moving>().identities = None;
+                log_failure(&moved);
+                let _ = window.update(cx, |this, cx| {
+                    this.last_error = moved.err();
+                    this.refresh_identities();
+                    cx.notify();
+                });
+            });
+        });
     }
 
     /// The same for the passwords and access tokens of the saved servers.
-    fn keep_servers_in_keychain(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.servers_error = move_servers(&self.favorites_store, enabled, cx).err();
-        cx.notify();
+    fn move_servers(&mut self, wanted: Move, cx: &mut Context<Self>) {
+        cx.default_global::<Moving>().servers = Some(wanted.shown(cx.global::<SettingsStore>().settings().use_keychain_for_servers));
+        let window = cx.entity().downgrade();
+        keychain::take_turn(cx, async move |turn, cx| {
+            let moved = move_servers(turn, wanted, cx).await;
+            cx.update(|cx| {
+                cx.default_global::<Moving>().servers = None;
+                log_failure(&moved);
+                let _ = window.update(cx, |this, cx| {
+                    this.servers_error = moved.err();
+                    cx.notify();
+                });
+            });
+        });
     }
 
     /// STEP 9: re-syncs one shortcut row's *displayed* value from `SettingsStore` without going through
@@ -312,58 +471,117 @@ fn make_shortcut_on_change(action: ShortcutAction, entity: Entity<SettingsWindow
 impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        self.meter_place.clear();
 
-        v_flex()
-            .size_full()
-            .child(TitleBar::new().child(div().text_sm().child("Settings")))
-            .child(
-                div().flex_1().overflow_hidden().child(
-                    SettingsView::new("rumble-settings")
-                        .page(identity_page(self, entity.clone(), cx))
-                        .page(servers_page(self, entity.clone(), cx))
-                        .page(audio_devices_page(self, entity.clone(), cx))
-                        .page(voice_page(self, entity.clone(), cx))
-                        .page(shortcuts_page(self, entity.clone(), cx))
-                        .page(notifications_page())
-                        .page(network_page(self))
-                        .page(appearance_page(self, entity, cx)),
-                ),
-            )
+        SettingsView::new("rumble-settings")
+            .page(identity_page(self, entity.clone(), cx))
+            .page(servers_page(self, entity.clone(), cx))
+            .page(audio_devices_page(self, entity.clone()))
+            .page(voice_page(self, entity.clone(), cx))
+            .page(shortcuts_page(self, entity.clone(), cx))
+            .page(notifications_page())
+            .page(network_page(self))
+            .page(appearance_page(self, entity, cx))
     }
 }
 
-/// Moves the identities to where `use_keychain` says and saves that choice with their new paths, or changes nothing. The
-/// error is for the user.
-fn move_identities(store: &IdentityStore, use_keychain: bool, cx: &mut App) -> Result<(), String> {
-    identities_result(store.migrate_all(use_keychain, |moved| record_identities(use_keychain, moved, cx)))
+/// The switches "Use system Keychain" that wait for the Keychain, each with what it shows meanwhile. The moves go on when the
+/// Settings window is closed, and one opened again shows them.
+#[derive(Default)]
+struct Moving {
+    identities: Option<bool>,
+    servers: Option<bool>,
 }
 
-/// Finishes a move of the identities that was interrupted.
-fn finish_moving_identities(store: &IdentityStore, use_keychain: bool, cx: &mut App) -> Result<(), String> {
-    identities_result(store.finish_migration(use_keychain, |moved| record_identities(use_keychain, moved, cx)))
+impl Global for Moving {}
+
+impl Moving {
+    fn of(cx: &App) -> &Self {
+        const NOTHING: &Moving = &Moving { identities: None, servers: None };
+        cx.try_global::<Self>().unwrap_or(NOTHING)
+    }
 }
 
-fn record_identities(use_keychain: bool, moved: &[MigratedIdentity], cx: &mut App) -> std::io::Result<()> {
-    cx.global_mut::<SettingsStore>().change_and_save(|settings| {
+/// Which move of secrets between files and Keychain is wanted.
+#[derive(Clone, Copy)]
+enum Move {
+    /// The user flipped a switch: into the Keychain, or out of it.
+    To(bool),
+    /// The rest of one that was interrupted, to where the settings say.
+    Unfinished,
+}
+
+impl Move {
+    /// What the switch shows meanwhile, given the setting.
+    fn shown(self, setting: bool) -> bool {
+        match self {
+            Self::To(use_keychain) => use_keychain,
+            Self::Unfinished => setting,
+        }
+    }
+}
+
+fn log_failure(moved: &Result<(), String>) {
+    if let Err(e) = moved {
+        tracing::warn!("{e}");
+    }
+}
+
+/// What the files of one identity have in common, whether its key is in the Keychain or not.
+fn same_identity(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension("")
+}
+
+/// Moves the identities and saves the choice with their new paths, or changes nothing. The error is for the user.
+async fn move_identities(turn: &Turn, store: Arc<IdentityStore>, wanted: Move, cx: &mut AsyncApp) -> Result<(), String> {
+    let before = cx.update(|cx| cx.global::<SettingsStore>().settings().use_keychain_for_identities);
+    let (use_keychain, which) = match wanted {
+        Move::To(use_keychain) => (use_keychain, Migrate::All),
+        Move::Unfinished => (before, Migrate::Unfinished),
+    };
+    let staging = store.clone();
+    let staged = match turn.call(move || staging.stage_migration(use_keychain, which)).await {
+        Ok(staged) => staged,
+        Err(outcome) => return migration_result(&outcome, "identity", "identities"),
+    };
+    let moved: Vec<MigratedIdentity> = staged.items().iter().map(StagedMigration::moved).collect();
+    let back: Vec<MigratedIdentity> = moved.iter().map(|m| MigratedIdentity { old_path: m.new_path.clone(), new_path: m.old_path.clone() }).collect();
+    let record = |settings: &mut Settings| {
         settings.use_keychain_for_identities = use_keychain;
-        settings.identities_moved(moved);
-    })
+        settings.identities_moved(&moved);
+    };
+    let take_back = |settings: &mut Settings| {
+        settings.use_keychain_for_identities = before;
+        settings.identities_moved(&back);
+    };
+    let recorded = turn.change_and_save(cx, record, take_back).await;
+    let outcome = turn.call(move || store.conclude_migration(staged, use_keychain, recorded)).await;
+    migration_result(&outcome, "identity", "identities")
 }
 
-fn identities_result(outcome: Result<MigrationOutcome, IdentityError>) -> Result<(), String> {
-    migration_result(&outcome.map_err(|e| format!("Unable to migrate identities: {e}"))?, "identity", "identities")
-}
-
-/// Moves the secrets of the servers saved now to where `use_keychain` says and saves that choice, or changes nothing. The
-/// error is for the user.
-fn move_servers(store: &FavoritesStore, use_keychain: bool, cx: &mut App) -> Result<(), String> {
-    let favorites = cx.global::<SettingsStore>().settings().favorites.clone();
-    let outcome = store.migrate_all(&favorites, use_keychain, |moved| {
-        cx.global_mut::<SettingsStore>().change_and_save(|settings| {
-            settings.use_keychain_for_servers = use_keychain;
-            put_migrated_favorites(&mut settings.favorites, moved);
-        })
+/// Moves the secrets of the saved servers and saves the choice, or changes nothing. The error is for the user.
+async fn move_servers(turn: &Turn, wanted: Move, cx: &mut AsyncApp) -> Result<(), String> {
+    let (store, favorites, before) = cx.update(|cx| {
+        let settings = cx.global::<SettingsStore>().settings();
+        let (favorites, before) = (settings.favorites.clone(), settings.use_keychain_for_servers);
+        (keychain::favorites_store(cx), favorites, before)
     });
+    let use_keychain = wanted.shown(before);
+    let staging = store.clone();
+    let staged = match turn.call(move || staging.stage_migration(&favorites, use_keychain)).await {
+        Ok(staged) => staged,
+        Err(outcome) => return migration_result(&outcome, "server", "servers"),
+    };
+    let record = |settings: &mut Settings| {
+        settings.use_keychain_for_servers = use_keychain;
+        put_secrets_of(&mut settings.favorites, staged.items().iter().map(|s| &s.migrated));
+    };
+    let take_back = |settings: &mut Settings| {
+        settings.use_keychain_for_servers = before;
+        put_secrets_of(&mut settings.favorites, staged.items().iter().map(|s| &s.original));
+    };
+    let recorded = turn.change_and_save(cx, record, take_back).await;
+    let outcome = turn.call(move || store.conclude_migration(staged, use_keychain, recorded)).await;
     migration_result(&outcome, "server", "servers")
 }
 
@@ -379,7 +597,7 @@ fn migration_result<E: std::fmt::Display>(outcome: &crate::migration::MigrationO
 }
 
 /// A user-facing message for a failed [`crate::migration::MigrationOutcome`] (identities or favorites —
-/// both are type aliases over the same generic outcome, see `crate::migration`'s own doc) — `migrate_all`
+/// both are type aliases over the same generic outcome, see `crate::migration`'s own doc) — a migration
 /// is atomic in both cases, so a non-empty `failures` list means nothing at all was changed, not just
 /// "some were skipped"; the message says so explicitly rather than leaving the user to guess what moved.
 /// `singular`/`plural` name whatever's being migrated ("identity"/"identities", "server"/"servers").
@@ -425,18 +643,20 @@ fn identity_details(stored: &StoredIdentity) -> Vec<(&'static str, String)> {
 
 fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
     let active_path = cx.global::<SettingsStore>().settings().active_identity_path.clone();
+    let busy = this.identities_busy(cx);
 
     let entity_for_keychain_toggle = entity.clone();
     let storage_group = SettingGroup::new().title("Storage").item(
         SettingItem::new(
             "Use system Keychain",
             SettingField::switch(
-                |cx: &App| cx.global::<SettingsStore>().settings().use_keychain_for_identities,
+                |cx: &App| Moving::of(cx).identities.unwrap_or(cx.global::<SettingsStore>().settings().use_keychain_for_identities),
                 move |enabled: bool, cx: &mut App| {
-                    entity_for_keychain_toggle.update(cx, |this, cx| this.keep_identities_in_keychain(enabled, cx));
+                    entity_for_keychain_toggle.update(cx, |this, cx| this.move_identities(Move::To(enabled), cx));
                 },
             ),
         )
+        .disabled(busy)
         .description(
             "Store each identity's private key in the operating system's Keychain instead of a plain file. Existing identities are migrated immediately when you flip this switch, all at once. If even one fails (e.g. the Keychain isn't reachable), nothing is changed and the switch reverts, with an error shown on this page.",
         ),
@@ -544,7 +764,7 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                         .flex_none()
                         .items_end()
                         .gap_1()
-                        .child(Button::new("select").small().label("Use this identity").disabled(is_active).on_click(
+                        .child(Button::new("select").small().label("Use this identity").disabled(is_active || busy).on_click(
                             move |_, _, cx| {
                                 cx.global_mut::<SettingsStore>().set_active_identity_path(Some(path_for_select.clone()));
                                 entity_for_select.update(cx, |_, cx| cx.notify());
@@ -561,7 +781,7 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                                 // UX-02 (STEP 9.5, review F02): deleting an identity destroys the private key that servers
                                 // use to recognise registered accounts, so it is confirmed first — same `AlertDialog`
                                 // pattern as `ui::server_list`'s "Remove favorite?" confirmation.
-                                .child(Button::new("delete").small().danger().label("Delete…").on_click({
+                                .child(Button::new("delete").small().danger().label("Delete…").disabled(busy).on_click({
                                     let distinct_name = distinct_name.clone();
                                     move |_, window, cx| {
                                         let entity_for_delete = entity_for_delete.clone();
@@ -591,14 +811,13 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
 
     let entity_for_create = entity.clone();
     let entity_for_import = entity.clone();
-    let backup_available = identity::find_official_backup();
     group = group.item(SettingItem::render(move |_, _, _cx| {
         let entity_for_create = entity_for_create.clone();
         let entity_for_import = entity_for_import.clone();
-        let backup_path = backup_available.clone();
+        let backup_path = identity::find_official_backup();
         h_flex()
             .gap_2()
-            .child(Button::new("create-identity").label("Create new identity").on_click(move |_, window, cx| {
+            .child(Button::new("create-identity").label("Create new identity").disabled(busy).on_click(move |_, window, cx| {
                 // Both fields optional (see `identity::CertificateSubject`), so the created entities
                 // start blank rather than pre-filled — matching the original `CertWizard`'s own
                 // Name/Email page.
@@ -627,24 +846,11 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                         .on_ok(move |_, _window, cx| {
                             let name = name_input.read(cx).value().to_string();
                             let email = email_input.read(cx).value().to_string();
-                            entity_for_create.update(cx, |this, cx| {
-                                if let Some(store) = this.identity_store.as_ref() {
-                                    let label = format!("rumble-{}", chrono_like_label());
-                                    let subject = identity::CertificateSubject {
-                                        common_name: (!name.trim().is_empty()).then_some(name),
-                                        email: (!email.trim().is_empty()).then_some(email),
-                                    };
-                                    match store.generate(&label, subject) {
-                                        Ok(stored) => {
-                                            cx.global_mut::<SettingsStore>().set_active_identity_path(Some(stored.path));
-                                            this.last_error = None;
-                                        }
-                                        Err(e) => this.last_error = Some(format!("Unable to generate identity: {e}")),
-                                    }
-                                }
-                                this.refresh_identities();
-                                cx.notify();
-                            });
+                            let subject = identity::CertificateSubject {
+                                common_name: (!name.trim().is_empty()).then_some(name),
+                                email: (!email.trim().is_empty()).then_some(email),
+                            };
+                            entity_for_create.update(cx, |this, cx| this.create_identity(subject, cx));
                             true
                         })
                 });
@@ -652,17 +858,11 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
             .when_some(backup_path, |row, backup_path| {
                 let entity_for_import = entity_for_import.clone();
                 row.child(
-                    Button::new("import-identity").label("Import from Mumble backup").on_click(move |_, _, cx| {
+                    Button::new("import-identity").label("Import from Mumble backup").disabled(busy).on_click(move |_, _, cx| {
                         let backup_path = backup_path.clone();
                         entity_for_import.update(cx, |this, cx| {
-                            if let Some(store) = this.identity_store.as_ref() {
-                                match identity::import_official_backup(store, &backup_path, "", "imported") {
-                                    Ok(_) => this.last_error = None,
-                                    Err(e) => this.last_error = Some(format!("Unable to import backup: {e}")),
-                                }
-                            }
-                            this.refresh_identities();
-                            cx.notify();
+                            let imported = |error: Option<IdentityError>, _: &mut App| error.map(|e| format!("Unable to import backup: {e}"));
+                            this.import_identity(backup_path, Zeroizing::default(), "imported".to_string(), imported, cx);
                         });
                     }),
                 )
@@ -673,13 +873,13 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                 // itself — no bare-PEM path exists on either side). `PathPromptOptions` has no filter
                 // field in this `gpui` version, so any file is accepted; `pkcs12::read` degrades
                 // cleanly (a plain `IdentityError`, not a panic) on a non-PKCS12 file.
-                Button::new("import-identity-file").label("Import from file...").on_click(move |_, _window, cx| {
+                Button::new("import-identity-file").label("Import from file...").disabled(busy).on_click(move |_, _window, cx| {
                     let entity_for_import = entity_for_import.clone();
                     let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
                     cx.spawn(async move |cx| {
                         let Ok(Ok(Some(mut paths))) = rx.await else { return };
                         let Some(path) = paths.pop() else { return };
-                        import_from_picked_file(entity_for_import, path, cx).await;
+                        cx.update(|cx| import_from_picked_file(entity_for_import, path, cx));
                     })
                     .detach();
                 }),
@@ -694,19 +894,20 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
 /// `ui::server_list::ServerListWindow` — a per-favorite storage toggle belongs next to every other
 /// storage-location toggle (`identity_page`'s own), not inside the window used for actually picking a
 /// server to connect to. Same shape as `identity_page`'s `storage_group` exactly, one level removed
-/// (`FavoritesStore`/`Favorite` instead of `IdentityStore`/`StoredIdentity`).
-fn servers_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, _cx: &App) -> SettingPage {
+/// (`Favorite` instead of `StoredIdentity`).
+fn servers_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
     let entity_for_keychain_toggle = entity.clone();
     let storage_group = SettingGroup::new().title("Storage").item(
         SettingItem::new(
             "Use system Keychain",
             SettingField::switch(
-                |cx: &App| cx.global::<SettingsStore>().settings().use_keychain_for_servers,
+                |cx: &App| Moving::of(cx).servers.unwrap_or(cx.global::<SettingsStore>().settings().use_keychain_for_servers),
                 move |enabled: bool, cx: &mut App| {
-                    entity_for_keychain_toggle.update(cx, |this, cx| this.keep_servers_in_keychain(enabled, cx));
+                    entity_for_keychain_toggle.update(cx, |this, cx| this.move_servers(Move::To(enabled), cx));
                 },
             ),
         )
+        .disabled(Moving::of(cx).servers.is_some())
         .description(
             "Store each saved server's password and access tokens in the operating system's Keychain instead of settings.toml. Existing saved passwords are migrated immediately when you flip this switch, all at once. If even one fails (e.g. the Keychain isn't reachable), nothing is changed and the switch reverts, with an error shown on this page.",
         ),
@@ -726,11 +927,11 @@ fn servers_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, _cx: &App
     SettingPage::new("Servers").icon(IconName::Globe).group(storage_group).group(group)
 }
 
-/// Puts each favorite of `migrated` in the place of the one with the same id.
-fn put_migrated_favorites(favorites: &mut [Favorite], migrated: &[Favorite]) {
+/// Gives each favorite the secrets of the one of `from` with the same id.
+fn put_secrets_of<'a>(favorites: &mut [Favorite], from: impl Iterator<Item = &'a Favorite> + Clone) {
     for favorite in favorites {
-        if let Some(moved) = migrated.iter().find(|moved| moved.id == favorite.id) {
-            favorite.clone_from(moved);
+        if let Some(from) = from.clone().find(|from| from.id == favorite.id) {
+            favorite.take_secrets_of(from);
         }
     }
 }
@@ -764,11 +965,13 @@ fn export_identity(entity: Entity<SettingsWindow>, path: std::path::PathBuf, sug
             Ok(Ok(None)) | Err(_) => return,
         };
         entity.update(cx, |this, cx| {
-            let Some(store) = this.identity_store.as_ref() else { return };
-            let exported = destination
-                .and_then(|destination| store.export(&path, &destination).map_err(|e| format!("Unable to export identity: {e}")));
-            this.last_error = exported.err();
-            cx.notify();
+            match destination {
+                Ok(destination) => this.export_identity(path, destination, cx),
+                Err(error) => {
+                    this.last_error = Some(error);
+                    cx.notify();
+                }
+            }
         });
     })
     .detach();
@@ -787,24 +990,24 @@ fn default_label_for_path(path: &std::path::Path) -> String {
 /// own default — `CertWizard::exportCert`'s `PKCS12_create(SSL_STRING(""), ...)`), and only if that
 /// fails, prompt for a password with a `Dialog` (same pattern as `identity_page`'s "Create new
 /// identity" and `chat.rs::handle_link_click`) and retry once with it.
-async fn import_from_picked_file(entity: Entity<SettingsWindow>, path: std::path::PathBuf, cx: &mut AsyncApp) {
+fn import_from_picked_file(entity: Entity<SettingsWindow>, path: std::path::PathBuf, cx: &mut App) {
     let label = default_label_for_path(&path);
 
-    let first_try = entity.update(cx, |this, cx| {
-        let result = this.identity_store.as_ref().map(|store| identity::import_official_backup(store, &path, "", &label));
-        if let Some(Ok(_)) = &result {
-            this.last_error = None;
+    let window = entity.downgrade();
+    let (first_path, first_label) = (path.clone(), label.clone());
+    let imported = move |error: Option<IdentityError>, cx: &mut App| {
+        if let (Some(_), Some(entity)) = (error, window.upgrade()) {
+            // The Settings window may be in the middle of an update.
+            cx.defer(move |cx| ask_for_import_password(entity, path, label, cx));
         }
-        this.refresh_identities();
-        cx.notify();
-        result
-    });
+        None
+    };
+    entity.update(cx, |this, cx| this.import_identity(first_path, Zeroizing::default(), first_label, imported, cx));
+}
 
-    // `None` means there's no open identity store at all — nothing a password would fix, so the
-    // "unable to open the identity store" message already shown on the page stands as-is.
-    let Some(Err(_)) = first_try else { return };
-
-    let Some(handle) = cx.update(SettingsWindowState::handle) else { return };
+/// Asks for the password of the identity file at `path`, and imports it with that one.
+fn ask_for_import_password(entity: Entity<SettingsWindow>, path: std::path::PathBuf, label: String, cx: &mut App) {
+    let Some(handle) = SettingsWindowState::handle(cx) else { return };
     let _ = handle.update(cx, |_, window, cx| {
         let password_input = cx.new(|cx| InputState::new(window, cx).placeholder("Password").masked(true));
         let entity = entity.clone();
@@ -830,23 +1033,16 @@ async fn import_from_picked_file(entity: Entity<SettingsWindow>, path: std::path
                 .button_props(DialogButtonProps::default().ok_text("Import").show_cancel(true))
                 .on_ok(move |_, _window, cx| {
                     let password = Zeroizing::new(password_input.read(cx).value().to_string());
-                    entity.update(cx, |this, cx| {
-                        if let Some(store) = this.identity_store.as_ref() {
-                            match identity::import_official_backup(store, &path, &password, &label) {
-                                Ok(_) => this.last_error = None,
-                                Err(e) => this.last_error = Some(format!("Unable to import file: {e}")),
-                            }
-                        }
-                        this.refresh_identities();
-                        cx.notify();
-                    });
+                    let (path, label) = (path.clone(), label.clone());
+                    let imported = |error: Option<IdentityError>, _: &mut App| error.map(|e| format!("Unable to import file: {e}"));
+                    entity.update(cx, |this, cx| this.import_identity(path, password, label, imported, cx));
                     true
                 })
         });
     });
 }
 
-fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
+fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>) -> SettingPage {
     let mut group = SettingGroup::new().title("Devices");
 
     if this.audio_controller.is_none() {
@@ -858,15 +1054,6 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
     if let Some(error) = this.last_error.clone() {
         group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(crate::ui::colors::status_text(cx.theme().danger, cx)).child(error.clone())));
     }
-
-    // STEP 7.4: the input/output lists below must reflect whichever backend is *currently selected*
-    // (`Settings::audio_backend`), not always the default host — falls back to the default host only
-    // for this read-only listing if the persisted name has gone stale (e.g. copied from another
-    // machine); an actual device-open action still surfaces a stale name as a clear error (see
-    // `audio::device::resolve_host`'s doc), this fallback is just so the page doesn't render two empty
-    // dropdowns.
-    let selected_backend = cx.global::<SettingsStore>().settings().audio_backend.clone();
-    let listing_host = audio::device::resolve_host(selected_backend.as_deref()).unwrap_or_else(|_| cpal::default_host());
 
     let backend_options = dropdown_options_with_default_label(audio::device::available_host_names(), "Default backend");
     let controller_for_backend = this.audio_controller.clone().unwrap();
@@ -901,19 +1088,16 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
         .description("Audio backend ('host' in cpal terms) devices are opened through. Applied immediately. Most platforms only ever offer one."),
     );
 
-    let input_options = dropdown_options_with_default_label(audio::device::list_input_device_names(&listing_host), "System default");
-    let output_options = dropdown_options_with_default_label(audio::device::list_output_device_names(&listing_host), "System default");
-
     let controller_for_input = this.audio_controller.clone().unwrap();
     let entity_for_input = entity.clone();
     group = group.item(
         SettingItem::new(
             "Input (microphone)",
-            SettingField::dropdown(
-                input_options,
-                |cx: &App| device_setting_value(cx.global::<SettingsStore>().settings().input_device.as_deref()),
-                move |value: SharedString, cx: &mut App| {
-                    let name = device_setting_from_value(&value);
+            device_field(
+                "Input (microphone)",
+                audio::device::list_input_device_names,
+                |cx| cx.global::<SettingsStore>().settings().input_device.clone(),
+                move |name, cx| {
                     let controller = controller_for_input.clone();
                     let entity = entity_for_input.clone();
                     let result = controller.borrow_mut().set_input_device(name.clone());
@@ -938,11 +1122,11 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
     group = group.item(
         SettingItem::new(
             "Output (speakers)",
-            SettingField::dropdown(
-                output_options,
-                |cx: &App| device_setting_value(cx.global::<SettingsStore>().settings().output_device.as_deref()),
-                move |value: SharedString, cx: &mut App| {
-                    let name = device_setting_from_value(&value);
+            device_field(
+                "Output (speakers)",
+                audio::device::list_output_device_names,
+                |cx| cx.global::<SettingsStore>().settings().output_device.clone(),
+                move |name, cx| {
                     let controller = controller_for_output.clone();
                     let entity = entity_for_output.clone();
                     let result = controller.borrow_mut().set_output_device(name.clone());
@@ -1015,6 +1199,46 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
     }
 
     SettingPage::new("Audio Devices").icon(device_icon()).group(volume_group(this.net_bridge.clone())).group(group)
+}
+
+/// A dropdown to choose one of the devices that `list` finds, or the system default. They are looked for when the menu
+/// opens, not each time the page is drawn: asking the system takes long, and the menu shows a device plugged in just before.
+fn device_field(
+    title: &'static str,
+    list: fn(&cpal::Host) -> Vec<String>,
+    saved: fn(&App) -> Option<String>,
+    choose: impl Fn(Option<String>, &mut App) + 'static,
+) -> SettingField<SharedString> {
+    const DEFAULT: &str = "System default";
+    let choose = Rc::new(choose);
+    SettingField::render(move |options, _, cx| {
+        let current = saved(cx);
+        let label = SharedString::from(current.clone().unwrap_or_else(|| DEFAULT.to_string()));
+        let choose = choose.clone();
+        Button::new("btn")
+            .debug_selector(move || format!("device-field-{title}"))
+            .when(options.layout().is_vertical(), |button| button.w_full())
+            .accessibility_label(format!("{title}: {label}"))
+            .label(label)
+            .dropdown_caret(true)
+            .outline()
+            .disabled(options.is_disabled())
+            .with_size(options.size())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let devices = dropdown_options_with_default_label(list(&listing_host(cx)), DEFAULT);
+                devices.into_iter().fold(menu, |menu, (value, label)| {
+                    let (name, choose) = (device_setting_from_value(&value), choose.clone());
+                    menu.item(PopupMenuItem::new(label).checked(name == current).on_click(move |_, _, cx| choose(name.clone(), cx)))
+                })
+            })
+    })
+}
+
+/// The backend whose devices are listed: the chosen one, or the default if its name has gone stale (e.g. copied from another
+/// machine). Opening a device still reports a stale name as an error (see [`audio::device::resolve_host`]).
+fn listing_host(cx: &App) -> cpal::Host {
+    let chosen = cx.global::<SettingsStore>().settings().audio_backend.as_deref();
+    audio::device::resolve_host(chosen).unwrap_or_else(|_| cpal::default_host())
 }
 
 fn volume_group(net_bridge: Rc<NetworkBridge>) -> SettingGroup {
@@ -1129,7 +1353,7 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
         .item(transmit_mode_field(net_bridge.clone()))
         .item(vad_threshold_field(net_bridge.clone()));
     if let Some(vu_meter) = this.vu_meter.clone() {
-        transmit_group = transmit_group.item(vu_meter_item(vu_meter));
+        transmit_group = transmit_group.item(vu_meter_item(vu_meter, this.meter_place.clone()));
     }
 
     let priority_group = SettingGroup::new().title("Priority speaker").item(
@@ -1253,12 +1477,6 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
 /// this STEP's ask. The two impairment sliders mirror `qsPacketDelay`/`qsPacketLoss`'s own ranges
 /// exactly (0-100ms, 0-50%) and are disabled (not hidden — same "always show" precedent as the VAD
 /// threshold/quality fields elsewhere on this page) while loopback itself is off.
-///
-/// STEP 7.6 (Bug 3 fix): no longer embeds its own copy of the VU-meter — the same live `Entity<VuMeter>`
-/// used to be rendered here *and* in the "Transmission" group above, for no reason (same meter, same
-/// poll loop, `Entity::clone` either way — see `SettingsWindow::vu_meter`'s doc). Kept only near the VAD
-/// threshold field instead (`voice_page`'s `transmit_group`), the more useful location — that's what the
-/// meter's VAD bar is actually for.
 fn loopback_test_group(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingGroup {
     let enabled = cx.global::<SettingsStore>().settings().loopback_options.enabled;
 
@@ -1322,10 +1540,11 @@ fn loopback_test_group(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingGroup 
 }
 
 /// A raw (untitled — `ui::vu_meter::VuMeter` draws its own per-bar labels) `SettingItem::render` row
-/// embedding one shared `VuMeter` entity — see `SettingsWindow::vu_meter`'s doc for why the same entity
-/// is cloned into two places on this page rather than built twice.
-fn vu_meter_item(vu_meter: Entity<VuMeter>) -> SettingItem {
-    SettingItem::render(move |_options, _window, _cx| vu_meter.clone())
+/// with the place of the meter, or with the meter itself where the pages are drawn each time anyway.
+fn vu_meter_item(vu_meter: Entity<VuMeter>, place: MeterPlace) -> SettingItem {
+    SettingItem::render(move |_options, window, _cx| {
+        if draws_pages_each_time(window) { vu_meter.clone().into_any_element() } else { place.reserve().into_any_element() }
+    })
 }
 
 /// Applies `f` to a copy of the current persisted `LoopbackOptions`, then both persists it
@@ -1990,10 +2209,19 @@ mod tests {
         default_label_for_path, delete_identity_copy, file_name_for, identity_details,
         load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options,
     };
-    use crate::net::TransmitMode;
+    use super::{BundledThemeNames, Move, Moving, SettingsWindow};
+    use crate::identity::{self, IdentityError, IdentityStore};
+    use crate::keychain::{self, HeldCalls};
+    use crate::net::{NetworkBridge, TransmitMode, VoiceOptions};
+    use crate::secret_store::MockSecretStore;
+    use crate::servers::SavedSecret;
+    use crate::state::{Settings, SettingsStore};
+    use crate::ui::roster::RosterView;
+    use gpui::AppContext as _;
     use gpui::SharedString;
     use gpui_component::ThemeRegistry;
     use std::path::Path;
+    use std::rc::Rc;
 
     #[test]
     fn an_exported_identity_gets_a_safe_file_name() {
@@ -2163,26 +2391,67 @@ mod tests {
         assert_eq!(default_label_for_path(Path::new(".p12")), "imported-.p12");
     }
 
-    /// The Settings window, not drawn, with stores of its own, and the folder that holds them.
-    fn settings_window(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::SettingsWindow>, crate::secret_store::MockSecretStore, TestThemesDir, gpui::AnyWindowHandle) {
-        use super::*;
-        let dir = TestThemesDir::new();
-        let secrets = crate::secret_store::MockSecretStore::new();
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.set_global(BundledThemeNames(Default::default()));
-            cx.set_global(SettingsStore::at(dir.0.join("settings.toml")));
-        });
-        let window = cx.add_window(|_, _| gpui::Empty);
-        let settings = window.update(cx, |_, window, cx| {
-            let (net, _events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
-            let net = Rc::new(net);
-            let identities = IdentityStore::at_with_secrets(dir.0.clone(), Box::new(secrets.clone()));
-            let favorites = FavoritesStore::at_with_secrets(secrets.clone());
-            let roster = cx.new(|cx| RosterView::new(net.clone(), Rc::new(None), false, false, cx));
-            cx.new(|cx| SettingsWindow::with_stores(Some(identities), favorites, net, None, roster, window, cx))
-        });
-        (settings.unwrap(), secrets, dir, window.into())
+    /// The Settings window, not drawn, with settings, identities and a Keychain of its own, which answers when the test lets
+    /// it.
+    struct Setup {
+        window: gpui::Entity<super::SettingsWindow>,
+        secrets: MockSecretStore,
+        calls: HeldCalls,
+        dir: TestThemesDir,
+    }
+
+    impl Setup {
+        fn new(cx: &mut gpui::TestAppContext) -> Self {
+            Self::with_settings(|_, _| {}, cx)
+        }
+
+        /// `prepare` runs before the window opens.
+        fn with_settings(prepare: impl FnOnce(&mut Settings, &IdentityStore), cx: &mut gpui::TestAppContext) -> Self {
+            let dir = TestThemesDir::new();
+            let secrets = MockSecretStore::new();
+            let calls = cx.update(|cx| {
+                gpui_component::init(cx);
+                cx.set_global(BundledThemeNames(Default::default()));
+                cx.set_global(SettingsStore::at(dir.0.join("settings.toml")));
+                let calls = HeldCalls::install(&secrets, &dir.0, cx);
+                let store = keychain::identity_store(cx).unwrap();
+                cx.global_mut::<SettingsStore>().change_and_save(|settings| prepare(settings, &store)).unwrap();
+                calls
+            });
+            let window = Self::open(cx);
+            Self { window, secrets, calls, dir }
+        }
+
+        fn open(cx: &mut gpui::TestAppContext) -> gpui::Entity<super::SettingsWindow> {
+            let window = cx.add_window(|_, _| gpui::Empty);
+            let settings = window.update(cx, |_, window, cx| {
+                let (net, _events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
+                let net = Rc::new(net);
+                let identities = keychain::identity_store(cx).ok();
+                let roster = cx.new(|cx| RosterView::new(net.clone(), Rc::new(None), false, false, cx));
+                cx.new(|cx| SettingsWindow::with_store(identities, net, None, roster, window, cx))
+            });
+            cx.run_until_parked();
+            settings.unwrap()
+        }
+
+        fn update(&self, cx: &mut gpui::TestAppContext, update: impl FnOnce(&mut SettingsWindow, &mut gpui::Context<SettingsWindow>)) {
+            cx.update(|cx| self.window.update(cx, update));
+            cx.run_until_parked();
+        }
+
+        /// The settings as another start of the program would read them.
+        fn on_disk(&self) -> Settings {
+            SettingsStore::at(self.dir.0.join("settings.toml")).settings().clone()
+        }
+
+        fn load(&self, path: &Path, cx: &mut gpui::TestAppContext) -> Result<identity::Identity, IdentityError> {
+            cx.update(|cx| keychain::identity_store(cx).unwrap().load(path))
+        }
+    }
+
+    fn present(cx: &mut gpui::TestAppContext) -> Settings {
+        cx.update(|cx| cx.global::<SettingsStore>().settings().clone())
     }
 
     fn server(name: &str, identity_path: Option<std::path::PathBuf>) -> crate::servers::Favorite {
@@ -2202,40 +2471,319 @@ mod tests {
     /// The server list can change while the Settings window is open.
     #[gpui::test]
     fn the_keychain_switch_moves_the_servers_saved_now(cx: &mut gpui::TestAppContext) {
-        use crate::servers::SavedSecret;
-        use crate::state::SettingsStore;
-        let (window, secrets, _dir, _handle) = settings_window(cx);
-        cx.update(|cx| {
-            let list = |names: &[&str]| names.iter().map(|name| server(name, None)).collect::<Vec<_>>();
-            cx.global_mut::<SettingsStore>().change_and_save(|settings| settings.favorites = list(&["a", "b"])).unwrap();
-            window.update(cx, |window, cx| window.keep_servers_in_keychain(true, cx));
+        let setup = Setup::new(cx);
+        let list = |names: &[&str]| names.iter().map(|name| server(name, None)).collect::<Vec<_>>();
+        cx.update(|cx| cx.global_mut::<SettingsStore>().change_and_save(|settings| settings.favorites = list(&["a", "b"])).unwrap());
+        setup.update(cx, |window, cx| window.move_servers(Move::To(true), cx));
+        cx.update(|cx| assert_eq!(Moving::of(cx).servers, Some(true)));
+        assert_eq!((setup.secrets.calls(), setup.calls.waiting()), (0, 1), "nothing asks on the interface thread");
+        assert!(!present(cx).use_keychain_for_servers);
 
-            let settings = cx.global::<SettingsStore>().settings();
-            assert!(settings.use_keychain_for_servers);
-            assert_eq!(settings.favorites.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
-            assert!(settings.favorites.iter().all(|f| f.password == SavedSecret::Keychain));
-            assert_eq!(secrets.len(), 2);
+        // Another setting changes meanwhile.
+        cx.update(|cx| cx.global_mut::<SettingsStore>().set_theme_name(Some("Matrix".into())));
+        setup.calls.answer_all(cx);
+
+        assert_eq!(present(cx), setup.on_disk());
+        let settings = present(cx);
+        assert!(settings.use_keychain_for_servers && settings.theme_name.as_deref() == Some("Matrix"));
+        assert_eq!(settings.favorites.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(settings.favorites.iter().all(|f| f.password == SavedSecret::Keychain));
+        assert_eq!(setup.secrets.len(), 2);
+        cx.update(|cx| assert_eq!(Moving::of(cx).servers, None));
+    }
+
+    /// The old copies go only after the settings are on disk, whatever happens to the window.
+    #[gpui::test]
+    fn a_move_goes_on_without_its_window_in_the_right_order(cx: &mut gpui::TestAppContext) {
+        let setup = Setup::with_settings(|settings, _| settings.favorites = vec![server("a", None)], cx);
+        setup.update(cx, |window, cx| window.move_servers(Move::To(true), cx));
+        setup.calls.answer_all(cx);
+        setup.update(cx, |window, cx| window.move_servers(Move::To(false), cx));
+        let Setup { window, secrets, calls, dir } = setup;
+        drop(window);
+        cx.run_until_parked();
+
+        let on_disk = || SettingsStore::at(dir.0.join("settings.toml")).settings().favorites[0].password.clone();
+        calls.answer_next(cx);
+        assert_eq!((on_disk(), secrets.len()), (SavedSecret::Keychain, 1), "copied");
+        calls.answer_next(cx);
+        assert_eq!((on_disk(), secrets.len()), (server("a", None).password, 1), "saved");
+        calls.answer_next(cx);
+        assert_eq!((on_disk(), secrets.len()), (server("a", None).password, 0), "deleted");
+        assert_eq!(calls.waiting(), 0);
+    }
+
+    #[gpui::test]
+    fn a_move_whose_settings_cannot_be_saved_is_taken_back(cx: &mut gpui::TestAppContext) {
+        let setup = Setup::with_settings(
+            |settings, store| {
+                let path = store.generate("mine", Default::default()).unwrap().path;
+                settings.favorites = vec![server("a", Some(path.clone()))];
+                settings.active_identity_path = Some(path);
+            },
+            cx,
+        );
+        let before = present(cx);
+        setup.update(cx, |window, cx| {
+            window.move_servers(Move::To(true), cx);
+            window.move_identities(Move::To(true), cx);
         });
+        let file = setup.dir.0.join("settings.toml");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(file.join("something")).unwrap();
+        setup.calls.answer_all(cx);
+
+        assert_eq!(present(cx), before);
+        assert_eq!(setup.secrets.len(), 0);
+        setup.update(cx, |window, _| assert!(window.last_error.is_some() && window.servers_error.is_some()));
+        assert!(setup.load(&before.active_identity_path.unwrap(), cx).is_ok());
+    }
+
+    /// The system's question may be open when the user closes the program.
+    #[gpui::test]
+    fn closing_the_program_during_a_move_loses_nothing(cx: &mut gpui::TestAppContext) {
+        // Before each of the three calls: to copy, to save, to delete.
+        for answered in 0..3 {
+            let mut identity = std::path::PathBuf::new();
+            let setup = Setup::with_settings(
+                |settings, store| {
+                    identity = store.generate("mine", Default::default()).unwrap().path;
+                    settings.active_identity_path = Some(identity.clone());
+                },
+                cx,
+            );
+            let original = setup.load(&identity, cx).unwrap();
+            let store = cx.update(|cx| {
+                SettingsStore::at(setup.dir.0.join("settings.toml")).install(cx);
+                keychain::identity_store(cx).unwrap()
+            });
+            setup.update(cx, |window, cx| window.move_identities(Move::To(true), cx));
+            for _ in 0..answered {
+                setup.calls.answer_next(cx);
+            }
+            assert_eq!(setup.calls.waiting(), 1);
+            cx.update(|cx| cx.global_mut::<SettingsStore>().save_when_closing());
+
+            let saved = setup.on_disk().active_identity_path.unwrap();
+            assert!(saved.is_file(), "{answered}");
+            assert_eq!(store.load(&saved).unwrap().key_der, original.key_der, "{answered}");
+        }
     }
 
     /// Servers with an identity of their own keep it when the identities move.
     #[gpui::test]
     fn the_keychain_switch_of_the_identities_updates_the_servers(cx: &mut gpui::TestAppContext) {
-        use crate::state::SettingsStore;
-        let (window, _secrets, dir, _handle) = settings_window(cx);
-        cx.update(|cx| {
-            window.update(cx, |window, cx| {
-                let store = window.identity_store.as_ref().unwrap();
-                let path = store.generate("mine", Default::default()).unwrap().path;
-                cx.global_mut::<SettingsStore>().change_and_save(|settings| settings.favorites = vec![server("a", Some(path))]).unwrap();
-                window.keep_identities_in_keychain(true, cx);
+        let setup = Setup::with_settings(
+            |settings, store| settings.favorites = vec![server("a", Some(store.generate("mine", Default::default()).unwrap().path))],
+            cx,
+        );
+        setup.update(cx, |window, cx| {
+            window.move_identities(Move::To(true), cx);
+            assert!(window.identities_busy(cx));
+        });
+        setup.calls.answer_all(cx);
 
-                let saved = SettingsStore::at(dir.0.join("settings.toml"));
-                let path = saved.settings().favorites[0].identity_path.clone().unwrap();
-                assert!(saved.settings().use_keychain_for_identities && path.is_file());
-                assert_eq!(window.identities[0].path, path);
-                assert!(window.identity_store.as_ref().unwrap().load(&path).is_ok());
+        let saved = setup.on_disk();
+        let path = saved.favorites[0].identity_path.clone().unwrap();
+        assert!(saved.use_keychain_for_identities && path.is_file());
+        assert!(setup.load(&path, cx).is_ok());
+        setup.update(cx, |window, cx| {
+            assert_eq!(window.identities[0].path, path);
+            assert!(!window.identities_busy(cx));
+        });
+    }
+
+    /// The Settings window drawn with a level meter, opened on the "Voice" page.
+    fn drawn_voice_page(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::SettingsWindow>, TestThemesDir, &mut gpui::VisualTestContext) {
+        use super::{SettingsFrame, VuMeter};
+        use gpui::{point, px, size, AppContext as _};
+        let Setup { window: settings, dir, .. } = Setup::new(cx);
+        cx.update(crate::ui::init);
+        let meter = cx.update(|cx| cx.new(|cx| VuMeter::new(Default::default(), cx)));
+        settings.update(cx, |settings, _| settings.vu_meter = Some(meter));
+        let pages = settings.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let frame = cx.new(|_| SettingsFrame { pages });
+            gpui_component::Root::new(frame, window, cx)
+        });
+        cx.simulate_resize(size(px(720.), px(560.)));
+        // The names of the pages are listed below each other at the left.
+        for y in (40..500).step_by(12) {
+            cx.simulate_click(point(px(80.), px(y as f32)), Default::default());
+            cx.run_until_parked();
+            if cx.debug_bounds("vu-meter").is_some() {
+                return (settings, dir, cx);
+            }
+        }
+        panic!("the meter is on no page");
+    }
+
+    /// The meter is drawn 50 times a second. The pages, with all their settings, must not be.
+    #[gpui::test]
+    fn a_tick_of_the_level_meter_does_not_draw_the_pages(cx: &mut gpui::TestAppContext) {
+        let (settings, _dir, cx) = drawn_voice_page(cx);
+        assert_eq!(cx.debug_bounds("vu-meter"), cx.debug_bounds("vu-meter-place"), "the space fits the meter");
+
+        settings.update(cx, |settings, _| settings.meter_place.clear());
+        cx.executor().advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("vu-meter").is_none(), "a page that was drawn would have given the meter its place back");
+        settings.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("vu-meter"), cx.debug_bounds("vu-meter-place"));
+    }
+
+    /// gpui drops what it does not draw again from the accessibility tree.
+    #[gpui::test]
+    fn a_screen_reader_keeps_the_settings_while_the_meter_ticks(cx: &mut gpui::TestAppContext) {
+        let (_settings, _dir, cx) = drawn_voice_page(cx);
+        cx.simulate_accessibility_activation();
+        for _ in 0..3 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json()).expect("there is an accessibility tree");
+        assert!(tree.contains("Mic level"), "{tree}");
+        assert!(tree.contains("Lower the others while I talk"), "{tree}");
+        assert!(cx.debug_bounds("vu-meter").is_some() && cx.debug_bounds("vu-meter-place").is_none(), "the meter is in its page");
+    }
+
+    #[gpui::test]
+    fn the_level_meter_follows_its_page(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, ScrollDelta, ScrollEvent};
+        let (_settings, _dir, cx) = drawn_voice_page(cx);
+        let before = cx.debug_bounds("vu-meter").expect("on the page");
+        cx.simulate_event(ScrollEvent { position: before.center(), delta: ScrollDelta::Pixels(point(px(0.), px(-30.))), ..Default::default() });
+        cx.run_until_parked();
+        let after = cx.debug_bounds("vu-meter").expect("still on the page");
+        assert!(after.origin.y < before.origin.y, "{before:?} {after:?}");
+        assert_eq!(Some(after), cx.debug_bounds("vu-meter-place"));
+
+        // Another page of the list.
+        cx.simulate_click(point(px(80.), px(200.)), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("vu-meter-place").is_none(), "the page did not change");
+        assert!(cx.debug_bounds("vu-meter").is_none(), "another page has no meter");
+    }
+
+    /// A device plugged in while the page is open is offered, although the devices are not asked for at each drawing.
+    #[gpui::test]
+    fn devices_are_listed_each_time_their_menu_opens(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        thread_local! {
+            static LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        /// "Device 1" the first time, and one more each time.
+        fn list(_: &cpal::Host) -> Vec<String> {
+            LISTED.set(LISTED.get() + 1);
+            (1..=LISTED.get()).map(|number| format!("Device {number}")).collect()
+        }
+        struct Page(Rc<RefCell<Vec<Option<String>>>>);
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let chosen = self.0.clone();
+                let field = device_field("Input", list, |_| None, move |name, _| chosen.borrow_mut().push(name));
+                SettingsView::new("test").page(SettingPage::new("Devices").group(SettingGroup::new().item(SettingItem::new("Input", field))))
+            }
+        }
+        let dir = TestThemesDir::new();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(SettingsStore::at(dir.0.join("settings.toml")));
+        });
+        let chosen = Rc::new(RefCell::new(Vec::new()));
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let page = cx.new(|_| Page(chosen.clone()));
+            Root::new(page, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(LISTED.get(), 0, "drawing the page lists nothing");
+        // The last entry is the newest device.
+        for newest in ["Device 1", "Device 2"] {
+            let button = cx.debug_bounds("device-field-Input").expect("on the page");
+            cx.simulate_click(button.center(), Default::default());
+            cx.run_until_parked();
+            cx.simulate_keystrokes("up enter");
+            cx.run_until_parked();
+            assert_eq!(chosen.borrow().last(), Some(&Some(newest.to_string())));
+        }
+        assert_eq!(LISTED.get(), 2);
+    }
+
+    #[gpui::test]
+    fn an_interrupted_move_is_finished_when_the_window_opens(cx: &mut gpui::TestAppContext) {
+        let setup = Setup::with_settings(
+            |settings, store| {
+                store.generate("mine", Default::default()).unwrap();
+                settings.use_keychain_for_identities = true;
+                settings.use_keychain_for_servers = true;
+                settings.favorites = vec![server("a", None)];
+            },
+            cx,
+        );
+        assert_eq!((setup.secrets.calls(), setup.calls.waiting()), (0, 1), "the window is open and the Keychain not asked yet");
+        // One opened meanwhile does not start it again.
+        let _second = Setup::open(cx);
+        setup.calls.answer_all(cx);
+        assert_eq!(setup.secrets.len(), 2);
+        assert_eq!(setup.on_disk().favorites[0].password, SavedSecret::Keychain);
+
+        let calls = setup.secrets.calls();
+        let _third = Setup::open(cx);
+        assert_eq!((setup.secrets.calls(), setup.calls.waiting()), (calls, 0), "there is nothing left to do");
+    }
+
+    #[gpui::test]
+    fn without_the_keychain_identities_change_at_once(cx: &mut gpui::TestAppContext) {
+        let setup = Setup::new(cx);
+        cx.update(|cx| {
+            setup.window.update(cx, |window, cx| {
+                window.create_identity(Default::default(), cx);
+                let path = window.identities[0].path.clone();
+                assert_eq!(cx.global::<SettingsStore>().settings().active_identity_path.as_ref(), Some(&path));
+                window.export_identity(path.clone(), setup.dir.0.join("copy"), cx);
+                assert!(setup.dir.0.join("copy").is_file());
+                window.import_identity(setup.dir.0.join("copy"), Default::default(), "copy".into(), |error, _| error.map(|e| e.to_string()), cx);
+                assert_eq!((window.identities.len(), &window.last_error), (2, &None));
+                window.delete_identity(&path, cx);
+                assert_eq!(window.identities.len(), 1);
+                assert_eq!(cx.global::<SettingsStore>().settings().active_identity_path, None);
             });
         });
+        assert_eq!((setup.secrets.calls(), setup.calls.waiting()), (0, 0));
+    }
+
+    #[gpui::test]
+    fn identities_in_the_keychain_change_away_from_the_interface(cx: &mut gpui::TestAppContext) {
+        let setup = Setup::with_settings(|settings, _| settings.use_keychain_for_identities = true, cx);
+        setup.update(cx, |window, cx| {
+            window.create_identity(Default::default(), cx);
+            assert!(window.identities_busy(cx) && window.identities.is_empty());
+        });
+        assert_eq!(setup.secrets.calls(), 0);
+        setup.calls.answer_all(cx);
+        let created = present(cx).active_identity_path.unwrap();
+        assert!(setup.load(&created, cx).is_ok());
+
+        // The user chooses another one while the next is made, and closes the window.
+        let chosen = Path::new("/chosen").to_path_buf();
+        setup.update(cx, |window, cx| window.create_identity(Default::default(), cx));
+        cx.update(|cx| cx.global_mut::<SettingsStore>().set_active_identity_path(Some(chosen.clone())));
+        setup.calls.answer_all(cx);
+        assert_eq!(present(cx).active_identity_path, Some(chosen));
+        assert_eq!(setup.secrets.len(), 2);
+
+        // Deleted by a path from before a move that was asked first.
+        setup.update(cx, |window, cx| {
+            window.move_identities(Move::To(false), cx);
+            window.delete_identity(&created, cx);
+        });
+        setup.calls.answer_all(cx);
+        setup.update(cx, |window, cx| {
+            assert_eq!((window.identities.len(), &window.last_error), (1, &None));
+            assert!(!window.identities_busy(cx));
+        });
+        assert_eq!(setup.secrets.len(), 0);
     }
 }

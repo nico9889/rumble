@@ -1,6 +1,6 @@
 //! Windows of which at most one is open at a time (Settings, Server List, Talking UI, image viewer).
 //!
-//! `App::open_window` opens the window from a task, not before it returns (`gpui-pre` 0.3.16), and dropping
+//! `App::open_window` opens the window from a task, not before it returns, and dropping
 //! that task cancels the opening. So between the request and the window there is a moment in which a second
 //! request must not open a second window, and a close request must still win. [`SingleWindow`] keeps both the
 //! pending task and the handle for that. The handle is recorded by the window's own builder, in the same
