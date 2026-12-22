@@ -216,7 +216,13 @@ pub(crate) fn channel_menu(
     net: Rc<NetworkBridge>,
     channel_id: u32,
 ) -> PopupMenu {
-    view.update(cx, |view, _| view.request_permissions(channel_id));
+    view.update(cx, |view, _| {
+        view.request_permissions(channel_id);
+        // To link two channels one needs the right in both.
+        if let Some(mine) = view.roster().my_channel_id() {
+            view.request_permissions(mine);
+        }
+    });
     let groups = roster_menu::channel_menu(view.read(cx).roster(), channel_id);
     let mut shown = groups.clone();
     cx.subscribe_in(&view, window, {
@@ -280,6 +286,21 @@ fn channel_item(entry: ChannelEntry, view: &Entity<RosterView>, net: &Rc<Network
                 });
             })
         }
+        ChannelEntry::Link => PopupMenuItem::new("Link to my channel").on_click(move |_, _window, cx| {
+            if let Some(mine) = view.read(cx).roster().my_channel_id() {
+                net.link_channels(channel_id, mine);
+            }
+        }),
+        ChannelEntry::Unlink => PopupMenuItem::new("Unlink from my channel").on_click(move |_, _window, cx| {
+            if let Some((end, other)) = roster_menu::link_to_mine(view.read(cx).roster(), channel_id) {
+                net.unlink_channels(end, vec![other]);
+            }
+        }),
+        ChannelEntry::UnlinkAll => PopupMenuItem::new("Remove all links").on_click(move |_, _window, cx| {
+            if let Some(channel) = view.read(cx).roster().channels.get(&channel_id) {
+                net.unlink_channels(channel_id, channel.links.iter().copied().collect());
+            }
+        }),
         ChannelEntry::Add => PopupMenuItem::new("Add channel…").on_click(move |_, window, cx| {
             open_channel_dialog(window, cx, Purpose::AddTo(channel_id), view.clone(), net.clone());
         }),

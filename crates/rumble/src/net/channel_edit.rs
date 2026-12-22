@@ -6,6 +6,8 @@ use mumble_client::mumble_proto::tcp::ChannelState;
 /// own already, so only what really changed may be `Some`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChannelEdit {
+    /// Moves the channel into this one.
+    pub parent: Option<u32>,
     pub name: Option<String>,
     /// HTML; empty removes the description.
     pub description: Option<String>,
@@ -20,8 +22,8 @@ impl ChannelEdit {
     }
 
     pub(super) fn into_message(self, channel_id: u32) -> ChannelState {
-        let Self { name, description, position, max_users } = self;
-        ChannelState { channel_id: Some(channel_id), name, description, position, max_users, ..Default::default() }
+        let Self { parent, name, description, position, max_users } = self;
+        ChannelState { channel_id: Some(channel_id), parent, name, description, position, max_users, ..Default::default() }
     }
 
     /// Whether `news`, about the same channel, says that this change was made.
@@ -29,7 +31,8 @@ impl ChannelEdit {
         fn agrees<T: PartialEq>(wanted: &Option<T>, told: &Option<T>) -> bool {
             wanted.is_none() || wanted == told
         }
-        agrees(&self.name, &news.name)
+        agrees(&self.parent, &news.parent)
+            && agrees(&self.name, &news.name)
             && agrees(&self.position, &news.position)
             && agrees(&self.max_users, &news.max_users)
             // The server may clean the text, and announces a long one by its hash.

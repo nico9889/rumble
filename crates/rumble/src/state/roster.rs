@@ -496,14 +496,39 @@ impl Roster {
         }
     }
 
-    /// `true` if `a` and `b` are the same channel, or linked to each other (`Channel::links`, checked in
-    /// both directions since which side of a link exchange gets its `links_add` isn't guaranteed from
-    /// this client's perspective) — the original's `Channel::allLinks().contains(...)` scope used by the
-    /// mute/deaf/recording branches.
+    /// The channels that hear what is said in `channel_id` through links, also through links of links: the original's
+    /// `Channel::allLinks()`, without the channel itself.
+    pub fn linked_with(&self, channel_id: u32) -> BTreeSet<u32> {
+        let mut linked = BTreeSet::from([channel_id]);
+        let mut to_visit = vec![channel_id];
+        while let Some(id) = to_visit.pop() {
+            // The server can name a channel that it has not announced.
+            let Some(channel) = self.channels.get(&id) else { continue };
+            to_visit.extend(channel.links.iter().filter(|id| linked.insert(**id)));
+        }
+        linked.remove(&channel_id);
+        linked
+    }
+
+    /// `true` if `a` and `b` are the same channel, or linked.
     fn channel_or_linked(&self, a: u32, b: u32) -> bool {
-        a == b
-            || self.channels.get(&a).is_some_and(|c| c.links.contains(&b))
-            || self.channels.get(&b).is_some_and(|c| c.links.contains(&a))
+        a == b || self.linked_with(a).contains(&b)
+    }
+
+    /// The channels where `channel_id` can move, in the order of the tree, each with its depth: not into itself or its
+    /// own sub-channels, nor into a temporary channel.
+    pub fn possible_parents(&self, channel_id: u32) -> Vec<(u32, usize)> {
+        let own = self.channel_subtree(channel_id);
+        let nothing = BTreeSet::new();
+        let filters = RowFilters { hidden: &own, collapsed: &nothing, pinned: &nothing };
+        let mut rows = Vec::new();
+        self.push_channel_rows(0, 0, filters, &mut rows);
+        rows.into_iter()
+            .filter_map(|row| match row.kind {
+                RowKind::Channel(id) => self.channels.get(&id).filter(|channel| !channel.temporary).map(|_| (id, row.depth)),
+                RowKind::User(_) | RowKind::Listener { .. } => None,
+            })
+            .collect()
     }
 
     /// Folds a *live* `UserState` delta (post-`ServerSync` only — see the module doc) and returns the
@@ -1086,6 +1111,34 @@ mod tests {
         roster.apply_channel_remove(2);
         roster.apply_channel_state(&ChannelState { channel_id: Some(2), parent: Some(0), ..Default::default() });
         assert!(!roster.channel_or_linked(1, 2), "a new channel with the old number");
+    }
+
+    #[test]
+    fn links_reach_through_other_channels() {
+        let mut roster = Roster::default();
+        for id in 0..5 {
+            roster.apply_channel_state(&ChannelState { channel_id: Some(id), parent: (id > 0).then_some(0), ..Default::default() });
+        }
+        for (id, other) in [(1, 2), (2, 3), (3, 1)] {
+            roster.apply_channel_state(&ChannelState { channel_id: Some(id), links_add: vec![other], ..Default::default() });
+        }
+        assert_eq!(roster.linked_with(1), BTreeSet::from([2, 3]));
+        assert_eq!(roster.linked_with(4), BTreeSet::new());
+
+        roster.apply_channel_state(&ChannelState { channel_id: Some(1), links_add: vec![99], ..Default::default() });
+        assert_eq!(roster.linked_with(1), BTreeSet::from([2, 3, 99]), "an unknown channel does not end the search");
+        assert!(roster.linked_with(2).contains(&3) && roster.linked_with(3).contains(&2));
+    }
+
+    #[test]
+    fn a_channel_moves_neither_into_itself_nor_into_a_temporary_one() {
+        let mut roster = Roster::default();
+        for (id, parent, name, temporary) in [(0, None, "Root", false), (1, Some(0), "B", false), (2, Some(1), "In B", false), (3, Some(0), "A", false), (4, Some(3), "Talk", true)] {
+            let state = ChannelState { channel_id: Some(id), parent, name: Some(name.into()), temporary: Some(temporary), ..Default::default() };
+            roster.apply_channel_state(&state);
+        }
+        assert_eq!(roster.possible_parents(1), [(0, 0), (3, 1)]);
+        assert_eq!(roster.possible_parents(3), [(0, 0), (1, 1), (2, 2)]);
     }
 
     #[test]

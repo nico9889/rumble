@@ -1,6 +1,6 @@
 # WP-R11: channels (wave 7, STEP 9.24)
 
-**Status: accepted** (owner, 2026-12-22): all four decisions as recommended.
+**Status: done** (2026-12-22, `STEP_9.24_channels.md`). The owner accepted all four decisions as recommended.
 
 Wave 7 of `WP-R04-parity-waves.md`: add, edit and remove channels, link and unlink them. It also answers two notes: editing a
 channel's description, which the owner missed on 2026-12-22, and the design note in `PLAN.md` about "Link" and "Unlink" as two
