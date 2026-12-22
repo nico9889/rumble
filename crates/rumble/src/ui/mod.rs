@@ -16,6 +16,8 @@ mod facts;
 mod image_actions;
 pub mod image_viewer;
 pub mod keystroke_capture;
+mod message_box;
+mod message_dialog;
 mod pick_image;
 mod rich_text_editor;
 mod roster;
@@ -38,16 +40,21 @@ pub use server_information::open_server_information;
 /// Registers the main window's key bindings: the chat's (STEP 5.3/5.5) and the roster's (F06, STEP 9.5).
 pub fn init(cx: &mut gpui::App) {
     chat::init(cx);
+    message_box::init(cx);
     roster::init(cx);
     rich_text_editor::init(cx);
 }
 
-use gpui::{px, App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled};
-use gpui_component::{h_flex, ActiveTheme, Icon};
+use std::rc::Rc;
+
+use gpui::{px, App, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window};
+use gpui_component::button::ButtonVariant;
+use gpui_component::dialog::DialogButtonProps;
+use gpui_component::{h_flex, ActiveTheme, Icon, WindowExt};
 
 pub(crate) use facts::bandwidth_text;
 
-use crate::state::{LocalUserPrefs, User};
+use crate::state::{LocalUserPrefs, User, TooLong};
 
 /// A thin vertical separator for a toolbar row, e.g. `ui::roster`'s mute/deafen icons vs. its STEP 8
 /// disconnect button — `gpui-component`'s own `Divider` widget doesn't exist in the git revision this
@@ -55,6 +62,31 @@ use crate::state::{LocalUserPrefs, User};
 /// stands in for it, with its own horizontal padding so it doesn't sit flush against either icon group.
 pub(crate) fn toolbar_divider(cx: &App) -> impl IntoElement {
     gpui::div().px_1().child(gpui::div().w(px(1.0)).h_5().bg(cx.theme().sidebar_border))
+}
+
+/// Which of the server's limits a text exceeds, for the user.
+pub(crate) fn too_long_text(too_long: TooLong) -> SharedString {
+    match too_long {
+        TooLong::Text { length, limit } => format!("Too long for this server: {length} of {limit} characters, formatting included.").into(),
+        TooLong::WithImages { length, limit } => {
+            format!("Too large for this server: {} of {} KB, images included.", length.div_ceil(1024), limit / 1024).into()
+        }
+    }
+}
+
+/// Asks whether what was written may be lost.
+pub(crate) fn confirm_discard(window: &mut Window, cx: &mut App, title: &'static str, discard: impl Fn(&mut Window, &mut App) + 'static) {
+    let discard = Rc::new(discard);
+    window.open_alert_dialog(cx, move |alert, _window, _cx| {
+        let discard = discard.clone();
+        alert
+            .title(title)
+            .button_props(DialogButtonProps::default().ok_text("Discard").ok_variant(ButtonVariant::Danger).show_cancel(true))
+            .on_ok(move |_, window, cx| {
+                discard(window, cx);
+                true
+            })
+    });
 }
 
 /// Deafened takes priority over muted in the icon shown, matching the original's own label priority

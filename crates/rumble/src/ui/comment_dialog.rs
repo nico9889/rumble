@@ -3,15 +3,15 @@
 use std::rc::Rc;
 
 use gpui::{div, prelude::*, px, App, Context, Entity, Focusable, SharedString, Subscription, Window};
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_component::dialog::{DialogButtonProps, DialogId};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::dialog::DialogId;
 use gpui_component::spinner::Spinner;
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, WindowExt};
 
 use crate::net::NetworkBridge;
-use crate::state::{Roster, TooLong};
+use crate::state::Roster;
 use crate::ui::rich_text_editor::{RichTextEditor, RichTextEvent};
-use crate::ui::{colors, RosterView};
+use crate::ui::{colors, confirm_discard, too_long_text, RosterView};
 
 const WIDTH: f32 = 600.0;
 
@@ -92,12 +92,7 @@ impl CommentDialog {
         if self.roster.read(cx).roster().my_session != Some(self.session) {
             return Some("You are no longer connected to this server.".into());
         }
-        self.editor.as_ref()?.read(cx).too_long().map(|too_long| match too_long {
-            TooLong::Text { length, limit } => format!("Too long for this server: {length} of {limit} characters, formatting included.").into(),
-            TooLong::WithImages { length, limit } => {
-                format!("Too large for this server: {} of {} KB, images included.", length.div_ceil(1024), limit / 1024).into()
-            }
-        })
+        self.editor.as_ref()?.read(cx).too_long().map(too_long_text)
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -120,16 +115,7 @@ impl CommentDialog {
         let modified = dialog.read(cx).editor.as_ref().is_some_and(|editor| editor.read(cx).is_modified());
         if modified {
             let dialog = dialog.clone();
-            window.open_alert_dialog(cx, move |alert, _window, _cx| {
-                let dialog = dialog.clone();
-                alert
-                    .title("Discard your changes?")
-                    .button_props(DialogButtonProps::default().ok_text("Discard").ok_variant(ButtonVariant::Danger).show_cancel(true))
-                    .on_ok(move |_, window, cx| {
-                        dialog.update(cx, |dialog, cx| dialog.close(window, cx));
-                        true
-                    })
-            });
+            confirm_discard(window, cx, "Discard your changes?", move |window, cx| dialog.update(cx, |dialog, cx| dialog.close(window, cx)));
         }
         !modified
     }

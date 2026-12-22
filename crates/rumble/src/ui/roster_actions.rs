@@ -8,17 +8,17 @@ use std::rc::Rc;
 
 use gpui::{div, prelude::*, px, App, Context, Entity, Window};
 use gpui_component::dialog::DialogButtonProps;
-use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::input::{Input, InputState};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderState};
 use gpui_component::{v_flex, WindowExt};
 
-use crate::chat::markdown_to_html;
 use crate::audio::levels::MAX_VOLUME;
 use crate::net::listening::MIN_LISTENING_VOLUME;
 use crate::net::NetworkBridge;
-use crate::state::{LocalUserPrefs, MessageScope, RowKind};
+use crate::state::{LocalUserPrefs, RowKind};
 use crate::ui::comment_dialog::open_comment_dialog;
+use crate::ui::message_dialog::{open_message_dialog, Recipient};
 use crate::ui::pick_image::{pick_image, room_for_image};
 use crate::ui::roster::PermissionsChanged;
 use crate::ui::roster_menu::{self, ChannelEntry, ListenerEntry, ModerationEntry, UserEntry, UserMenu};
@@ -116,7 +116,7 @@ fn user_item(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge
             open_register_dialog(window, cx, &name, net.clone());
         }),
         UserEntry::SendMessage => PopupMenuItem::new("Send message…").on_click(move |_, window, cx| {
-            open_private_message_dialog(window, cx, name.clone(), view.clone(), net.clone(), session);
+            open_message_dialog(window, cx, Recipient::User(session), view.clone(), net.clone());
         }),
         UserEntry::MuteForMe => PopupMenuItem::new("Mute for me").checked(prefs.local_mute).on_click(move |_, _window, cx| {
             let prefs = LocalUserPrefs { local_mute: !prefs.local_mute, ..prefs.clone() };
@@ -262,7 +262,7 @@ fn channel_item(entry: ChannelEntry, view: &Entity<RosterView>, net: &Rc<Network
                 .on_click(move |_, _window, _cx| net.toggle_channel_listening(channel_id, !listening))
         }
         ChannelEntry::SendMessage => PopupMenuItem::new("Send message…").on_click(move |_, window, cx| {
-            open_channel_message_dialog(window, cx, name.clone(), view.clone(), net.clone(), channel_id);
+            open_message_dialog(window, cx, Recipient::Channel(channel_id), view.clone(), net.clone());
         }),
         ChannelEntry::CopyLink => PopupMenuItem::new("Copy link").on_click(move |_, _window, cx| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(channel_url(channel_id, &name)));
@@ -437,97 +437,3 @@ fn open_volume_dialog(window: &mut Window, cx: &mut App, title: String, volume: 
     });
 }
 
-/// The local user's own name/session, for `log_outgoing`'s `sender_name`/`sender_session` — shared by
-/// [`open_private_message_dialog`] and [`open_channel_message_dialog`], the two `on_ok` handlers that
-/// each need to attribute their own local echo to "me". `("", None)` before the roster has synced
-/// (`my_session` unset), same fallback `ChatView::on_input_event`'s own send path already uses.
-fn my_identity(view: &RosterView) -> (String, Option<u32>) {
-    view.roster().my_session.map(|s| (view.roster().user_display_name(s).unwrap_or_default().to_string(), Some(s))).unwrap_or_default()
-}
-
-/// Composes and sends a private (1:1) message via the roster's user context menu — reuses the same
-/// Markdown→HTML compose pipeline as the main compose box (`chat::markdown_to_html`, STEP 5), not a
-/// plain-text input, matching the original client's own `TextMessage` dialog (a rich-text editor, not
-/// plain text — see PLAN.md's STEP 8.1 entry). Local echo goes through `ChatView::log_outgoing` — see
-/// that method's doc for why a private message needs its own local echo at all.
-pub(crate) fn open_private_message_dialog(window: &mut Window, cx: &mut App, recipient_name: String, view: Entity<RosterView>, net: Rc<NetworkBridge>, session: u32) {
-    let compose = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message…"));
-    window.open_alert_dialog(cx, move |alert, _window, _cx| {
-        let compose = compose.clone();
-        let view = view.clone();
-        let net = net.clone();
-        alert
-            .title(format!("Message to {recipient_name}"))
-            .close_button(true)
-            .child(v_flex().gap_1().w(px(360.)).child(Textarea::new(&compose)))
-            .button_props(DialogButtonProps::default().ok_text("Send").show_cancel(true))
-            .on_ok(move |_, _window, cx| {
-                let raw = compose.read(cx).text().to_string();
-                if raw.trim().is_empty() {
-                    return true;
-                }
-                let html = markdown_to_html(&raw);
-                net.send_private_message(vec![session], html.clone());
-                view.update(cx, |view, cx| {
-                    let (my_name, my_session) = my_identity(view);
-                    if let Some(chat) = view.chat_entity() {
-                        chat.update(cx, |chat, cx| {
-                            chat.log_outgoing(MessageScope::Private, my_name, my_session, None, Some(session), &html);
-                            cx.notify();
-                        });
-                    }
-                });
-                true
-            })
-    });
-}
-
-/// Composes and sends a message to an arbitrary channel (not necessarily the local user's current one)
-/// via the channel context menu, with an optional "tree" (recursive to sub-channels) checkbox — same
-/// compose pipeline as [`open_private_message_dialog`], see that function's doc.
-fn open_channel_message_dialog(window: &mut Window, cx: &mut App, channel_name: String, view: Entity<RosterView>, net: Rc<NetworkBridge>, channel_id: u32) {
-    let compose = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message…"));
-    let recursive = cx.new(|_| false);
-    window.open_alert_dialog(cx, move |alert, _window, _cx| {
-        let compose = compose.clone();
-        let view = view.clone();
-        let net = net.clone();
-        let recursive = recursive.clone();
-        alert
-            .title(format!("Message to #{channel_name}"))
-            .close_button(true)
-            .child(
-                v_flex()
-                    .gap_2()
-                    .w(px(360.))
-                    .child(Textarea::new(&compose))
-                    .child(gpui_component::checkbox::Checkbox::new("channel-message-tree").label("Include sub-channels").on_click({
-                        let recursive = recursive.clone();
-                        move |checked, _window, cx| {
-                            recursive.update(cx, |value, _| *value = *checked);
-                        }
-                    })),
-            )
-            .button_props(DialogButtonProps::default().ok_text("Send").show_cancel(true))
-            .on_ok(move |_, _window, cx| {
-                let raw = compose.read(cx).text().to_string();
-                if raw.trim().is_empty() {
-                    return true;
-                }
-                let html = markdown_to_html(&raw);
-                let tree = *recursive.read(cx);
-                net.send_channel_message(channel_id, html.clone(), tree);
-                view.update(cx, |view, cx| {
-                    let (my_name, my_session) = my_identity(view);
-                    let scope = if tree { MessageScope::Tree } else { MessageScope::Channel };
-                    if let Some(chat) = view.chat_entity() {
-                        chat.update(cx, |chat, cx| {
-                            chat.log_outgoing(scope, my_name, my_session, Some(channel_id), None, &html);
-                            cx.notify();
-                        });
-                    }
-                });
-                true
-            })
-    });
-}

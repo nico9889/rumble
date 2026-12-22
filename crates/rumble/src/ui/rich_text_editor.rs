@@ -18,17 +18,18 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{
-    InlineToken, Input, InputContent, InputEditsEvent, InputEvent, InputState, Redo, TextDecoration, Textarea, TextareaState, Undo,
+    InlineToken, InputContent, InputEditsEvent, InputEvent, Redo, TextDecoration, Textarea, TextareaState, Undo,
 };
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, Selectable, Sizable, Theme, WindowExt};
 
 use crate::chat::model::{Image, Rgb};
 use crate::chat::rich_text::{image_bytes_for, Edit, Fidelity, Format, HtmlLength, RichText, RichTextBuffer, Toggle, IMAGE_CHARACTER};
-use crate::chat::sanitize::{check_image, link_address};
+use crate::chat::sanitize::check_image;
 use crate::state::{ServerLimits, TooLong};
 use crate::ui::chat::DocumentView;
 use crate::ui::colors;
+use crate::ui::message_box::ask_link_address;
 use crate::ui::pick_image::{pick_image, prepare_image, room_for_image, ImageSource};
 
 const CONTEXT: &str = "RichTextEditor";
@@ -373,38 +374,13 @@ impl RichTextEditor {
         }
         let range = self.buffer.link_range(&self.selection(cx));
         let current = self.buffer.format(&range).link;
-        let title = if current.is_some() { "Edit link" } else { "Add link" };
-        let removable = current.is_some();
-        let address = cx.new(|cx| InputState::new(window, cx).placeholder("https://").default_value(current.map(|link| link.to_string()).unwrap_or_default()));
-        let refused = cx.new(|_| false);
         let editor = cx.entity();
-        let field = address.clone();
-        window.open_alert_dialog(cx, move |alert, _window, cx| {
-            let (editor, range, address, refused) = (editor.clone(), range.clone(), address.clone(), refused.clone());
-            let problem = refused.read(cx).then(|| {
-                div().text_sm().text_color(colors::status_text(cx.theme().danger, cx)).child("Mumble can't open this address.")
+        ask_link_address(window, cx, current.as_deref().unwrap_or_default(), move |address, window, cx| {
+            editor.update(cx, |editor, cx| {
+                let selection = editor.buffer.set_link(&range, address);
+                editor.after_buffer_change(selection, window, cx);
             });
-            alert
-                .title(title)
-                .child(v_flex().gap_1().child(div().text_sm().child("Address")).child(Input::new(&address).aria_label("Address")).children(problem))
-                .button_props(DialogButtonProps::default().ok_text("Save").show_cancel(true))
-                .on_ok(move |_, window, cx| {
-                    let typed = address.read(cx).value();
-                    let link = link_address(&typed);
-                    // Nothing typed takes the link away.
-                    if link.is_none() && !(removable && typed.trim().is_empty()) {
-                        refused.update(cx, |refused, _| *refused = true);
-                        window.refresh();
-                        return false;
-                    }
-                    editor.update(cx, |editor, cx| {
-                        let selection = editor.buffer.set_link(&range, link.as_deref());
-                        editor.after_buffer_change(selection, window, cx);
-                    });
-                    true
-                })
         });
-        field.update(cx, |field, cx| field.focus(window, cx));
     }
 
     fn add_image(&mut self, source: Option<ImageSource>, window: &mut Window, cx: &mut Context<Self>) {

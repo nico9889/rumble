@@ -28,6 +28,8 @@
 //! (Lucide `fingerprint-pattern`, as vendored by `gpui-kit-assets`): each detail of a saved identity (UX-36)
 //! is its own item with an icon instead of a " · "-joined line.
 //!
+//! STEP 9.23 adds `type.svg`, `code.svg`, `list.svg` and `text-quote.svg` for the message box.
+//!
 //! STEP 9.22 adds `headphones.svg`, for a user who listens to a channel (owner, 2026-12-22).
 //!
 //! STEP 9.17 adds `ear-off.svg` and `message-square-off.svg` (Lucide, as vendored by `gpui-kit-assets`): the
@@ -62,6 +64,10 @@ const FINGERPRINT: &[u8] = include_bytes!("../../assets/icons/rumble/fingerprint
 const LOCK: &[u8] = include_bytes!("../../assets/icons/rumble/lock.svg");
 const MESSAGE_SQUARE_TEXT: &[u8] = include_bytes!("../../assets/icons/rumble/message-square-text.svg");
 const BASELINE: &[u8] = include_bytes!("../../assets/icons/rumble/baseline.svg");
+const CODE: &[u8] = include_bytes!("../../assets/icons/rumble/code.svg");
+const LIST: &[u8] = include_bytes!("../../assets/icons/rumble/list.svg");
+const TEXT_QUOTE: &[u8] = include_bytes!("../../assets/icons/rumble/text-quote.svg");
+const TYPE: &[u8] = include_bytes!("../../assets/icons/rumble/type.svg");
 const BOLD: &[u8] = include_bytes!("../../assets/icons/rumble/bold.svg");
 const IMAGE: &[u8] = include_bytes!("../../assets/icons/rumble/image.svg");
 const ITALIC: &[u8] = include_bytes!("../../assets/icons/rumble/italic.svg");
@@ -97,6 +103,10 @@ impl AssetSource for Assets {
             "icons/rumble/lock.svg" => Some(LOCK),
             "icons/rumble/message-square-text.svg" => Some(MESSAGE_SQUARE_TEXT),
             "icons/rumble/baseline.svg" => Some(BASELINE),
+            "icons/rumble/code.svg" => Some(CODE),
+            "icons/rumble/list.svg" => Some(LIST),
+            "icons/rumble/text-quote.svg" => Some(TEXT_QUOTE),
+            "icons/rumble/type.svg" => Some(TYPE),
             "icons/rumble/bold.svg" => Some(BOLD),
             "icons/rumble/image.svg" => Some(IMAGE),
             "icons/rumble/italic.svg" => Some(ITALIC),
@@ -137,6 +147,10 @@ impl AssetSource for Assets {
             "icons/rumble/lock.svg",
             "icons/rumble/message-square-text.svg",
             "icons/rumble/baseline.svg",
+            "icons/rumble/code.svg",
+            "icons/rumble/list.svg",
+            "icons/rumble/text-quote.svg",
+            "icons/rumble/type.svg",
             "icons/rumble/bold.svg",
             "icons/rumble/image.svg",
             "icons/rumble/italic.svg",
