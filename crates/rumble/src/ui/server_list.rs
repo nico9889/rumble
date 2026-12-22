@@ -4,7 +4,7 @@
 //! below) — opened both automatically alongside the main window (`main.rs`, mirroring the original
 //! client's own unconditional `mw->on_qaServerConnect_triggered(true)` call in `main.cpp` right after the
 //! main window appears, so connecting never costs an extra click) and manually from the "Server" menu's
-//! "Connect..." item (`ui::app_menu`). Closes itself once `main.rs`'s event loop sees
+//! "Connect..." item (`ui::app_menu`). Closes itself once the event loop (`event_loop.rs`) sees
 //! `NetEvent::ServerConnected` ([`close_if_open`]), mirroring the original client's own
 //! `ConnectDialog::accept()`, which closes the dialog the moment a connection succeeds.
 //!
@@ -71,7 +71,7 @@ pub fn open(net_bridge: Rc<NetworkBridge>, cx: &mut App) {
     );
 }
 
-/// Closes the Server List window if it's open — `main.rs` calls this on `NetEvent::ServerConnected`
+/// Closes the Server List window if it's open — `event_loop.rs` calls this on `NetEvent::ServerConnected`
 /// (see this module's own doc for why).
 pub fn close_if_open(cx: &mut App) {
     ServerListWindowState::close(cx);
