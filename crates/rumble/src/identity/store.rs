@@ -2,12 +2,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Utc};
+use zeroize::Zeroizing;
 
 use super::Identity;
 use super::error::IdentityError;
 use super::generate::{CertificateSubject, generate_identity};
 use super::pkcs12;
 use super::summary::CertificateSummary;
+use crate::migration::Steps;
 use crate::secret_store::{KeyringSecretStore, SecretStore};
 
 /// The on-disk extension for a Keychain-backed identity (STEP 7.7): the certificate alone (raw DER,
@@ -85,6 +87,19 @@ fn label_for(path: &Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("identity").to_string()
 }
 
+/// The file that holds the identity now, if a move between file and Keychain gave it another extension since `path` was
+/// noted. The settings follow a move, but a window opened before it, or a program that ended during it, still has the old
+/// path.
+pub fn current_path(path: &Path) -> PathBuf {
+    let other = if is_keychain_backed(path) { FILE_EXTENSION } else { KEYCHAIN_EXTENSION };
+    let moved = path.with_extension(other);
+    if !path.exists() && moved.is_file() { moved } else { path.to_path_buf() }
+}
+
+fn is_keychain_backed(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()) == Some(KEYCHAIN_EXTENSION)
+}
+
 /// The largest identity file whose certificate the lists read; a real one is a few KiB. A bigger file
 /// is not read into memory just to show a name.
 const MAX_IDENTITY_FILE_BYTES: u64 = 256 * 1024;
@@ -101,7 +116,7 @@ fn read_certificate(path: &Path) -> Option<Vec<u8>> {
             ))));
         }
         let bytes = std::fs::read(path)?;
-        if path.extension().and_then(|ext| ext.to_str()) == Some(KEYCHAIN_EXTENSION) {
+        if is_keychain_backed(path) {
             Ok(bytes)
         } else {
             pkcs12::read_certificate(&bytes, pkcs12::EMPTY_PASSWORD)
@@ -120,31 +135,19 @@ fn read_certificate(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// The result of migrating one identity between file and Keychain storage (STEP 7.7) —
-/// [`IdentityStore::migrate_all`]'s callers (currently `ui::settings`) need the old path to reconcile
-/// anything that referenced it by path (`state::settings::Settings::active_identity_path`), since a
-/// migration always renames the file (`.p12` <-> `.cert`).
+/// [`IdentityStore::migrate_all`]'s caller needs both paths to update what refers to the identity by path
+/// (`state::settings::Settings::identities_moved`), since a migration always renames the file (`.p12` <-> `.cert`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct MigratedIdentity {
     pub old_path: PathBuf,
     pub new_path: PathBuf,
 }
 
-/// The result of a whole [`IdentityStore::migrate_all`] pass — see that method's own doc for why this
-/// is all-or-nothing: either `migrated` holds every identity that needed to move (and `failures` is
-/// empty), or nothing on disk changed at all and `failures` explains why. There is no partial-success
-/// shape — callers (`ui::settings`'s toggle handler) don't need to reconcile "some identities moved,
-/// some didn't"; they only need to branch on `all_succeeded()`.
-///
-/// STEP 8: a type alias over `crate::migration`'s generic driver — see that module's doc for why the
-/// atomic stage/commit-or-rollback invariant itself now lives there, shared with `servers::
-/// FavoritesStore::migrate_all`, rather than being reimplemented per store.
-pub type MigrationOutcome = crate::migration::MigrationOutcome<MigratedIdentity, IdentityError>;
+/// The result of a whole [`IdentityStore::migrate_all`] pass, which is all or nothing (see `crate::migration`).
+pub type MigrationOutcome = crate::migration::MigrationOutcome<IdentityError>;
 
-/// One identity that has been staged for migration (its *new* copy written and verified) but not yet
-/// committed — see [`IdentityStore::migrate_all`]'s own doc for why this two-phase "stage everything,
-/// then commit only if every single one staged cleanly" shape is what makes the whole batch atomic and
-/// reversible. `old_path`/`new_path` mirror [`MigratedIdentity`]'s fields; `id` is the Keychain entry
-/// name (the shared filename stem), needed by [`IdentityStore::commit_staged`]/`rollback_staged` to
-/// know which Keychain entry to delete/leave alone depending on `direction`.
+/// One identity whose new copy is written and verified, while the old one is still there. `id` is the name of its
+/// Keychain entry (the file stem, which a migration keeps).
 struct StagedMigration {
     old_path: PathBuf,
     new_path: PathBuf,
@@ -205,10 +208,10 @@ impl IdentityStore {
         Self { dir, secrets: Box::new(crate::secret_store::MockSecretStore::new()), use_keychain: AtomicBool::new(false) }
     }
 
-    /// For tests: same as [`Self::at`], with the given `SecretStore` (e.g. a counting
-    /// `MockSecretStore`, to prove a path never asks the Keychain anything).
+    /// For tests: same as [`Self::at`], with the given `SecretStore`, e.g. a `MockSecretStore` of which the test keeps a
+    /// clone.
     #[cfg(test)]
-    pub(super) fn at_with_secrets(dir: PathBuf, secrets: Box<dyn SecretStore>) -> Self {
+    pub(crate) fn at_with_secrets(dir: PathBuf, secrets: Box<dyn SecretStore>) -> Self {
         Self {
             dir,
             secrets,
@@ -270,7 +273,11 @@ impl IdentityStore {
             match self.secrets.set_secret(&id, &identity.key_der) {
                 Ok(()) => {
                     let path = self.dir.join(format!("{id}.{KEYCHAIN_EXTENSION}"));
-                    crate::secure_fs::write_private(&path, &identity.cert_der)?;
+                    if let Err(e) = crate::secure_fs::write_private(&path, &identity.cert_der) {
+                        // Without its certificate file nothing would ever refer to the key.
+                        self.discard_secret(&id);
+                        return Err(e.into());
+                    }
                     return Ok(path);
                 }
                 Err(e) => {
@@ -307,17 +314,18 @@ impl IdentityStore {
 
     /// Loads a single identity from its file path — dispatches on the extension (`.p12` vs `.cert`),
     /// not on `use_keychain`: an identity's own file tells you unambiguously how it's stored,
-    /// independent of what a *new* `save` would currently do.
+    /// independent of what a *new* `save` would currently do. A path from before a migration works too
+    /// ([`current_path`]).
     pub fn load(&self, path: &Path) -> Result<Identity, IdentityError> {
+        let path = &current_path(path);
         let label = label_for(path);
-        if path.extension().and_then(|ext| ext.to_str()) == Some(KEYCHAIN_EXTENSION) {
-            let cert_der = std::fs::read(path)?;
-            let key_der = self.secrets.get_secret(&label)?;
-            return Ok(Identity { label, cert_der, key_der });
-        }
-        let bytes = std::fs::read(path)?;
-        let (cert_der, key_der) = pkcs12::read(&bytes, pkcs12::EMPTY_PASSWORD)?;
-        Ok(Identity { label, cert_der, key_der })
+        let (cert_der, mut key_der) = if is_keychain_backed(path) {
+            (std::fs::read(path)?, self.secrets.get_secret(&label)?)
+        } else {
+            pkcs12::read(&Zeroizing::new(std::fs::read(path)?), pkcs12::EMPTY_PASSWORD)?
+        };
+        // `Identity` wipes the key itself.
+        Ok(Identity { label, cert_der, key_der: std::mem::take(&mut *key_der) })
     }
 
     /// Writes a copy of the identity at `path` to `destination`, in the format the official client also imports. Like the
@@ -328,70 +336,55 @@ impl IdentityStore {
         Ok(crate::secure_fs::write_private(destination, &bytes)?)
     }
 
-    /// Deletes an identity — its file, plus its Keychain entry if it has one (best-effort: a missing
-    /// or already-gone Keychain entry doesn't fail the deletion, since the file is the primary record
-    /// of the identity's existence).
+    /// Deletes an identity: its file, then its Keychain entry if it has one. In this order a failure never leaves an
+    /// identity in the list whose key is gone. If only the key could not be deleted, the identity is gone and the error is
+    /// [`IdentityError::KeyLeftInKeychain`].
     pub fn delete(&self, path: &Path) -> Result<(), IdentityError> {
-        if path.extension().and_then(|ext| ext.to_str()) == Some(KEYCHAIN_EXTENSION) {
-            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-                let _ = self.secrets.delete_secret(id);
-            }
-        }
         std::fs::remove_file(path)?;
+        if is_keychain_backed(path) {
+            self.secrets.delete_secret(&label_for(path)).map_err(IdentityError::KeyLeftInKeychain)?;
+        }
         Ok(())
     }
 
-    /// Bulk-migrates every identity currently on disk to match `use_keychain`, atomically: either every
-    /// identity that needs to move ends up moved and [`Self::set_use_keychain`]'s flag flips to
-    /// `use_keychain` (nothing else changed), or — if even one identity fails to migrate — nothing on
-    /// disk or in the Keychain changes at all, `use_keychain` stays exactly what it was before this
-    /// call, and every failure is reported in the returned [`MigrationOutcome::failures`]. There is no
-    /// partial-migration state a caller could observe.
+    /// Moves every identity on disk to the storage that `use_keychain` asks for, all or none (see [`crate::migration::run`]
+    /// for the order of the steps).
     ///
-    /// This works in two phases, staging every identity before committing any of them:
-    /// 1. **Stage**: for every identity that needs to move, write and verify its *new* copy (the
-    ///    Keychain entry + `.cert` file, or the combined `.p12`) — but leave the *original* file/entry
-    ///    untouched. A staging failure for one identity (Keychain unreachable, corrupt file, failed
-    ///    verification, …) doesn't stop the rest from being staged too, so every problem is discovered
-    ///    (and reported) in one pass rather than one-at-a-time across repeated attempts.
-    /// 2. **Commit or roll back, as a whole**: if every identity staged cleanly, delete every original
-    ///    (now-superseded) file/entry and flip `use_keychain` — the migration is done. If *any* staging
-    ///    failed, instead undo every already-staged identity (delete its half-written new copy) and
-    ///    leave `use_keychain` alone — every original file/entry was never touched in the first place,
-    ///    so there's nothing left to undo on that side.
+    /// `record` receives what moves and must save it, with the choice itself, before it returns: only then are the old copies
+    /// deleted. If it fails, or if one identity cannot be moved, everything stays as it was.
     ///
-    /// Called both when the user flips the Settings toggle and once at `ui::settings::SettingsWindow::
-    /// new()` with the persisted toggle value — the latter is this design's "opportunistic
-    /// self-healing" mechanism (PLAN.md's STEP 7.7 entry): any identity left in the "wrong" format by
-    /// an interrupted previous migration, or created before the toggle was last flipped, gets a chance
-    /// to catch up every time the identity page is opened.
-    pub fn migrate_all(&self, use_keychain: bool) -> Result<MigrationOutcome, IdentityError> {
+    /// Called when the user flips the Settings toggle, and with the persisted toggle value when the Settings window opens: the
+    /// latter finishes a migration that was interrupted after `record`, and deletes old copies that could not be deleted then.
+    pub fn migrate_all(
+        &self,
+        use_keychain: bool,
+        record: impl FnOnce(&[MigratedIdentity]) -> std::io::Result<()>,
+    ) -> Result<MigrationOutcome, IdentityError> {
         let mut candidates = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let Ok(entry) = entry else { continue };
             let path = entry.path();
             let ext = path.extension().and_then(|e| e.to_str());
-            let needs_migration =
-                (use_keychain && ext == Some(FILE_EXTENSION)) || (!use_keychain && ext == Some(KEYCHAIN_EXTENSION));
-            if needs_migration {
+            if ext == Some(if use_keychain { FILE_EXTENSION } else { KEYCHAIN_EXTENSION }) {
                 candidates.push(path);
             }
         }
 
         let outcome = crate::migration::run(
             candidates,
-            |path: &PathBuf| {
-                let result = if use_keychain { self.stage_migrate_to_keychain(path) } else { self.stage_migrate_to_file(path) };
-                if let Err(e) = &result {
-                    tracing::warn!("failed to stage identity migration for {}: {e}", path.display());
-                }
-                result
+            Steps {
+                stage: |path: &PathBuf| {
+                    let result = if use_keychain { self.stage_migrate_to_keychain(path) } else { self.stage_migrate_to_file(path) };
+                    if let Err(e) = &result {
+                        tracing::warn!("failed to stage identity migration for {}: {e}", path.display());
+                    }
+                    result
+                },
+                describe: |s: &StagedMigration| MigratedIdentity { old_path: s.old_path.clone(), new_path: s.new_path.clone() },
+                delete_old: |s: &StagedMigration| self.delete_old_copy(s),
+                delete_new: |s: &StagedMigration| self.delete_new_copy(s),
             },
-            |s: &StagedMigration| {
-                self.commit_staged(s);
-                MigratedIdentity { old_path: s.old_path.clone(), new_path: s.new_path.clone() }
-            },
-            |s: &StagedMigration| self.rollback_staged(s),
+            |moved| record(moved).map_err(IdentityError::Settings),
         );
 
         if outcome.all_succeeded() {
@@ -400,82 +393,88 @@ impl IdentityStore {
         Ok(outcome)
     }
 
-    /// Stages moving one identity's private key from its `.p12` file into the Keychain: reads the key,
-    /// writes it to the Keychain, verifies the Keychain entry reads back byte-for-byte identical, then
-    /// writes the new `.cert` file — but does **not** touch the original `.p12` (see
-    /// [`Self::migrate_all`]'s own doc for why: that only happens once every identity in the batch has
-    /// staged successfully). A failed verification cleans up the Keychain entry it just wrote (nothing
-    /// else exists yet to clean up) and returns [`IdentityError::KeychainVerificationFailed`].
+    /// Copies one identity's private key from its `.p12` file into the Keychain, checks that the Keychain returns the same
+    /// bytes, then writes the `.cert` file. The `.p12` is not touched. On failure nothing of the new copy stays.
     fn stage_migrate_to_keychain(&self, path: &Path) -> Result<StagedMigration, IdentityError> {
-        let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("identity").to_string();
-        let bytes = std::fs::read(path)?;
-        let (cert_der, key_der) = pkcs12::read(&bytes, pkcs12::EMPTY_PASSWORD)?;
-
-        self.secrets.set_secret(&id, &key_der)?;
-        if self.secrets.get_secret(&id)? != key_der {
-            let _ = self.secrets.delete_secret(&id);
-            return Err(IdentityError::KeychainVerificationFailed);
+        let (cert_der, key_der) = pkcs12::read(&Zeroizing::new(std::fs::read(path)?), pkcs12::EMPTY_PASSWORD)?;
+        let staged = StagedMigration {
+            old_path: path.to_path_buf(),
+            new_path: path.with_extension(KEYCHAIN_EXTENSION),
+            id: label_for(path),
+            direction: MigrationDirection::ToKeychain,
+        };
+        let write = || {
+            self.secrets.set_secret(&staged.id, &key_der)?;
+            if self.secrets.get_secret(&staged.id)? != key_der {
+                return Err(IdentityError::KeychainVerificationFailed);
+            }
+            Ok(crate::secure_fs::write_private(&staged.new_path, &cert_der)?)
+        };
+        match write() {
+            Ok(()) => Ok(staged),
+            Err(e) => {
+                self.delete_new_copy(&staged);
+                Err(e)
+            }
         }
-
-        let new_path = path.with_extension(KEYCHAIN_EXTENSION);
-        crate::secure_fs::write_private(&new_path, &cert_der)?;
-        Ok(StagedMigration { old_path: path.to_path_buf(), new_path, id, direction: MigrationDirection::ToKeychain })
     }
 
-    /// The reverse of [`Self::stage_migrate_to_keychain`]: reads the cert file plus the Keychain entry,
-    /// writes a `.p12` combining both, and verifies *that* file reads back correctly — again without
-    /// touching the original `.cert` file or its Keychain entry (see [`Self::migrate_all`]'s doc). A
-    /// failed verification removes the half-written `.p12` it just wrote and returns
-    /// [`IdentityError::KeychainVerificationFailed`].
+    /// The reverse of [`Self::stage_migrate_to_keychain`]: writes a `.p12` with the certificate and the key from the Keychain,
+    /// and checks what is on disk. The `.cert` file and the Keychain entry are not touched.
     fn stage_migrate_to_file(&self, path: &Path) -> Result<StagedMigration, IdentityError> {
-        let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("identity").to_string();
+        let id = label_for(path);
         let cert_der = std::fs::read(path)?;
         let key_der = self.secrets.get_secret(&id)?;
-
         let bytes = pkcs12::write(&id, &cert_der, &key_der)?;
         let new_path = path.with_extension(FILE_EXTENSION);
-        crate::secure_fs::write_private(&new_path, &bytes)?;
-        let (verify_cert, verify_key) = pkcs12::read(&std::fs::read(&new_path)?, pkcs12::EMPTY_PASSWORD)?;
-        if verify_cert != cert_der || verify_key != key_der {
-            let _ = std::fs::remove_file(&new_path);
-            return Err(IdentityError::KeychainVerificationFailed);
-        }
-
+        write_checked(&new_path, &bytes, |written| {
+            let (written_cert, written_key) = pkcs12::read(written, pkcs12::EMPTY_PASSWORD)?;
+            if written_cert == cert_der && written_key == key_der { Ok(()) } else { Err(IdentityError::KeychainVerificationFailed) }
+        })?;
         Ok(StagedMigration { old_path: path.to_path_buf(), new_path, id, direction: MigrationDirection::ToFile })
     }
 
-    /// Finishes a successfully staged migration by removing whatever the new copy superseded — the
-    /// original `.p12` (`ToKeychain`) or the original `.cert` file *and* its now-redundant Keychain
-    /// entry (`ToFile`, best-effort on the Keychain delete — same "the file is the primary record"
-    /// reasoning as [`Self::delete`]'s own doc). Only ever called once every identity in the batch
-    /// staged cleanly — see [`Self::migrate_all`]'s doc.
-    fn commit_staged(&self, staged: &StagedMigration) {
+    /// Deletes what the new copy replaces. The Keychain entry goes only after the `.cert` file, which would otherwise stay
+    /// listed as an identity without its key.
+    fn delete_old_copy(&self, staged: &StagedMigration) -> Result<(), IdentityError> {
+        std::fs::remove_file(&staged.old_path).map_err(|e| IdentityError::OldCopyLeft(staged.old_path.clone(), e))?;
         match staged.direction {
-            MigrationDirection::ToKeychain => {
-                let _ = std::fs::remove_file(&staged.old_path);
-            }
-            MigrationDirection::ToFile => {
-                let _ = std::fs::remove_file(&staged.old_path);
-                let _ = self.secrets.delete_secret(&staged.id);
-            }
+            MigrationDirection::ToKeychain => Ok(()),
+            MigrationDirection::ToFile => self.secrets.delete_secret(&staged.id).map_err(IdentityError::KeyLeftInKeychain),
         }
     }
 
-    /// Undoes a staged migration that must not be committed (some other identity in the same batch
-    /// failed to stage) — removes the half-written *new* copy this identity's own staging produced,
-    /// never the original, which staging never touched in the first place. See [`Self::migrate_all`]'s
-    /// doc for why this makes the whole batch reversible.
-    fn rollback_staged(&self, staged: &StagedMigration) {
-        match staged.direction {
-            MigrationDirection::ToKeychain => {
-                let _ = std::fs::remove_file(&staged.new_path);
-                let _ = self.secrets.delete_secret(&staged.id);
+    /// Deletes the new copy, to take a migration back. The old one is still there.
+    fn delete_new_copy(&self, staged: &StagedMigration) {
+        match std::fs::remove_file(&staged.new_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!("an unused copy of an identity stays at {}: {e}", staged.new_path.display());
             }
-            MigrationDirection::ToFile => {
-                let _ = std::fs::remove_file(&staged.new_path);
-            }
+            _ => {}
+        }
+        if let MigrationDirection::ToKeychain = staged.direction {
+            self.discard_secret(&staged.id);
         }
     }
+
+    /// Deletes a Keychain entry that nothing refers to.
+    fn discard_secret(&self, id: &str) {
+        if let Err(e) = self.secrets.delete_secret(id) {
+            tracing::warn!("an unused key stays in the Keychain as '{id}': {e}");
+        }
+    }
+}
+
+/// Writes `bytes` to `path` and runs `check` on what is then on disk. If anything fails, `path` does not stay.
+fn write_checked(path: &Path, bytes: &[u8], check: impl FnOnce(&[u8]) -> Result<(), IdentityError>) -> Result<(), IdentityError> {
+    crate::secure_fs::write_private(path, bytes)?;
+    let checked = std::fs::read(path).map_err(IdentityError::from).and_then(|written| check(&Zeroizing::new(written)));
+    if checked.is_err() {
+        if let Err(e) = std::fs::remove_file(path) {
+            tracing::warn!("a copy of an identity that failed its check stays at {}: {e}", path.display());
+        }
+    }
+    checked
 }
 
 /// Tightens the identities directory to 0700 and every identity file in it to 0600 (Unix). Identity
@@ -502,6 +501,43 @@ fn restrict_existing(dir: &Path) {
 mod tests {
     use super::*;
     use crate::identity::test_support::TestDir;
+
+    /// Migrates with settings that can be saved. Returns also what they were told.
+    fn migrate(store: &IdentityStore, use_keychain: bool) -> (MigrationOutcome, Vec<MigratedIdentity>) {
+        let mut recorded = Vec::new();
+        let outcome = store.migrate_all(use_keychain, |moved| {
+            recorded = moved.to_vec();
+            Ok(())
+        });
+        (outcome.unwrap(), recorded)
+    }
+
+    fn keychain_id(path: &Path) -> String {
+        path.file_stem().unwrap().to_str().unwrap().to_string()
+    }
+
+    /// A store with one identity, stored as `use_keychain` says, and a handle on its Keychain.
+    fn store_with_identity(use_keychain: bool) -> (IdentityStore, crate::secret_store::MockSecretStore, Identity, PathBuf, TestDir) {
+        let dir = TestDir::new("identity-store-order");
+        let mock = crate::secret_store::MockSecretStore::new();
+        let store = IdentityStore::at_with_secrets(dir.path().to_path_buf(), Box::new(mock.clone()));
+        store.set_use_keychain(use_keychain);
+        let path = store.generate("identity", CertificateSubject::default()).unwrap().path;
+        let identity = store.load(&path).unwrap();
+        (store, mock, identity, path, dir)
+    }
+
+    fn assert_same(loaded: Result<Identity, IdentityError>, original: &Identity) {
+        let loaded = loaded.expect("the identity is still there");
+        assert_eq!((&loaded.cert_der, &loaded.key_der), (&original.cert_der, &original.key_der));
+    }
+
+    /// Puts a folder with something in it where a file should be written or deleted: that fails for any user.
+    fn block(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        std::fs::create_dir(path).unwrap();
+        std::fs::write(path.join("something"), b"").unwrap();
+    }
 
     fn temp_store() -> (IdentityStore, TestDir) {
         let dir = TestDir::new("identity-store");
@@ -609,12 +645,12 @@ mod tests {
         let original = store.load(&generated.path).unwrap();
         assert_eq!(generated.path.extension().and_then(|e| e.to_str()), Some(FILE_EXTENSION));
 
-        let outcome = store.migrate_all(true).unwrap();
+        let (outcome, moved) = migrate(&store, true);
 
         assert!(outcome.all_succeeded());
-        assert_eq!(outcome.migrated.len(), 1);
-        assert_eq!(outcome.migrated[0].old_path, generated.path);
-        assert_eq!(outcome.migrated[0].new_path.extension().and_then(|e| e.to_str()), Some(KEYCHAIN_EXTENSION));
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].old_path, generated.path);
+        assert_eq!(moved[0].new_path.extension().and_then(|e| e.to_str()), Some(KEYCHAIN_EXTENSION));
         assert!(!generated.path.exists(), "the old .p12 must be gone once the migration is verified");
 
         let listed = store.list().unwrap();
@@ -631,14 +667,14 @@ mod tests {
         let original = store.load(&generated.path).unwrap();
         assert_eq!(generated.path.extension().and_then(|e| e.to_str()), Some(KEYCHAIN_EXTENSION));
 
-        let outcome = store.migrate_all(false).unwrap();
+        let (outcome, moved) = migrate(&store, false);
 
         assert!(outcome.all_succeeded());
-        assert_eq!(outcome.migrated.len(), 1);
-        assert_eq!(outcome.migrated[0].old_path, generated.path);
-        assert_eq!(outcome.migrated[0].new_path.extension().and_then(|e| e.to_str()), Some(FILE_EXTENSION));
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].old_path, generated.path);
+        assert_eq!(moved[0].new_path.extension().and_then(|e| e.to_str()), Some(FILE_EXTENSION));
         assert!(!generated.path.exists(), "the old .cert must be gone once the migration is verified");
-        assert!(store.secrets.get_secret("keychain-identity").is_err(), "the Keychain entry should be cleaned up too");
+        assert!(store.secrets.get_secret(&keychain_id(&generated.path)).is_err(), "the Keychain entry should be cleaned up too");
 
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
@@ -652,10 +688,10 @@ mod tests {
         store.generate("already-file", CertificateSubject::default()).unwrap();
 
         // Requesting file mode again while already in file mode: nothing to migrate.
-        let outcome = store.migrate_all(false).unwrap();
+        let (outcome, moved) = migrate(&store, false);
 
         assert!(outcome.all_succeeded());
-        assert!(outcome.migrated.is_empty());
+        assert!(moved.is_empty());
         assert_eq!(store.list().unwrap().len(), 1);
     }
 
@@ -665,11 +701,11 @@ mod tests {
         let store = IdentityStore::at_with_poisoned_keychain(dir.path().to_path_buf());
         let generated = store.generate("legacy-identity", CertificateSubject::default()).unwrap();
 
-        let outcome = store.migrate_all(true).unwrap();
+        let (outcome, moved) = migrate(&store, true);
 
         assert!(!outcome.all_succeeded(), "a failed migration must not be reported as fully successful");
         assert_eq!(outcome.failures.len(), 1);
-        assert!(outcome.migrated.is_empty());
+        assert!(moved.is_empty());
         assert!(generated.path.exists(), "the original .p12 must be left untouched on a failed migration");
         assert_eq!(store.list().unwrap().len(), 1);
     }
@@ -690,11 +726,11 @@ mod tests {
         };
 
         let store = IdentityStore::at_with_failing_keychain_for(dir.path().to_path_buf(), [bad_id]);
-        let outcome = store.migrate_all(true).unwrap();
+        let (outcome, moved) = migrate(&store, true);
 
         assert!(!outcome.all_succeeded());
         assert_eq!(outcome.failures.len(), 1);
-        assert!(outcome.migrated.is_empty(), "no identity should be reported as migrated when the batch as a whole failed");
+        assert!(moved.is_empty(), "no identity should be reported as migrated when the batch as a whole failed");
 
         assert!(good_path.exists(), "the identity that staged cleanly must still be rolled back, not left half-migrated");
         assert!(bad_path.exists(), "the identity that failed to stage must be untouched");
@@ -724,9 +760,9 @@ mod tests {
         let cert = store.generate("keychain-identity", CertificateSubject::default()).unwrap();
         assert_eq!(mode_of(&cert.path), 0o600);
 
-        let outcome = store.migrate_all(false).unwrap();
+        let (outcome, moved) = migrate(&store, false);
         assert!(outcome.all_succeeded());
-        assert_eq!(mode_of(&outcome.migrated[0].new_path), 0o600, "a migrated .p12 is written privately too");
+        assert_eq!(mode_of(&moved[0].new_path), 0o600, "a migrated .p12 is written privately too");
     }
 
     #[cfg(unix)]
@@ -809,21 +845,21 @@ mod tests {
     #[test]
     fn list_shows_the_certificate_of_a_keychain_identity_without_asking_the_keychain() {
         let dir = TestDir::new("identity-store-list-keychain");
-        let (mock, calls) = crate::secret_store::MockSecretStore::counting();
-        let store = IdentityStore::at_with_secrets(dir.path().to_path_buf(), Box::new(mock));
+        let mock = crate::secret_store::MockSecretStore::new();
+        let store = IdentityStore::at_with_secrets(dir.path().to_path_buf(), Box::new(mock.clone()));
         store.set_use_keychain(true);
         let generated = store.generate("label", alice()).unwrap();
         assert_eq!(
             generated.path.extension().and_then(|e| e.to_str()),
             Some(KEYCHAIN_EXTENSION)
         );
-        let before = calls.load(Ordering::Relaxed);
+        let before = mock.calls();
         assert_eq!(before, 1, "generate wrote the key once");
 
         let listed = store.list().unwrap();
 
         assert_eq!(
-            calls.load(Ordering::Relaxed),
+            mock.calls(),
             before,
             "list() must not call the Keychain"
         );
@@ -889,5 +925,136 @@ mod tests {
             assert_eq!(stored.distinct_name(), stored.file_stem);
             assert!(stored.added.is_some());
         }
+    }
+
+    /// Whatever step of a move fails, the old copy is untouched and nothing of the new one stays in use.
+    #[test]
+    fn a_failure_before_the_settings_are_saved_changes_nothing() {
+        use crate::secret_store::Operation;
+        let refused = || std::io::Error::other("the disk is full");
+
+        // Into the Keychain: it refuses to write, or to read back; the certificate file or the settings cannot be written.
+        for case in ["set", "get", "certificate", "settings"] {
+            let (store, mock, original, path, _dir) = store_with_identity(false);
+            match case {
+                "set" => mock.fail([Operation::Set]),
+                "get" => mock.fail([Operation::Get]),
+                "certificate" => block(&path.with_extension(KEYCHAIN_EXTENSION)),
+                _ => {}
+            }
+            let outcome = store.migrate_all(true, |_| if case == "settings" { Err(refused()) } else { Ok(()) }).unwrap();
+            mock.fail([]);
+
+            assert!(!outcome.all_succeeded(), "{case}");
+            assert_same(store.load(&path), &original);
+            assert_eq!(mock.len(), 0, "{case}: the key does not stay in the Keychain");
+            assert!(!path.with_extension(KEYCHAIN_EXTENSION).is_file(), "{case}");
+            assert!(!store.use_keychain.load(Ordering::Relaxed), "{case}");
+        }
+
+        // Out of the Keychain: it does not give the key; the key file or the settings cannot be written.
+        for case in ["get", "key file", "settings"] {
+            let (store, mock, original, path, _dir) = store_with_identity(true);
+            match case {
+                "get" => mock.fail([Operation::Get]),
+                "key file" => block(&path.with_extension(FILE_EXTENSION)),
+                _ => {}
+            }
+            let outcome = store.migrate_all(false, |_| if case == "settings" { Err(refused()) } else { Ok(()) }).unwrap();
+            mock.fail([]);
+
+            assert!(!outcome.all_succeeded(), "{case}");
+            assert_same(store.load(&path), &original);
+            assert!(!path.with_extension(FILE_EXTENSION).is_file(), "{case}: no key stays in a file");
+            assert!(store.use_keychain.load(Ordering::Relaxed), "{case}");
+        }
+    }
+
+    /// The program may be killed at any moment: when the settings are being saved, both copies work.
+    #[test]
+    fn both_copies_are_there_while_the_settings_are_saved() {
+        for to_keychain in [true, false] {
+            let (store, _mock, original, path, _dir) = store_with_identity(!to_keychain);
+            let outcome = store.migrate_all(to_keychain, |moved| {
+                // `load` alone would go from a path that is gone to the other one.
+                assert!(moved[0].old_path.is_file() && moved[0].new_path.is_file());
+                assert_same(store.load(&moved[0].old_path), &original);
+                assert_same(store.load(&moved[0].new_path), &original);
+                Ok(())
+            });
+            assert!(outcome.unwrap().all_succeeded());
+            assert!(!path.exists());
+            assert_same(store.load(&path), &original); // by its old path
+        }
+    }
+
+    /// An old copy that cannot be deleted is reported, and goes the next time.
+    #[test]
+    fn an_old_copy_that_stays_is_reported() {
+        let (store, mock, original, path, _dir) = store_with_identity(false);
+        let bytes = std::fs::read(&path).unwrap();
+        let outcome = store.migrate_all(true, |_| {
+            block(&path);
+            Ok(())
+        });
+        let outcome = outcome.unwrap();
+        assert!(outcome.all_succeeded());
+        assert!(matches!(outcome.leftovers[..], [IdentityError::OldCopyLeft(..)]));
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(migrate(&store, true).0.leftovers.is_empty());
+        assert!(!path.exists());
+        assert_same(store.load(&path), &original);
+
+        // Out of the Keychain: as long as the certificate file stays, so does its key.
+        let path = path.with_extension(KEYCHAIN_EXTENSION);
+        let outcome = store.migrate_all(false, |_| {
+            block(&path);
+            Ok(())
+        });
+        assert_eq!(outcome.unwrap().leftovers.len(), 1);
+        assert!(mock.peek(&keychain_id(&path)).is_some());
+    }
+
+    /// A failed check, also of a file that cannot be read back, leaves no key on disk.
+    #[test]
+    fn a_file_that_fails_its_check_does_not_stay() {
+        let dir = TestDir::new("identity-store-check");
+        let path = dir.path().join("identity-1.p12");
+        let checked = write_checked(&path, b"key", |written| {
+            assert_eq!(written, b"key");
+            Err(IdentityError::NoPrivateKeyInKeystore)
+        });
+        assert!(checked.is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn saving_leaves_no_key_behind_without_its_certificate() {
+        let (store, mock, original, _, dir) = store_with_identity(true);
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        std::fs::write(dir.path(), b"a file where the folder was").unwrap();
+        let before = mock.len();
+
+        assert!(store.save(&original).is_err());
+
+        assert_eq!(mock.len(), before);
+        std::fs::remove_file(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn an_identity_whose_file_cannot_be_deleted_keeps_its_key() {
+        let (store, mock, original, path, _dir) = store_with_identity(true);
+        block(&path);
+        assert!(store.delete(&path).is_err());
+        assert_eq!(mock.peek(&keychain_id(&path)), Some(original.key_der.clone()));
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_deleted_is_reported() {
+        let (store, mock, _, path, _dir) = store_with_identity(true);
+        mock.fail([crate::secret_store::Operation::Delete]);
+        assert!(matches!(store.delete(&path), Err(IdentityError::KeyLeftInKeychain(_))));
+        assert!(store.list().unwrap().is_empty());
     }
 }

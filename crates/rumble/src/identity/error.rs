@@ -24,6 +24,12 @@ pub enum IdentityError {
     /// the original — the pre-migration copy is deliberately left in place rather than deleted, so
     /// this is always recoverable (retried on the next migration attempt).
     KeychainVerificationFailed,
+    /// The settings that say where the identities are could not be saved, so a migration was taken back.
+    Settings(std::io::Error),
+    /// An identity's private key is still in the Keychain, although its file is gone.
+    KeyLeftInKeychain(crate::secret_store::SecretStoreError),
+    /// The file that a migration replaced is still there.
+    OldCopyLeft(std::path::PathBuf, std::io::Error),
 }
 
 impl fmt::Display for IdentityError {
@@ -38,6 +44,9 @@ impl fmt::Display for IdentityError {
             IdentityError::InvalidEmail(email) => write!(f, "invalid email '{email}': must be blank or contain '@' with text on both sides"),
             IdentityError::Secret(e) => write!(f, "secret store error: {e}"),
             IdentityError::KeychainVerificationFailed => write!(f, "the Keychain entry written during migration could not be read back correctly"),
+            IdentityError::Settings(e) => write!(f, "the settings could not be saved: {e}"),
+            IdentityError::KeyLeftInKeychain(e) => write!(f, "the private key is still in the Keychain: {e}"),
+            IdentityError::OldCopyLeft(path, e) => write!(f, "{} could not be deleted: {e}", path.display()),
         }
     }
 }
@@ -45,10 +54,10 @@ impl fmt::Display for IdentityError {
 impl std::error::Error for IdentityError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            IdentityError::Io(e) => Some(e),
+            IdentityError::Io(e) | IdentityError::Settings(e) | IdentityError::OldCopyLeft(_, e) => Some(e),
             IdentityError::Generate(e) => Some(e),
             IdentityError::Pkcs12(e) => Some(e),
-            IdentityError::Secret(e) => Some(e),
+            IdentityError::Secret(e) | IdentityError::KeyLeftInKeychain(e) => Some(e),
             IdentityError::NoHomeDirectory
             | IdentityError::NoPrivateKeyInKeystore
             | IdentityError::NoCertificateInKeystore

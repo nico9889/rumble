@@ -6,6 +6,7 @@ use gpui::{div, prelude::*, px, App, Context, Entity, SharedString, Window};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputState};
+use gpui_component::notification::Notification;
 use gpui_component::{h_flex, v_flex, ActiveTheme, IconName, Sizable, WindowExt};
 use zeroize::Zeroizing;
 
@@ -30,9 +31,12 @@ pub fn open_access_tokens(net: Rc<NetworkBridge>, window: &mut Window, cx: &mut 
                 .title("Access tokens")
                 .child(form.clone())
                 .button_props(DialogButtonProps::default().ok_text("Save").show_cancel(true))
-                .on_ok(move |_, _, cx| {
+                .on_ok(move |_, window, cx| {
                     let tokens = submitted.read(cx).tokens(cx);
-                    apply(tokens, &net, cx);
+                    if let Err(error) = apply(tokens, &net, cx) {
+                        let message = format!("The tokens are in use until you disconnect, but were not saved. {error}");
+                        window.push_notification(Notification::new().message(message), cx);
+                    }
                     true
                 })
         }
@@ -41,15 +45,15 @@ pub fn open_access_tokens(net: Rc<NetworkBridge>, window: &mut Window, cx: &mut 
     form.update(cx, |form, cx| form.focus_last(window, cx));
 }
 
-/// Uses `tokens` from now on, and saves them if the server is saved.
-fn apply(tokens: AccessTokens, net: &NetworkBridge, cx: &mut App) {
+/// Uses `tokens` from now on, and saves them if the server is saved. Says why they could not be saved.
+fn apply(tokens: AccessTokens, net: &NetworkBridge, cx: &mut App) -> Result<(), String> {
     let status = connection_status::current(cx);
-    let Some(target) = status.connected_target() else { return };
-    if let Some(favorite) = connecting::saved_server(target.server.id.as_ref(), cx).cloned() {
-        connecting::save_tokens(favorite, &tokens, cx);
-    }
+    let Some(target) = status.connected_target() else { return Ok(()) };
+    let favorite = connecting::saved_server(target.server.id.as_ref(), cx).cloned();
+    let saved = favorite.map_or(Ok(()), |favorite| connecting::save_tokens(favorite, &tokens, cx));
     connection_status::set_tokens(tokens.clone(), cx);
     net.set_access_tokens(tokens);
+    saved
 }
 
 /// Uses the password that the user gave to a channel, in place of the `old` one: without it they could not speak there.
@@ -64,7 +68,9 @@ pub(crate) fn use_channel_password(old: Option<&Token>, new: &Token, net: &Netwo
     let favorite = connecting::saved_server(target.server.id.as_ref(), cx).cloned();
     // Saved tokens that cannot be read are not in `tokens`, and saving would delete them.
     if let Some(favorite) = favorite.filter(|favorite| connecting::favorites_store(cx).resolve_tokens(favorite).is_ok()) {
-        connecting::save_tokens(favorite, &tokens, cx);
+        if let Err(e) = connecting::save_tokens(favorite, &tokens, cx) {
+            tracing::warn!("the password of a channel was not saved: {e}");
+        }
     }
     connection_status::set_tokens(tokens.clone(), cx);
     net.set_access_tokens(tokens);

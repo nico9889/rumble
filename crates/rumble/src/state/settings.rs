@@ -283,6 +283,18 @@ pub enum KeyOwner {
     Target(usize),
 }
 
+impl Settings {
+    /// Updates what refers to the identities that changed file.
+    pub fn identities_moved(&mut self, moved: &[crate::identity::MigratedIdentity]) {
+        let of_favorites = self.favorites.iter_mut().map(|favorite| &mut favorite.identity_path);
+        for path in of_favorites.chain([&mut self.active_identity_path]).flatten() {
+            if let Some(moved) = moved.iter().find(|moved| moved.old_path == *path) {
+                path.clone_from(&moved.new_path);
+            }
+        }
+    }
+}
+
 /// How long after a change it is saved, with what else changed meanwhile: turning the wheel over a volume changes it many
 /// times a second.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -491,21 +503,6 @@ impl SettingsStore {
             self.changed();
         }
         saved
-    }
-
-    pub fn set_use_keychain_for_identities(&mut self, value: bool) {
-        self.settings.use_keychain_for_identities = value;
-        self.changed();
-    }
-
-    pub fn set_favorites(&mut self, value: Vec<crate::servers::Favorite>) {
-        self.settings.favorites = value;
-        self.changed();
-    }
-
-    pub fn set_use_keychain_for_servers(&mut self, value: bool) {
-        self.settings.use_keychain_for_servers = value;
-        self.changed();
     }
 
     /// Why the saved settings are not in use, if they are not.
@@ -1515,5 +1512,30 @@ mod tests {
         });
         cx.update(|cx| cx.shutdown());
         assert_eq!(saved_volume(&path), Some(0.3));
+    }
+
+    #[test]
+    fn moved_identities_are_followed_by_the_active_one_and_the_servers() {
+        let moved = crate::identity::MigratedIdentity { old_path: "/i/identity-1.p12".into(), new_path: "/i/identity-1.cert".into() };
+        let favorite = |identity: &str| crate::servers::Favorite {
+            id: identity.to_string(),
+            name: "Home".to_string(),
+            host: "h.example".to_string(),
+            port: 64738,
+            username: "me".to_string(),
+            password: crate::servers::SavedSecret::None,
+            url: None,
+            identity_path: Some(identity.into()),
+            tokens: crate::servers::SavedSecret::None,
+        };
+        let mut settings = Settings {
+            active_identity_path: Some(moved.old_path.clone()),
+            favorites: vec![favorite("/i/identity-1.p12"), favorite("/i/identity-2.p12")],
+            ..Default::default()
+        };
+        settings.identities_moved(std::slice::from_ref(&moved));
+        assert_eq!(settings.active_identity_path, Some(moved.new_path.clone()));
+        assert_eq!(settings.favorites[0].identity_path, Some(moved.new_path));
+        assert_eq!(settings.favorites[1].identity_path, Some("/i/identity-2.p12".into()));
     }
 }
