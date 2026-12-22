@@ -1128,6 +1128,14 @@ async fn command_loop(
 
     loop {
         tokio::select! {
+            // The end of the connection first: `Disconnect` then finds a task only while there is something to end.
+            biased;
+            end = async { active.as_mut().expect("polled only while there is a task").await }, if active.is_some() => {
+                active = None;
+                if let Some(event) = unannounced_end(end) {
+                    let _ = events.send(event).await;
+                }
+            }
             command = commands.recv() => {
                 let Ok(command) = command else { break };
                 match command {
@@ -1198,6 +1206,15 @@ async fn command_loop(
             }
         }
     }
+}
+
+/// What the interface must hear about a connection task that ended: nothing, unless a panic kept the task from telling. It
+/// is not started again by itself: its state is lost, and the same data from the server would probably end it the same way.
+fn unannounced_end(end: Result<(), tokio::task::JoinError>) -> Option<NetEvent> {
+    let error = end.err().filter(tokio::task::JoinError::is_panic)?;
+    tracing::error!("the connection task panicked: {error}");
+    let cause = DisconnectCause::LocalProblem("The connection ended because of an internal error.".to_string());
+    Some(NetEvent::ServerDisconnected { cause, retry_in: None })
 }
 
 /// What the first connection to a server starts with: the current voice options, the stamped choices, and the
@@ -4808,6 +4825,41 @@ mod tests {
         assert!(endpoints.lock().unwrap().capture.is_empty(), "a connection would send it");
         drop(commands);
         running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_by_itself_is_told_once() {
+        // Bound and never listening: the attempt is refused at once.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let params = ConnectParams { host: "127.0.0.1".into(), port, username: "u".into(), password: None, identity: None, udp_known_broken: false, tokens: AccessTokens::default() };
+        let choices = StartChoices { self_audio: SelfAudioState::default(), force_tcp: false, auto_reconnect: false, held: HeldKeys::default() };
+
+        let (commands, commands_rx) = async_channel::unbounded();
+        let (events_tx, events) = async_channel::unbounded();
+        let (_connection_commands, connection_commands_rx) = test_connection_commands();
+        let running = tokio::spawn(command_loop(commands_rx, events_tx, connection_commands_rx, no_audio(), VoiceOptions::default()));
+        commands.try_send(NetCommand::Connect { params, choices }).unwrap();
+        let first = events.recv().await.unwrap();
+        assert!(matches!(&first, NetEvent::ServerDisconnected { cause: DisconnectCause::Unreachable(_), retry_in: None }), "{first:?}");
+        commands.try_send(NetCommand::Disconnect).unwrap();
+        drop(commands);
+        running.await.unwrap();
+        assert!(events.is_empty(), "there was nothing left to disconnect: {:?}", events.try_recv());
+    }
+
+    #[tokio::test]
+    async fn a_panicked_connection_is_reported_and_others_are_not() {
+        let panicked = tokio::spawn(async { panic!("simulated") }).await;
+        match unannounced_end(panicked) {
+            Some(NetEvent::ServerDisconnected { cause: DisconnectCause::LocalProblem(_), retry_in: None }) => {}
+            other => panic!("expected the disconnection, got {other:?}"),
+        }
+        assert_eq!(unannounced_end(tokio::spawn(async {}).await), None);
+        let aborted = tokio::spawn(std::future::pending::<()>());
+        aborted.abort();
+        assert_eq!(unannounced_end(aborted.await), None);
     }
 
     /// The UDP ping goes with the TCP keep-alive ping: one right before each TCP ping, every 5 s, and
