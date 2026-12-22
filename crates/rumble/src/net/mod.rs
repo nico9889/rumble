@@ -15,12 +15,19 @@ mod bans;
 mod bridge;
 mod client_cert_tls;
 mod channel_edit;
+mod command;
+mod command_loop;
+mod connect;
+mod connection;
 mod connection_report;
 pub mod listening;
+mod event;
 mod reconnect;
 mod registered_users;
 mod root_store;
+mod server_trust;
 mod server_watch;
+mod start;
 pub mod trust_store;
 mod user_stats;
 mod voice;
@@ -37,7 +44,9 @@ pub use registered_users::{RegisteredUser, RegistrationChange};
 pub use server_watch::{ServerAddress, ServerStatus};
 pub use voice_targets::{Audience, AudienceChannel};
 pub use user_stats::{PacketCount, Packets, Ping, UserStats};
-pub use bridge::{
-    server_key, ConnectParams, ContentRequest, FallbackReason, MuteChange, NetEvent, NetworkBridge, QualityPreset, SelfAudioState, StatsScope, TransmitMode, TransportTransition,
-    TrustDecision, UntrustedReason, UserContent, VoiceOptions, VoiceTransportState,
-};
+pub use bridge::NetworkBridge;
+pub use command::{ContentRequest, MuteChange, StatsScope, UserContent};
+pub use event::NetEvent;
+pub use server_trust::{TrustDecision, UntrustedReason};
+pub use start::{server_key, ConnectParams, SelfAudioState};
+pub use voice::{FallbackReason, QualityPreset, TransmitMode, TransportTransition, VoiceOptions, VoiceTransportState};
