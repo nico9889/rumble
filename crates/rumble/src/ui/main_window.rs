@@ -45,10 +45,10 @@ fn fires_while_writing(combo: &state::KeyCombo) -> bool {
 
 pub(crate) struct RumbleWindow {
     pub(crate) connection: ConnectionState,
-    roster: Entity<RosterView>,
+    pub(crate) roster: Entity<RosterView>,
     pub(crate) chat: Entity<ChatView>,
     pub(crate) details: Entity<ui::DetailsPanel>,
-    net_bridge: Rc<NetworkBridge>,
+    pub(crate) net_bridge: Rc<NetworkBridge>,
     /// STEP 7: the "Settings" menu (currently just the "Talking UI" toggle) — see
     /// `ui::app_menu`'s doc for why this is rendered here rather than relying on `gpui`'s native
     /// OS menu bar (only macOS actually shows one).
@@ -56,7 +56,7 @@ pub(crate) struct RumbleWindow {
     /// Best-effort, same `Rc<Option<_>>` share as `RosterView`'s — plays `PttOn`/`PttOff`
     /// optimistically from the key edge itself (see `sound::SoundEvent::PttOn`'s doc: no server echo
     /// exists for either, same reasoning as `SelfMute`/`SelfDeaf`).
-    sound_engine: Rc<Option<SoundEngine>>,
+    pub(crate) sound_engine: Rc<Option<SoundEngine>>,
     /// The `Hold` shortcuts engaged now, with the key that ends each.
     held: BTreeMap<ShortcutAction, String>,
     /// The whisper and shout keys held now, and whom each is for.

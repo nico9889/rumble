@@ -215,7 +215,7 @@ fn main() {
                 }
             };
             let root = rumble_window_holder.borrow_mut().take().expect("the window's builder has run");
-            let chat = cx.update(|cx| {
+            cx.update(|cx| {
                 let chat = root.read(cx).chat.clone();
                 if let Some(problem) = cx.global::<state::SettingsStore>().load_problem().map(ToString::to_string) {
                     chat.update(cx, |view, cx| {
@@ -323,10 +323,9 @@ fn main() {
                 ui::server_list::open(net_bridge.clone(), cx);
 
                 cx.activate(true);
-                chat
             });
 
-            let events = EventLoop { audio_controller, net_bridge, chat, root, window: window_handle, roster, sound_engine, net_events };
+            let events = cx.update(|cx| EventLoop::new(window_handle, root, audio_controller, net_events, cx));
             events.run(cx).await;
         })
         .detach();
