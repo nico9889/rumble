@@ -431,7 +431,7 @@ impl ChannelDialog {
     fn password_field(&self, cx: &App) -> Option<impl IntoElement> {
         let Purpose::Edit(_) = self.purpose else { return None };
         let input = Input::new(&self.password).mask_toggle().disabled(self.present_password.is_none()).aria_label("Password");
-        let effect = "Others need it to enter and to speak. Setting it also adds it to your own access tokens.";
+        let effect = "Others need it to enter and speak. It is added to your access tokens too.";
         Some(field("Password", input).child(hint(effect, cx)))
     }
 
@@ -544,13 +544,12 @@ impl Render for ChannelDialog {
                         field("Position", Input::new(&self.position).aria_label("Position"))
                             .flex_1()
                             .min_w_0()
-                            .child(hint("Lower numbers come first. Channels with the same number are sorted by name.", cx)),
+                            .child(hint("Lower numbers come first.", cx)),
                     )
                     .child(
                         field("Maximum users", Input::new(&self.max_users).aria_label("Maximum users"))
                             .flex_1()
-                            .min_w_0()
-                            .child(hint("Leave it empty for the server's own limit.", cx)),
+                            .min_w_0(),
                     ),
             )
             .children(self.password_field(cx))
