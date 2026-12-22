@@ -1,19 +1,14 @@
 //! The main window: the title bar with the connection's status, the channel tree, the chat and the details panel, and the
 //! shortcuts that work while it has the focus.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::rc::Rc;
 
-use gpui::{
-    App, Bounds, Context, Entity, FontWeight, Subscription, Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, div, prelude::*, px,
-    size,
-};
+use gpui::{App, Context, Entity, FontWeight, Subscription, Window, div, prelude::*, px};
 use gpui_component::menu::AppMenuBar;
 use gpui_component::notification::Notification;
-use gpui_component::resizable::{h_resizable, resizable_panel};
-use gpui_component::{Root, Theme, TitleBar, WindowExt, h_flex, v_flex};
+use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel};
+use gpui_component::{Theme, TitleBar, WindowExt, h_flex, v_flex};
 
 use crate::net::{NetworkBridge, TransmitMode};
 use crate::sound::{SoundEngine, SoundEvent};
@@ -69,11 +64,13 @@ pub(crate) struct RumbleWindow {
     /// Has the focus while nothing else in the window does. Without any, gpui gives the keys to nobody, and no shortcut
     /// would work until the first click.
     idle_focus: gpui::FocusHandle,
+    /// The widths of the tree and of the details, for the next window too.
+    split: Entity<ResizableState>,
     /// UX-03 (STEP 9.5): the OS window title last set, so `render` only calls `set_window_title` on change.
     window_title: String,
-    /// Keeps the system-appearance observer (see `new`) alive for the window's lifetime — dropping a
-    /// `Subscription` cancels it.
-    _subscriptions: Vec<Subscription>,
+    /// What it hears of the window it is in.
+    _window_subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 /// What a press of the volume shortcuts adds or takes away, as in the official client.
@@ -93,22 +90,8 @@ impl RumbleWindow {
         // private/arbitrary-channel message sent via the roster context menu — see `RosterView::
         // set_chat`'s doc for why this can't just be a constructor parameter.
         roster.update(cx, |view, _cx| view.set_chat(chat.clone()));
-        // `gpui_component::init` only resolves light/dark once, at startup (`Theme::sync_system_appearance(None, cx)`
-        // inside `theme::init`) — this keeps it in sync for the rest of the window's life whenever the OS
-        // appearance changes underneath it (STEP 5.1: was previously frozen at whatever it was at launch).
-        let appearance_subscription = window.observe_window_appearance(|window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
-        });
-        // A key let go of in another window never says so here: without this, the user would keep talking, or stay
-        // muted, without knowing.
         let idle_focus = cx.focus_handle();
-        idle_focus.focus(window, cx);
-        let focus_subscription = cx.on_focus_lost(window, |this, window, cx| this.idle_focus.focus(window, cx));
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
-                this.release_all(cx);
-            }
-        });
+        let window_subscriptions = Self::settle(&idle_focus, window, cx);
         // UX-03 (STEP 9.5): the title bar shows `ui::connection_status`, which other windows also change.
         let status_subscription = ui::connection_status::observe(cx);
         let details = cx.new(|cx| ui::DetailsPanel::new(roster.clone(), net_bridge.clone(), cx));
@@ -132,9 +115,45 @@ impl RumbleWindow {
             held: BTreeMap::new(),
             held_speech: Vec::new(),
             idle_focus,
+            split: cx.new(|_| ResizableState::default()),
             window_title: String::new(),
-            _subscriptions: vec![focus_subscription, activation_subscription, appearance_subscription, status_subscription, roster_subscription, settings_subscription, details_subscription],
+            _window_subscriptions: window_subscriptions,
+            _subscriptions: [status_subscription, roster_subscription, settings_subscription, details_subscription],
         }
+    }
+
+    /// Takes the keyboard of `window`, and listens to the window.
+    fn settle(idle_focus: &gpui::FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> [Subscription; 3] {
+        idle_focus.focus(window, cx);
+        [
+            // `gpui_component::init` looks at light or dark only once, at the start (STEP 5.1).
+            window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)),
+            cx.on_focus_lost(window, |this, window, cx| this.idle_focus.focus(window, cx)),
+            // A key let go of in another window never says so here: without this, the user would keep talking, or stay
+            // muted, without knowing.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.release_all(cx);
+                }
+            }),
+        ]
+    }
+
+    /// Moves to `window`, after [`leave_window`](Self::leave_window) and the end of the one before.
+    pub(crate) fn rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._window_subscriptions = Self::settle(&self.idle_focus, window, cx);
+        self.window_title.clear();
+        self.chat.update(cx, |chat, cx| chat.rehost(window, cx));
+        // An open menu belongs to the window too.
+        self.app_menu_bar.update(cx, |bar, cx| bar.reload(cx));
+        // The system may have changed between light and dark meanwhile.
+        Theme::sync_system_appearance(Some(window), cx);
+    }
+
+    /// Ends what cannot outlive its window.
+    pub(crate) fn leave_window(&mut self, cx: &mut Context<Self>) {
+        self.release_all(cx);
+        self.roster.update(cx, |view, _| view.leave_window());
     }
 
     /// STEP 9: the key-down edge of `action` — `Hold` actions (`PushToTalk`) engage here, `release_shortcut`
@@ -384,13 +403,9 @@ impl Render for RumbleWindow {
                     // calls `window.remove_window()` by default, which skips `on_window_should_close`: route
                     // it through the same check, so the "Disconnect and quit?" prompt and the window
                     // geometry save happen whichever close button the user clicks.
-                    .on_close_window({
-                        let root = cx.entity();
-                        let net_bridge = self.net_bridge.clone();
-                        move |_, window, cx| {
-                            if close_requested(&root, &net_bridge, window, cx) {
-                                window.remove_window();
-                            }
+                    .on_close_window(|_, window, cx| {
+                        if ui::background::close_requested(window, cx) {
+                            window.remove_window();
                         }
                     })
                     .child(
@@ -414,6 +429,7 @@ impl Render for RumbleWindow {
                 div().flex_1().overflow_hidden().child(
                     // The chat gives and takes the space when the window or the details panel changes.
                     h_resizable("main-split")
+                        .with_state(&self.split)
                         .child(resizable_panel().size(px(260.0)).size_range(px(180.0)..px(420.0)).flex_none().fixed().child(self.roster.clone()))
                         .child(resizable_panel().child(self.chat.clone()))
                         .child(
@@ -496,102 +512,6 @@ fn connection_status_element(
     )
 }
 
-/// Opens the window, where it was closed the last time. The future ends when it is there, with its handle and its view.
-pub(crate) fn open(
-    roster: Entity<RosterView>,
-    net_bridge: Rc<NetworkBridge>,
-    sound_engine: Rc<Option<SoundEngine>>,
-    app_menu_bar: Entity<AppMenuBar>,
-    cx: &mut App,
-) -> impl Future<Output = gpui::Result<(WindowHandle<Root>, Entity<RumbleWindow>)>> + use<> {
-    let bounds = cx
-        .global::<state::SettingsStore>()
-        .settings()
-        .window_geometry
-        .map(state::WindowGeometry::to_bounds)
-        .unwrap_or_else(|| Bounds::centered(None, size(px(1024.0), px(768.0)), cx));
-    // The widgets of `gpui-component` need a `Root` as the view of the window, for its dialogs and notifications, so the
-    // window's builder leaves the `RumbleWindow` inside it here.
-    let built: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::default();
-    let opening = cx.open_window(
-        WindowOptions {
-            app_id: Some(crate::app_identity::identifier()),
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitleBar::title_bar_options()),
-            // Client-side decorations: without this, `Root`'s `window_border()` wrapper (which always
-            // renders — see `gpui_component::root::Root::render`) skips its resize-edge hitboxes and
-            // shadow/border, and the platform draws no window chrome at all on setups without
-            // server-side decoration support (observed on this project's dev environment) — no
-            // titlebar, no resize. `TitleBar` (in `RumbleWindow::render`) supplies the
-            // minimize/maximize/close buttons and drag-to-move that used to come from the OS.
-            window_decorations: Some(WindowDecorations::Client),
-            ..Default::default()
-        },
-        {
-            let built = built.clone();
-            move |window, cx| {
-                let rumble_window = cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge, sound_engine, app_menu_bar));
-                *built.borrow_mut() = Some(rumble_window.clone());
-                cx.new(|cx| Root::new(rumble_window, window, cx))
-            }
-        },
-    );
-    async move {
-        let window = opening.await?;
-        let root = built.borrow_mut().take().expect("the window's builder has run");
-        Ok((window, root))
-    }
-}
-
-/// Asks before `window` closes while connected, and ends rumble when it has closed.
-pub(crate) fn handle_closing(window: WindowHandle<Root>, root: Entity<RumbleWindow>, cx: &mut App) {
-    let net_bridge = root.read(cx).net_bridge.clone();
-    let _ = window.update(cx, |_, window, cx| {
-        window.on_window_should_close(cx, move |window, cx| close_requested(&root, &net_bridge, window, cx));
-    });
-
-    // `gpui`'s default `QuitMode` (`LastWindowClosed` on Linux/Windows) only quits once *every* window is gone, and the
-    // others (Talking UI, `ui::image_viewer`) do not close with this one.
-    let main_window_id: gpui::WindowId = gpui::AnyWindowHandle::from(window).window_id();
-    cx.on_window_closed(move |cx, closed_window_id| {
-        if closed_window_id == main_window_id {
-            cx.quit();
-        }
-    })
-    .detach();
-}
-
-/// Handles a request to close the main window, from the system's close button (`on_window_should_close`) or
-/// from the title bar's own (`TitleBar::on_close_window`): saves the window geometry and, while connected and
-/// `Settings::confirm_quit_while_connected` is on, opens the "Disconnect and quit?" prompt and refuses this
-/// close. Returns whether the window may close now. `gpui`'s close hook is synchronous, so the prompt's OK
-/// closes the window itself (`remove_window`, an unconditional close) after disconnecting.
-fn close_requested(root: &Entity<RumbleWindow>, net_bridge: &Rc<NetworkBridge>, window: &mut Window, cx: &mut App) -> bool {
-    let bounds = window.window_bounds().get_bounds();
-    cx.global_mut::<state::SettingsStore>().set_window_geometry(state::WindowGeometry::from_bounds(bounds));
-
-    let connected = root.read(cx).connection == ConnectionState::Connected;
-    let confirm_first = cx.global::<state::SettingsStore>().settings().confirm_quit_while_connected;
-    if !connected || !confirm_first {
-        return true;
-    }
-
-    let net_bridge = net_bridge.clone();
-    window.open_alert_dialog(cx, move |alert, _window, _cx| {
-        let net_bridge = net_bridge.clone();
-        alert
-            .confirm()
-            .title("Disconnect and quit?")
-            .description("You're still connected to a server. Quitting will disconnect you.")
-            .on_ok(move |_, window, _cx| {
-                net_bridge.disconnect();
-                window.remove_window();
-                true
-            })
-    });
-    false
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::path::PathBuf;
@@ -617,6 +537,9 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    use gpui_component::Root;
     use mumble_client::mumble_proto::tcp::UserState;
 
     use super::test_support::TestSettingsDir;
@@ -945,45 +868,6 @@ mod tests {
         roster.update(cx, |roster, _cx| {
             assert!(!roster.self_mute(), "the 'h' in \"hello\" must not have engaged self-mute while composing");
         });
-    }
-
-    /// Closing the main window while connected asks first, whichever close button is used: the title bar's
-    /// own (client-side decorations) and the system's both go through `close_requested`. Not connected, or
-    /// with the setting off, the window closes at once.
-    #[gpui::test]
-    async fn closing_while_connected_asks_first(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let settings_dir = TestSettingsDir::new();
-        cx.update(|cx| cx.set_global(state::SettingsStore::at(settings_dir.path.join("settings.toml"))));
-
-        let holder: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::new(RefCell::new(None));
-        let (net_bridge, _net_events) = NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None);
-        let net_bridge = Rc::new(net_bridge);
-
-        let (_root_view, cx) = {
-            let holder = holder.clone();
-            let net_bridge = net_bridge.clone();
-            cx.add_window_view(move |window, cx| {
-                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
-                let app_menu_bar = AppMenuBar::new(cx);
-                let rumble_window =
-                    cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
-                *holder.borrow_mut() = Some(rumble_window.clone());
-                Root::new(rumble_window, window, cx)
-            })
-        };
-        let rumble_window = holder.borrow_mut().take().unwrap();
-
-        let may_close = cx.update(|window, cx| close_requested(&rumble_window, &net_bridge, window, cx));
-        assert!(may_close, "not connected: the window closes at once");
-
-        rumble_window.update(cx, |this, _cx| this.connection = ConnectionState::Connected);
-        let may_close = cx.update(|window, cx| close_requested(&rumble_window, &net_bridge, window, cx));
-        assert!(!may_close, "connected: the close is held for the \"Disconnect and quit?\" prompt");
-
-        cx.update(|_window, cx| cx.global_mut::<state::SettingsStore>().set_confirm_quit_while_connected(false));
-        let may_close = cx.update(|window, cx| close_requested(&rumble_window, &net_bridge, window, cx));
-        assert!(may_close, "connected with the prompt turned off: the window closes at once");
     }
 
     #[gpui::test]

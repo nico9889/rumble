@@ -7,6 +7,7 @@ mod access_tokens;
 pub mod app_menu;
 pub mod assets;
 pub mod audio_wizard;
+pub(crate) mod background;
 pub mod cert_trust;
 mod ban_dialog;
 mod ban_editor;

@@ -38,7 +38,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{actions, App, Entity, Menu, MenuItem};
+use gpui::{actions, App, Entity, Global, Menu, MenuItem};
 use gpui_component::{menu::AppMenuBar, GlobalState};
 use mumble_client::permissions::Permissions;
 
@@ -55,7 +55,7 @@ actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList
 
 /// Builds the menu bar and wires the actions it dispatches. Returns the `Entity` to place in
 /// `RumbleWindow`'s `TitleBar`. Deliberately does **not** apply the persisted Talking UI visibility —
-/// call [`restore_startup_visibility`] for that, separately, once the main window actually exists (see
+/// call [`show_talking_ui_if_wanted`] for that, separately, once the main window actually exists (see
 /// its own doc for why the ordering matters).
 ///
 /// `audio_controller` is `None` when no audio device was available at startup (see `main.rs`) — STEP
@@ -69,7 +69,7 @@ pub fn init(
 ) -> Entity<AppMenuBar> {
     let app_menu_bar = AppMenuBar::new(cx);
     update_menu(&app_menu_bar, &roster, cx);
-    let on_close = build_on_close(app_menu_bar.clone(), roster.clone());
+    cx.set_global(MenuState { roster: roster.clone(), net_bridge: net_bridge.clone(), app_menu_bar: app_menu_bar.clone() });
     cx.observe_global::<ConnectionStatus>({
         let (app_menu_bar, roster) = (app_menu_bar.clone(), roster.clone());
         move |cx| update_menu(&app_menu_bar, &roster, cx)
@@ -98,15 +98,7 @@ pub fn init(
         }
     });
 
-    cx.on_action({
-        let (app_menu_bar, roster) = (app_menu_bar.clone(), roster.clone());
-        move |_: &ToggleTalkingUi, cx: &mut App| {
-            let show = !cx.global::<SettingsStore>().settings().show_talking_ui;
-            cx.global_mut::<SettingsStore>().set_show_talking_ui(show);
-            talking_ui::set_visible(show, roster.clone(), on_close.clone(), cx);
-            update_menu(&app_menu_bar, &roster, cx);
-        }
-    });
+    cx.on_action(|_: &ToggleTalkingUi, cx: &mut App| toggle_talking_ui(cx));
 
     cx.on_action({
         let net_bridge = net_bridge.clone();
@@ -130,22 +122,46 @@ pub fn init(
         }
     });
 
-    cx.on_action(move |_: &Disconnect, cx: &mut App| {
-        connecting::disconnect(&net_bridge, cx);
-    });
+    cx.on_action(|_: &Disconnect, cx: &mut App| disconnect(cx));
 
     app_menu_bar
 }
 
-/// Applies whatever visibility `SettingsStore` was already loaded with. **Must be called after the
+/// Opens the Talking UI if it was open the last time, or before rumble went to the background. **Must be called after the
 /// main window is open** (not from [`init`], which typically runs before it) — `ui::talking_ui` now
 /// opens with `WindowKind::Floating`, which `gpui`'s Wayland backend parents to whichever window
 /// currently holds keyboard focus (see `ui::talking_ui`'s module doc); calling this before the main
 /// window exists at all would leave the restored Talking UI window with no parent to attach to.
-pub fn restore_startup_visibility(roster: Entity<RosterView>, app_menu_bar: Entity<AppMenuBar>, cx: &mut App) {
-    let on_close = build_on_close(app_menu_bar, roster.clone());
-    let show = cx.global::<SettingsStore>().settings().show_talking_ui;
-    talking_ui::set_visible(show, roster, on_close, cx);
+pub fn show_talking_ui_if_wanted(cx: &mut App) {
+    let Some(MenuState { roster, app_menu_bar, .. }) = cx.try_global::<MenuState>().cloned() else { return };
+    if cx.global::<SettingsStore>().settings().show_talking_ui {
+        talking_ui::set_visible(true, roster.clone(), build_on_close(app_menu_bar, roster), cx);
+    }
+}
+
+/// What the commands of the menu work on, for the menu of the tray too.
+#[derive(Clone)]
+struct MenuState {
+    roster: Entity<RosterView>,
+    net_bridge: Rc<NetworkBridge>,
+    app_menu_bar: Entity<AppMenuBar>,
+}
+
+impl Global for MenuState {}
+
+pub(crate) fn toggle_talking_ui(cx: &mut App) {
+    let Some(MenuState { roster, app_menu_bar, .. }) = cx.try_global::<MenuState>().cloned() else { return };
+    // Not the setting alone: in the background the window is closed, and stays wanted.
+    let show = !talking_ui::is_open(cx);
+    cx.global_mut::<SettingsStore>().set_show_talking_ui(show);
+    talking_ui::set_visible(show, roster.clone(), build_on_close(app_menu_bar.clone(), roster.clone()), cx);
+    update_menu(&app_menu_bar, &roster, cx);
+}
+
+pub(crate) fn disconnect(cx: &mut App) {
+    if let Some(net_bridge) = cx.try_global::<MenuState>().map(|state| state.net_bridge.clone()) {
+        connecting::disconnect(&net_bridge, cx);
+    }
 }
 
 /// Shared by both ways the Talking UI window can be dismissed — the menu's own `ToggleTalkingUi`

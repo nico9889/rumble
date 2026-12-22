@@ -135,12 +135,11 @@ pub struct Settings {
     /// `WindowGeometry` captured at close time, never a live-tracked value; see that type's own doc for
     /// why maximized/fullscreen state isn't remembered too.
     pub window_geometry: Option<WindowGeometry>,
-    /// STEP 9: whether closing the main window while connected to a server asks for confirmation first
-    /// (disconnects and closes on confirm) instead of quitting immediately — simplified from the
-    /// original's 5-way "Quit behavior" setting (the other variants need a system tray icon, which
-    /// `rumble` doesn't have — see `MISSING_FEATURES.md`). Defaults to `true`, matching the original's
-    /// own default of asking when connected.
-    pub confirm_quit_while_connected: bool,
+    /// What closing the main window does while connected.
+    #[serde(alias = "confirm_quit_while_connected")]
+    pub closing_while_connected: ClosingWhileConnected,
+    /// Whether rumble shows an icon in the system tray (STEP 10.2).
+    pub show_tray_icon: bool,
     /// WP-R02 part 2: upstream's "Force TCP mode" (`bTCPCompat`): voice only through the TCP tunnel and
     /// no UDP pings. Set on the Settings "Network" page, applied at once to the running connection.
     pub force_tcp: bool,
@@ -263,7 +262,8 @@ impl Default for Settings {
             self_deaf: false,
             theme_name: None,
             window_geometry: None,
-            confirm_quit_while_connected: true,
+            closing_while_connected: ClosingWhileConnected::default(),
+            show_tray_icon: true,
             force_tcp: false,
             auto_reconnect: true,
             ping_saved_servers: true,
@@ -271,6 +271,39 @@ impl Default for Settings {
             output_volume: 1.0,
             notices: NoticeSettings::default(),
         }
+    }
+}
+
+/// What closing the main window does while connected. Without a connection it ends rumble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum ClosingWhileConnected {
+    #[default]
+    Ask,
+    /// Stay connected, without a window.
+    KeepRunning,
+    Quit,
+}
+
+impl<'de> Deserialize<'de> for ClosingWhileConnected {
+    /// Also reads the switch "Confirm before quitting while connected" that was in its place up to 1.0.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum Choice {
+            Ask,
+            KeepRunning,
+            Quit,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Choice(Choice),
+            Confirm(bool),
+        }
+        Ok(match Saved::deserialize(deserializer)? {
+            Saved::Choice(Choice::Ask) | Saved::Confirm(true) => Self::Ask,
+            Saved::Choice(Choice::KeepRunning) => Self::KeepRunning,
+            Saved::Choice(Choice::Quit) | Saved::Confirm(false) => Self::Quit,
+        })
     }
 }
 
@@ -784,9 +817,13 @@ impl SettingsStore {
         self.changed();
     }
 
-    /// STEP 9: persists the Appearance page's "Confirm before quitting while connected" toggle.
-    pub fn set_confirm_quit_while_connected(&mut self, enabled: bool) {
-        self.settings.confirm_quit_while_connected = enabled;
+    pub fn set_closing_while_connected(&mut self, choice: ClosingWhileConnected) {
+        self.settings.closing_while_connected = choice;
+        self.changed();
+    }
+
+    pub fn set_show_tray_icon(&mut self, enabled: bool) {
+        self.settings.show_tray_icon = enabled;
         self.changed();
     }
 
@@ -920,7 +957,8 @@ mod tests {
         // matching the original's own default.
         assert_eq!(Settings::default().theme_name, None);
         assert_eq!(Settings::default().window_geometry, None);
-        assert!(Settings::default().confirm_quit_while_connected);
+        assert_eq!(Settings::default().closing_while_connected, ClosingWhileConnected::Ask);
+        assert!(Settings::default().show_tray_icon);
     }
 
     /// STEP 9: the Appearance page's three new settings follow the same setter/persist pattern as
@@ -933,13 +971,24 @@ mod tests {
         let mut store = SettingsStore::at(path.clone());
         store.set_theme_name(Some("Dracula".to_string()));
         store.set_window_geometry(WindowGeometry { x: 10.0, y: 20.0, width: 900.0, height: 700.0 });
-        store.set_confirm_quit_while_connected(false);
+        store.set_closing_while_connected(ClosingWhileConnected::KeepRunning);
+        store.set_show_tray_icon(false);
 
         store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
         assert_eq!(reopened.settings().theme_name.as_deref(), Some("Dracula"));
         assert_eq!(reopened.settings().window_geometry, Some(WindowGeometry { x: 10.0, y: 20.0, width: 900.0, height: 700.0 }));
-        assert!(!reopened.settings().confirm_quit_while_connected);
+        assert_eq!(reopened.settings().closing_while_connected, ClosingWhileConnected::KeepRunning);
+        assert!(!reopened.settings().show_tray_icon);
+    }
+
+    #[test]
+    fn the_switch_of_older_versions_becomes_a_choice() {
+        let read = |text: &str| toml::from_str::<Settings>(text).unwrap().closing_while_connected;
+        assert_eq!(read("confirm_quit_while_connected = true"), ClosingWhileConnected::Ask);
+        assert_eq!(read("confirm_quit_while_connected = false"), ClosingWhileConnected::Quit);
+        assert_eq!(read("closing_while_connected = \"KeepRunning\""), ClosingWhileConnected::KeepRunning);
+        assert_eq!(read(""), ClosingWhileConnected::Ask);
     }
 
     /// Bugfix: `self_mute`/`self_deaf` follow the same setter/persist pattern as every other field here.

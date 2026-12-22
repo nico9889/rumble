@@ -60,12 +60,13 @@ use crate::keychain::{self, Turn};
 use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::Favorite;
 use crate::ui::number_field::{as_written, NumberField};
-use crate::state::{KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
+use crate::state::{ClosingWhileConnected, KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
 use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
 use crate::ui::vu_meter::{MeterPlace, VuMeter};
 use crate::ui::RosterView;
+use crate::tray;
 
 type SettingsWindowState = SingleWindow<SettingsWindow, Root>;
 
@@ -1918,19 +1919,44 @@ fn appearance_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &
         .item(theme_field(cx, this.theme_bundled.clone(), this.theme_user.clone()))
         .item(open_themes_folder_item());
 
-    let behavior_group = SettingGroup::new().title("Window behavior").item(
-        SettingItem::new(
-            "Confirm before quitting while connected",
-            SettingField::switch(
-                |cx: &App| cx.global::<SettingsStore>().settings().confirm_quit_while_connected,
-                |enabled: bool, cx: &mut App| cx.global_mut::<SettingsStore>().set_confirm_quit_while_connected(enabled),
-            ),
-        )
-        .description("Ask before closing the main window while connected to a server, instead of disconnecting silently."),
-    );
+    let tray_icon = SettingItem::new(
+        "Show an icon in the system tray",
+        SettingField::switch(
+            |cx: &App| cx.global::<SettingsStore>().settings().show_tray_icon,
+            |enabled: bool, cx: &mut App| cx.global_mut::<SettingsStore>().set_show_tray_icon(enabled),
+        ),
+    )
+    .description(if tray::is_displayed(cx) {
+        "Shows whether you are muted, deafened or talking, and has the most used commands in its menu."
+    } else {
+        "This desktop shows no such icons at the moment. On GNOME they need the extension \"AppIndicator and KStatusNotifierItem Support\"."
+    });
+    let closing = SettingItem::new(
+        "Closing the window while connected",
+        SettingField::dropdown(
+            CLOSING_OPTIONS.iter().map(|(_, key, label)| (SharedString::from(*key), SharedString::from(*label))).collect(),
+            |cx: &App| {
+                let present = cx.global::<SettingsStore>().settings().closing_while_connected;
+                CLOSING_OPTIONS.iter().find(|(choice, ..)| *choice == present).map(|(_, key, _)| SharedString::from(*key)).unwrap_or_default()
+            },
+            |key: SharedString, cx: &mut App| {
+                if let Some((choice, ..)) = CLOSING_OPTIONS.iter().find(|(_, option, _)| *option == key.as_ref()) {
+                    cx.global_mut::<SettingsStore>().set_closing_while_connected(*choice);
+                }
+            },
+        ),
+    )
+    .description("\"Keep running\" leaves rumble in the background, without a window. Start it again to get the window back.");
+    let behavior_group = SettingGroup::new().title("Window behavior").item(closing).item(tray_icon);
 
     SettingPage::new("Appearance").icon(IconName::Palette).group(theme_group).group(behavior_group)
 }
+
+const CLOSING_OPTIONS: [(ClosingWhileConnected, &str, &str); 3] = [
+    (ClosingWhileConnected::Ask, "ask", "Ask"),
+    (ClosingWhileConnected::KeepRunning, "keep-running", "Keep running"),
+    (ClosingWhileConnected::Quit, "quit", "Disconnect and quit"),
+];
 
 /// Applies `f` to a copy of the current persisted `VoiceOptions`, then both persists it
 /// (`SettingsStore`) and hot-applies it (`NetworkBridge::set_voice_options`) — shared by every DSP

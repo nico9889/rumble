@@ -1,6 +1,6 @@
 # WP-R18: an icon in the system tray (STEP 10.2)
 
-**Status: accepted** (owner, 2026-12-22): D-1 **2** (also closing into the background, since the owner uses GNOME and the Flatpak), D-2 **2**
+**Status: done**, see `STEP_10.2_tray_icon.md`. Accepted (owner, 2026-12-22): D-1 **2** (also closing into the background, since the owner uses GNOME and the Flatpak), D-2 **2**
 (`tray-icon`, because the other systems come anyway), D-3 and D-4 as recommended.
 
 Put off to this point in `WP-R15` (D-4) and `WP-R17` (D-6). The result is a small icon that shows whether one is muted, deafened or
@@ -32,27 +32,29 @@ talking, with a menu for the most used commands, without going to the window.
 
 ## 3. What the user sees
 
-- **The icon:** the headset of rumble, with a mark for muted, deafened (by oneself or by the server) and talking, and grey while not
-  connected. The name of the server and of the channel when the pointer rests on it.
-- **A click** minimizes the window, or brings it back. **The menu:** "Show Rumble", "Mute", "Deafen", "Talking UI", "Disconnect", "Quit".
-  Mute, Deafen and Talking UI have a tick.
+- **The icon:** the headset of rumble on its blue tile; yellow while talking, grey while not connected, a crossed out microphone for muted
+  and a crossed out headset for deafened (by oneself or by the server). The channel and the server when the pointer rests on it.
+- **A click** closes the window into the background, or brings it back. **The menu:** "Show rumble" or "Hide rumble", "Mute", "Deafen",
+  "Talking UI", "Disconnect", "Quit". Mute, Deafen and Talking UI have a tick.
+- **In the background** rumble has no window at all: the others close with the main one and the Talking UI comes back with it. The chat, the
+  message being written and the connection go on. GNOME lists it among its "Background Apps" with the channel and the server.
+- **Starting rumble again** brings back the one that runs. `--multiple` starts another, as upstream has it.
 - **Settings, page Appearance:** a switch "Show an icon in the system tray", on at first. Where the desktop shows none, the text
   below says so instead of leaving one to wonder.
-- **Closing the window:** see D-3. "Quit" in the menu asks the same question as closing while connected.
+- **Closing the window while connected:** "Ask", "Keep running" or "Quit" (D-3). "Minimize" of D-3 became "Keep running" with D-1, 2; it
+  still minimizes where nothing could bring the window back. "Quit" in the menu asks too, if closing does.
 
 ## 4. How it is built
 
 - **librumble and librumble-bot: nothing.**
-- `tray.rs`: what the icon shows, a pure function from one's state to picture, text and menu, and the commands it sends. No type of the
-  crate leaves this module, so that Windows and macOS can get their own behind it.
-- `tray/linux.rs`: the connection to the desktop, on a thread of its own. Commands come back through a channel to the interface
-  thread, which runs the same actions as the menu bar. It tells the desktop only when something has changed.
+- `ui/background.rs`: the main window as a guest of what it shows. `RumbleWindow` with the chat and the tree lives as long as rumble and moves
+  from one window to the next. rumble ends when told to, no longer with the last window.
+- `tray.rs`: what the icon shows, a pure function of one's state, and its commands. No type of the crate leaves this module.
+- `desktop/linux.rs`: the name `me.nico9889.rumble` on the session bus with `org.freedesktop.Application` behind it, the Background portal,
+  and whether anybody shows icons. `zbus` for it became a direct dependency (approved by the owner on 2026-12-22); it was in the
+  program already.
 - Muting goes through `RosterView::toggle_self_mute` and `toggle_self_deaf`, so sounds and settings stay as they are.
-- The pictures are small PNG files made from the icon's SVG, in the repository. In a sandbox a desktop could not find them by name.
-- No desktop that shows icons, or an error: one line in the log, and rumble goes on without.
-
-**Tasks.** 1. Try on KDE's and GNOME's protocol what a click can do (half of the risk is there). 2. State, pictures and menu, with tests.
-3. The connection, the commands, the switch. 4. Closing (D-3). 5. Flatpak permission, version 1.1.0.
+- No desktop that shows icons, no session bus, or an error: one line in the log, and rumble goes on without.
 
 ## 5. Checks
 

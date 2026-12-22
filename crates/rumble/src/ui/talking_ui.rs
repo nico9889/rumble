@@ -134,8 +134,15 @@ pub fn set_visible(visible: bool, roster: Entity<RosterView>, on_close: Rc<dyn F
     }
 }
 
+/// Whether the window is there, or about to be.
+pub(crate) fn is_open(cx: &mut App) -> bool {
+    // Not by updating it: the caller may be doing that.
+    let handle = TalkingUiState::handle(cx).map(|window| gpui::AnyWindowHandle::from(window).window_id());
+    TalkingUiState::is_opening(cx) || handle.is_some_and(|id| cx.windows().iter().any(|window| window.window_id() == id))
+}
+
 fn show(roster: Entity<RosterView>, on_close: Rc<dyn Fn(&mut App)>, cx: &mut App) {
-    if TalkingUiState::is_opening(cx) || TalkingUiState::update_open(cx, |_, _, _| ()) {
+    if is_open(cx) {
         return;
     }
 
