@@ -10,9 +10,11 @@
 use std::time::SystemTime;
 
 use mumble_client::mumble_proto::tcp::{permission_denied::DenyType, PermissionDenied, TextMessage};
+use mumble_client::permissions::Permissions;
 
 use crate::chat::{sanitize, Block, Document, Inline, TextRun};
 use crate::sound::SoundEvent;
+use crate::state::Roster;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageScope {
@@ -189,20 +191,52 @@ pub fn format_timestamp(instant: SystemTime) -> String {
     datetime.format("%H:%M").to_string()
 }
 
-/// Formats a `PermissionDenied` notice for [`ChatLog::push_system_message`] — a port of
-/// `MainWindow::msgPermissionDenied`'s `switch` (`mumble/src/mumble/Messages.cpp`), minus the two
-/// arms that need domain modeling this port doesn't have yet: `Permission` (needs a `Channel`/ACL
-/// permission-name lookup — STEP 11's "advanced server admin" territory) and `MissingCertificate`
-/// (needs a `ClientUser` lookup by session to tell "you" from a third party). Both fall through to the
-/// original's own `default:` arm (reason text, or a generic "Permission denied." with none) exactly as
-/// the original does for any *other* unhandled/future `DenyType`. `H9K` (an Easter egg in the original)
-/// is deliberately not ported.
-pub fn format_permission_denied(pd: &PermissionDenied) -> String {
+/// What a missing permission would have allowed, to continue "You may not".
+fn permission_action(permission: u32) -> Option<&'static str> {
+    const ACTIONS: [(Permissions, &str); 17] = [
+        (Permissions::WRITE, "change"),
+        (Permissions::TRAVERSE, "look into"),
+        (Permissions::ENTER, "enter"),
+        (Permissions::SPEAK, "speak in"),
+        (Permissions::MUTE_DEAFEN, "mute or deafen others in"),
+        (Permissions::MOVE, "move users in"),
+        (Permissions::MAKE_CHANNEL, "add channels in"),
+        (Permissions::LINK_CHANNEL, "link channels with"),
+        (Permissions::WHISPER, "whisper to"),
+        (Permissions::TEXT_MESSAGE, "send messages to"),
+        (Permissions::MAKE_TEMP_CHANNEL, "add temporary channels in"),
+        (Permissions::LISTEN, "listen to"),
+        (Permissions::KICK, "kick users from"),
+        (Permissions::BAN, "ban users from"),
+        (Permissions::REGISTER, "register users on"),
+        (Permissions::SELF_REGISTER, "register yourself on"),
+        (Permissions::RESET_USER_CONTENT, "reset comments and avatars in"),
+    ];
+    ACTIONS.into_iter().find(|(known, _)| known.bits() == permission).map(|(_, action)| action)
+}
+
+/// A missing permission in words: which one, where, and whose if not the local user's.
+fn missing_permission(pd: &PermissionDenied, roster: &Roster) -> Option<String> {
+    let action = permission_action(pd.permission?)?;
+    let channel = roster.channel_display_name(pd.channel_id?)?;
+    Some(match pd.session.filter(|session| roster.my_session != Some(*session)) {
+        Some(session) => format!("Denied: {} may not {action} {channel}.", roster.user_display_name(session)?),
+        None => format!("Denied: you may not {action} {channel}."),
+    })
+}
+
+/// Says a refusal of the server in words, for [`ChatLog::push_system_message`] and for whoever waits for the answer. Same
+/// cases as `MainWindow::msgPermissionDenied` (`mumble/src/mumble/Messages.cpp`), without its Easter egg (`H9K`).
+pub fn format_permission_denied(pd: &PermissionDenied, roster: &Roster) -> String {
     let deny_type = pd.r#type.and_then(|t| DenyType::try_from(t).ok());
+    let missing = if deny_type == Some(DenyType::Permission) { missing_permission(pd, roster) } else { None };
+    if let Some(text) = missing {
+        return text;
+    }
     match deny_type {
         Some(DenyType::SuperUser) => "Denied: Cannot modify SuperUser.".to_string(),
         Some(DenyType::ChannelName) => {
-            "Denied: According to the server's configuration, the channel name is considered invalid.".to_string()
+            "Denied: the server doesn't accept this channel name, or there is already a channel with it in the same place.".to_string()
         }
         Some(DenyType::TextTooLong) => "Denied: Text message too long.".to_string(),
         Some(DenyType::TemporaryChannel) => "Denied: Operation not permitted in temporary channel.".to_string(),
@@ -219,6 +253,12 @@ pub fn format_permission_denied(pd: &PermissionDenied) -> String {
         Some(DenyType::UserListenerLimit) => {
             "You are not allowed to listen to more channels than you currently are.".to_string()
         }
+        Some(DenyType::MissingCertificate) => {
+            match pd.session.filter(|session| roster.my_session != Some(*session)).and_then(|session| roster.user_display_name(session)) {
+                Some(name) => format!("Denied: {name} has no certificate."),
+                None => "Denied: you need a certificate for this.".to_string(),
+            }
+        }
         _ => match &pd.reason {
             Some(reason) => format!("Denied: {reason}."),
             None => "Permission denied.".to_string(),
@@ -228,11 +268,36 @@ pub fn format_permission_denied(pd: &PermissionDenied) -> String {
 
 #[cfg(test)]
 mod tests {
+    use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
+
     use super::*;
     use crate::chat::{Block, Inline, TextRun};
 
     fn message(tree_id: Vec<u32>, channel_id: Vec<u32>, session: Vec<u32>) -> TextMessage {
         TextMessage { tree_id, channel_id, session, message: "hi".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_missing_permission_is_said_in_words() {
+        let mut roster = Roster { my_session: Some(1), ..Default::default() };
+        roster.apply_channel_state(&ChannelState { channel_id: Some(0), name: Some("Root".into()), ..Default::default() });
+        roster.apply_user_state(&UserState { session: Some(2), name: Some("bob".into()), channel_id: Some(0), ..Default::default() });
+        let denied = |session, channel_id, permission: Permissions| {
+            let reason = Some("server's words".to_string());
+            let pd = PermissionDenied {
+                r#type: Some(DenyType::Permission as i32),
+                permission: Some(permission.bits()),
+                channel_id: Some(channel_id),
+                session: Some(session),
+                reason,
+                ..Default::default()
+            };
+            format_permission_denied(&pd, &roster)
+        };
+        assert_eq!(denied(1, 0, Permissions::MAKE_CHANNEL), "Denied: you may not add channels in Root.");
+        assert_eq!(denied(2, 0, Permissions::ENTER), "Denied: bob may not enter Root.");
+        assert_eq!(denied(1, 9, Permissions::ENTER), "Denied: server's words.", "an unknown channel");
+        assert_eq!(denied(1, 0, Permissions::NONE), "Denied: server's words.", "an unknown permission");
     }
 
     #[test]
@@ -404,20 +469,20 @@ mod tests {
     #[test]
     fn permission_denied_with_a_reason_shows_it() {
         let pd = permission_denied(Some(DenyType::Text), Some("no TextMessage permission"), None);
-        assert_eq!(format_permission_denied(&pd), "Denied: no TextMessage permission.");
+        assert_eq!(format_permission_denied(&pd, &Roster::default()), "Denied: no TextMessage permission.");
     }
 
     #[test]
     fn permission_denied_with_no_type_or_reason_is_generic() {
         let pd = permission_denied(None, None, None);
-        assert_eq!(format_permission_denied(&pd), "Permission denied.");
+        assert_eq!(format_permission_denied(&pd, &Roster::default()), "Permission denied.");
     }
 
     #[test]
     fn permission_denied_username_uses_the_name_when_present() {
         let pd = permission_denied(Some(DenyType::UserName), None, Some("bad name"));
         assert_eq!(
-            format_permission_denied(&pd),
+            format_permission_denied(&pd, &Roster::default()),
             "According to the server's configuration, the username bad name is considered invalid."
         );
     }
@@ -425,11 +490,11 @@ mod tests {
     #[test]
     fn permission_denied_well_known_types_match_the_original_wording() {
         assert_eq!(
-            format_permission_denied(&permission_denied(Some(DenyType::TextTooLong), None, None)),
+            format_permission_denied(&permission_denied(Some(DenyType::TextTooLong), None, None), &Roster::default()),
             "Denied: Text message too long."
         );
         assert_eq!(
-            format_permission_denied(&permission_denied(Some(DenyType::ChannelFull), None, None)),
+            format_permission_denied(&permission_denied(Some(DenyType::ChannelFull), None, None), &Roster::default()),
             "Channel is full."
         );
     }

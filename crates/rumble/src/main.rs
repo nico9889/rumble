@@ -792,10 +792,7 @@ fn main() {
                     }
                     NetEvent::ChannelState(channel_state) => {
                         let channel_state = channel_state.clone();
-                        roster.update(cx, |view, cx| {
-                            view.roster_mut().apply_channel_state(&channel_state);
-                            cx.notify();
-                        });
+                        roster.update(cx, |view, cx| view.apply_channel_state(channel_state, cx));
                     }
                     NetEvent::ChannelRemove(channel_remove) => {
                         let channel_id = channel_remove.channel_id;
@@ -973,7 +970,11 @@ fn main() {
                     }
                     NetEvent::PermissionDenied(permission_denied) => {
                         sounds_to_play.push(SoundEvent::PermissionDenied);
-                        let notice = state::format_permission_denied(permission_denied);
+                        let notice = roster.update(cx, |view, cx| {
+                            let notice = state::format_permission_denied(permission_denied, view.roster());
+                            cx.emit(ui::ChannelNews::Refused(notice.clone().into()));
+                            notice
+                        });
                         chat.update(cx, |view, cx| {
                             view.push_system_message(notice);
                             cx.notify();
