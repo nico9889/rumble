@@ -112,17 +112,28 @@ pub struct SelfAudioState {
     pub deaf: bool,
 }
 
+/// The keys held at the moment a connection starts. The interface tells only when one goes down or up, so a connection
+/// that starts in between has to be told.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct HeldKeys {
+    push_to_talk: bool,
+    push_to_mute: bool,
+    /// A whisper or shout key.
+    whisper: bool,
+}
+
 /// The choices [`NetworkBridge`] stamps into every connect.
 #[derive(Debug, Clone, Copy)]
 pub struct StartChoices {
     self_audio: SelfAudioState,
     force_tcp: bool,
     auto_reconnect: bool,
+    held: HeldKeys,
 }
 
 /// What one connection starts with and hands to the next when it drops (STEP 9.21): the voice/DSP options, the
 /// self-mute/deafen state, the voice transport's start (Force TCP, the server's remembered UDP mark and its memory
-/// key), whether to reconnect, and the channels the user was in and listened to.
+/// key), whether to reconnect, the channels the user was in and listened to, and the keys held.
 #[derive(Debug, Clone)]
 pub(super) struct Carried {
     options: VoiceOptions,
@@ -134,8 +145,7 @@ pub(super) struct Carried {
     tokens: AccessTokens,
     /// How the running connection is protected. Set anew by each one.
     encryption: Option<Encryption>,
-    /// A whisper or shout key is held.
-    whispering: bool,
+    held: HeldKeys,
 }
 
 impl Carried {
@@ -150,7 +160,7 @@ impl Carried {
             listened: Vec::new(),
             tokens: AccessTokens::default(),
             encryption: None,
-            whispering: false,
+            held: HeldKeys::default(),
         }
     }
 
@@ -163,8 +173,17 @@ impl Carried {
             ConnectionCommand::UpdateVoiceOptions(options) => self.options = *options,
             ConnectionCommand::SetAutoReconnect(enabled) => self.auto_reconnect = *enabled,
             ConnectionCommand::SetAccessTokens(tokens) => self.tokens = tokens.clone(),
-            ConnectionCommand::SetAudience(audience) => self.whispering = audience.is_some(),
+            ConnectionCommand::SetPushToTalk(held) => self.held.push_to_talk = *held,
+            ConnectionCommand::SetPushToMute(held) => self.held.push_to_mute = *held,
+            ConnectionCommand::SetAudience(audience) => self.held.whisper = audience.is_some(),
             _ => {}
+        }
+    }
+
+    /// Keeps the choices made while there was no connection, and drops the commands for the one before.
+    fn remember_waiting(&mut self, commands: &async_channel::Receiver<ConnectionCommand>) {
+        while let Ok(command) = commands.try_recv() {
+            self.remember(&command);
         }
     }
 }
@@ -681,6 +700,8 @@ pub struct NetworkBridge {
     force_tcp: std::cell::Cell<bool>,
     /// The "Reconnect automatically" setting, stamped into every connect like `self_audio`.
     auto_reconnect: std::cell::Cell<bool>,
+    /// The keys held now, stamped into every connect like `self_audio`.
+    held: std::cell::Cell<HeldKeys>,
     output: OutputVolume,
 }
 
@@ -744,6 +765,7 @@ impl NetworkBridge {
                 self_audio: std::cell::Cell::new(SelfAudioState::default()),
                 force_tcp: std::cell::Cell::new(false),
                 auto_reconnect: std::cell::Cell::new(false),
+                held: std::cell::Cell::default(),
                 output,
             },
             event_rx,
@@ -767,7 +789,12 @@ impl NetworkBridge {
     }
 
     fn start_choices(&self) -> StartChoices {
-        StartChoices { self_audio: self.self_audio.get(), force_tcp: self.force_tcp.get(), auto_reconnect: self.auto_reconnect.get() }
+        StartChoices {
+            self_audio: self.self_audio.get(),
+            force_tcp: self.force_tcp.get(),
+            auto_reconnect: self.auto_reconnect.get(),
+            held: self.held.get(),
+        }
     }
 
     /// The "Reconnect automatically" setting changed: applied to the running connection and to later ones.
@@ -877,19 +904,22 @@ impl NetworkBridge {
         let _ = self.connection_commands.try_send(ConnectionCommand::SendTextMessage { channel_id, html });
     }
 
-    /// Asks the active connection to start/stop transmitting captured audio. A no-op if disconnected
-    /// or if no capture device was opened at startup — see `ConnectionCommand::SetPushToTalk`.
+    /// Tells the active connection to start/stop transmitting captured audio — see
+    /// `ConnectionCommand::SetPushToTalk` — and the next one whether the key is held.
     pub fn set_push_to_talk(&self, down: bool) {
+        self.held.set(HeldKeys { push_to_talk: down, ..self.held.get() });
         let _ = self.connection_commands.try_send(ConnectionCommand::SetPushToTalk(down));
     }
 
     /// Silences the microphone while the push-to-mute key is held.
     pub fn set_push_to_mute(&self, held: bool) {
+        self.held.set(HeldKeys { push_to_mute: held, ..self.held.get() });
         let _ = self.connection_commands.try_send(ConnectionCommand::SetPushToMute(held));
     }
 
     /// Sends the voice to `audience` while a whisper or shout key is held, `None` for the own channel again.
     pub fn set_audience(&self, audience: Option<Audience>) {
+        self.held.set(HeldKeys { whisper: audience.is_some(), ..self.held.get() });
         let _ = self.connection_commands.try_send(ConnectionCommand::SetAudience(audience));
     }
 
@@ -1182,9 +1212,9 @@ async fn command_loop(
 /// What the first connection to a server starts with: the current voice options, the stamped choices, and the
 /// server's remembered UDP mark with its memory key.
 fn first_choices(params: &ConnectParams, options: VoiceOptions, choices: StartChoices) -> Carried {
-    let StartChoices { self_audio, force_tcp, auto_reconnect } = choices;
+    let StartChoices { self_audio, force_tcp, auto_reconnect, held } = choices;
     let transport = TransportStart { server: params.server_key(), force_tcp, udp_known_broken: params.udp_known_broken };
-    Carried { options, self_audio, transport, auto_reconnect, channel: None, listened: Vec::new(), tokens: params.tokens.clone(), encryption: None, whispering: false }
+    Carried { options, self_audio, transport, auto_reconnect, channel: None, listened: Vec::new(), tokens: params.tokens.clone(), encryption: None, held }
 }
 
 /// Aborts whichever connection task `previous` names (if any) and its stale `ConnectionCommand`
@@ -1447,11 +1477,20 @@ async fn connect_once_with_deadline(
 
     carried.encryption = Encryption::of(stream.get_ref().1);
     let established = Connection::establish(stream, &client_info, &credentials, ConnectionOptions::default(), &timeouts).await;
-    let (connection, outcome) = match established {
+    let (mut connection, outcome) = match established {
         Ok(result) => result,
         Err(e) => return failed(e.into()),
     };
     tracing::debug!("handshake complete, session {}", outcome.session);
+
+    let logged_in_with = carried.tokens.clone();
+    carried.remember_waiting(&connection_commands);
+    if carried.tokens != logged_in_with {
+        // A failed send also ends the connection just below, which reports it.
+        if let Err(e) = connection.send_access_tokens(carried.tokens.as_slice()).await {
+            tracing::warn!("failed to send the changed access tokens: {e}");
+        }
+    }
 
     let voice_setup = VoiceSetup { peer };
     let connected_at = ClockInstant::now();
@@ -1540,7 +1579,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     carried: &mut Carried,
     audio: AudioHandles,
 ) -> DisconnectCause {
-    let Carried { options: voice_options, self_audio, transport: transport_start, whispering, .. } = carried.clone();
+    let Carried { options: voice_options, self_audio, transport: transport_start, held, .. } = carried.clone();
     // STEP 9.21: where the previous connection to this server left the user, if this one replaces it.
     let return_to = carried.channel.take();
     let listen_to = std::mem::take(&mut carried.listened);
@@ -1620,7 +1659,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // dropped, so nothing recorded before this connection (or while muted) is ever transmitted.
     if let Some(path) = voice_path.as_mut() {
         path.set_self_mute(self_audio.mute || self_audio.deaf);
-        if whispering {
+        path.set_push_to_mute(held.push_to_mute);
+        if held.whisper {
             // The users have new sessions. What was meant for a few must not reach the channel until the key's audience
             // is known again.
             path.start_with_nobody();
@@ -1661,7 +1701,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut far_end_scratch: Vec<i16> = Vec::new();
     // The packets one pump tick captured, reused across ticks (CLAUDE.md hot-path rule).
     let mut outgoing = voice::OutgoingFrames::default();
-    let mut ptt_down = false;
+    let mut ptt_down = held.push_to_talk;
     let mut self_deaf = self_audio.deaf;
     // STEP 7.2: `true` while the self-loopback ("echo test") path owns the shared capture/playback
     // rings instead of this connection — see `ConnectionCommand::SetLoopbackEnabled`'s doc.
@@ -3872,9 +3912,9 @@ mod tests {
 
         let mut carried = Carried::test();
         carried.remember(&ConnectionCommand::SetAudience(Some(anna)));
-        assert!(carried.whispering, "the next connection starts silent");
+        assert!(carried.held.whisper, "the next connection starts silent");
         carried.remember(&ConnectionCommand::SetAudience(None));
-        assert!(!carried.whispering);
+        assert!(!carried.held.whisper);
     }
 
     #[tokio::test]
@@ -3945,6 +3985,37 @@ mod tests {
             let (_, cause, _) = return_to(channel(0, "Root"), me.clone(), Some(kick)).await;
             assert_eq!(cause, expected);
         }
+    }
+
+    /// A key let go of while there is no connection, or while one is being made, is not held for the next one.
+    #[test]
+    fn the_keys_held_now_are_the_ones_the_next_connection_starts_with() {
+        let all = HeldKeys { push_to_talk: true, push_to_mute: true, whisper: true };
+        let (bridge, _events) = NetworkBridge::spawn(None, VoiceOptions::default(), None);
+        bridge.set_push_to_talk(true);
+        bridge.set_push_to_mute(true);
+        bridge.set_audience(Some(Audience::default()));
+        assert_eq!(bridge.start_choices().held, all);
+
+        let mut carried = Carried::test();
+        let (waiting_tx, waiting) = test_connection_commands();
+        waiting_tx.try_send(ConnectionCommand::SetPushToTalk(true)).unwrap();
+        waiting_tx.try_send(ConnectionCommand::SetPushToMute(true)).unwrap();
+        waiting_tx.try_send(ConnectionCommand::SetAudience(Some(Audience::default()))).unwrap();
+        waiting_tx.try_send(ConnectionCommand::MoveToChannel(3)).unwrap();
+        carried.remember_waiting(&waiting);
+        assert_eq!(carried.held, all);
+        assert!(waiting.is_empty(), "the channel ids are those of the last connection");
+
+        bridge.set_push_to_talk(false);
+        bridge.set_push_to_mute(false);
+        bridge.set_audience(None);
+        assert_eq!(bridge.start_choices().held, HeldKeys::default());
+        waiting_tx.try_send(ConnectionCommand::SetPushToTalk(false)).unwrap();
+        waiting_tx.try_send(ConnectionCommand::SetPushToMute(false)).unwrap();
+        waiting_tx.try_send(ConnectionCommand::SetAudience(None)).unwrap();
+        carried.remember_waiting(&waiting);
+        assert_eq!(carried.held, HeldKeys::default());
     }
 
     #[test]
@@ -4080,7 +4151,7 @@ mod tests {
         assert!(!bridge.force_tcp.get());
 
         let params = ConnectParams { host: "voice.example.org".into(), port: 64738, username: "u".into(), password: None, identity: None, udp_known_broken: true, tokens: AccessTokens::default() };
-        let local = first_choices(&params, VoiceOptions::default(), StartChoices { self_audio: SelfAudioState::default(), force_tcp: true, auto_reconnect: false });
+        let local = first_choices(&params, VoiceOptions::default(), StartChoices { self_audio: SelfAudioState::default(), force_tcp: true, auto_reconnect: false, held: HeldKeys::default() });
         assert_eq!(local.transport, TransportStart { server: "voice.example.org:64738".into(), force_tcp: true, udp_known_broken: true });
     }
 
