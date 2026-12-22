@@ -1,6 +1,7 @@
 # WP-R17: a Flatpak of rumble (STEP 10.1)
 
-**Status: proposed** (2026-12-22). The decisions in section 6 are the owner's.
+**Status: accepted** (owner, 2026-12-22): D-1 to D-4 and D-6 as recommended; D-5 as recommended, but starting from **1.0.0**, because rumble
+is stable enough.
 
 The first part of STEP 10. The result is a file that installs rumble on any Linux desktop with Flatpak, with its name and icon in the
 menu, separated from the rest of the system.
@@ -86,7 +87,7 @@ refuse.
 2. The owner provides it.
 
 **D-5. The version number.**
-1. **(recommended)** The first Flatpak is 0.1.0, with a tag. From there it follows from the commits: a new feature raises the second
+1. **(recommended; the owner chose 1.0.0 as the first number)** The first Flatpak is 0.1.0, with a tag. From there it follows from the commits: a new feature raises the second
    number, a correction the third. Test builds between two versions are marked "-dev".
 2. Chosen by hand each time.
 
