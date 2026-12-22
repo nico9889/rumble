@@ -1,4 +1,5 @@
-//! The sanitized chat message AST. Deliberately HTML-agnostic and `gpui`-agnostic — `sanitize`/
+//! The sanitized chat message AST. Deliberately HTML-agnostic and, but for the picture in
+//! [`Image`], `gpui`-agnostic — `sanitize`/
 //! `markdown` build it from untrusted/composed markup, `ui::chat` is the only place that turns it into
 //! actual widgets. Mirrors the tag set the original Qt client's own `Markdown.cpp` composer emits
 //! (header/link/bold/italic/strikethrough/blockquote/code) plus `<span style="color">`, `<img data:>`,
@@ -8,6 +9,8 @@
 //! clients, not just this port).
 
 use std::sync::Arc;
+
+use super::sanitize::CheckedImage;
 
 /// A parsed chat message: a sequence of block-level elements. `Markdown.cpp`'s only block-level
 /// constructs are headers, blockquotes and fenced code — everything else (including a message with no
@@ -161,7 +164,8 @@ pub struct Rgb {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Image {
     pub mime: ImageMime,
-    pub bytes: Arc<[u8]>,
+    /// The file, in the form gpui draws. Its id is a hash of the whole file, so it is made once and shared.
+    pub source: Arc<gpui::Image>,
     /// Natural pixel dimensions, already known from `sanitize`'s own decode/size-check pass — spares
     /// `ui::chat`/`ui::image_viewer` a second decode just to lay out or size-to-fit the image.
     pub width: u32,
@@ -172,6 +176,19 @@ pub struct Image {
     /// instead of the zoom viewer when present, matching Qt's own anchor-click behavior for an image
     /// wrapped in a hyperlink.
     pub link: Option<String>,
+}
+
+impl Image {
+    /// An image that passed [`check_image`](super::sanitize::check_image), which gave `checked`.
+    pub(crate) fn new(bytes: Vec<u8>, checked: CheckedImage) -> Self {
+        let CheckedImage { mime, width, height, .. } = checked;
+        Self { mime, source: Arc::new(gpui::Image::from_bytes(mime.into(), bytes)), width, height, link: None }
+    }
+
+    /// The image file.
+    pub fn bytes(&self) -> &[u8] {
+        self.source.bytes()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +243,18 @@ impl ImageMime {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::chat::sanitize::check_image;
+
+    pub(crate) fn image(width: u32, height: u32) -> Image {
+        let png = crate::state::avatar_test_support::png(width, height);
+        let checked = check_image(&png).expect("a valid image");
+        Image::new(png, checked)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -269,7 +298,7 @@ mod tests {
     fn an_image_becomes_a_placeholder() {
         let doc = Document(vec![Block::Paragraph(vec![
             Inline::Text(TextRun::plain("look: ")),
-            Inline::Image(Image { mime: ImageMime::Png, bytes: Arc::from([]), width: 1, height: 1, link: None }),
+            Inline::Image(test_support::image(1, 1)),
         ])]);
         assert_eq!(doc.to_plain_text(), "look: [image]");
     }

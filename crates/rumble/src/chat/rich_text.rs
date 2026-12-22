@@ -362,7 +362,7 @@ pub(crate) fn image_html(image: &Image) -> String {
         ImageMime::Bmp => "bmp",
     };
     // The official client writes the characters that have a meaning in an address in this form.
-    let data = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+    let data = base64::engine::general_purpose::STANDARD.encode(image.bytes());
     let data = data.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
     format!("<img src=\"data:image/{mime};base64,{data}\"/>")
 }
@@ -716,8 +716,7 @@ mod tests {
     }
 
     fn picture() -> Image {
-        let bytes = crate::state::avatar_test_support::png(3, 2);
-        Image { mime: ImageMime::Png, bytes: bytes.into(), width: 3, height: 2, link: None }
+        crate::chat::model::test_support::image(3, 2)
     }
 
     #[test]
@@ -989,7 +988,7 @@ mod tests {
                     (state >> 24) as u8
                 })
                 .collect();
-            let written = image_html(&Image { bytes: bytes.clone().into(), ..picture() });
+            let written = image_html(&Image { source: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes.clone())), ..picture() });
             assert!(bytes.is_empty() || written.len() <= room, "{} of {room}", written.len());
         }
     }

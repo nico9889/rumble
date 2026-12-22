@@ -73,7 +73,6 @@
 //! image already shown is a no-op; a dead handle (window already closed) falls through to opening a
 //! fresh one.
 
-use std::sync::Arc;
 
 use gpui::{
     actions, div, img, point, prelude::*, px, size, AnyWindowHandle, App, Bounds, Context, DisplayId, IntoElement, KeyBinding, MouseButton,
@@ -113,7 +112,6 @@ struct ImageViewer {
     source: ChatImage,
     /// The window the image was opened from, which shows the problems: the viewer has no dialogs.
     opened_from: AnyWindowHandle,
-    image: Arc<gpui::Image>,
     natural_size: (u32, u32),
     zoom: f32,
     /// Offset from the viewport's center (see module doc's "Pan/center model") — `(0, 0)` means
@@ -214,7 +212,7 @@ fn open_new_window(
         },
         move |window, cx| {
             let focus_handle = cx.focus_handle();
-            let viewer = cx.new(|_| ImageViewer::new(image, opened_from, focus_handle.clone()));
+            let viewer = cx.new(|cx| ImageViewer::new(image, opened_from, focus_handle.clone(), cx));
             focus_handle.focus(window, cx);
             viewer
         },
@@ -222,19 +220,22 @@ fn open_new_window(
 }
 
 impl ImageViewer {
-    fn new(source: ChatImage, opened_from: AnyWindowHandle, focus_handle: gpui::FocusHandle) -> Self {
-        let gpui_image = Arc::new(gpui::Image::from_bytes(source.mime.into(), source.bytes.to_vec()));
+    /// The viewer claims the decoded image, so that gpui keeps it when its message goes, and forgets it when nothing shows
+    /// it any more.
+    fn new(source: ChatImage, opened_from: AnyWindowHandle, focus_handle: gpui::FocusHandle, cx: &mut Context<Self>) -> Self {
         let natural_size = (source.width.max(1), source.height.max(1));
-        Self { source, opened_from, image: gpui_image, natural_size, zoom: 1.0, pan_delta: point(px(0.), px(0.)), dragging: None, focus_handle }
+        source.source.claim_asset(cx);
+        cx.on_release(|viewer, cx| viewer.source.source.clone().release_asset(cx)).detach();
+        Self { source, opened_from, natural_size, zoom: 1.0, pan_delta: point(px(0.), px(0.)), dragging: None, focus_handle }
     }
 
     fn set_image(&mut self, source: ChatImage, cx: &mut Context<Self>) {
-        let gpui_image = Arc::new(gpui::Image::from_bytes(source.mime.into(), source.bytes.to_vec()));
+        source.source.claim_asset(cx);
+        self.source.source.clone().release_asset(cx);
         self.natural_size = (source.width.max(1), source.height.max(1));
         self.zoom = 1.0;
         self.pan_delta = point(px(0.), px(0.));
         self.dragging = None;
-        self.image = gpui_image;
         self.source = source;
         cx.notify();
     }
@@ -274,7 +275,7 @@ impl Render for ImageViewer {
                         .absolute()
                         .left(pan.x)
                         .top(pan.y)
-                        .child(img(self.image.clone()).w(width).h(height))
+                        .child(img(self.source.source.clone()).w(width).h(height))
                         .on_mouse_down(MouseButton::Left, {
                             let view = view.clone();
                             move |event, _window, cx| {
@@ -406,11 +407,9 @@ impl Render for ImageViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::model::ImageMime;
-    use std::sync::Arc as StdArc;
 
     fn sample_image(width: u32, height: u32) -> ChatImage {
-        ChatImage { mime: ImageMime::Png, bytes: StdArc::from(vec![0u8; 4]), width, height, link: None }
+        crate::chat::model::test_support::image(width, height)
     }
 
     #[test]
@@ -430,8 +429,35 @@ mod tests {
     fn reuse_action_updates_when_only_bytes_differ() {
         let shown = sample_image(100, 100);
         let mut requested = shown.clone();
-        requested.bytes = StdArc::from(vec![1u8; 4]);
+        requested.source = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1u8; 4]));
         assert_eq!(reuse_action(&shown, &requested), ReuseAction::Update);
+    }
+
+    #[gpui::test]
+    async fn the_decoded_image_stays_as_long_as_the_viewer_shows_it(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (first, second) = (sample_image(10, 10), sample_image(20, 20));
+        let shown = first.clone();
+        let (viewer, cx) = cx.add_window_view(|window, cx| ImageViewer::new(shown, window.window_handle(), cx.focus_handle(), cx));
+        cx.run_until_parked();
+        let cached = |image: &ChatImage, cx: &mut gpui::VisualTestContext| cx.cx.update(|cx| image.source.is_asset_cached(cx));
+        assert!(cached(&first, cx));
+
+        // The chat showed it too, and dropped the message.
+        cx.update(|_, cx| {
+            first.source.claim_asset(cx);
+            first.source.clone().release_asset(cx);
+        });
+        assert!(cached(&first, cx));
+
+        viewer.update(cx, |viewer, cx| viewer.set_image(second.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!([cached(&first, cx), cached(&second, cx)], [false, true]);
+
+        drop(viewer);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert!(!cached(&second, cx));
     }
 
     #[test]

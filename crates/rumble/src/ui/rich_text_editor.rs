@@ -25,7 +25,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, Selectable, Sizable, The
 
 use crate::chat::model::{Image, Rgb};
 use crate::chat::rich_text::{image_bytes_for, Edit, Fidelity, Format, HtmlLength, RichText, RichTextBuffer, Toggle, IMAGE_CHARACTER};
-use crate::chat::sanitize::{check_image, CheckedImage};
+use crate::chat::sanitize::check_image;
 use crate::state::{ServerLimits, TooLong};
 use crate::ui::chat::DocumentView;
 use crate::ui::colors;
@@ -70,13 +70,8 @@ enum Tabs {
     Source,
 }
 
-struct Picture {
-    image: Image,
-    drawn: Arc<gpui::Image>,
-}
-
 /// The images of the text by the name of their token in the field. They stay for undo and paste until the editor closes.
-type Pictures = Rc<RefCell<HashMap<SharedString, Picture>>>;
+type Pictures = Rc<RefCell<HashMap<SharedString, Image>>>;
 
 pub(crate) struct RichTextEditor {
     limits: ServerLimits,
@@ -217,7 +212,7 @@ impl RichTextEditor {
         // A later change may be on its way already: then the tokens are not those of this text.
         if *field.text() == self.buffer.content().text() {
             let pictures = self.pictures.borrow();
-            let images = field.tokens().iter().filter_map(|span| Some((span.range(), pictures.get(span.token().id())?.image.clone())));
+            let images = field.tokens().iter().filter_map(|span| Some((span.range(), pictures.get(span.token().id())?.clone())));
             self.buffer.restore_images(images.collect::<Vec<_>>());
         }
         self.refresh_decorations(cx);
@@ -267,11 +262,10 @@ impl RichTextEditor {
         let mut pictures = self.pictures.borrow_mut();
         for span in content.spans() {
             let Some(image) = &span.attributes.image else { continue };
-            let known = pictures.iter().find(|(_, picture)| Arc::ptr_eq(&picture.image.bytes, &image.bytes)).map(|(id, _)| id.clone());
+            let known = pictures.iter().find(|(_, picture)| Arc::ptr_eq(&picture.source, &image.source)).map(|(id, _)| id.clone());
             let id = known.unwrap_or_else(|| {
                 let id = SharedString::from(format!("image-{}", pictures.len()));
-                let drawn = Arc::new(gpui::Image::from_bytes(image.mime.into(), image.bytes.to_vec()));
-                pictures.insert(id.clone(), Picture { image: image.clone(), drawn });
+                pictures.insert(id.clone(), image.clone());
                 id
             });
             for start in span.range.clone().step_by(IMAGE_CHARACTER.len_utf8()) {
@@ -404,11 +398,11 @@ impl RichTextEditor {
     }
 
     fn insert_image(&mut self, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(CheckedImage { mime, width, height, .. }) = check_image(&bytes) else {
+        let Some(checked) = check_image(&bytes) else {
             tracing::warn!("an image rumble wrote itself is not one it can read");
             return;
         };
-        let image = Image { mime, bytes: bytes.into(), width, height, link: None };
+        let image = Image::new(bytes, checked);
         let selection = self.buffer.insert_image(&self.selection(cx), image);
         self.after_buffer_change(selection, window, cx);
     }
@@ -480,7 +474,7 @@ impl RichTextEditor {
         let accepts_images = self.limits.html;
         Textarea::new(&self.display)
             .token(move |token, _window, _cx| {
-                let picture = pictures.borrow().get(token.token().id()).map(|picture| img(picture.drawn.clone()).h(token.line_height()));
+                let picture = pictures.borrow().get(token.token().id()).map(|picture| img(picture.source.clone()).h(token.line_height()));
                 div().rounded(px(2.)).when(token.is_selected(), |el| el.opacity(0.6)).children(picture)
             })
             .on_paste(move |item, window, cx| {

@@ -1747,7 +1747,7 @@ fn render_image(id: u64, image: &ChatImage, max_size: f32) -> AnyElement {
     tracing::debug!(
         row_id = id,
         mime = ?image.mime,
-        bytes = image.bytes.len(),
+        bytes = image.bytes().len(),
         width = image.width,
         height = image.height,
         rendered_width,
@@ -1762,7 +1762,7 @@ fn render_image(id: u64, image: &ChatImage, max_size: f32) -> AnyElement {
         .debug_selector(move || format!("chat-image-{id}"))
         // Narrower when the bubble is, and then lower as well.
         .max_w_full()
-        .child(img(gpui_image_source(image)).w(px(rendered_width)).max_w_full().aspect_ratio(rendered_width / rendered_height))
+        .child(img(image.source.clone()).w(px(rendered_width)).max_w_full().aspect_ratio(rendered_width / rendered_height))
         .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
             // STEP 5.5: without this, the container's own `on_mouse_down` (which starts a text
             // selection drag, see `ChatView::render`) would also see this same press.
@@ -1775,10 +1775,6 @@ fn render_image(id: u64, image: &ChatImage, max_size: f32) -> AnyElement {
         // STEP 5.8: right-click to save/copy, same menu as the fullscreen viewer (`ui::image_actions`).
         .context_menu(move |menu, window, _cx| image_actions::context_menu_items(menu, &image_for_menu, window.window_handle()))
         .into_any_element()
-}
-
-fn gpui_image_source(image: &ChatImage) -> std::sync::Arc<gpui::Image> {
-    std::sync::Arc::new(gpui::Image::from_bytes(image.mime.into(), image.bytes.to_vec()))
 }
 
 /// A formatted text outside the chat log (a comment, a channel description), with a text selection of its own.
