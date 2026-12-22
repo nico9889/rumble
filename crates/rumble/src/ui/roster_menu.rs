@@ -54,6 +54,13 @@ pub(crate) enum ChannelEntry {
     Hide,
 }
 
+/// The menu of the local user's own row under a channel they listen to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenerEntry {
+    Volume,
+    StopListening,
+}
+
 /// A user's menu: groups of entries with a separator between them, then the "Moderation" submenu.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UserMenu {
@@ -157,6 +164,13 @@ pub(crate) fn channel_menu(roster: &Roster, channel_id: u32) -> Vec<Vec<ChannelE
     let not_root = channel_id != ROOT_CHANNEL;
     let display = present(&[(ChannelEntry::Pin, not_root), (ChannelEntry::Hide, not_root)]);
     [everyday, display].into_iter().filter(|group| !group.is_empty()).collect()
+}
+
+/// The menu of the local user's own row under the listened channel `channel_id`. The others' rows have the menu of the
+/// user.
+pub(crate) fn listener_menu(roster: &Roster, channel_id: u32) -> Vec<ListenerEntry> {
+    let listening = roster.is_listening_to(channel_id);
+    present(&[(ListenerEntry::Volume, listening && roster.has_listening_volumes()), (ListenerEntry::StopListening, listening)])
 }
 
 /// Whether the server will answer a question about the connection of `session`. It answers a refused one with a permission
@@ -415,6 +429,16 @@ mod tests {
             channel_menu(&roster, ROOT_CHANNEL),
             vec![vec![ChannelEntry::Listen, ChannelEntry::SendMessage, ChannelEntry::CopyLink]]
         );
+    }
+
+    #[test]
+    fn a_listened_channel_has_a_volume_only_where_the_server_keeps_it() {
+        let mut roster = roster();
+        assert_eq!(listener_menu(&roster, OTHER_CHANNEL), []);
+        roster.apply_user_state(&UserState { session: Some(ME), listening_channel_add: vec![OTHER_CHANNEL], ..Default::default() });
+        assert_eq!(listener_menu(&roster, OTHER_CHANNEL), [ListenerEntry::StopListening]);
+        roster.voice_transport = Some(crate::net::VoiceTransportState::Forced);
+        assert_eq!(listener_menu(&roster, OTHER_CHANNEL), [ListenerEntry::Volume, ListenerEntry::StopListening]);
     }
 
     #[test]

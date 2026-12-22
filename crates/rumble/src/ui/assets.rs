@@ -28,6 +28,8 @@
 //! (Lucide `fingerprint-pattern`, as vendored by `gpui-kit-assets`): each detail of a saved identity (UX-36)
 //! is its own item with an icon instead of a " · "-joined line.
 //!
+//! STEP 9.22 adds `headphones.svg`, for a user who listens to a channel (owner, 2026-12-22).
+//!
 //! STEP 9.17 adds `ear-off.svg` and `message-square-off.svg` (Lucide, as vendored by `gpui-kit-assets`): the
 //! user is muted for me, or their messages are ignored.
 //!
@@ -46,6 +48,7 @@ use gpui::{AssetSource, Result, SharedString};
 const MIC: &[u8] = include_bytes!("../../assets/icons/rumble/mic.svg");
 const MIC_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/mic-off.svg");
 const VOLUME_2: &[u8] = include_bytes!("../../assets/icons/rumble/volume-2.svg");
+const HEADPHONES: &[u8] = include_bytes!("../../assets/icons/rumble/headphones.svg");
 const VOLUME_1: &[u8] = include_bytes!("../../assets/icons/rumble/volume-1.svg");
 const VOLUME_X: &[u8] = include_bytes!("../../assets/icons/rumble/volume-x.svg");
 const USERS: &[u8] = include_bytes!("../../assets/icons/rumble/users.svg");
@@ -80,6 +83,7 @@ impl AssetSource for Assets {
             "icons/rumble/mic.svg" => Some(MIC),
             "icons/rumble/mic-off.svg" => Some(MIC_OFF),
             "icons/rumble/volume-2.svg" => Some(VOLUME_2),
+            "icons/rumble/headphones.svg" => Some(HEADPHONES),
             "icons/rumble/volume-1.svg" => Some(VOLUME_1),
             "icons/rumble/volume-x.svg" => Some(VOLUME_X),
             "icons/rumble/users.svg" => Some(USERS),
@@ -119,6 +123,7 @@ impl AssetSource for Assets {
             "icons/rumble/mic.svg",
             "icons/rumble/mic-off.svg",
             "icons/rumble/volume-2.svg",
+            "icons/rumble/headphones.svg",
             "icons/rumble/volume-1.svg",
             "icons/rumble/volume-x.svg",
             "icons/rumble/users.svg",

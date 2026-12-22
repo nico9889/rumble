@@ -1110,6 +1110,22 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
         .description("When you are the priority speaker. While another priority speaker talks, the others are always lower."),
     );
 
+    let listening_group = SettingGroup::new().title("Listened channels").item(
+        SettingItem::new(
+            "Lower listened channels while mine talks",
+            SettingField::switch(
+                |cx: &App| cx.global::<SettingsStore>().settings().voice_options.lower_listened_channels,
+                {
+                    let net_bridge = net_bridge.clone();
+                    move |enabled: bool, cx: &mut App| {
+                        update_voice_options(&net_bridge, cx, |o| o.lower_listened_channels = enabled);
+                    }
+                },
+            ),
+        )
+        .description("Also while someone whispers to you. Each listened channel has its own volume in its menu, too."),
+    );
+
     let quality_group = SettingGroup::new()
         .title("Quality & latency")
         .item(quality_preset_field(net_bridge.clone()))
@@ -1172,6 +1188,7 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
         .icon(voice_icon())
         .group(transmit_group)
         .group(priority_group)
+        .group(listening_group)
         .group(quality_group)
         .group(processing_group)
         .group(playback_group)

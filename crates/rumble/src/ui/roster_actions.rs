@@ -14,13 +14,15 @@ use gpui_component::slider::{Slider, SliderState};
 use gpui_component::{v_flex, WindowExt};
 
 use crate::chat::markdown_to_html;
+use crate::audio::levels::MAX_VOLUME;
+use crate::net::listening::MIN_LISTENING_VOLUME;
 use crate::net::NetworkBridge;
 use crate::state::{LocalUserPrefs, MessageScope, RowKind};
 use crate::ui::comment_dialog::open_comment_dialog;
 use crate::ui::pick_image::{pick_image, room_for_image};
 use crate::ui::roster::PermissionsChanged;
-use crate::ui::roster_menu::{self, ChannelEntry, ModerationEntry, UserEntry, UserMenu};
-use crate::ui::RosterView;
+use crate::ui::roster_menu::{self, ChannelEntry, ListenerEntry, ModerationEntry, UserEntry, UserMenu};
+use crate::ui::{percent_text, RosterView};
 
 /// Builds the context menu of the user `session`, and builds it again when the server's answer about permissions
 /// changes what it should show.
@@ -125,7 +127,11 @@ fn user_item(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge
             view.update(cx, |view, cx| view.set_local_prefs(cx, session, cert_hash.as_deref(), prefs));
         }),
         UserEntry::Volume => PopupMenuItem::new("Volume…").on_click(move |_, window, cx| {
-            open_local_volume_dialog(window, cx, name.clone(), view.clone(), session, cert_hash.clone(), prefs.clone());
+            let (view, cert_hash, prefs) = (view.clone(), cert_hash.clone(), prefs.clone());
+            open_volume_dialog(window, cx, format!("Volume for {name}"), prefs.local_volume, 0.0, move |local_volume, cx| {
+                let prefs = LocalUserPrefs { local_volume, ..prefs.clone() };
+                view.update(cx, |view, cx| view.set_local_prefs(cx, session, cert_hash.as_deref(), prefs));
+            });
         }),
         UserEntry::Nickname => PopupMenuItem::new("Nickname…").on_click(move |_, window, cx| {
             open_local_nickname_dialog(window, cx, name.clone(), view.clone(), session, cert_hash.clone(), prefs.clone());
@@ -179,6 +185,25 @@ fn moderation_item(entry: ModerationEntry, view: &Entity<RosterView>, net: &Rc<N
 
 fn removal_item(label: &'static str, removal: Removal, name: String, net: Rc<NetworkBridge>, session: u32) -> PopupMenuItem {
     PopupMenuItem::new(label).on_click(move |_, window, cx| open_reason_dialog(window, cx, &name, net.clone(), session, removal))
+}
+
+/// Builds the context menu of the local user's own row under a channel they listen to.
+pub(crate) fn listener_menu(menu: PopupMenu, view: &RosterView, net: &Rc<NetworkBridge>, channel_id: u32) -> PopupMenu {
+    let roster = view.roster();
+    let volume = roster.my_listening_volume(channel_id).unwrap_or(1.0);
+    let title = format!("Volume of {}", roster.channel_display_name(channel_id).unwrap_or_default());
+    roster_menu::listener_menu(roster, channel_id).into_iter().fold(menu, |menu, entry| {
+        let (net, title) = (net.clone(), title.clone());
+        menu.item(match entry {
+            ListenerEntry::Volume => PopupMenuItem::new("Volume…").on_click(move |_, window, cx| {
+                let net = net.clone();
+                open_volume_dialog(window, cx, title.clone(), volume, MIN_LISTENING_VOLUME, move |volume, _cx| net.set_listening_volume(channel_id, volume));
+            }),
+            ListenerEntry::StopListening => {
+                PopupMenuItem::new("Stop listening").on_click(move |_, _window, _cx| net.toggle_channel_listening(channel_id, false))
+            }
+        })
+    })
 }
 
 /// Builds the context menu of the channel `channel_id`; see [`user_menu`] for the permissions.
@@ -385,48 +410,28 @@ fn open_local_nickname_dialog(
     });
 }
 
-/// A real, draggable `Slider` for per-user local playback gain (0%-200%) — deliberately its own
-/// `AlertDialog` overlay rather than a `PopupMenuItem::element` embedded in the context menu itself:
-/// `gpui-component`'s `PopupMenu` dismisses on *any* click within an item's row (confirmed reading
-/// `menu/popup_menu.rs`'s `render_item`/`on_click`), which would cut a drag short before the pointer-up
-/// that actually reads the slider's value — the same overlay mechanism already used for Kick/Ban/
-/// Nickname above sidesteps that entirely. Applies live as the user drags via `SliderState`'s emitted
-/// `SliderEvent::Change` isn't wired here (would need a `Subscription` this one-shot dialog has nowhere
-/// to keep alive) — the value is instead read once, on "Apply", the same "read on confirm" pattern
-/// `ui::settings`'s other dialogs already use for their own `Input`s. No `net` parameter: applying the
-/// new volume goes through `RosterView::set_local_prefs`, which already calls `NetworkBridge::
-/// set_local_volume` itself (see that method's doc).
-fn open_local_volume_dialog(
-    window: &mut Window,
-    cx: &mut App,
-    display_name: String,
-    view: Entity<RosterView>,
-    session: u32,
-    cert_hash: Option<String>,
-    prefs: LocalUserPrefs,
-) {
-    let slider = cx.new(|_| SliderState::new().min(0.0).max(200.0).step(5.0).default_value(prefs.local_volume * 100.0));
+/// Asks for a volume of at least `min`, starting from `volume`; `apply` gets it.
+///
+/// A dialog and not a slider in the menu, because a menu closes at any click in it, so also at the start of a drag.
+fn open_volume_dialog(window: &mut Window, cx: &mut App, title: String, volume: f32, min: f32, apply: impl Fn(f32, &mut App) + 'static) {
+    let slider = cx.new(|_| SliderState::new().min(min * 100.0).max(MAX_VOLUME * 100.0).step(5.0).default_value(volume * 100.0));
+    let apply = Rc::new(apply);
     window.open_alert_dialog(cx, move |alert, _window, _cx| {
-        let slider = slider.clone();
-        let view = view.clone();
-        let cert_hash = cert_hash.clone();
-        let prefs = prefs.clone();
+        let (slider, apply) = (slider.clone(), apply.clone());
         alert
-            .title(format!("Volume for {display_name}"))
+            .title(title.clone())
             .close_button(true)
             .child(
                 v_flex()
                     .gap_2()
                     .w(px(280.))
-                    .child(div().flex().justify_between().text_xs().child("0%").child("100%").child("200%"))
+                    .child(div().flex().justify_between().text_xs().child(percent_text(min)).child("100%").child(percent_text(MAX_VOLUME)))
                     .child(Slider::new(&slider)),
             )
             .button_props(DialogButtonProps::default().ok_text("Apply").show_cancel(true))
             .on_ok(move |_, _window, cx| {
                 let percent = slider.read(cx).value().end();
-                let mut new_prefs = prefs.clone();
-                new_prefs.local_volume = (percent / 100.0).max(0.0);
-                view.update(cx, |view, cx| view.set_local_prefs(cx, session, cert_hash.as_deref(), new_prefs));
+                apply(percent / 100.0, cx);
                 true
             })
     });

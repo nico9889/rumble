@@ -78,19 +78,22 @@ pub(crate) fn percent_text(volume: f32) -> String {
 
 /// The volume the local user gave another one, when it isn't the normal one. Shared by `ui::roster` and `ui::talking_ui`.
 pub(crate) fn local_volume_tag(prefs: &LocalUserPrefs, cx: &App) -> Option<impl IntoElement + use<>> {
-    let icon = if prefs.local_volume < 1.0 { "icons/rumble/volume-1.svg" } else { "icons/rumble/volume-2.svg" };
-    prefs.changes_volume().then(|| {
-        h_flex()
-            .id("local-volume")
-            .flex_none()
-            .gap_0p5()
-            .items_center()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(Icon::empty().path(icon))
-            .child(percent_text(prefs.local_volume))
-            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Volume for me").build(window, cx))
-    })
+    prefs.changes_volume().then(|| volume_tag(prefs.local_volume, "Volume for me", cx))
+}
+
+/// A volume that isn't the normal one, beside a name.
+pub(crate) fn volume_tag(volume: f32, tooltip: &'static str, cx: &App) -> impl IntoElement + use<> {
+    let icon = if volume < 1.0 { "icons/rumble/volume-1.svg" } else { "icons/rumble/volume-2.svg" };
+    h_flex()
+        .id("volume-tag")
+        .flex_none()
+        .gap_0p5()
+        .items_center()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(Icon::empty().path(icon))
+        .child(percent_text(volume))
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip).build(window, cx))
 }
 
 /// An icon for something the local user set on another user, which only they see: `ear-off` and not the mute

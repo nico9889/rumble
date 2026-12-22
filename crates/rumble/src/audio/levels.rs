@@ -36,6 +36,51 @@ pub fn valid_volume(volume: f32) -> f32 {
     if volume.is_nan() { 1.0 } else { volume.clamp(0.0, MAX_VOLUME) }
 }
 
+/// Why the local user hears a voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeardAs {
+    /// Said or shouted to the local user's channel.
+    #[default]
+    Speech,
+    Whisper,
+    /// Said in a channel the local user listens to without being there.
+    Listened,
+}
+
+impl HeardAs {
+    /// From the context of a voice packet, as librumble hands it over.
+    pub fn from_context(context: u32) -> Self {
+        match context {
+            2 => Self::Whisper,
+            3 => Self::Listened,
+            _ => Self::Speech,
+        }
+    }
+}
+
+/// What a voice packet says about how to play it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PacketLevel {
+    pub heard_as: HeardAs,
+    /// What the server asks to multiply the voice by: the volume the local user gave a channel they listen to.
+    pub volume: f32,
+}
+
+impl Default for PacketLevel {
+    fn default() -> Self {
+        Self { heard_as: HeardAs::default(), volume: 1.0 }
+    }
+}
+
+/// Which voices play lower now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Lowered {
+    /// Those of users without priority.
+    others: bool,
+    /// Those of listened channels.
+    listened: bool,
+}
+
 /// The volume of each user's voice, by session. Belongs to one connection, because sessions do.
 #[derive(Debug, Default)]
 pub struct VoiceLevels {
@@ -45,6 +90,8 @@ pub struct VoiceLevels {
     priority: HashSet<u32>,
     /// The local user is talking as a priority speaker and wants the others lower meanwhile.
     lowered_by_me: bool,
+    /// Listened channels play lower while somebody else is heard.
+    lower_listened: bool,
 }
 
 impl VoiceLevels {
@@ -81,6 +128,10 @@ impl VoiceLevels {
         self.lowered_by_me = lowered;
     }
 
+    pub fn set_lower_listened(&mut self, lower: bool) {
+        self.lower_listened = lower;
+    }
+
     /// Drops everything about a user who left: the server gives the session to somebody else (upstream PR #7402).
     pub fn forget_session(&mut self, session: u32) {
         self.muted.remove(&session);
@@ -92,18 +143,27 @@ impl VoiceLevels {
         self.muted.contains(&session)
     }
 
-    /// Whether the voice of somebody without priority is lowered while `talking` play.
-    pub fn lowers_others(&self, mut talking: impl Iterator<Item = u32>) -> bool {
-        self.lowered_by_me || (!self.priority.is_empty() && talking.any(|session| self.has_priority(session) && !self.is_muted(session)))
+    /// Which voices play lower while `talking` play.
+    pub fn lowered(&self, talking: impl Iterator<Item = (u32, HeardAs)>) -> Lowered {
+        let mut lowered = Lowered { others: self.lowered_by_me, listened: false };
+        for (session, heard_as) in talking.filter(|(session, _)| !self.is_muted(*session)) {
+            lowered.others |= self.has_priority(session);
+            lowered.listened |= self.lower_listened && heard_as != HeardAs::Listened;
+        }
+        lowered
     }
 
-    /// How much to multiply the voice of `session` by. `others_lowered` comes from [`Self::lowers_others`].
-    pub fn gain(&self, session: u32, others_lowered: bool) -> f32 {
+    /// How much to multiply the voice of `session` by. `lowered` comes from [`Self::lowered`].
+    pub fn gain(&self, session: u32, packet: PacketLevel, lowered: Lowered) -> f32 {
         if self.is_muted(session) {
             return 0.0;
         }
-        let volume = self.volumes.get(&session).copied().unwrap_or(1.0);
-        if others_lowered && !self.has_priority(session) { volume * LOWERED } else { volume }
+        let volume = self.volumes.get(&session).copied().unwrap_or(1.0) * valid_volume(packet.volume);
+        // A whisper is meant for few, so it stays clear, as in the official client.
+        let for_priority = lowered.others && !self.has_priority(session) && packet.heard_as != HeardAs::Whisper;
+        let for_channel = lowered.listened && packet.heard_as == HeardAs::Listened;
+        // Once, also when both apply: twice would be silence.
+        if for_priority || for_channel { volume * LOWERED } else { volume }
     }
 }
 
@@ -111,18 +171,26 @@ impl VoiceLevels {
 mod tests {
     use super::*;
 
+    const SPEECH: PacketLevel = PacketLevel { heard_as: HeardAs::Speech, volume: 1.0 };
+    const WHISPER: PacketLevel = PacketLevel { heard_as: HeardAs::Whisper, volume: 1.0 };
+    const LISTENED: PacketLevel = PacketLevel { heard_as: HeardAs::Listened, volume: 0.5 };
+
+    fn talking(levels: &VoiceLevels, sessions: &[(u32, PacketLevel)]) -> Lowered {
+        levels.lowered(sessions.iter().map(|(session, packet)| (*session, packet.heard_as)))
+    }
+
     #[test]
-    fn a_priority_speaker_lowers_everybody_else() {
+    fn a_priority_speaker_lowers_everybody_else_but_a_whisper() {
         let mut levels = VoiceLevels::default();
         levels.set_priority(1, true);
         levels.set_volume(2, 0.5);
-        assert!(!levels.lowers_others([2, 3].into_iter()), "the priority speaker is silent");
+        assert_eq!(talking(&levels, &[(2, SPEECH), (3, SPEECH)]), Lowered::default(), "the priority speaker is silent");
 
-        let lowered = levels.lowers_others([1, 2].into_iter());
-        assert!(lowered);
-        assert_eq!(levels.gain(1, lowered), 1.0);
-        assert_eq!(levels.gain(2, lowered), 0.5 * LOWERED);
-        assert!((20.0 * levels.gain(3, lowered).log10() + 18.0).abs() < 1e-4);
+        let lowered = talking(&levels, &[(1, SPEECH), (2, SPEECH)]);
+        assert_eq!(levels.gain(1, SPEECH, lowered), 1.0);
+        assert_eq!(levels.gain(2, SPEECH, lowered), 0.5 * LOWERED);
+        assert_eq!(levels.gain(2, WHISPER, lowered), 0.5);
+        assert!((20.0 * levels.gain(3, SPEECH, lowered).log10() + 18.0).abs() < 1e-4);
     }
 
     #[test]
@@ -130,14 +198,38 @@ mod tests {
         let mut levels = VoiceLevels::default();
         levels.set_priority(1, true);
         levels.set_mute(1, true);
-        assert!(!levels.lowers_others([1, 2].into_iter()));
+        assert_eq!(talking(&levels, &[(1, SPEECH), (2, SPEECH)]), Lowered::default());
     }
 
     #[test]
     fn talking_with_priority_lowers_the_others_without_a_voice_playing() {
         let mut levels = VoiceLevels::default();
         levels.set_lowered_by_me(true);
-        assert!(levels.lowers_others(std::iter::empty()));
+        assert_eq!(levels.gain(2, SPEECH, talking(&levels, &[])), LOWERED);
+    }
+
+    #[test]
+    fn listened_channels_are_lower_only_while_somebody_else_is_heard_and_if_wanted() {
+        let mut levels = VoiceLevels::default();
+        let both = [(1, SPEECH), (2, LISTENED)];
+        assert_eq!(levels.gain(2, LISTENED, talking(&levels, &both)), 0.5, "the volume of the channel applies");
+
+        levels.set_lower_listened(true);
+        assert_eq!(levels.gain(2, LISTENED, talking(&levels, &[(2, LISTENED), (3, LISTENED)])), 0.5);
+        let lowered = talking(&levels, &both);
+        assert_eq!(levels.gain(2, LISTENED, lowered), 0.5 * LOWERED);
+        assert_eq!(levels.gain(1, SPEECH, lowered), 1.0);
+
+        levels.set_priority(1, true);
+        assert_eq!(levels.gain(2, LISTENED, talking(&levels, &both)), 0.5 * LOWERED, "lowered once, not twice");
+        levels.set_mute(1, true);
+        assert_eq!(levels.gain(2, LISTENED, talking(&levels, &both)), 0.5);
+    }
+
+    #[test]
+    fn a_server_cannot_ask_for_more_than_the_most_a_volume_can_be() {
+        let packet = PacketLevel { volume: 1000.0, ..SPEECH };
+        assert_eq!(VoiceLevels::default().gain(1, packet, Lowered::default()), MAX_VOLUME);
     }
 
     #[test]
@@ -149,7 +241,7 @@ mod tests {
             levels.set_priority(session, true);
         }
         levels.forget_session(7);
-        assert_eq!((levels.gain(7, false), levels.has_priority(7)), (1.0, false));
+        assert_eq!((levels.gain(7, SPEECH, Lowered::default()), levels.has_priority(7)), (1.0, false));
         assert!(levels.is_muted(8) && levels.has_priority(8), "other sessions are untouched");
     }
 

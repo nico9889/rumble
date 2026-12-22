@@ -1,7 +1,7 @@
 # WP-R09: listening and volume (wave 6, STEP 9.22)
 
-**Status: accepted** (owner, 2026-12-22): D-1, D-2, D-4 and D-5 as recommended; D-3 as recommended but with a better icon than an
-ear, to be shown to the owner before the second build. First build done, log in `STEP_9.22_listening_and_volume.md`.
+**Status: accepted** (owner, 2026-12-22): D-1, D-2, D-4 and D-5 as recommended; D-3 as recommended but with headphones
+instead of an ear, chosen from four alternatives. Both builds done, log in `STEP_9.22_listening_and_volume.md`.
 
 Wave 6 of `WP-R04-parity-waves.md`: master output volume, push to mute, quieter others while someone talks, Ctrl and wheel on
 a user, listened channels in the tree with their volume. The server's bandwidth limit, found missing in STEP 9.21, is
@@ -120,7 +120,7 @@ sound card, so levels are measured in tests and not heard.
    narrow bar.
 
 **D-3. Listened channels in the tree.**
-1. **(recommended)** As upstream: under a listened channel there is a row with an ear icon (another icon, owner) and the name of who listens,
+1. **(recommended)** As upstream: under a listened channel there is a row with an ear icon (headphones instead, owner) and the name of who listens,
    also for the others. One sees who can hear a channel, and one's own row has the menu with the volume.
 2. Only an ear icon on the row of the channels one listens to, with the volume in the channel's menu. The tree stays
    shorter, but it does not show which others are listening.

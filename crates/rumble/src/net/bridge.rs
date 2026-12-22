@@ -35,7 +35,8 @@ use crate::net::connection_report::{ConnectionReport, Encryption, Latency, Serve
 use crate::net::server_watch::{self, ServerAddress, ServerStatus};
 use crate::net::{PacketCount, Packets};
 use crate::servers::AccessTokens;
-use crate::net::reconnect::{keep_connected, Attempt, DisconnectCause, LastChannel, OwnChannel};
+use crate::net::listening::listening_volume;
+use crate::net::reconnect::{keep_connected, Attempt, DisconnectCause, LastChannel, ListenedChannel, OwnChannels};
 use crate::net::root_store;
 use crate::net::trust_store::TrustStoreLocation;
 use crate::net::user_stats::UserStats;
@@ -115,7 +116,7 @@ pub struct StartChoices {
 
 /// What one connection starts with and hands to the next when it drops (STEP 9.21): the voice/DSP options, the
 /// self-mute/deafen state, the voice transport's start (Force TCP, the server's remembered UDP mark and its memory
-/// key), whether to reconnect, and the channel the user was in.
+/// key), whether to reconnect, and the channels the user was in and listened to.
 #[derive(Debug, Clone)]
 pub(super) struct Carried {
     options: VoiceOptions,
@@ -123,6 +124,7 @@ pub(super) struct Carried {
     transport: TransportStart,
     pub(super) auto_reconnect: bool,
     channel: Option<LastChannel>,
+    listened: Vec<ListenedChannel>,
     tokens: AccessTokens,
     /// How the running connection is protected. Set anew by each one.
     encryption: Option<Encryption>,
@@ -137,6 +139,7 @@ impl Carried {
             transport: TransportStart::default(),
             auto_reconnect: true,
             channel: None,
+            listened: Vec::new(),
             tokens: AccessTokens::default(),
             encryption: None,
         }
@@ -327,6 +330,9 @@ pub enum ConnectionCommand {
     /// listened channels yet (PLAN.md's STEP 8.1 entry defers that) — just the roster channel menu's
     /// checkmark toggle.
     ToggleChannelListening { channel_id: u32, listening: bool },
+    /// How loud a listened channel plays. The server keeps it and sends it with the voices of that channel, from Mumble
+    /// 1.5; its answer is what the UI shows.
+    SetListeningVolume { channel_id: u32, volume: f32 },
     /// STEP 8.1: a private 1:1 (or small-group, mirroring the wire format's `repeated session`) message
     /// — distinct from `SendTextMessage`, which only ever targets a channel. `html` is already-composed
     /// markup, same convention as `SendTextMessage`.
@@ -883,6 +889,11 @@ impl NetworkBridge {
     }
 
     /// STEP 8.1: starts/stops listening to `channel_id` from the local user's own session.
+    /// See [`ConnectionCommand::SetListeningVolume`].
+    pub fn set_listening_volume(&self, channel_id: u32, volume: f32) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetListeningVolume { channel_id, volume });
+    }
+
     pub fn toggle_channel_listening(&self, channel_id: u32, listening: bool) {
         let _ = self.connection_commands.try_send(ConnectionCommand::ToggleChannelListening { channel_id, listening });
     }
@@ -1033,7 +1044,7 @@ async fn command_loop(
 fn first_choices(params: &ConnectParams, options: VoiceOptions, choices: StartChoices) -> Carried {
     let StartChoices { self_audio, force_tcp, auto_reconnect } = choices;
     let transport = TransportStart { server: params.server_key(), force_tcp, udp_known_broken: params.udp_known_broken };
-    Carried { options, self_audio, transport, auto_reconnect, channel: None, tokens: params.tokens.clone(), encryption: None }
+    Carried { options, self_audio, transport, auto_reconnect, channel: None, listened: Vec::new(), tokens: params.tokens.clone(), encryption: None }
 }
 
 /// Aborts whichever connection task `previous` names (if any) and its stale `ConnectionCommand`
@@ -1392,7 +1403,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let Carried { options: voice_options, self_audio, transport: transport_start, .. } = carried.clone();
     // STEP 9.21: where the previous connection to this server left the user, if this one replaces it.
     let return_to = carried.channel.take();
-    let mut own_channel = OwnChannel::default();
+    let listen_to = std::mem::take(&mut carried.listened);
+    let mut own_channels = OwnChannels::default();
     // Set by a kick or ban, which the server follows by closing the connection.
     let mut removed: Option<DisconnectCause> = None;
     let my_session = outcome.session;
@@ -1530,7 +1542,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     for channel_state in outcome.channel_states {
-        own_channel.channel_state(&channel_state);
+        own_channels.channel_state(&channel_state);
         let _ = events.send(NetEvent::ChannelState(channel_state)).await;
     }
     // STEP 9.9 (WP-R03 D-5): the users the handshake announced are the sessions whose voice plays.
@@ -1544,19 +1556,23 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     for user_state in outcome.user_states {
-        if let (Some(session), Some(channel_id)) = (user_state.session, user_state.channel_id) {
-            if session == my_session {
-                own_channel.moved_to(channel_id);
-            }
+        if user_state.session == Some(my_session) {
+            own_channels.user_state(&user_state);
         }
         note_priority(&mut levels, &user_state);
         let _ = events.send(NetEvent::UserState(user_state)).await;
     }
     let _ = events.send(NetEvent::InitialSyncComplete).await;
-    if let Some(last) = return_to.filter(|last| own_channel.should_return_to(last)) {
+    if let Some(last) = return_to.filter(|last| own_channels.should_return_to(last)) {
         let user_state = UserState { session: Some(my_session), channel_id: Some(last.id), ..Default::default() };
         if let Err(e) = connection.send_raw(MessageType::UserState, &user_state).await {
             tracing::warn!("failed to ask for the previous channel: {e}");
+        }
+    }
+    if let Some(listening) = own_channels.listen_again(&listen_to) {
+        let user_state = UserState { session: Some(my_session), ..listening };
+        if let Err(e) = connection.send_raw(MessageType::UserState, &user_state).await {
+            tracing::warn!("failed to ask for the listened channels: {e}");
         }
     }
 
@@ -1612,6 +1628,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         if guard.playback.slots() >= block_len {
                             let i_talk_first = carried.options.lower_others_with_priority && path.is_transmitting() && levels.has_priority(my_session);
                             levels.set_lowered_by_me(i_talk_first);
+                            levels.set_lower_listened(carried.options.lower_listened_channels);
                             mixer.render(path.jitter_mut(), ClockInstant::now().into_std(), &mut playback_block, &levels, audio.output.value());
                             // Deafened: still render (so the jitter buffer keeps draining normally
                             // and remote speakers still correctly report talking/not-talking) but
@@ -1734,18 +1751,16 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
             event = connection.next_event() => match event {
                 Ok(Event::Message(message)) => match *message {
                     Message::ChannelState(channel_state) => {
-                        own_channel.channel_state(&channel_state);
+                        own_channels.channel_state(&channel_state);
                         let _ = events.send(NetEvent::ChannelState(channel_state)).await;
                     }
                     Message::ChannelRemove(channel_remove) => {
-                        own_channel.channel_removed(channel_remove.channel_id);
+                        own_channels.channel_removed(channel_remove.channel_id);
                         let _ = events.send(NetEvent::ChannelRemove(channel_remove)).await;
                     }
                     Message::UserState(user_state) => {
-                        if let (Some(session), Some(channel_id)) = (user_state.session, user_state.channel_id) {
-                            if session == my_session {
-                                own_channel.moved_to(channel_id);
-                            }
+                        if user_state.session == Some(my_session) {
+                            own_channels.user_state(&user_state);
                         }
                         // STEP 9.9 (WP-R03 D-5): a user the server announces (new or updated) is a
                         // session whose voice plays; `UserRemove` below forgets it again.
@@ -2080,6 +2095,11 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         };
                         connection.send_raw(MessageType::UserState, &user_state).await
                     }
+                    ConnectionCommand::SetListeningVolume { channel_id, volume } => {
+                        let adjustment = vec![listening_volume(channel_id, volume)];
+                        let user_state = UserState { session: Some(my_session), listening_volume_adjustment: adjustment, ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
                     ConnectionCommand::SendPrivateMessage { sessions, html } => {
                         let text_message = TextMessage { session: sessions, message: html, ..Default::default() };
                         connection.send_text_message(&text_message).await
@@ -2131,7 +2151,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     tracing::debug!("disconnected: {}", reason.as_deref().unwrap_or("clean disconnect"));
-    carried.channel = own_channel.last();
+    carried.channel = own_channels.last();
+    carried.listened = own_channels.listened();
     removed.unwrap_or(DisconnectCause::Lost(reason))
 }
 
@@ -3359,6 +3380,16 @@ mod tests {
     /// A server that sends `channels` and `me` during the handshake; then `after`, and hangs up. Returns what the
     /// client sent after the handshake, how the connection ended, and what it left for the next one.
     async fn return_to(last: LastChannel, me: UserState, after: Option<UserRemove>) -> (Vec<Message>, DisconnectCause, Carried) {
+        connect_again(Carried { channel: Some(last), ..Carried::test() }, me, after, Vec::new()).await
+    }
+
+    /// [`return_to`] with everything the last connection left, and with `commands` of the user.
+    async fn connect_again(
+        mut carried: Carried,
+        me: UserState,
+        after: Option<UserRemove>,
+        commands: Vec<ConnectionCommand>,
+    ) -> (Vec<Message>, DisconnectCause, Carried) {
         use mumble_client::mumble_proto::tcp::ServerSync;
         let (client_io, mut server_io) = tokio::io::duplex(4096);
         let server = tokio::spawn(async move {
@@ -3379,8 +3410,10 @@ mod tests {
         });
         let (connection, outcome) = Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
         let (events_tx, _events_rx) = async_channel::unbounded();
-        let (_commands_tx, commands_rx) = test_connection_commands();
-        let mut carried = Carried { channel: Some(last), ..Carried::test() };
+        let (commands_tx, commands_rx) = test_connection_commands();
+        for command in commands {
+            commands_tx.try_send(command).unwrap();
+        }
         let cause = super::drive_connection(connection, outcome, &events_tx, commands_rx, None, &mut carried, no_audio()).await;
         (server.await.unwrap(), cause, carried)
     }
@@ -3408,6 +3441,30 @@ mod tests {
         for last in [channel(4, "Staff"), channel(3, "Renamed"), channel(9, "Gone")] {
             let (sent, _, _) = return_to(last.clone(), me.clone(), None).await;
             assert!(sent.is_empty(), "{last:?}: {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn listened_channels_and_their_volume_reach_the_server() {
+        let me = UserState { session: Some(7), name: Some("me".into()), channel_id: Some(0), listening_channel_add: vec![4], ..Default::default() };
+        let listened = vec![ListenedChannel { channel: channel(3, "Lounge"), volume: 0.5 }];
+        let (sent, _, carried) = connect_again(Carried { listened, ..Carried::test() }, me.clone(), None, Vec::new()).await;
+        match &sent[..] {
+            [Message::UserState(state)] => {
+                assert_eq!((state.session, &state.listening_channel_add[..]), (Some(7), &[3][..]));
+                assert_eq!(state.listening_volume_adjustment, [listening_volume(3, 0.5)]);
+            }
+            other => panic!("expected one request, got {other:?}"),
+        }
+        assert_eq!(carried.listened, [ListenedChannel { channel: channel(4, "Staff"), volume: 1.0 }], "what the server confirmed");
+
+        let command = ConnectionCommand::SetListeningVolume { channel_id: 4, volume: 0.25 };
+        let (sent, _, _) = connect_again(Carried::test(), me, None, vec![command]).await;
+        match &sent[..] {
+            [Message::UserState(state)] => {
+                assert_eq!((state.session, &state.listening_volume_adjustment[..]), (Some(7), &[listening_volume(4, 0.25)][..]));
+            }
+            other => panic!("expected the volume, got {other:?}"),
         }
     }
 

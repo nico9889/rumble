@@ -13,6 +13,7 @@
 mod bridge;
 mod client_cert_tls;
 mod connection_report;
+pub mod listening;
 mod reconnect;
 mod root_store;
 mod server_watch;

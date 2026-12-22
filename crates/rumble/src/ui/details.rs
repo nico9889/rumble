@@ -118,7 +118,7 @@ impl DetailsPanel {
         let view = self.roster.read(cx);
         let roster = view.roster();
         let subject = match view.selected().or(self.subject.row()) {
-            Some(RowKind::User(session)) => roster.users.get(&session).map(|user| Subject::User { session, name: user.name.clone() }),
+            Some(RowKind::User(session) | RowKind::Listener { session, .. }) => roster.users.get(&session).map(|user| Subject::User { session, name: user.name.clone() }),
             Some(RowKind::Channel(id)) => roster.channels.get(&id).map(|channel| Subject::Channel { id, name: channel.name.clone() }),
             None => Some(self.subject.clone()),
         };
