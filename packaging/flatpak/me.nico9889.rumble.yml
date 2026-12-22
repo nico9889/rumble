@@ -34,5 +34,4 @@ modules:
       # Both are prepared by the script: the committed files with the version, and the crates.
       - type: archive
         path: build/rumble.tar
-        strip-components: 0
       - cargo-sources.json
