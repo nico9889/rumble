@@ -353,11 +353,32 @@ impl IdentityStore {
     /// `record` receives what moves and must save it, with the choice itself, before it returns: only then are the old copies
     /// deleted. If it fails, or if one identity cannot be moved, everything stays as it was.
     ///
-    /// Called when the user flips the Settings toggle, and with the persisted toggle value when the Settings window opens: the
-    /// latter finishes a migration that was interrupted after `record`, and deletes old copies that could not be deleted then.
+    /// Called when the user flips the Settings toggle.
     pub fn migrate_all(
         &self,
         use_keychain: bool,
+        record: impl FnOnce(&[MigratedIdentity]) -> std::io::Result<()>,
+    ) -> Result<MigrationOutcome, IdentityError> {
+        self.migrate(use_keychain, |_| true, record)
+    }
+
+    /// Finishes a migration that was interrupted, and deletes old copies that could not be deleted then. Called with the saved
+    /// toggle value when the Settings window opens.
+    ///
+    /// A key that is only in the Keychain stays there: nobody asked for a file with it. That is the case after the settings were
+    /// lost, when the toggle is off again.
+    pub fn finish_migration(
+        &self,
+        use_keychain: bool,
+        record: impl FnOnce(&[MigratedIdentity]) -> std::io::Result<()>,
+    ) -> Result<MigrationOutcome, IdentityError> {
+        self.migrate(use_keychain, |path| use_keychain || path.with_extension(FILE_EXTENSION).is_file(), record)
+    }
+
+    fn migrate(
+        &self,
+        use_keychain: bool,
+        includes: impl Fn(&Path) -> bool,
         record: impl FnOnce(&[MigratedIdentity]) -> std::io::Result<()>,
     ) -> Result<MigrationOutcome, IdentityError> {
         let mut candidates = Vec::new();
@@ -365,7 +386,7 @@ impl IdentityStore {
             let Ok(entry) = entry else { continue };
             let path = entry.path();
             let ext = path.extension().and_then(|e| e.to_str());
-            if ext == Some(if use_keychain { FILE_EXTENSION } else { KEYCHAIN_EXTENSION }) {
+            if ext == Some(if use_keychain { FILE_EXTENSION } else { KEYCHAIN_EXTENSION }) && includes(&path) {
                 candidates.push(path);
             }
         }
@@ -986,6 +1007,22 @@ mod tests {
             assert!(!path.exists());
             assert_same(store.load(&path), &original); // by its old path
         }
+    }
+
+    /// With the toggle off, only what has a copy in a file already leaves the Keychain by itself.
+    #[test]
+    fn finishing_a_migration_takes_no_key_out_of_the_keychain_that_has_no_file() {
+        let (store, mock, original, path, _dir) = store_with_identity(true);
+        assert!(store.finish_migration(false, |_| Ok(())).unwrap().all_succeeded());
+        assert!(path.is_file() && !path.with_extension(FILE_EXTENSION).exists());
+        assert_eq!(mock.len(), 1);
+
+        // Interrupted before the old copy was deleted.
+        store.export(&path, &path.with_extension(FILE_EXTENSION)).unwrap();
+        assert!(store.finish_migration(false, |_| Ok(())).unwrap().all_succeeded());
+        assert!(!path.exists());
+        assert_eq!(mock.len(), 0);
+        assert_same(store.load(&path), &original);
     }
 
     /// An old copy that cannot be deleted is reported, and goes the next time.

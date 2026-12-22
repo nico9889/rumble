@@ -54,7 +54,7 @@ use crate::audio::dsp::NsLevel;
 use crate::audio::levels::MAX_VOLUME;
 use crate::audio::loopback::LoopbackOptions;
 use crate::audio::{self, AudioController};
-use crate::identity::{self, IdentityError, IdentityStore, StoredIdentity};
+use crate::identity::{self, IdentityError, IdentityStore, MigratedIdentity, MigrationOutcome, StoredIdentity};
 use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::{Favorite, FavoritesStore};
 use crate::ui::number_field::{as_written, NumberField};
@@ -162,7 +162,7 @@ impl SettingsWindow {
         if cx.global::<SettingsStore>().load_problem().is_none() {
             let settings = cx.global::<SettingsStore>().settings();
             let (identities_in_keychain, servers_in_keychain) = (settings.use_keychain_for_identities, settings.use_keychain_for_servers);
-            last_error = identity_store.as_ref().and_then(|store| move_identities(store, identities_in_keychain, cx).err());
+            last_error = identity_store.as_ref().and_then(|store| finish_moving_identities(store, identities_in_keychain, cx).err());
             servers_error = move_servers(&favorites_store, servers_in_keychain, cx).err();
         }
         let identities = identity_store.as_ref().and_then(|s| s.list().ok()).unwrap_or_default();
@@ -335,12 +335,22 @@ impl Render for SettingsWindow {
 /// Moves the identities to where `use_keychain` says and saves that choice with their new paths, or changes nothing. The
 /// error is for the user.
 fn move_identities(store: &IdentityStore, use_keychain: bool, cx: &mut App) -> Result<(), String> {
-    let outcome = store.migrate_all(use_keychain, |moved| {
-        cx.global_mut::<SettingsStore>().change_and_save(|settings| {
-            settings.use_keychain_for_identities = use_keychain;
-            settings.identities_moved(moved);
-        })
-    });
+    identities_result(store.migrate_all(use_keychain, |moved| record_identities(use_keychain, moved, cx)))
+}
+
+/// Finishes a move of the identities that was interrupted.
+fn finish_moving_identities(store: &IdentityStore, use_keychain: bool, cx: &mut App) -> Result<(), String> {
+    identities_result(store.finish_migration(use_keychain, |moved| record_identities(use_keychain, moved, cx)))
+}
+
+fn record_identities(use_keychain: bool, moved: &[MigratedIdentity], cx: &mut App) -> std::io::Result<()> {
+    cx.global_mut::<SettingsStore>().change_and_save(|settings| {
+        settings.use_keychain_for_identities = use_keychain;
+        settings.identities_moved(moved);
+    })
+}
+
+fn identities_result(outcome: Result<MigrationOutcome, IdentityError>) -> Result<(), String> {
     migration_result(&outcome.map_err(|e| format!("Unable to migrate identities: {e}"))?, "identity", "identities")
 }
 
