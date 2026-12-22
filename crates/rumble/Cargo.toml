@@ -155,9 +155,18 @@ uuid = { version = "1", features = ["v4"] }
 # Identity`/`ClientCertificate` can zeroize their private-key bytes on drop instead of relying on plain
 # `Drop`. Already resolves transitively at this exact version, so no new crate in the build graph.
 zeroize = { version = "1.9.0", features = ["derive"] }
+# STEP 10.2: the icon in the system tray (`tray`), on every desktop system (WP-R18 D-2). `ksni` is its Linux backend
+# without GTK, which only the default feature needs.
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["io-util", "test-util"] }
 # The TLS acceptor of `net::client_cert_tls`'s test server (already in the graph via `mumble-client`).
 tokio-rustls = "0.26.4"
 gpui = { version = "=0.3.0", features = ["test-support"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# STEP 10.2: the one running rumble and its status among the background apps (`desktop`). In the lock already, through
+# gpui. `async-io` as everybody else there: the feature `tokio` would change zbus for the whole program, and break the
+# users of it that do not run in tokio.
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }

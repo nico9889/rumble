@@ -4,8 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{App, AsyncApp, Entity, WindowHandle};
-use gpui_component::Root;
+use gpui::{App, AsyncApp, Entity};
 use mumble_client::mumble_proto::tcp::{PermissionDenied, TextMessage, UserRemove, UserState};
 
 use crate::audio::AudioController;
@@ -17,13 +16,12 @@ use crate::ui::main_window::RumbleWindow;
 use crate::ui::{ChatView, RosterView};
 use crate::{notify, state, ui};
 
-/// Reads the events of the network bridge until the main window is closed, and holds what they change.
+/// Reads the events of the network bridge as long as rumble runs, also without a window, and holds what they change.
 pub(crate) struct EventLoop {
     /// Never read here: dropping it would end the capture and the playback.
     _audio_controller: Option<Rc<RefCell<AudioController>>>,
     /// Also keeps the network thread alive.
     net_bridge: Rc<NetworkBridge>,
-    window: WindowHandle<Root>,
     root: Entity<RumbleWindow>,
     roster: Entity<RosterView>,
     chat: Entity<ChatView>,
@@ -37,9 +35,8 @@ pub(crate) struct EventLoop {
 }
 
 impl EventLoop {
-    /// The loop for `root`, the view of `window`.
+    /// The loop for `root`, the content of the main window.
     pub(crate) fn new(
-        window: WindowHandle<Root>,
         root: Entity<RumbleWindow>,
         audio_controller: Option<Rc<RefCell<AudioController>>>,
         net_events: async_channel::Receiver<NetEvent>,
@@ -50,7 +47,6 @@ impl EventLoop {
         Self {
             _audio_controller: audio_controller,
             net_bridge,
-            window,
             root,
             roster,
             chat,
@@ -70,10 +66,6 @@ impl EventLoop {
                     tell(notice, &self.roster, &self.chat, &self.sound_engine, cx);
                 }
             });
-
-            if self.window.update(cx, |_, _, _| ()).is_err() {
-                break; // the window was closed
-            }
             self.show_connection(&event, cx);
         }
     }
@@ -155,7 +147,7 @@ impl EventLoop {
         });
         cx.update(|cx| ui::connection_status::apply_event(event, cx));
         if let NetEvent::ServerDisconnected { cause: DisconnectCause::Refused { kind, retry, .. }, retry_in: None } = event {
-            cx.update(|cx| ui::connecting::ask_again(*kind, retry, self.net_bridge.clone(), self.window.into(), cx));
+            cx.update(|cx| ui::connecting::ask_again(*kind, retry, self.net_bridge.clone(), cx));
         }
     }
 
@@ -463,7 +455,8 @@ fn message_notification(from: &str, place: Option<&str>, text: Option<String>) -
 #[cfg(test)]
 mod tests {
     use gpui::prelude::*;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+    use gpui_component::Root;
     use gpui_component::menu::AppMenuBar;
     use mumble_client::mumble_proto::tcp::{ChannelRemove, ChannelState};
 
@@ -507,7 +500,7 @@ mod tests {
             visual.deactivate_window();
 
             let (net, net_events) = async_channel::unbounded();
-            let events = cx.update(|cx| EventLoop::new(window, root, None, net_events, cx));
+            let events = cx.update(|cx| EventLoop::new(root, None, net_events, cx));
             cx.update(|cx| cx.spawn(async move |cx| events.run(cx).await).detach());
             Self { net, window, roster, chat, _settings_dir: settings_dir }
         }
@@ -655,14 +648,14 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn the_loop_ends_with_the_main_window(cx: &mut TestAppContext) {
+    async fn the_loop_goes_on_without_the_main_window(cx: &mut TestAppContext) {
         let running = Running::connected(cx, 0);
         running.window.update(cx, |_, window, _| window.remove_window()).expect("the window is open");
         cx.run_until_parked();
-        assert!(!running.net.is_closed(), "it is noticed at the next event");
         running.send(user(3, "Bob", 0), cx);
-        assert_eq!(running.users(cx), [1, 2, 3], "which is still applied");
-        assert!(running.net.is_closed());
+        running.send(message(2, "Are you there?"), cx);
+        assert_eq!(running.users(cx), [1, 2, 3]);
+        assert_eq!(running.chat_lines(cx).last().map(String::as_str), Some("Are you there?"));
     }
 
     #[test]

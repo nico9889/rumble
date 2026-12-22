@@ -25,9 +25,6 @@ shortcut:
 - **Sending preset text messages** (original: `SendTextMessage`/`SendTextMessageClipboard`,
   text and target configured in advance, sent with a shortcut). Not implemented — today
   the only way to send a message in `rumble` is to compose it by hand in `ui::chat`.
-- **Minimize to the system tray** (original: `ToggleMainWindowVisibility`, requires
-  `bHideInTray`/`QSystemTrayIcon`). `rumble` has no system tray icon and no
-  minimize-to-tray logic. The owner chose to look at it again with packaging (STEP 10; 2026-12-22).
 
 ## Identified during STEP 9, part B (implementation, 2026-07-30)
 

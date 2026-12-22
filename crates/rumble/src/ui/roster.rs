@@ -732,6 +732,11 @@ impl RosterView {
         self.pinned_channels.clear();
     }
 
+    /// Lets go of what belongs to a window, before it closes.
+    pub(crate) fn leave_window(&mut self) {
+        self.finder = None;
+    }
+
     /// Clears what belongs to a dropped connection that is being made again: the server sends its channels and users
     /// anew, and every user has a new session. Which channels are collapsed, hidden or pinned stays (STEP 9.21).
     pub fn reset_for_reconnection(&mut self) {

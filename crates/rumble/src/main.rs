@@ -1,8 +1,9 @@
 use std::cell::RefCell;
+use std::process::ExitCode;
 use std::rc::Rc;
 
-use gpui::{App, Entity, WindowHandle, prelude::*};
-use gpui_component::{Root, ThemeRegistry};
+use gpui::{App, Entity, QuitMode, prelude::*};
+use gpui_component::ThemeRegistry;
 
 #[cfg(test)]
 mod alloc_count;
@@ -10,6 +11,7 @@ mod app_identity;
 mod audio;
 mod chat;
 mod config_file;
+mod desktop;
 mod event_loop;
 mod identity;
 mod keychain;
@@ -21,6 +23,7 @@ mod secure_fs;
 mod servers;
 mod sound;
 mod state;
+mod tray;
 mod ui;
 mod version;
 
@@ -117,18 +120,20 @@ fn recover_audio_devices(controller: Rc<RefCell<AudioController>>, chat: Entity<
 }
 
 /// A click on a notification of the desktop shows the window, and the user it is from in the tree.
-fn show_sender_on_click(window: WindowHandle<Root>, roster: Entity<RosterView>, cx: &mut App) {
+fn show_sender_on_click(roster: Entity<RosterView>, cx: &mut App) {
     notify::init(
         move |from, cx| {
-            // The window may be gone by now.
-            let _ = window.update(cx, |_, window, cx| {
-                window.activate_window();
-                roster.update(cx, |view, cx| {
-                    if let Some(session) = from.filter(|session| view.roster().users.contains_key(session)) {
-                        view.reveal(state::RowKind::User(session), window, cx);
-                    }
-                });
-            });
+            let roster = roster.clone();
+            ui::background::show_then(
+                move |window, cx| {
+                    roster.update(cx, |view, cx| {
+                        if let Some(session) = from.filter(|session| view.roster().users.contains_key(session)) {
+                            view.reveal(state::RowKind::User(session), window, cx);
+                        }
+                    });
+                },
+                cx,
+            );
         },
         cx,
     );
@@ -159,7 +164,54 @@ fn open_first_windows(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc
     ui::server_list::open(net_bridge, cx);
 }
 
-fn main() {
+const USAGE: &str = "\
+Usage: rumble [OPTION]
+
+  -m, --multiple  start another rumble beside the one that runs already
+  -h, --help      show this text
+      --version   show the version";
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Invocation {
+    Run(desktop::Instances),
+    Help,
+    Version,
+    Unknown(String),
+}
+
+impl Invocation {
+    fn read(arguments: impl Iterator<Item = String>) -> Self {
+        let mut instances = desktop::Instances::One;
+        for argument in arguments {
+            match argument.as_str() {
+                "-m" | "--multiple" => instances = desktop::Instances::Several,
+                "-h" | "--help" => return Self::Help,
+                "--version" => return Self::Version,
+                _ => return Self::Unknown(argument),
+            }
+        }
+        Self::Run(instances)
+    }
+}
+
+fn main() -> ExitCode {
+    let instances = match Invocation::read(std::env::args().skip(1)) {
+        Invocation::Run(instances) => instances,
+        Invocation::Help => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Invocation::Version => {
+            println!("rumble {}", version::VERSION);
+            return ExitCode::SUCCESS;
+        }
+        Invocation::Unknown(argument) => {
+            eprintln!("rumble does not know \"{argument}\".\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
     // STEP 5.4: was completely silent before this — no subscriber meant `tracing` calls anywhere in
     // the app or its dependencies (gpui-component logs a few things internally, e.g. theme reload)
     // went nowhere, and the network bridge had no diagnostics of its own to enable in the first place.
@@ -173,7 +225,19 @@ fn main() {
     // Upstream PR #7252: the client version at startup.
     tracing::info!("rumble {} starting on {} ({})", version::VERSION, std::env::consts::OS, std::env::consts::ARCH);
 
-    gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
+    let session = match desktop::claim(instances) {
+        desktop::Claim::Run(session) => session,
+        desktop::Claim::AlreadyRunning => {
+            tracing::info!("rumble is running already and shows its window");
+            return ExitCode::SUCCESS;
+        }
+    };
+
+    // Without a window rumble may go on in the background, so it ends only when told to.
+    let app = gpui_platform::application().with_assets(Assets).with_quit_mode(QuitMode::Explicit);
+    // macOS: a click on the icon in the Dock.
+    app.on_reopen(ui::background::show);
+    app.run(|cx: &mut App| {
         cx.set_app_identity(&app_identity::identifier(), "rumble");
         gpui_component::init(cx);
         ui::init(cx);
@@ -210,10 +274,10 @@ fn main() {
 
         let app_menu_bar = ui::app_menu::init(roster.clone(), net_bridge.clone(), audio_controller.clone(), cx);
 
-        let main_window = ui::main_window::open(roster.clone(), net_bridge.clone(), sound_engine, app_menu_bar.clone(), cx);
+        let main_window = ui::background::open_first(roster.clone(), net_bridge.clone(), sound_engine, app_menu_bar, cx);
         // `gpui` opens the window from a task, so everything that needs it waits here.
         cx.spawn(async move |cx| {
-            let (window, root) = match main_window.await {
+            let root = match main_window.await {
                 Ok(opened) => opened,
                 Err(e) => {
                     tracing::error!("failed to open the main window: {e}");
@@ -229,25 +293,37 @@ fn main() {
                 if let Some(controller) = audio_controller.clone() {
                     recover_audio_devices(controller, chat, cx);
                 }
-                show_sender_on_click(window, roster.clone(), cx);
-                ui::main_window::handle_closing(window, root.clone(), cx);
+                show_sender_on_click(roster.clone(), cx);
+                tray::init(roster.clone(), cx);
+                desktop::start(session, cx);
 
                 // Not in `ui::app_menu::init`: the Talking UI needs a focused window to belong to.
-                ui::app_menu::restore_startup_visibility(roster.clone(), app_menu_bar.clone(), cx);
+                ui::app_menu::show_talking_ui_if_wanted(cx);
                 open_first_windows(net_bridge.clone(), audio_controller.clone(), cx);
                 cx.activate(true);
             });
 
-            let events = cx.update(|cx| EventLoop::new(window, root, audio_controller, net_events, cx));
+            let events = cx.update(|cx| EventLoop::new(root, audio_controller, net_events, cx));
             events.run(cx).await;
         })
         .detach();
     });
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_command_line_is_understood_or_refused() {
+        let read = |arguments: &[&str]| Invocation::read(arguments.iter().map(ToString::to_string));
+        assert_eq!(read(&[]), Invocation::Run(desktop::Instances::One));
+        assert_eq!(read(&["-m"]), Invocation::Run(desktop::Instances::Several));
+        assert_eq!(read(&["--multiple", "--version"]), Invocation::Version);
+        assert_eq!(read(&["--help"]), Invocation::Help);
+        assert_eq!(read(&["--multipel"]), Invocation::Unknown("--multipel".into()));
+    }
 
     /// Regression test for a real bug caught live (not by any automated check): the 22 built-in themes
     /// used to load from a runtime filesystem path (`env!("CARGO_MANIFEST_DIR")`, correct only inside

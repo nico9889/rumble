@@ -675,7 +675,7 @@ pub struct ChatView {
     /// The placeholder last pushed into `message_box`, so `render` only calls `set_placeholder` when the target
     /// actually changed (F14: the placeholder names the channel a message will go to).
     placeholder: String,
-    _subscriptions: Vec<Subscription>,
+    _message_box_events: Subscription,
 }
 
 /// Where a message typed into the compose box would go right now (UX-01/F14, STEP 9.5). The compose box
@@ -764,8 +764,22 @@ impl ChatView {
             not_sent: None,
             // The first render sets it.
             placeholder: String::new(),
-            _subscriptions: vec![subscription],
+            _message_box_events: subscription,
         }
+    }
+
+    /// Moves to `window` with the log and the message being written.
+    pub(crate) fn rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.message_box.update(cx, |message_box, cx| message_box.rehost(window, cx));
+        self._message_box_events = cx.subscribe_in(&self.message_box, window, Self::on_message_box_event);
+        // The new field has none yet.
+        self.placeholder.clear();
+        self.auto_scroll = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn written(&self, cx: &App) -> String {
+        self.message_box.read(cx).text(cx)
     }
 
     /// Read-only: messages are added with the `push_…` methods and `log_outgoing`, which also decide whether to scroll.

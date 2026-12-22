@@ -131,7 +131,9 @@ pub(crate) struct MessageBox {
     images: Vec<Image>,
     history: History,
     bar_shown: bool,
-    _subscriptions: Vec<Subscription>,
+    /// To the field, which belongs to one window.
+    _field_subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 2],
 }
 
 impl EventEmitter<MessageBoxEvent> for MessageBox {}
@@ -144,9 +146,45 @@ impl Focusable for MessageBox {
 
 impl MessageBox {
     pub(crate) fn new(roster: &Entity<RosterView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (field, field_subscriptions) = Self::new_field(window, cx);
+        let subscriptions = [
+            cx.observe(roster, |message_box, roster, cx| {
+                let limits = roster.read(cx).roster().limits;
+                if limits != message_box.limits {
+                    message_box.limits = limits;
+                    message_box.refresh_styles(cx);
+                }
+            }),
+            cx.observe_global::<Theme>(|message_box, cx| message_box.refresh_styles(cx)),
+        ];
+        let limits = roster.read(cx).roster().limits;
+        let bar_shown = cx.try_global::<SettingsStore>().is_some_and(|store| store.settings().show_formatting_bar);
+        Self {
+            field,
+            roster: roster.clone(),
+            offer: None,
+            declined: None,
+            previous_text: String::new(),
+            limits,
+            images: Vec::new(),
+            history: History::default(),
+            bar_shown,
+            _field_subscriptions: field_subscriptions,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Moves to `window` with what is being written.
+    pub(crate) fn rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.field.read(cx).text().to_string();
+        (self.field, self._field_subscriptions) = Self::new_field(window, cx);
+        self.show_text(text, window, cx);
+    }
+
+    fn new_field(window: &mut Window, cx: &mut Context<Self>) -> (Entity<TextareaState>, [Subscription; 2]) {
         // Grows with the text (STEP 5.3), then scrolls.
         let field = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5));
-        let subscriptions = vec![
+        let subscriptions = [
             cx.subscribe_in(&field, window, |message_box, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     message_box.changed(cx);
@@ -161,18 +199,8 @@ impl MessageBox {
                 message_box.offer.take_if(|offer| offer.range.end != cursor);
                 cx.notify();
             }),
-            cx.observe(roster, |message_box, roster, cx| {
-                let limits = roster.read(cx).roster().limits;
-                if limits != message_box.limits {
-                    message_box.limits = limits;
-                    message_box.refresh_styles(cx);
-                }
-            }),
-            cx.observe_global::<Theme>(|message_box, cx| message_box.refresh_styles(cx)),
         ];
-        let limits = roster.read(cx).roster().limits;
-        let bar_shown = cx.try_global::<SettingsStore>().is_some_and(|store| store.settings().show_formatting_bar);
-        Self { field, roster: roster.clone(), offer: None, declined: None, previous_text: String::new(), limits, images: Vec::new(), history: History::default(), bar_shown, _subscriptions: subscriptions }
+        (field, subscriptions)
     }
 
     #[cfg(test)]

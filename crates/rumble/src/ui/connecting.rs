@@ -20,7 +20,7 @@ use crate::keychain::{self, Turn};
 use crate::net::{ConnectParams, NetworkBridge};
 use crate::servers::{AccessTokens, Favorite, FavoritesStore, NewFavorite, PasswordChange, SavedSecret, StagedChange};
 use crate::state::{NotSaved, Settings, SettingsStore};
-use crate::ui::colors;
+use crate::ui::{background, colors};
 use crate::ui::connection_status::{self, ConnectTarget, Phase, Preparation};
 
 /// What an attempt to connect is for.
@@ -439,8 +439,9 @@ fn texts(kind: RejectKind, server: &str, username: &str, had_password: bool) -> 
 }
 
 /// Asks again for what the server refused with `kind`, if that can help. `retry` is the refused attempt. The dialog
-/// opens in the Server List window, in front of the main one while the user connects from it, or in `main_window`.
-pub fn ask_again(kind: RejectKind, retry: &ConnectParams, net: Rc<NetworkBridge>, main_window: AnyWindowHandle, cx: &mut App) {
+/// opens in the Server List window, in front of the main one while the user connects from it, or in the main one. In the
+/// background it waits for that.
+pub fn ask_again(kind: RejectKind, retry: &ConnectParams, net: Rc<NetworkBridge>, cx: &mut App) {
     let Some(question) = Question::after(kind) else { return };
     // Not if the user has meanwhile turned to another server.
     let refused = |target: &ConnectTarget| (&target.server.host, target.server.port) == (&retry.host, retry.port);
@@ -450,10 +451,14 @@ pub fn ask_again(kind: RejectKind, retry: &ConnectParams, net: Rc<NetworkBridge>
         window.update(cx, |_, window, cx| open_dialog(question, kind, target.clone(), retry, net.clone(), window, cx)).is_ok()
     });
     if !in_server_list {
-        let shown = main_window.update(cx, |_, window, cx| open_dialog(question, kind, target, retry, net, window, cx));
-        if let Err(e) = shown {
-            tracing::warn!("no window to ask again in: {e}");
-        }
+        let retry = retry.clone();
+        let open = move |window: &mut Window, cx: &mut App| {
+            // Something else may have been connected to meanwhile.
+            if connection_status::current(cx).target.as_ref() == Some(&target) {
+                open_dialog(question, kind, target, &retry, net, window, cx);
+            }
+        };
+        background::when_open(open, cx);
     }
 }
 
