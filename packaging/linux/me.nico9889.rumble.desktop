@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rumble
+GenericName=Voice Chat
+Comment=Talk with others on Mumble servers
+Exec=rumble
+Icon=me.nico9889.rumble
+Terminal=false
+Categories=Network;Telephony;Chat;
+Keywords=mumble;voip;voice;chat;talk;
+StartupWMClass=me.nico9889.rumble

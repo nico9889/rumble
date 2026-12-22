@@ -22,6 +22,7 @@ mod servers;
 mod sound;
 mod state;
 mod ui;
+mod version;
 
 use audio::AudioController;
 use event_loop::{EventLoop, say};
@@ -170,7 +171,7 @@ fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,rumble=info".into()))
         .init();
     // Upstream PR #7252: the client version at startup.
-    tracing::info!("rumble {} starting on {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+    tracing::info!("rumble {} starting on {} ({})", version::VERSION, std::env::consts::OS, std::env::consts::ARCH);
 
     gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
         cx.set_app_identity(&app_identity::identifier(), "rumble");

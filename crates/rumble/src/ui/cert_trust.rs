@@ -60,6 +60,7 @@ pub fn open(net_bridge: Rc<NetworkBridge>, prompt: CertificatePrompt, cx: &mut A
     // Detached: dropping the task would cancel the opening, and the user would never see the prompt.
     cx.open_window(
         WindowOptions {
+            app_id: Some(crate::app_identity::identifier()),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitleBar::title_bar_options()),
             window_decorations: Some(WindowDecorations::Client),

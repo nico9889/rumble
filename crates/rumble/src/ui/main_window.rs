@@ -515,6 +515,7 @@ pub(crate) fn open(
     let built: Rc<RefCell<Option<Entity<RumbleWindow>>>> = Rc::default();
     let opening = cx.open_window(
         WindowOptions {
+            app_id: Some(crate::app_identity::identifier()),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitleBar::title_bar_options()),
             // Client-side decorations: without this, `Root`'s `window_border()` wrapper (which always

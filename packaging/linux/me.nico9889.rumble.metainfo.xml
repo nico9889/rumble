@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>me.nico9889.rumble</id>
+  <name>Rumble</name>
+  <summary>Talk with others on Mumble servers</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="me.nico9889">
+    <name>nico9889</name>
+  </developer>
+  <description>
+    <p>Rumble is a client for Mumble, the open voice chat with low delay. It works with existing Mumble servers and with the people who use the official client.</p>
+    <ul>
+      <li>Encrypted voice with echo cancellation and noise suppression</li>
+      <li>Push to talk, voice activation or continuous transmission</li>
+      <li>Text messages with formatting and images</li>
+      <li>Tools for the people who look after a server: channels, bans, access rules</li>
+    </ul>
+    <p>Rumble is not made by the Mumble project.</p>
+  </description>
+  <launchable type="desktop-id">me.nico9889.rumble.desktop</launchable>
+  <url type="homepage">https://nico9889.me</url>
+  <provides>
+    <binary>rumble</binary>
+  </provides>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <requires>
+    <internet>always</internet>
+  </requires>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+    <content_attribute id="social-audio">intense</content_attribute>
+  </content_rating>
+  <releases>
+    <release version="1.0.0" date="2026-12-22"/>
+  </releases>
+</component>

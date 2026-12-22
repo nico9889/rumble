@@ -1,6 +1,6 @@
 [package]
 name = "rumble"
-version = "0.1.0"
+version = "1.0.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Cross-platform Mumble client (gpui + cpal), built on librumble"

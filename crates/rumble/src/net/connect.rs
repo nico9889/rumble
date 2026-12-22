@@ -245,7 +245,7 @@ async fn connect_once_with_deadline(
     tracing::debug!("TLS established with a trusted certificate, starting Mumble handshake");
 
     let client_info = handshake::ClientInfo {
-        release: format!("rumble/{}", env!("CARGO_PKG_VERSION")),
+        release: format!("rumble/{}", crate::version::VERSION),
         os: std::env::consts::OS.to_string(),
         os_version: std::env::consts::ARCH.to_string(),
         ..Default::default()
