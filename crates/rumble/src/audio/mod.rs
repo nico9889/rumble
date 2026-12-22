@@ -274,21 +274,6 @@ impl AudioController {
         self.level_stats.clone()
     }
 
-    /// Not read anywhere yet — `ui::settings`'s audio-device page currently shows what's *persisted*
-    /// (`Settings::input_device`) rather than round-tripping through this controller, which happens to
-    /// stay in sync since `set_input_device` never partially fails. Kept as the natural steady-state
-    /// accessor for whenever something needs "what's actually open right now" specifically (e.g. a
-    /// future diagnostics view) — same precedent as `NetworkBridge::disconnect`.
-    #[allow(dead_code)]
-    pub fn input_device_name(&self) -> Option<&str> {
-        self.input_device_name.as_deref()
-    }
-
-    #[allow(dead_code)]
-    pub fn output_device_name(&self) -> Option<&str> {
-        self.output_device_name.as_deref()
-    }
-
     /// Reopens only the input stream on `device_name` (`None` = system default) *on the currently
     /// selected backend* (`self.host_name`, re-resolved via `device::resolve_host` rather than cached —
     /// see `set_backend`'s doc) and splices its ring consumer into the shared `VoiceEndpoints`. The old
