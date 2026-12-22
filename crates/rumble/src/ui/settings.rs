@@ -34,7 +34,7 @@ use std::rc::Rc;
 
 use gpui::{
     div, prelude::*, px, size, Anchor, App, AsyncApp, Bounds, Context, Entity, Global, IntoElement, PathPromptOptions, Render, SharedString,
-    Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowOptions,
+    StyleRefinement, Styled, Subscription, Window, WindowBounds, WindowDecorations, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
@@ -62,7 +62,7 @@ use crate::state::{KeyCombo, KeyOwner, NoticeKind, NoticeSettings, ShortcutActio
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
 use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
-use crate::ui::vu_meter::VuMeter;
+use crate::ui::vu_meter::{MeterPlace, VuMeter};
 use crate::ui::RosterView;
 
 type SettingsWindowState = SingleWindow<SettingsWindow, Root>;
@@ -85,9 +85,39 @@ pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<A
         },
         move |window, cx| {
             let settings_window = cx.new(|cx| SettingsWindow::new(net_bridge.clone(), audio_controller.clone(), roster.clone(), window, cx));
-            cx.new(|cx| Root::new(settings_window, window, cx))
+            let frame = cx.new(|_| SettingsFrame { pages: settings_window });
+            cx.new(|cx| Root::new(frame, window, cx))
         },
     );
+}
+
+/// The content of the window: the title bar, the pages and the level meter, which is drawn over its place on the "Voice"
+/// page (see [`MeterPlace`]).
+struct SettingsFrame {
+    pages: Entity<SettingsWindow>,
+}
+
+impl Render for SettingsFrame {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pages = if draws_pages_each_time(window) {
+            div().size_full().child(self.pages.clone()).into_any_element()
+        } else {
+            self.pages.clone().cached(StyleRefinement::default().size_full()).into_any_element()
+        };
+        let settings = self.pages.read(cx);
+        let meter = settings.vu_meter.clone().map(|meter| settings.meter_place.fill(meter, self.pages.clone()));
+
+        v_flex()
+            .size_full()
+            .child(TitleBar::new().child(div().text_sm().child("Settings")))
+            .child(div().relative().flex_1().overflow_hidden().child(pages).children(meter))
+    }
+}
+
+/// gpui leaves what it does not draw again out of the accessibility tree, so with a screen reader the pages are drawn each
+/// time, and contain the meter.
+fn draws_pages_each_time(window: &Window) -> bool {
+    window.is_a11y_active()
 }
 
 struct SettingsWindow {
@@ -114,22 +144,20 @@ struct SettingsWindow {
     /// `ptt_capture` field now that every action (PTT included) binds through the same mechanism.
     shortcut_captures: BTreeMap<ShortcutAction, Entity<KeystrokeCapture>>,
     /// STEP 7.2 (VU-meter): live mic/VAD level widget, built once here (same "owns real entity state,
-    /// don't rebuild per render" reasoning as `ptt_capture` — this one owns a self-perpetuating polling
-    /// loop, see `ui::vu_meter`'s doc). Embedded once on the "Voice" page, in the "Transmission" group
-    /// near the VAD threshold field — that's what the meter's VAD bar is actually for. STEP 7.6 (Bug 3
-    /// fix): used to also be embedded a second time in the "Loopback test" group via `Entity::clone`, for
-    /// no reason (same live meter, same poll loop, just rendered twice) — removed from there, kept only
-    /// here. `None` when no audio device is available at all (`audio_controller` is `None`) — there's no
-    /// `LevelStats` to poll in that case.
+    /// don't rebuild per render" reasoning as the shortcut captures — this one owns a self-perpetuating polling
+    /// loop, see `ui::vu_meter`'s doc). Shown on the "Voice" page, in the "Transmission" group near the VAD
+    /// threshold field, but drawn by [`SettingsFrame`], over `meter_place`. `None` when no audio device is
+    /// available at all (`audio_controller` is `None`) — there's no `LevelStats` to poll in that case.
     vu_meter: Option<Entity<VuMeter>>,
+    /// Where the "Voice" page leaves the space for the meter.
+    meter_place: MeterPlace,
     /// Surfaced from the last failed identity/device action (a device that disappeared, a corrupt
     /// backup file, …) — shown at the top of the affected page rather than only logged, since this
     /// window is the one place a user actively troubleshooting audio/identity issues is looking.
     last_error: Option<String>,
     /// STEP 9 follow-up: the Appearance page's theme picker split into "Bundled"/"User" sections,
     /// computed once here rather than on every render — `SettingsWindow::render` re-runs every page
-    /// builder unconditionally on *any* re-render (including the Voice page's VU-meter ticking ~50
-    /// times a second while that tab is open), and neither list changes for the life of this window
+    /// builder unconditionally on *any* re-render, and neither list changes for the life of this window
     /// (`load_user_themes` above is itself only ever called once, at construction).
     theme_bundled: Vec<SharedString>,
     theme_user: Vec<SharedString>,
@@ -209,6 +237,7 @@ impl SettingsWindow {
             servers_error,
             shortcut_captures,
             vu_meter,
+            meter_place: MeterPlace::default(),
             last_error,
             theme_bundled,
             theme_user,
@@ -312,23 +341,17 @@ fn make_shortcut_on_change(action: ShortcutAction, entity: Entity<SettingsWindow
 impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        self.meter_place.clear();
 
-        v_flex()
-            .size_full()
-            .child(TitleBar::new().child(div().text_sm().child("Settings")))
-            .child(
-                div().flex_1().overflow_hidden().child(
-                    SettingsView::new("rumble-settings")
-                        .page(identity_page(self, entity.clone(), cx))
-                        .page(servers_page(self, entity.clone(), cx))
-                        .page(audio_devices_page(self, entity.clone(), cx))
-                        .page(voice_page(self, entity.clone(), cx))
-                        .page(shortcuts_page(self, entity.clone(), cx))
-                        .page(notifications_page())
-                        .page(network_page(self))
-                        .page(appearance_page(self, entity, cx)),
-                ),
-            )
+        SettingsView::new("rumble-settings")
+            .page(identity_page(self, entity.clone(), cx))
+            .page(servers_page(self, entity.clone(), cx))
+            .page(audio_devices_page(self, entity.clone()))
+            .page(voice_page(self, entity.clone(), cx))
+            .page(shortcuts_page(self, entity.clone(), cx))
+            .page(notifications_page())
+            .page(network_page(self))
+            .page(appearance_page(self, entity, cx))
     }
 }
 
@@ -591,11 +614,10 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
 
     let entity_for_create = entity.clone();
     let entity_for_import = entity.clone();
-    let backup_available = identity::find_official_backup();
     group = group.item(SettingItem::render(move |_, _, _cx| {
         let entity_for_create = entity_for_create.clone();
         let entity_for_import = entity_for_import.clone();
-        let backup_path = backup_available.clone();
+        let backup_path = identity::find_official_backup();
         h_flex()
             .gap_2()
             .child(Button::new("create-identity").label("Create new identity").on_click(move |_, window, cx| {
@@ -846,7 +868,7 @@ async fn import_from_picked_file(entity: Entity<SettingsWindow>, path: std::path
     });
 }
 
-fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
+fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>) -> SettingPage {
     let mut group = SettingGroup::new().title("Devices");
 
     if this.audio_controller.is_none() {
@@ -858,15 +880,6 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
     if let Some(error) = this.last_error.clone() {
         group = group.item(SettingItem::render(move |_, _, cx| div().text_sm().text_color(crate::ui::colors::status_text(cx.theme().danger, cx)).child(error.clone())));
     }
-
-    // STEP 7.4: the input/output lists below must reflect whichever backend is *currently selected*
-    // (`Settings::audio_backend`), not always the default host — falls back to the default host only
-    // for this read-only listing if the persisted name has gone stale (e.g. copied from another
-    // machine); an actual device-open action still surfaces a stale name as a clear error (see
-    // `audio::device::resolve_host`'s doc), this fallback is just so the page doesn't render two empty
-    // dropdowns.
-    let selected_backend = cx.global::<SettingsStore>().settings().audio_backend.clone();
-    let listing_host = audio::device::resolve_host(selected_backend.as_deref()).unwrap_or_else(|_| cpal::default_host());
 
     let backend_options = dropdown_options_with_default_label(audio::device::available_host_names(), "Default backend");
     let controller_for_backend = this.audio_controller.clone().unwrap();
@@ -901,19 +914,16 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
         .description("Audio backend ('host' in cpal terms) devices are opened through. Applied immediately. Most platforms only ever offer one."),
     );
 
-    let input_options = dropdown_options_with_default_label(audio::device::list_input_device_names(&listing_host), "System default");
-    let output_options = dropdown_options_with_default_label(audio::device::list_output_device_names(&listing_host), "System default");
-
     let controller_for_input = this.audio_controller.clone().unwrap();
     let entity_for_input = entity.clone();
     group = group.item(
         SettingItem::new(
             "Input (microphone)",
-            SettingField::dropdown(
-                input_options,
-                |cx: &App| device_setting_value(cx.global::<SettingsStore>().settings().input_device.as_deref()),
-                move |value: SharedString, cx: &mut App| {
-                    let name = device_setting_from_value(&value);
+            device_field(
+                "Input (microphone)",
+                audio::device::list_input_device_names,
+                |cx| cx.global::<SettingsStore>().settings().input_device.clone(),
+                move |name, cx| {
                     let controller = controller_for_input.clone();
                     let entity = entity_for_input.clone();
                     let result = controller.borrow_mut().set_input_device(name.clone());
@@ -938,11 +948,11 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
     group = group.item(
         SettingItem::new(
             "Output (speakers)",
-            SettingField::dropdown(
-                output_options,
-                |cx: &App| device_setting_value(cx.global::<SettingsStore>().settings().output_device.as_deref()),
-                move |value: SharedString, cx: &mut App| {
-                    let name = device_setting_from_value(&value);
+            device_field(
+                "Output (speakers)",
+                audio::device::list_output_device_names,
+                |cx| cx.global::<SettingsStore>().settings().output_device.clone(),
+                move |name, cx| {
                     let controller = controller_for_output.clone();
                     let entity = entity_for_output.clone();
                     let result = controller.borrow_mut().set_output_device(name.clone());
@@ -1015,6 +1025,46 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx:
     }
 
     SettingPage::new("Audio Devices").icon(device_icon()).group(volume_group(this.net_bridge.clone())).group(group)
+}
+
+/// A dropdown to choose one of the devices that `list` finds, or the system default. They are looked for when the menu
+/// opens, not each time the page is drawn: asking the system takes long, and the menu shows a device plugged in just before.
+fn device_field(
+    title: &'static str,
+    list: fn(&cpal::Host) -> Vec<String>,
+    saved: fn(&App) -> Option<String>,
+    choose: impl Fn(Option<String>, &mut App) + 'static,
+) -> SettingField<SharedString> {
+    const DEFAULT: &str = "System default";
+    let choose = Rc::new(choose);
+    SettingField::render(move |options, _, cx| {
+        let current = saved(cx);
+        let label = SharedString::from(current.clone().unwrap_or_else(|| DEFAULT.to_string()));
+        let choose = choose.clone();
+        Button::new("btn")
+            .debug_selector(move || format!("device-field-{title}"))
+            .when(options.layout().is_vertical(), |button| button.w_full())
+            .accessibility_label(format!("{title}: {label}"))
+            .label(label)
+            .dropdown_caret(true)
+            .outline()
+            .disabled(options.is_disabled())
+            .with_size(options.size())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let devices = dropdown_options_with_default_label(list(&listing_host(cx)), DEFAULT);
+                devices.into_iter().fold(menu, |menu, (value, label)| {
+                    let (name, choose) = (device_setting_from_value(&value), choose.clone());
+                    menu.item(PopupMenuItem::new(label).checked(name == current).on_click(move |_, _, cx| choose(name.clone(), cx)))
+                })
+            })
+    })
+}
+
+/// The backend whose devices are listed: the chosen one, or the default if its name has gone stale (e.g. copied from another
+/// machine). Opening a device still reports a stale name as an error (see [`audio::device::resolve_host`]).
+fn listing_host(cx: &App) -> cpal::Host {
+    let chosen = cx.global::<SettingsStore>().settings().audio_backend.as_deref();
+    audio::device::resolve_host(chosen).unwrap_or_else(|_| cpal::default_host())
 }
 
 fn volume_group(net_bridge: Rc<NetworkBridge>) -> SettingGroup {
@@ -1129,7 +1179,7 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
         .item(transmit_mode_field(net_bridge.clone()))
         .item(vad_threshold_field(net_bridge.clone()));
     if let Some(vu_meter) = this.vu_meter.clone() {
-        transmit_group = transmit_group.item(vu_meter_item(vu_meter));
+        transmit_group = transmit_group.item(vu_meter_item(vu_meter, this.meter_place.clone()));
     }
 
     let priority_group = SettingGroup::new().title("Priority speaker").item(
@@ -1253,12 +1303,6 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
 /// this STEP's ask. The two impairment sliders mirror `qsPacketDelay`/`qsPacketLoss`'s own ranges
 /// exactly (0-100ms, 0-50%) and are disabled (not hidden — same "always show" precedent as the VAD
 /// threshold/quality fields elsewhere on this page) while loopback itself is off.
-///
-/// STEP 7.6 (Bug 3 fix): no longer embeds its own copy of the VU-meter — the same live `Entity<VuMeter>`
-/// used to be rendered here *and* in the "Transmission" group above, for no reason (same meter, same
-/// poll loop, `Entity::clone` either way — see `SettingsWindow::vu_meter`'s doc). Kept only near the VAD
-/// threshold field instead (`voice_page`'s `transmit_group`), the more useful location — that's what the
-/// meter's VAD bar is actually for.
 fn loopback_test_group(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingGroup {
     let enabled = cx.global::<SettingsStore>().settings().loopback_options.enabled;
 
@@ -1322,10 +1366,11 @@ fn loopback_test_group(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingGroup 
 }
 
 /// A raw (untitled — `ui::vu_meter::VuMeter` draws its own per-bar labels) `SettingItem::render` row
-/// embedding one shared `VuMeter` entity — see `SettingsWindow::vu_meter`'s doc for why the same entity
-/// is cloned into two places on this page rather than built twice.
-fn vu_meter_item(vu_meter: Entity<VuMeter>) -> SettingItem {
-    SettingItem::render(move |_options, _window, _cx| vu_meter.clone())
+/// with the place of the meter, or with the meter itself where the pages are drawn each time anyway.
+fn vu_meter_item(vu_meter: Entity<VuMeter>, place: MeterPlace) -> SettingItem {
+    SettingItem::render(move |_options, window, _cx| {
+        if draws_pages_each_time(window) { vu_meter.clone().into_any_element() } else { place.reserve().into_any_element() }
+    })
 }
 
 /// Applies `f` to a copy of the current persisted `LoopbackOptions`, then both persists it
@@ -2237,5 +2282,123 @@ mod tests {
                 assert!(window.identity_store.as_ref().unwrap().load(&path).is_ok());
             });
         });
+    }
+
+    /// The Settings window drawn with a level meter, opened on the "Voice" page.
+    fn drawn_voice_page(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::SettingsWindow>, TestThemesDir, &mut gpui::VisualTestContext) {
+        use super::{SettingsFrame, VuMeter};
+        use gpui::{point, px, size, AppContext as _};
+        let (settings, _secrets, dir, _handle) = settings_window(cx);
+        cx.update(crate::ui::init);
+        let meter = cx.update(|cx| cx.new(|cx| VuMeter::new(Default::default(), cx)));
+        settings.update(cx, |settings, _| settings.vu_meter = Some(meter));
+        let pages = settings.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let frame = cx.new(|_| SettingsFrame { pages });
+            gpui_component::Root::new(frame, window, cx)
+        });
+        cx.simulate_resize(size(px(720.), px(560.)));
+        // The names of the pages are listed below each other at the left.
+        for y in (40..500).step_by(12) {
+            cx.simulate_click(point(px(80.), px(y as f32)), Default::default());
+            cx.run_until_parked();
+            if cx.debug_bounds("vu-meter").is_some() {
+                return (settings, dir, cx);
+            }
+        }
+        panic!("the meter is on no page");
+    }
+
+    /// The meter is drawn 50 times a second. The pages, with all their settings, must not be.
+    #[gpui::test]
+    fn a_tick_of_the_level_meter_does_not_draw_the_pages(cx: &mut gpui::TestAppContext) {
+        let (settings, _dir, cx) = drawn_voice_page(cx);
+        assert_eq!(cx.debug_bounds("vu-meter"), cx.debug_bounds("vu-meter-place"), "the space fits the meter");
+
+        settings.update(cx, |settings, _| settings.meter_place.clear());
+        cx.executor().advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("vu-meter").is_none(), "a page that was drawn would have given the meter its place back");
+        settings.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("vu-meter"), cx.debug_bounds("vu-meter-place"));
+    }
+
+    /// gpui drops what it does not draw again from the accessibility tree.
+    #[gpui::test]
+    fn a_screen_reader_keeps_the_settings_while_the_meter_ticks(cx: &mut gpui::TestAppContext) {
+        let (_settings, _dir, cx) = drawn_voice_page(cx);
+        cx.simulate_accessibility_activation();
+        for _ in 0..3 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json()).expect("there is an accessibility tree");
+        assert!(tree.contains("Mic level"), "{tree}");
+        assert!(tree.contains("Lower the others while I talk"), "{tree}");
+        assert!(cx.debug_bounds("vu-meter").is_some() && cx.debug_bounds("vu-meter-place").is_none(), "the meter is in its page");
+    }
+
+    #[gpui::test]
+    fn the_level_meter_follows_its_page(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, ScrollDelta, ScrollEvent};
+        let (_settings, _dir, cx) = drawn_voice_page(cx);
+        let before = cx.debug_bounds("vu-meter").expect("on the page");
+        cx.simulate_event(ScrollEvent { position: before.center(), delta: ScrollDelta::Pixels(point(px(0.), px(-30.))), ..Default::default() });
+        cx.run_until_parked();
+        let after = cx.debug_bounds("vu-meter").expect("still on the page");
+        assert!(after.origin.y < before.origin.y, "{before:?} {after:?}");
+        assert_eq!(Some(after), cx.debug_bounds("vu-meter-place"));
+
+        // Another page of the list.
+        cx.simulate_click(point(px(80.), px(200.)), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("vu-meter-place").is_none(), "the page did not change");
+        assert!(cx.debug_bounds("vu-meter").is_none(), "another page has no meter");
+    }
+
+    /// A device plugged in while the page is open is offered, although the devices are not asked for at each drawing.
+    #[gpui::test]
+    fn devices_are_listed_each_time_their_menu_opens(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        thread_local! {
+            static LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        /// "Device 1" the first time, and one more each time.
+        fn list(_: &cpal::Host) -> Vec<String> {
+            LISTED.set(LISTED.get() + 1);
+            (1..=LISTED.get()).map(|number| format!("Device {number}")).collect()
+        }
+        struct Page(Rc<RefCell<Vec<Option<String>>>>);
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let chosen = self.0.clone();
+                let field = device_field("Input", list, |_| None, move |name, _| chosen.borrow_mut().push(name));
+                SettingsView::new("test").page(SettingPage::new("Devices").group(SettingGroup::new().item(SettingItem::new("Input", field))))
+            }
+        }
+        let dir = TestThemesDir::new();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(SettingsStore::at(dir.0.join("settings.toml")));
+        });
+        let chosen = Rc::new(RefCell::new(Vec::new()));
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let page = cx.new(|_| Page(chosen.clone()));
+            Root::new(page, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(LISTED.get(), 0, "drawing the page lists nothing");
+        // The last entry is the newest device.
+        for newest in ["Device 1", "Device 2"] {
+            let button = cx.debug_bounds("device-field-Input").expect("on the page");
+            cx.simulate_click(button.center(), Default::default());
+            cx.run_until_parked();
+            cx.simulate_keystrokes("up enter");
+            cx.run_until_parked();
+            assert_eq!(chosen.borrow().last(), Some(&Some(newest.to_string())));
+        }
+        assert_eq!(LISTED.get(), 2);
     }
 }
