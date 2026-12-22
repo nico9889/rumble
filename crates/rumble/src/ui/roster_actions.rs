@@ -17,6 +17,7 @@ use crate::audio::levels::MAX_VOLUME;
 use crate::net::listening::MIN_LISTENING_VOLUME;
 use crate::net::NetworkBridge;
 use crate::state::{LocalUserPrefs, RowKind};
+use crate::ui::channel_dialog::{open_channel_dialog, open_remove_dialog, Purpose};
 use crate::ui::comment_dialog::open_comment_dialog;
 use crate::ui::message_dialog::{open_message_dialog, Recipient};
 use crate::ui::pick_image::{pick_image, room_for_image};
@@ -279,6 +280,15 @@ fn channel_item(entry: ChannelEntry, view: &Entity<RosterView>, net: &Rc<Network
                 });
             })
         }
+        ChannelEntry::Add => PopupMenuItem::new("Add channel…").on_click(move |_, window, cx| {
+            open_channel_dialog(window, cx, Purpose::AddTo(channel_id), view.clone(), net.clone());
+        }),
+        ChannelEntry::Edit => PopupMenuItem::new("Edit channel…").on_click(move |_, window, cx| {
+            open_channel_dialog(window, cx, Purpose::Edit(channel_id), view.clone(), net.clone());
+        }),
+        ChannelEntry::Remove => PopupMenuItem::new("Remove channel…").on_click(move |_, window, cx| {
+            open_remove_dialog(window, cx, channel_id, view.clone(), net.clone());
+        }),
         ChannelEntry::Hide => {
             let hidden = roster_view.is_channel_hidden(channel_id);
             PopupMenuItem::new("Hide").checked(hidden).on_click(move |_, _window, cx| {

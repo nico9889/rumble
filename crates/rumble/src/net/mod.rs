@@ -12,6 +12,7 @@
 
 mod bridge;
 mod client_cert_tls;
+mod channel_edit;
 mod connection_report;
 pub mod listening;
 mod reconnect;
@@ -23,6 +24,7 @@ mod voice;
 
 #[cfg(test)]
 pub use user_stats::ClientDetails;
+pub use channel_edit::{ChannelEdit, NewChannel};
 pub use connection_report::ConnectionReport;
 pub use reconnect::DisconnectCause;
 pub use server_watch::{ServerAddress, ServerStatus};

@@ -38,6 +38,9 @@ pub struct Channel {
     pub name: String,
     pub position: i32,
     pub temporary: bool,
+    /// 0 stands for the server's own limit.
+    pub max_users: u32,
+    /// The channels linked with this one directly. Each of them has this one too.
     pub links: BTreeSet<u32>,
     /// Untrusted HTML.
     pub description: Blob<Arc<str>>,
@@ -53,6 +56,7 @@ impl Channel {
             name: String::new(),
             position: 0,
             temporary: false,
+            max_users: 0,
             links: BTreeSet::new(),
             description: Blob::default(),
             can_enter: None,
@@ -291,19 +295,43 @@ impl Roster {
         if let Some(temporary) = cs.temporary {
             channel.temporary = temporary;
         }
+        if let Some(max_users) = cs.max_users {
+            channel.max_users = max_users;
+        }
         if cs.can_enter.is_some() {
             channel.can_enter = cs.can_enter;
         }
         let known = channel.description.known();
         channel.description.apply(BlobUpdate::description(cs, known), shared_text);
         if !cs.links.is_empty() {
-            channel.links = cs.links.iter().copied().collect();
-        }
-        for added in &cs.links_add {
-            channel.links.insert(*added);
+            for old in channel.links.clone() {
+                self.unlink(id, old);
+            }
         }
         for removed in &cs.links_remove {
-            channel.links.remove(removed);
+            self.unlink(id, *removed);
+        }
+        for added in cs.links.iter().chain(&cs.links_add) {
+            self.link(id, *added);
+        }
+    }
+
+    /// The server announces a link, or its end, on one of the two channels only.
+    fn link(&mut self, a: u32, b: u32) {
+        if a != b {
+            for (from, to) in [(a, b), (b, a)] {
+                if let Some(channel) = self.channels.get_mut(&from) {
+                    channel.links.insert(to);
+                }
+            }
+        }
+    }
+
+    fn unlink(&mut self, a: u32, b: u32) {
+        for (from, to) in [(a, b), (b, a)] {
+            if let Some(channel) = self.channels.get_mut(&from) {
+                channel.links.remove(&to);
+            }
         }
     }
 
@@ -331,11 +359,20 @@ impl Roster {
         for id in &subtree {
             self.channels.remove(id);
         }
+        for channel in self.channels.values_mut() {
+            channel.links.retain(|id| !subtree.contains(id));
+        }
         for user in self.users.values_mut() {
             user.listening_channels.retain(|id, _| !subtree.contains(id));
         }
         self.permissions.forget(&subtree);
         Some(subtree)
+    }
+
+    /// How many channels are under `channel_id`, and how many users in all of them and in the channel itself.
+    pub fn contents_of(&self, channel_id: u32) -> (usize, usize) {
+        let subtree = self.channel_subtree(channel_id);
+        (subtree.len() - 1, self.users.values().filter(|user| subtree.contains(&user.channel_id)).count())
     }
 
     /// `channel_id` plus every descendant channel, walked iteratively (an explicit stack, not
@@ -1030,6 +1067,36 @@ mod tests {
         roster.apply_channel_state(&ChannelState { channel_id: Some(0), links_add: vec![3], links_remove: vec![1], ..Default::default() });
 
         assert_eq!(roster.channels[&0].links, BTreeSet::from([2, 3]));
+    }
+
+    #[test]
+    fn a_link_has_two_ends_and_leaves_with_either_channel() {
+        let mut roster = Roster::default();
+        // As after the login: all the channels, then the links of each.
+        for id in [0, 1, 2] {
+            roster.apply_channel_state(&ChannelState { channel_id: Some(id), parent: (id > 0).then_some(0), ..Default::default() });
+        }
+        roster.apply_channel_state(&ChannelState { channel_id: Some(1), links: vec![2], ..Default::default() });
+        roster.apply_channel_state(&ChannelState { channel_id: Some(2), links: vec![1], ..Default::default() });
+        roster.apply_channel_state(&ChannelState { channel_id: Some(2), links_remove: vec![1], ..Default::default() });
+        assert!(!roster.channel_or_linked(1, 2));
+
+        roster.apply_channel_state(&ChannelState { channel_id: Some(1), links_add: vec![2], ..Default::default() });
+        assert_eq!(roster.channels[&2].links, BTreeSet::from([1]));
+        roster.apply_channel_remove(2);
+        roster.apply_channel_state(&ChannelState { channel_id: Some(2), parent: Some(0), ..Default::default() });
+        assert!(!roster.channel_or_linked(1, 2), "a new channel with the old number");
+    }
+
+    #[test]
+    fn the_contents_of_a_channel_include_those_of_its_sub_channels() {
+        let mut roster = Roster::default();
+        for (id, parent) in [(0, None), (1, Some(0)), (2, Some(1))] {
+            roster.apply_channel_state(&ChannelState { channel_id: Some(id), parent, max_users: Some(id), ..Default::default() });
+        }
+        roster.apply_user_state(&UserState { session: Some(1), name: Some("a".into()), channel_id: Some(2), ..Default::default() });
+        assert_eq!((roster.contents_of(0), roster.contents_of(1), roster.contents_of(2)), ((2, 1), (1, 1), (0, 1)));
+        assert_eq!(roster.channels[&2].max_users, 2);
     }
 
     #[test]

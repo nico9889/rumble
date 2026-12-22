@@ -52,6 +52,9 @@ pub(crate) enum ChannelEntry {
     Description,
     Pin,
     Hide,
+    Add,
+    Edit,
+    Remove,
 }
 
 /// The menu of the local user's own row under a channel they listen to.
@@ -163,7 +166,27 @@ pub(crate) fn channel_menu(roster: &Roster, channel_id: u32) -> Vec<Vec<ChannelE
     ]);
     let not_root = channel_id != ROOT_CHANNEL;
     let display = present(&[(ChannelEntry::Pin, not_root), (ChannelEntry::Hide, not_root)]);
-    [everyday, display].into_iter().filter(|group| !group.is_empty()).collect()
+    let administration = present(&[
+        (ChannelEntry::Add, may_add_channel(roster, channel_id)),
+        (ChannelEntry::Edit, may_administer(there, Permissions::WRITE)),
+        (ChannelEntry::Remove, not_root && may_administer(there, Permissions::WRITE)),
+    ]);
+    [everyday, display, administration].into_iter().filter(|group| !group.is_empty()).collect()
+}
+
+/// Whether the server will let the local user add a channel in `parent`, permanent or not. It wants to recognise who adds
+/// one, and a temporary channel has no sub-channels.
+fn may_add_channel(roster: &Roster, parent: u32) -> bool {
+    let known_to_the_server = roster.my_session.and_then(|me| roster.users.get(&me)).is_some_and(|me| me.user_id.is_some() || me.cert_hash.is_some());
+    let there = roster.permissions_in(parent);
+    known_to_the_server
+        && roster.channels.get(&parent).is_some_and(|channel| !channel.temporary)
+        && (may_administer(there, Permissions::MAKE_CHANNEL) || may_administer(there, Permissions::MAKE_TEMP_CHANNEL))
+}
+
+/// Whether the local user may add temporary channels only in `parent`.
+pub(crate) fn temporary_only(roster: &Roster, parent: u32) -> bool {
+    !may_administer(roster.permissions_in(parent), Permissions::MAKE_CHANNEL)
 }
 
 /// The menu of the local user's own row under the listened channel `channel_id`. The others' rows have the menu of the
@@ -270,6 +293,34 @@ mod tests {
         assert!(!channel_has(&roster, OTHER_CHANNEL, ChannelEntry::Description));
         roster.apply_channel_state(&ChannelState { channel_id: Some(OTHER_CHANNEL), description_hash: Some(vec![1]), ..Default::default() });
         assert!(channel_has(&roster, OTHER_CHANNEL, ChannelEntry::Description));
+    }
+
+    #[test]
+    fn channels_are_administered_only_with_the_right_to() {
+        let administration = |roster: &Roster, id| {
+            let all = [ChannelEntry::Add, ChannelEntry::Edit, ChannelEntry::Remove];
+            all.into_iter().filter(|entry| channel_has(roster, id, *entry)).collect::<Vec<_>>()
+        };
+        let known = |mut roster: Roster| {
+            roster.apply_user_state(&UserState { hash: Some("ab".into()), ..user(ME, "me", ROOT_CHANNEL) });
+            roster
+        };
+        assert!(administration(&known(roster()), OTHER_CHANNEL).is_empty(), "unknown permissions");
+        assert!(administration(&known(roster_with(ordinary(), ordinary())), OTHER_CHANNEL).is_empty());
+
+        let owner = known(roster_with(Permissions::WRITE, Permissions::WRITE));
+        assert_eq!(administration(&owner, OTHER_CHANNEL), [ChannelEntry::Add, ChannelEntry::Edit, ChannelEntry::Remove]);
+        assert_eq!(administration(&owner, ROOT_CHANNEL), [ChannelEntry::Add, ChannelEntry::Edit], "the root stays");
+        assert!(!temporary_only(&owner, OTHER_CHANNEL));
+
+        let mut guest = known(roster_with(Permissions::NONE, Permissions::MAKE_TEMP_CHANNEL));
+        assert_eq!(administration(&guest, OTHER_CHANNEL), [ChannelEntry::Add]);
+        assert!(temporary_only(&guest, OTHER_CHANNEL));
+        guest.apply_channel_state(&ChannelState { channel_id: Some(OTHER_CHANNEL), temporary: Some(true), ..Default::default() });
+        assert!(administration(&guest, OTHER_CHANNEL).is_empty(), "nothing goes into a temporary channel");
+
+        let nobody = roster_with(Permissions::MAKE_CHANNEL, Permissions::NONE);
+        assert!(administration(&nobody, ROOT_CHANNEL).is_empty(), "without a certificate");
     }
 
     #[test]

@@ -29,12 +29,13 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     actions, prelude::FluentBuilder, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, px,
+    KeyBinding, ParentElement, Render, SharedString, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, px,
     uniform_list,
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenu};
 use gpui_component::{avatar::Avatar, ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, Size, button::Button, h_flex, list::ListItem, v_flex};
 
+use mumble_client::mumble_proto::tcp::ChannelState;
 use mumble_client::permissions::Permissions;
 
 use crate::net::{ContentRequest, FallbackReason, NetworkBridge, TransmitMode, TransportTransition, VoiceTransportState};
@@ -208,6 +209,16 @@ impl EventEmitter<PermissionsChanged> for RosterView {}
 pub(crate) struct ShowDetails;
 
 impl EventEmitter<ShowDetails> for RosterView {}
+
+/// What the server says that can answer a change of a channel.
+#[derive(Debug, Clone)]
+pub(crate) enum ChannelNews {
+    Changed(Box<ChannelState>),
+    /// Something was refused. The server does not say what.
+    Refused(SharedString),
+}
+
+impl EventEmitter<ChannelNews> for RosterView {}
 
 /// How much memory decoded avatars may take before those out of sight are dropped. They are asked for again when their
 /// row comes back.
@@ -574,6 +585,13 @@ impl RosterView {
         if let Some(channel_id) = self.roster.my_channel_id() {
             self.request_permissions(channel_id);
         }
+    }
+
+    /// Folds what the server says about a channel.
+    pub fn apply_channel_state(&mut self, state: ChannelState, cx: &mut Context<Self>) {
+        self.roster.apply_channel_state(&state);
+        cx.emit(ChannelNews::Changed(Box::new(state)));
+        cx.notify();
     }
 
     /// Folds the server's answer about `channel_id`.

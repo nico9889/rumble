@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 use crate::audio::levels::{OutputVolume, VoiceLevels};
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
+use crate::net::channel_edit::{ChannelEdit, NewChannel};
 use crate::net::client_cert_tls;
 use crate::net::connection_report::{ConnectionReport, Encryption, Latency, ServerFacts};
 use crate::net::server_watch::{self, ServerAddress, ServerStatus};
@@ -266,6 +267,11 @@ pub enum ConnectionCommand {
     /// Asks about one user's connection. The answer is a [`NetEvent::UserStats`], or a permission error.
     RequestUserStats { session: u32, scope: StatsScope },
     MoveToChannel(u32),
+    /// The server answers with the new [`NetEvent::ChannelState`], or refuses, or says nothing.
+    AddChannel(NewChannel),
+    EditChannel { channel_id: u32, edit: ChannelEdit },
+    /// Removes the channel with its sub-channels.
+    RemoveChannel(u32),
     /// Sets the local user's avatar; no bytes remove it. The server answers with the new [`NetEvent::UserState`].
     SetMyAvatar(Vec<u8>),
     /// Sets the local user's comment, as HTML; an empty text removes it.
@@ -749,6 +755,18 @@ impl NetworkBridge {
     pub fn move_to_channel(&self, channel_id: u32) {
         tracing::debug!(channel_id, "move_to_channel requested");
         let _ = self.connection_commands.try_send(ConnectionCommand::MoveToChannel(channel_id));
+    }
+
+    pub fn add_channel(&self, channel: NewChannel) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::AddChannel(channel));
+    }
+
+    pub fn edit_channel(&self, channel_id: u32, edit: ChannelEdit) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::EditChannel { channel_id, edit });
+    }
+
+    pub fn remove_channel(&self, channel_id: u32) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::RemoveChannel(channel_id));
     }
 
     /// Sets the local user's self-mute flag: applied to the active connection (if any) and remembered
@@ -1984,6 +2002,13 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         // Nobody waits for it any more if this fails.
                         let _ = answer.try_send(report);
                         Ok(())
+                    }
+                    ConnectionCommand::AddChannel(channel) => connection.send_raw(MessageType::ChannelState, &channel.into_message()).await,
+                    ConnectionCommand::EditChannel { channel_id, edit } => {
+                        connection.send_raw(MessageType::ChannelState, &edit.into_message(channel_id)).await
+                    }
+                    ConnectionCommand::RemoveChannel(channel_id) => {
+                        connection.send_raw(MessageType::ChannelRemove, &ChannelRemove { channel_id }).await
                     }
                     ConnectionCommand::MoveToChannel(channel_id) => {
                         let user_state =
@@ -3314,6 +3339,31 @@ mod tests {
                 about_me(UserState { texture: Some(Vec::new()), ..Default::default() }),
                 about_me(UserState { comment: Some("<b>hi</b>".into()), ..Default::default() }),
                 about_me(UserState { user_id: Some(0), ..Default::default() }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn channels_are_added_edited_and_removed() {
+        let sync = tcp::ServerSync { session: Some(7), ..Default::default() };
+        let new = NewChannel { parent: 1, name: "Hall".into(), description: String::new(), position: -1, max_users: 0, temporary: true };
+        let edit = ChannelEdit { position: Some(3), ..Default::default() };
+        let commands = vec![ConnectionCommand::AddChannel(new), ConnectionCommand::EditChannel { channel_id: 5, edit }, ConnectionCommand::RemoveChannel(5)];
+        let (read, _) = exchange(sync, commands, Vec::new()).await;
+        assert_eq!(
+            read,
+            [
+                Message::ChannelState(ChannelState {
+                    parent: Some(1),
+                    name: Some("Hall".into()),
+                    description: Some(String::new()),
+                    position: Some(-1),
+                    max_users: Some(0),
+                    temporary: Some(true),
+                    ..Default::default()
+                }),
+                Message::ChannelState(ChannelState { channel_id: Some(5), position: Some(3), ..Default::default() }),
+                Message::ChannelRemove(ChannelRemove { channel_id: 5 }),
             ]
         );
     }
