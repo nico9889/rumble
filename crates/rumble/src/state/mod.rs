@@ -60,6 +60,7 @@ impl ConnectionState {
             | NetEvent::PermissionsDropped
             | NetEvent::UserStats { .. }
             | NetEvent::BanList(_)
+            | NetEvent::AccessRules(_)
             | NetEvent::RegisteredUsers(_)
             | NetEvent::TextMessage(_)
             | NetEvent::ServerConfig(_)

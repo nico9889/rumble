@@ -973,6 +973,7 @@ fn main() {
                         details.update(cx, |panel, cx| panel.apply_stats(session, stats, cx));
                     }
                     NetEvent::BanList(bans) => roster.update(cx, |_, cx| cx.emit(ui::BansArrived(bans.clone()))),
+                    NetEvent::AccessRules(answer) => roster.update(cx, |_, cx| cx.emit(ui::AccessRulesArrived(answer.clone()))),
                     NetEvent::RegisteredUsers(users) => roster.update(cx, |_, cx| cx.emit(ui::RegisteredUsersArrived(users.clone()))),
                     // Only the connection status shows it (below).
                     NetEvent::Reconnecting => {}

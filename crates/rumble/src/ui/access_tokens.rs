@@ -9,7 +9,7 @@ use gpui_component::input::{Input, InputState};
 use gpui_component::{h_flex, v_flex, ActiveTheme, IconName, Sizable, WindowExt};
 use zeroize::Zeroizing;
 
-use crate::net::NetworkBridge;
+use crate::net::{NetworkBridge, Token};
 use crate::servers::AccessTokens;
 use crate::ui::{colors, connecting, connection_status};
 
@@ -46,6 +46,24 @@ fn apply(tokens: AccessTokens, net: &NetworkBridge, cx: &mut App) {
     let status = connection_status::current(cx);
     let Some(target) = status.connected_target() else { return };
     if let Some(favorite) = connecting::saved_server(target.server.id.as_ref(), cx).cloned() {
+        connecting::save_tokens(favorite, &tokens, cx);
+    }
+    connection_status::set_tokens(tokens.clone(), cx);
+    net.set_access_tokens(tokens);
+}
+
+/// Uses the password that the user gave to a channel, in place of the `old` one: without it they could not speak there.
+pub(crate) fn use_channel_password(old: Option<&Token>, new: &Token, net: &NetworkBridge, cx: &mut App) {
+    let status = connection_status::current(cx);
+    let Some(target) = status.connected_target() else { return };
+    let mut tokens = target.tokens.clone();
+    tokens.replace(old.map(Token::as_str), new.as_str());
+    if tokens == target.tokens {
+        return;
+    }
+    let favorite = connecting::saved_server(target.server.id.as_ref(), cx).cloned();
+    // Saved tokens that cannot be read are not in `tokens`, and saving would delete them.
+    if let Some(favorite) = favorite.filter(|favorite| connecting::favorites_store(cx).resolve_tokens(favorite).is_ok()) {
         connecting::save_tokens(favorite, &tokens, cx);
     }
     connection_status::set_tokens(tokens.clone(), cx);

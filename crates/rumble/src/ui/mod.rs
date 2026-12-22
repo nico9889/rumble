@@ -42,7 +42,7 @@ pub use ban_list::open_ban_list;
 pub use registered_users::open_registered_users;
 pub use chat::ChatView;
 pub use details::DetailsPanel;
-pub(crate) use roster::{BansArrived, ChannelNews, RegisteredUsersArrived, StatsArrived};
+pub(crate) use roster::{AccessRulesArrived, BansArrived, ChannelNews, RegisteredUsersArrived, StatsArrived};
 pub use roster::RosterView;
 pub(crate) use roster::transport_chat_line;
 pub use server_information::open_server_information;

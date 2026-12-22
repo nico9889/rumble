@@ -16,10 +16,11 @@ use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::spinner::Spinner;
 use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, IndexPath, Sizable, WindowExt};
 
-use crate::net::{ChannelEdit, NetworkBridge, NewChannel};
+use crate::net::{AccessRules, ChannelEdit, NetworkBridge, NewChannel, RulesAnswer, RulesChange, Token};
 use crate::state::Roster;
+use crate::ui::access_tokens::use_channel_password;
 use crate::ui::rich_text_editor::{RichTextEditor, RichTextEvent};
-use crate::ui::roster::ChannelNews;
+use crate::ui::roster::{AccessRulesArrived, ChannelNews};
 use crate::ui::roster_menu::{temporary_only, ROOT_CHANNEL};
 use crate::ui::{colors, confirm_discard, too_long_text, RosterView};
 
@@ -83,12 +84,31 @@ enum Request {
     Edit(ChannelEdit),
 }
 
+/// What the server has not answered yet.
+struct Waiting {
+    request: Option<Request>,
+    /// The new password, or none any more.
+    password: Option<Option<Token>>,
+    _give_up: Task<()>,
+}
+
 /// The channel as it was when the dialog opened: what differs from it is what the user changed.
 struct Original {
     parent: Option<u32>,
     name: String,
     position: i32,
     max_users: u32,
+}
+
+impl Original {
+    /// The server made this change.
+    fn accept(&mut self, edit: ChannelEdit) {
+        let ChannelEdit { parent, name, description: _, position, max_users } = edit;
+        self.parent = parent.or(self.parent);
+        self.name = name.unwrap_or_else(|| std::mem::take(&mut self.name));
+        self.position = position.unwrap_or(self.position);
+        self.max_users = max_users.unwrap_or(self.max_users);
+    }
 }
 
 struct ChannelDialog {
@@ -105,10 +125,12 @@ struct ChannelDialog {
     position: Entity<InputState>,
     max_users: Entity<InputState>,
     temporary: bool,
+    password: Entity<InputState>,
+    /// The password that the server has. `None` until it has said so.
+    present_password: Option<Option<Token>>,
     /// `None` until the present description has arrived.
     description: Option<Entity<RichTextEditor>>,
-    /// Sent and not answered yet; the task ends the waiting.
-    waiting: Option<(Request, Task<()>)>,
+    waiting: Option<Waiting>,
     /// Why the server did not do it.
     failure: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
@@ -132,6 +154,7 @@ impl ChannelDialog {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(original.name.clone()));
         let position = cx.new(|cx| InputState::new(window, cx).default_value(original.position.to_string()));
         let max_users = cx.new(|cx| InputState::new(window, cx).placeholder("Server's limit").default_value(max_users));
+        let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let places = match purpose {
             Purpose::Edit(id) if id != ROOT_CHANNEL => places(roster.read(cx).roster(), id),
             Purpose::Edit(_) | Purpose::AddTo(_) => Vec::new(),
@@ -142,12 +165,13 @@ impl ChannelDialog {
         });
         let mut subscriptions = vec![
             cx.subscribe_in(&roster, window, Self::on_news),
+            cx.subscribe_in(&roster, window, Self::on_rules),
             cx.observe_in(&roster, window, |dialog, _, window, cx| {
                 dialog.start_description(window, cx);
                 cx.notify();
             }),
         ];
-        subscriptions.extend([&name, &position, &max_users].map(|field| {
+        subscriptions.extend([&name, &position, &max_users, &password].map(|field| {
             cx.subscribe_in(field, window, |dialog, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => dialog.changed(cx),
                 InputEvent::PressEnter { .. } => dialog.save(window, cx),
@@ -167,12 +191,17 @@ impl ChannelDialog {
             position,
             max_users,
             temporary,
+            password,
+            present_password: None,
             description: None,
             waiting: None,
             failure: None,
             _subscriptions: subscriptions,
         };
         dialog.start_description(window, cx);
+        if let Purpose::Edit(id) = purpose {
+            dialog.net.request_access_rules(id);
+        }
         dialog
     }
 
@@ -224,6 +253,20 @@ impl ChannelDialog {
         editor.is_modified().then(|| editor.html().to_string())
     }
 
+    /// The password, if the user changed it.
+    fn new_password(&self, cx: &App) -> Result<Option<Option<Token>>, SharedString> {
+        let Some(present) = &self.present_password else { return Ok(None) };
+        let written = self.password.read(cx).value();
+        if written == present.as_ref().map_or("", Token::as_str) {
+            return Ok(None);
+        }
+        if written.is_empty() {
+            return Ok(Some(None));
+        }
+        let password = Token::new(&written).ok_or("The password can't begin with one of the characters ! ~ # $, and can't begin or end with a space.")?;
+        Ok(Some(Some(password)))
+    }
+
     /// The change as written, or why it cannot be sent.
     fn request(&self, cx: &App) -> Result<Request, SharedString> {
         let roster = self.roster.read(cx).roster();
@@ -265,12 +308,19 @@ impl ChannelDialog {
         if self.waiting.is_some() {
             return;
         }
-        let Ok(request) = self.request(cx) else { return };
+        let (Ok(request), Ok(password)) = (self.request(cx), self.new_password(cx)) else { return };
+        let request = Some(request).filter(|request| !matches!(request, Request::Edit(edit) if edit.is_empty()));
+        if request.is_none() && password.is_none() {
+            return self.close(window, cx);
+        }
         match (&request, self.purpose) {
-            (Request::Edit(edit), _) if edit.is_empty() => return self.close(window, cx),
-            (Request::Edit(edit), Purpose::Edit(id)) => self.net.edit_channel(id, edit.clone()),
-            (Request::Edit(_), Purpose::AddTo(_)) => return,
-            (Request::Add(channel), _) => self.net.add_channel(channel.clone()),
+            (Some(Request::Edit(edit)), Purpose::Edit(id)) => self.net.edit_channel(id, edit.clone()),
+            (Some(Request::Edit(_)), Purpose::AddTo(_)) => return,
+            (Some(Request::Add(channel)), _) => self.net.add_channel(channel.clone()),
+            (None, _) => {}
+        }
+        if let Some(password) = &password {
+            self.net.change_access_rules(self.purpose.channel_id(), RulesChange::Password(password.clone()));
         }
         let give_up = cx.spawn(async move |dialog, cx| {
             cx.background_executor().timer(ANSWER_TIME).await;
@@ -278,7 +328,7 @@ impl ChannelDialog {
             let _ = dialog.update(cx, |dialog, cx| dialog.fail("The server hasn't answered. Try again in a moment.".into(), cx));
         });
         self.failure = None;
-        self.waiting = Some((request, give_up));
+        self.waiting = Some(Waiting { request, password, _give_up: give_up });
         cx.notify();
     }
 
@@ -293,15 +343,61 @@ impl ChannelDialog {
         match news {
             ChannelNews::Refused(reason) => self.fail(reason.clone(), cx),
             ChannelNews::Changed(state) => {
-                let done = match (&self.waiting, self.purpose) {
-                    (Some((Request::Add(channel), _)), _) => channel.is_done_by(state),
-                    (Some((Request::Edit(edit), _)), Purpose::Edit(id)) => state.channel_id == Some(id) && edit.is_done_by(state),
+                let Some(waiting) = &mut self.waiting else { return };
+                let done = match (&waiting.request, self.purpose) {
+                    (Some(Request::Add(channel)), _) => channel.is_done_by(state),
+                    (Some(Request::Edit(edit)), Purpose::Edit(id)) => state.channel_id == Some(id) && edit.is_done_by(state),
                     _ => false,
                 };
                 if done {
-                    self.close(window, cx);
+                    // If the password fails, only that is to be sent again: the server refuses a name that is there already.
+                    if let Some(Request::Edit(edit)) = waiting.request.take() {
+                        self.original.accept(edit);
+                    }
+                    self.close_if_done(window, cx);
                 }
             }
+        }
+    }
+
+    fn on_rules(&mut self, _: &Entity<RosterView>, AccessRulesArrived(answer): &AccessRulesArrived, window: &mut Window, cx: &mut Context<Self>) {
+        let (rules, changed) = match answer {
+            RulesAnswer::Present(rules) => (rules, false),
+            RulesAnswer::Changed(rules) => (rules, true),
+            // Only the editor of all the rules can be told so.
+            RulesAnswer::ChangedByOthers(_) => return,
+        };
+        if self.purpose != Purpose::Edit(rules.channel_id) || self.roster.read(cx).roster().my_session != Some(self.my_session) {
+            return;
+        }
+        if changed {
+            self.password_changed(rules, window, cx);
+        } else if self.present_password.is_none() {
+            let present = rules.password().cloned();
+            let text = SharedString::from(present.as_ref().map_or("", Token::as_str).to_string());
+            self.password.update(cx, |field, cx| field.set_value(text, window, cx));
+            self.present_password = Some(present);
+        }
+        cx.notify();
+    }
+
+    fn password_changed(&mut self, rules: &AccessRules, window: &mut Window, cx: &mut Context<Self>) {
+        let old = self.present_password.replace(rules.password().cloned()).flatten();
+        // Also when the answer comes too late for `waiting`: the password counts now.
+        if let Some(new) = rules.password() {
+            let (net, new) = (self.net.clone(), new.clone());
+            use_channel_password(old.as_ref(), &new, &net, cx);
+        }
+        let Some(wanted) = self.waiting.as_mut().and_then(|waiting| waiting.password.take()) else { return };
+        if wanted.is_some() && wanted.as_ref() != rules.password() {
+            return self.fail("The server hasn't accepted the password.".into(), cx);
+        }
+        self.close_if_done(window, cx);
+    }
+
+    fn close_if_done(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.waiting.as_ref().is_some_and(|waiting| waiting.request.is_none() && waiting.password.is_none()) {
+            self.close(window, cx);
         }
     }
 
@@ -318,6 +414,7 @@ impl ChannelDialog {
             || number(&max_users) != Some(self.original.max_users)
             || self.new_parent(cx).is_some()
             || self.new_description(cx).is_some()
+            || !matches!(self.new_password(cx), Ok(None))
     }
 
     /// Asks before a change is lost.
@@ -328,6 +425,14 @@ impl ChannelDialog {
             confirm_discard(window, cx, "Discard your changes?", move |window, cx| dialog.update(cx, |dialog, cx| dialog.close(window, cx)));
         }
         !modified
+    }
+
+    /// A new channel has no rules yet that the password could join.
+    fn password_field(&self, cx: &App) -> Option<impl IntoElement> {
+        let Purpose::Edit(_) = self.purpose else { return None };
+        let input = Input::new(&self.password).mask_toggle().disabled(self.present_password.is_none()).aria_label("Password");
+        let effect = "Others need it to enter and to speak. Setting it also adds it to your own access tokens.";
+        Some(field("Password", input).child(hint(effect, cx)))
     }
 
     fn temporary_choice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -408,7 +513,7 @@ fn field(label: &'static str, input: impl IntoElement) -> gpui::Div {
 
 impl Render for ChannelDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let request = self.request(cx);
+        let request = self.request(cx).and_then(|request| self.new_password(cx).map(|_| request));
         // An empty name is no mistake yet while the user has not come to it.
         let untouched = matches!(self.purpose, Purpose::AddTo(_)) && self.name.read(cx).value().is_empty();
         let can_save = request.is_ok() && self.description.is_some() && self.waiting.is_none();
@@ -448,6 +553,7 @@ impl Render for ChannelDialog {
                             .child(hint("Leave it empty for the server's own limit.", cx)),
                     ),
             )
+            .children(self.password_field(cx))
             .children(self.temporary_choice(cx))
             .children(problem.map(|problem| div().text_sm().text_color(colors::status_text(cx.theme().danger, cx)).child(problem)))
             .child(
@@ -517,7 +623,7 @@ mod tests {
     use std::cell::RefCell;
 
     use gpui_component::Root;
-    use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
+    use mumble_client::mumble_proto::tcp::{Acl, ChannelState, UserState};
     use mumble_client::permissions::Permissions;
 
     use super::*;
@@ -644,6 +750,47 @@ mod tests {
         dialog.update(cx, |dialog, cx| dialog.changed(cx));
         roster.update(cx, |_, cx| cx.emit(ChannelNews::Refused("no".into())));
         assert_eq!(state(cx), (false, None));
+    }
+
+    fn rules_with(password: Option<&str>) -> AccessRules {
+        let mut rules = AccessRules::from(Acl { channel_id: 1, ..Default::default() });
+        rules.set_password(password.and_then(Token::new));
+        rules
+    }
+
+    fn write_password(dialog: &Entity<ChannelDialog>, password: &str, cx: &mut gpui::VisualTestContext) {
+        dialog.update_in(cx, |dialog, window, cx| dialog.password.update(cx, |field, cx| field.set_value(password.to_string(), window, cx)));
+    }
+
+    #[gpui::test]
+    async fn a_password_is_changed_once_it_has_arrived(cx: &mut gpui::TestAppContext) {
+        let (dialog, roster, cx) = dialog(cx, Purpose::Edit(1));
+        let answer = |answer: RulesAnswer, cx: &mut gpui::VisualTestContext| roster.update(cx, |_, cx| cx.emit(AccessRulesArrived(answer)));
+        let changed = |cx: &mut gpui::VisualTestContext| dialog.read_with(cx, |dialog, cx| dialog.new_password(cx));
+        write_password(&dialog, "too early", cx);
+        assert_eq!(changed(cx), Ok(None));
+
+        answer(RulesAnswer::Present(rules_with(Some("old"))), cx);
+        dialog.read_with(cx, |dialog, cx| assert_eq!(dialog.password.read(cx).value(), "old"));
+        assert_eq!(changed(cx), Ok(None));
+        write_password(&dialog, "", cx);
+        assert_eq!(changed(cx), Ok(Some(None)));
+        write_password(&dialog, "#word", cx);
+        assert!(changed(cx).is_err());
+        write_password(&dialog, "new", cx);
+        assert_eq!(changed(cx), Ok(Some(Token::new("new"))));
+        dialog.read_with(cx, |dialog, cx| assert!(dialog.is_modified(cx)));
+
+        // The server made the other change, but kept the old password.
+        type_name(&dialog, "Hall", cx);
+        dialog.update_in(cx, |dialog, window, cx| dialog.save(window, cx));
+        let renamed = ChannelState { channel_id: Some(1), name: Some("Hall".into()), ..Default::default() };
+        roster.update(cx, |_, cx| cx.emit(ChannelNews::Changed(Box::new(renamed))));
+        dialog.read_with(cx, |dialog, _| assert!(dialog.waiting.is_some(), "the password is not there yet"));
+        answer(RulesAnswer::Changed(rules_with(Some("old"))), cx);
+        dialog.read_with(cx, |dialog, _| assert!(dialog.waiting.is_none() && dialog.failure.is_some()));
+        assert_eq!(requested(&dialog, cx), Ok(ChannelEdit::default()), "the name is not sent again");
+        assert_eq!(changed(cx), Ok(Some(Token::new("new"))));
     }
 
     #[gpui::test]

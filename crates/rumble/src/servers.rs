@@ -140,6 +140,20 @@ impl AccessTokens {
         &self.0
     }
 
+    /// Puts `new` in place of `old`, or at the end. Like the server, it does not tell capital letters from small ones.
+    pub fn replace(&mut self, old: Option<&str>, new: &str) {
+        let position = |tokens: &[Zeroizing<String>], wanted: &str| tokens.iter().position(|token| token.to_lowercase() == wanted.to_lowercase());
+        let old = old.and_then(|old| position(&self.0, old));
+        match (old, position(&self.0, new)) {
+            (Some(old), Some(same)) if old != same => {
+                self.0.remove(old);
+            }
+            (Some(old), _) => self.0[old] = Zeroizing::new(new.to_string()),
+            (None, Some(_)) => {}
+            (None, None) => self.0.push(Zeroizing::new(new.to_string())),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -747,6 +761,21 @@ mod tests {
         assert_eq!(tokens.as_slice().iter().map(|token| token.as_str()).collect::<Vec<_>>(), ["staff-word", "music"]);
         assert_eq!(AccessTokens::from_lines(&tokens.to_lines()), tokens);
         assert_eq!(format!("{tokens:?}"), "AccessTokens(<2 redacted>)");
+    }
+
+    #[test]
+    fn a_changed_token_takes_the_place_of_the_old() {
+        let after = |old, new| {
+            let mut tokens = AccessTokens::from_lines("staff\nmusic");
+            tokens.replace(old, new);
+            tokens.to_lines().trim_end().to_string()
+        };
+        assert_eq!(after(None, "new"), "staff\nmusic\nnew");
+        assert_eq!(after(Some("STAFF"), "new"), "new\nmusic");
+        assert_eq!(after(Some("gone"), "new"), "staff\nmusic\nnew");
+        assert_eq!(after(None, "Music"), "staff\nmusic");
+        assert_eq!(after(Some("staff"), "music"), "music");
+        assert_eq!(after(Some("staff"), "Staff"), "Staff\nmusic");
     }
 
     #[test]

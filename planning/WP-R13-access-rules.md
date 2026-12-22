@@ -1,6 +1,8 @@
 # WP-R13: access rules (wave 9, STEP 9.26)
 
-**Status: proposed** (2026-12-22). Section 7 has the decisions for the owner.
+**Status: accepted** (owner, 2026-12-22): all as recommended. For D-2 the owner asked for a three-way switch like Discord's: for each
+permission its name, the explanation below, and beside them one switch of three icons, deny (cross), not set (slash) and allow
+(check), with the chosen one filled.
 
 Wave 9 of `WP-R04-parity-waves.md`: the password of a channel, its groups and its access rules (in Mumble "ACL", access control
 list).
