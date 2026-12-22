@@ -24,7 +24,7 @@ mkdir -p "$build"
 git archive --format=tar --prefix=rumble/ --add-virtual-file="rumble/version:$version" -o "$build/rumble.tar" HEAD
 
 flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak-builder --user --install-deps-from=flathub --force-clean --state-dir="$build/state" --repo="$build/repo" \
+flatpak-builder --user --install-deps-from=flathub --force-clean --delete-build-dirs --state-dir="$build/state" --repo="$build/repo" \
     ${BUILDER_OPTIONS:-} "$build/app" "packaging/flatpak/$id.yml"
 flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo "$build/repo" "$out/rumble-$version.flatpak" "$id"
 echo "$out/rumble-$version.flatpak"

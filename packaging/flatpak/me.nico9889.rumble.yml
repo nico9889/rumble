@@ -24,6 +24,8 @@ modules:
   - name: rumble
     buildsystem: simple
     build-commands:
+      # mumble-proto reads these from two folders above its own, and only the folders of the crates are copied to `cargo/vendor`.
+      - cp -r flatpak-cargo/git/librumble-*/proto cargo/proto
       - RUMBLE_VERSION="$(cat version)" cargo build --offline --locked --release -p rumble
       - install -Dm755 target/release/rumble -t /app/bin
       - install -Dm644 packaging/linux/me.nico9889.rumble.desktop -t /app/share/applications
