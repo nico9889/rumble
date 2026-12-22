@@ -12,6 +12,7 @@ mod escape;
 pub(crate) mod fit_image;
 pub mod markdown;
 pub(crate) mod markdown_edit;
+pub(crate) mod suggestions;
 pub mod model;
 pub(crate) mod rich_text;
 pub mod sanitize;

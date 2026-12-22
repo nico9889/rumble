@@ -1,19 +1,19 @@
 //! The box under the chat in which messages are written (`planning/WP-R10-writing-messages.md`).
 //!
 //! The text is Markdown and stays so: the field only shows how it will look, from the same scan that makes the HTML
-//! (`chat::markdown::read`). Where a message goes, and whether it may, is `ui::chat`'s business.
+//! (`chat::markdown::read`). While a name is typed after `:` or `@`, a list over the field offers what it may become. Where a message goes, and whether it may, is `ui::chat`'s business.
 
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    actions, div, img, prelude::*, px, App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontStyle, FontWeight,
-    HighlightStyle, KeyBinding, SharedString, StrikethroughStyle, Subscription, UnderlineStyle, Window,
+    actions, deferred, div, img, prelude::*, px, App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontStyle, FontWeight,
+    HighlightStyle, KeyBinding, MouseButton, SharedString, StrikethroughStyle, Subscription, UnderlineStyle, Window,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dialog::DialogButtonProps;
-use gpui_component::input::{Enter, Input, InputEvent, InputState, TextDecoration, Textarea, TextareaState};
+use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, TextDecoration, Textarea, TextareaState};
 use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Selectable, Sizable, Theme, WindowExt};
 
 use crate::chat::markdown::{self, MarkdownStyle};
@@ -21,6 +21,7 @@ use crate::chat::markdown_edit::{self, Command, Link, Replacement};
 use crate::chat::model::Image;
 use crate::chat::rich_text::{image_bytes_for, image_html, HtmlLength};
 use crate::chat::sanitize::{check_image, link_address};
+use crate::chat::suggestions::{self, Suggestion};
 use crate::chat::{markdown_to_html, plain_to_html};
 use crate::state::{ServerLimits, SettingsStore};
 use crate::ui::pick_image::{pick_image, prepare_image, room_for_image, ImageSource};
@@ -115,8 +116,23 @@ impl History {
     }
 }
 
+/// The open list of suggestions.
+struct Offer {
+    /// What a suggestion takes the place of.
+    range: Range<usize>,
+    /// Never empty.
+    rows: Vec<Suggestion>,
+    chosen: usize,
+}
+
 pub(crate) struct MessageBox {
     field: Entity<TextareaState>,
+    roster: Entity<RosterView>,
+    offer: Option<Offer>,
+    /// Where the name starts whose list was closed with Escape.
+    declined: Option<usize>,
+    /// The text before the last change.
+    previous_text: String,
     limits: ServerLimits,
     images: Vec<Attachment>,
     history: History,
@@ -137,13 +153,20 @@ impl MessageBox {
         // Grows with the text (STEP 5.3), then scrolls.
         let field = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5));
         let subscriptions = vec![
-            cx.subscribe(&field, |message_box, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
+            cx.subscribe_in(&field, window, |message_box, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
                     message_box.changed(cx);
+                    message_box.suggest(window, cx);
                 }
+                InputEvent::Blur => message_box.close_offer(cx),
+                InputEvent::Focus | InputEvent::PressEnter { .. } => {}
             }),
             // The cursor moves without a change of the text, and the bar shows the formatting at the cursor.
-            cx.observe(&field, |_, _, cx| cx.notify()),
+            cx.observe(&field, |message_box, field, cx| {
+                let cursor = field.read(cx).cursor();
+                message_box.offer.take_if(|offer| offer.range.end != cursor);
+                cx.notify();
+            }),
             cx.observe(roster, |message_box, roster, cx| {
                 let limits = roster.read(cx).roster().limits;
                 if limits != message_box.limits {
@@ -155,7 +178,7 @@ impl MessageBox {
         ];
         let limits = roster.read(cx).roster().limits;
         let bar_shown = cx.try_global::<SettingsStore>().is_some_and(|store| store.settings().show_formatting_bar);
-        Self { field, limits, images: Vec::new(), history: History::default(), bar_shown, _subscriptions: subscriptions }
+        Self { field, roster: roster.clone(), offer: None, declined: None, previous_text: String::new(), limits, images: Vec::new(), history: History::default(), bar_shown, _subscriptions: subscriptions }
     }
 
     #[cfg(test)]
@@ -217,6 +240,64 @@ impl MessageBox {
         cx.notify();
     }
 
+    /// Looks at what was just typed: a complete `:name:` becomes its emoji, the beginning of a name opens the list.
+    fn suggest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = self.field.read(cx);
+        let (text, cursor, selects) = (field.text().to_string(), field.cursor(), !field.selected_range().is_empty());
+        let previous = std::mem::replace(&mut self.previous_text, text.clone());
+        if previous == text {
+            return;
+        }
+        self.offer = None;
+        cx.notify();
+        if text.len() > MAX_STYLED_LENGTH || selects {
+            return;
+        }
+        // Only when the last `:` was typed now: Ctrl+Z gives the name back and must not lose it again.
+        let typed_colon = text[..cursor].strip_suffix(':').is_some_and(|before| previous.strip_prefix(before) == Some(&text[cursor..]));
+        if let Some((range, emoji)) = typed_colon.then(|| suggestions::complete_emoji_at(&text, cursor)).flatten() {
+            self.insert(range, emoji.to_string(), window, cx);
+            return;
+        }
+        let query = suggestions::query_at(&text, cursor);
+        self.declined.take_if(|start| query.as_ref().is_none_or(|query| query.range.start != *start));
+        let Some(query) = query.filter(|_| self.declined.is_none()) else { return };
+        let roster = self.roster.read(cx).roster();
+        let others = roster.users.values().filter(|user| Some(user.session) != roster.my_session).map(|user| user.name.as_str());
+        let rows = suggestions::suggestions(&query, others);
+        self.offer = (!rows.is_empty()).then_some(Offer { range: query.range, rows, chosen: 0 });
+    }
+
+    fn insert(&mut self, range: Range<usize>, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let end = range.start + text.len();
+        self.replace(Replacement { range, text, selection: end..end }, window, cx);
+        // Not a text to suggest something for, even if it reads like one.
+        self.previous_text = self.field.read(cx).text().to_string();
+        self.offer = None;
+    }
+
+    fn accept(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Offer { range, mut rows, .. }) = self.offer.take() else { return };
+        if row < rows.len() {
+            self.insert(range, rows.swap_remove(row).text, window, cx);
+        }
+    }
+
+    /// Chooses the next row, or the one before, round the ends.
+    fn choose_row(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(Offer { rows, chosen, .. }) = &mut self.offer {
+            let step = if forward { 1 } else { rows.len() - 1 };
+            *chosen = (*chosen + step) % rows.len();
+            cx.notify();
+        }
+    }
+
+    fn close_offer(&mut self, cx: &mut Context<Self>) {
+        if self.offer.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn show_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let end = text.len();
         self.field.update(cx, |field, cx| {
@@ -224,6 +305,8 @@ impl MessageBox {
             field.set_selected_range(end..end, cx);
         });
         // The field reports only what the user changes.
+        self.previous_text = self.field.read(cx).text().to_string();
+        self.offer = None;
         self.changed(cx);
     }
 
@@ -386,15 +469,100 @@ impl MessageBox {
         cx.notify();
     }
 
-    fn textarea(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The suggestions, along the top edge of the field and over the messages.
+    fn suggestion_list(&self, offer: &Offer, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus_handle(cx).is_focused(window);
+        let count = offer.rows.len();
+        let rows = offer.rows.iter().enumerate().map(|(index, row)| {
+            let chosen = index == offer.chosen;
+            h_flex()
+                .id(("suggestion", index))
+                .debug_selector(move || format!("suggestion-{index}"))
+                .role(gpui::Role::ListBoxOption)
+                .aria_label(row.name.map_or_else(|| row.text.clone(), |name| name.replace('_', " ")))
+                .aria_selected(chosen)
+                .aria_position_in_set(index + 1)
+                .aria_size_of_set(count)
+                // The field keeps the keyboard, so the row has to be named to screen readers.
+                .when(chosen && focused, |el| el.aria_active_descendant())
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded(cx.theme().radius)
+                .when(chosen, |el| el.bg(cx.theme().accent).text_color(cx.theme().accent_foreground))
+                .hover(|style| style.bg(cx.theme().accent))
+                .when(row.name.is_some(), |el| el.child(div().w_6().flex_shrink_0().child(row.text.clone())))
+                .child(div().min_w_0().truncate().child(row.name.map_or_else(|| row.text.clone(), str::to_string)))
+                // On the press, and without its usual effect: the field would lose the focus and the list close.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |message_box, _, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        message_box.accept(index, window, cx);
+                    }),
+                )
+        });
+        let list = v_flex()
+            .id("suggestions")
+            .role(gpui::Role::ListBox)
+            .aria_label("Suggestions")
+            .occlude()
+            .w(px(280.))
+            .max_w_full()
+            .p_1()
+            .text_sm()
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().popover_foreground)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .shadow_md()
+            .children(rows);
+        div().absolute().bottom_full().left_0().right_0().pb_1().child(deferred(list))
+    }
+
+    fn textarea(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let message_box = cx.entity();
         div()
+            .relative()
             .flex_1()
             .min_w_0()
+            .children(self.offer.as_ref().map(|offer| self.suggestion_list(offer, window, cx)))
+            // The keys of the list, before the field uses them.
+            .capture_action(cx.listener(|message_box, _: &MoveUp, _window, cx| {
+                if message_box.offer.is_some() {
+                    cx.stop_propagation();
+                    message_box.choose_row(false, cx);
+                }
+            }))
+            .capture_action(cx.listener(|message_box, _: &MoveDown, _window, cx| {
+                if message_box.offer.is_some() {
+                    cx.stop_propagation();
+                    message_box.choose_row(true, cx);
+                }
+            }))
+            .capture_action(cx.listener(|message_box, _: &IndentInline, window, cx| {
+                if let Some(row) = message_box.offer.as_ref().map(|offer| offer.chosen) {
+                    cx.stop_propagation();
+                    message_box.accept(row, window, cx);
+                }
+            }))
+            .capture_action(cx.listener(|message_box, _: &Escape, _window, cx| {
+                if let Some(offer) = message_box.offer.take() {
+                    cx.stop_propagation();
+                    message_box.declined = Some(offer.range.start);
+                    cx.notify();
+                }
+            }))
             // Before the field, which would write a line break first.
-            .capture_action(cx.listener(|_, action: &Enter, _window, cx| {
+            .capture_action(cx.listener(|message_box, action: &Enter, window, cx| {
                 if !action.shift {
                     cx.stop_propagation();
+                    if let Some(row) = message_box.offer.as_ref().filter(|_| !action.secondary).map(|offer| offer.chosen) {
+                        message_box.accept(row, window, cx);
+                        return;
+                    }
                     cx.emit(MessageBoxEvent::Submitted(if action.secondary { Reading::Plain } else { Reading::Markdown }));
                 }
             }))
@@ -407,7 +575,7 @@ impl MessageBox {
 }
 
 impl Render for MessageBox {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let formats = self.limits.html;
         let drop_background = cx.theme().drop_target;
         v_flex()
@@ -437,7 +605,7 @@ impl Render for MessageBox {
             .when(self.has_images(), |el| el.child(self.attachments(cx)))
             .when(formats && self.bar_shown, |el| el.child(self.bar(cx)))
             .child(
-                h_flex().gap_1().items_end().child(self.textarea(cx)).when(formats, |el| {
+                h_flex().gap_1().items_end().child(self.textarea(window, cx)).when(formats, |el| {
                     el.child(
                         Button::new("add-image")
                             .ghost()

@@ -2144,6 +2144,74 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn a_suggestion_is_inserted_by_enter_and_the_next_enter_sends(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = connected_chat(cx, ServerLimits::default());
+        let list_is_open = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds("suggestion-0").is_some()
+        };
+        cx.simulate_input("go :rocke");
+        assert!(list_is_open(cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&chat, cx), "go 🚀");
+        assert!(!list_is_open(cx));
+        cx.simulate_input(" at 10:30");
+        assert!(!list_is_open(cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&chat, cx), "");
+        chat.read_with(cx, |chat, _| assert_eq!(chat.log.messages.len(), 1));
+
+        // Escape closes the list until another name begins; the text stays, and Enter sends it.
+        cx.simulate_input(":hea");
+        cx.simulate_keystrokes("escape r");
+        assert!(!list_is_open(cx));
+        assert_eq!(text(&chat, cx), ":hear");
+        cx.simulate_input(" :hea");
+        assert!(list_is_open(cx));
+        cx.simulate_keystrokes("escape enter");
+        chat.read_with(cx, |chat, _| assert_eq!(chat.log.messages.len(), 2));
+
+        // Down and Up go round; Tab inserts as well.
+        cx.simulate_input(":heart");
+        cx.simulate_keystrokes("down up up down tab");
+        assert_eq!(text(&chat, cx), "❤\u{fe0f}");
+    }
+
+    #[gpui::test]
+    async fn a_complete_emoji_name_is_replaced_and_ctrl_z_gives_it_back(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = connected_chat(cx, ServerLimits::default());
+        cx.simulate_input("go :rocket:");
+        cx.run_until_parked();
+        assert_eq!(text(&chat, cx), "go 🚀");
+        cx.simulate_keystrokes("ctrl-z");
+        cx.run_until_parked();
+        assert_eq!(text(&chat, cx), "go :rocket:");
+    }
+
+    #[gpui::test]
+    async fn a_user_is_suggested_by_name_and_inserted_by_a_click(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = connected_chat(cx, ServerLimits::default());
+        chat.update(cx, |chat, cx| {
+            chat.roster.update(cx, |view, _| {
+                for (session, name) in [(2, "Anna Maria"), (3, "bob")] {
+                    view.roster_mut().apply_user_state(&UserState { session: Some(session), name: Some(name.into()), ..Default::default() });
+                }
+            });
+        });
+        cx.simulate_input("@me");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("suggestion-0").is_none(), "not oneself");
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.simulate_input("ask @anna m");
+        cx.run_until_parked();
+        let row = cx.debug_bounds("suggestion-0").expect("Anna Maria is offered");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        assert_eq!(text(&chat, cx), "ask Anna Maria");
+        cx.simulate_input("!");
+        assert_eq!(text(&chat, cx), "ask Anna Maria!", "the field still has the keyboard");
+    }
+
+    #[gpui::test]
     async fn an_image_waits_and_leaves_with_the_text(cx: &mut gpui::TestAppContext) {
         let (chat, cx) = connected_chat(cx, ServerLimits::default());
         let png = crate::state::avatar_test_support::png(4, 4);
