@@ -3,7 +3,7 @@
 //! that differs from the pinned one. Mirrors the original client's own reaction, verified against source
 //! (`ServerHandler::setSslErrors`/`MainWindow::serverDisconnected`,
 //! `ServerHandler.cpp:550-593`/`MainWindow.cpp:3709-3761`): by the time this shows, the connection
-//! attempt has already failed (the TLS verifier of `net::bridge::run_connection` refused the certificate
+//! attempt has already failed (the TLS verifier of `net::connect::run_connection` refused the certificate
 //! inside the handshake, before any Mumble message) — this is a fail-fast +
 //! reconnect-after-accept design, not a paused-in-place handshake the original doesn't have either
 //! (it reconnects via its own `on_Reconnect_timeout` after `Database::setDigest`, it doesn't resume

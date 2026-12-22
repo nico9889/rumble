@@ -40,7 +40,7 @@ pub struct ChatMessage {
     /// Sender display name. `None` for server-originated messages (`actor` unset on the wire) — `ui::chat`
     /// falls back to a "Server" label for those, matching the original's `tr("Server", "message from")`.
     /// `ChatLog` has no roster access itself, so resolving a session to a name is the caller's job (see
-    /// `main.rs`'s event loop, which looks it up in `Roster` before calling [`ChatLog::push_incoming`]).
+    /// the event loop (`event_loop.rs`), which looks it up in `Roster` before calling [`ChatLog::push_incoming`]).
     pub sender_name: Option<String>,
     /// STEP 5.5: session id of the sender, when known — lets `ui::chat` make the sender's name in the
     /// message header clickable (selects them in the roster tree), mirroring the original's `clientid:`
@@ -209,7 +209,7 @@ impl ChatLog {
     /// incoming chat message goes through) instead of showing it as a single italic plain-text run —
     /// server admins often put real HTML formatting (bold, links) in a welcome message, and the
     /// original client renders it as rich text too (`Log::log`, not `Log::logHtml`... — same widget
-    /// either way). See `net::bridge::NetEvent::WelcomeText`'s doc for where this text comes from.
+    /// either way). See `net::NetEvent::WelcomeText`'s doc for where this text comes from.
     pub fn push_sanitized_system_message(&mut self, html: &str) {
         self.push_system(sanitize::sanitize(html));
     }

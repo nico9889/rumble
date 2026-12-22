@@ -502,7 +502,7 @@ impl Roster {
     }
 
     /// Raw display-name lookup, `None` for a session this port has no record of — the primitive every
-    /// name lookup in the crate (`main.rs`'s sender resolution, `ui::chat`'s/`ui::roster`'s badges and
+    /// name lookup in the crate (`event_loop.rs`'s sender resolution, `ui::chat`'s/`ui::roster`'s badges and
     /// rows) should call instead of re-deriving `self.users.get(&session).map(|u| u.name.clone())`.
     /// [`user_name`](Self::user_name) builds this module's own chat-log placeholder text on top.
     pub fn user_display_name(&self, session: u32) -> Option<&str> {

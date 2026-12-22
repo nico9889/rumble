@@ -120,18 +120,18 @@ pub struct Settings {
     /// doesn't"): the local user's own self-mute/self-deafen toggle, mirroring the original's
     /// persisted `Settings::bMute`/`bDeaf`. `ui::RosterView::new` reads these to initialize the
     /// toolbar's own state immediately (so it's correct even before any connection exists), and
-    /// `main.rs` re-sends them as part of the initial connect state once `NetEvent::ServerConnected`
+    /// `event_loop.rs` re-sends them as part of the initial connect state once `NetEvent::ServerConnected`
     /// arrives, the same way the original re-applies its saved mute/deafen state to every new
     /// connection.
     pub self_mute: bool,
     pub self_deaf: bool,
     /// STEP 9: the picked theme's registry name (`gpui_component::ThemeRegistry::themes()`'s key), or
     /// `None` to keep following the OS light/dark appearance automatically (STEP 5.1's existing
-    /// `sync_system_appearance` behavior, unchanged) — see `main.rs::apply_theme_preference`'s doc for
+    /// `sync_system_appearance` behavior, unchanged) — see `ui::settings::apply_theme_preference`'s doc for
     /// how a pinned theme interacts with that observer.
     pub theme_name: Option<String>,
     /// STEP 9: the main window's last known size/position, restored on next launch — `None` before the
-    /// first close (falls back to `main.rs`'s existing centered-on-screen default). Only ever a
+    /// first close (falls back to `ui/main_window.rs`'s existing centered-on-screen default). Only ever a
     /// `WindowGeometry` captured at close time, never a live-tracked value; see that type's own doc for
     /// why maximized/fullscreen state isn't remembered too.
     pub window_geometry: Option<WindowGeometry>,
@@ -170,10 +170,10 @@ pub struct Settings {
 #[serde(default)]
 pub struct LocalUserPrefs {
     /// Silences this user's incoming voice locally (STEP 8.1's "real" Local Mute — see
-    /// `net::bridge::ConnectionCommand::SetLocalMute`), independent of any server-side mute and of
+    /// `net::command::ConnectionCommand::SetLocalMute`), independent of any server-side mute and of
     /// `local_volume` below (muted overrides whatever volume is set, rather than the two multiplying).
     pub local_mute: bool,
-    /// Drops this user's chat messages as they arrive (`main.rs`'s `NetEvent::TextMessage` handler); the ones
+    /// Drops this user's chat messages as they arrive (`event_loop.rs`'s `NetEvent::TextMessage` handler); the ones
     /// already in the log stay.
     pub local_ignore: bool,
     /// Not used: `rumble` has no text-to-speech and nothing sets this. Saved so that the messages of this user
@@ -187,7 +187,7 @@ pub struct LocalUserPrefs {
     pub friend_name: Option<String>,
     /// Local playback gain multiplier for this user's incoming voice (STEP 8.1's "Local Volume" menu
     /// item), `1.0` = unchanged. Independent of `local_mute` — see that field's doc. Wired the same way
-    /// as Local Mute: `net::bridge::ConnectionCommand::SetLocalVolume` updates a plain `HashMap<u32,
+    /// as Local Mute: `net::command::ConnectionCommand::SetLocalVolume` updates a plain `HashMap<u32,
     /// f32>` inside `drive_connection`, consulted by `Mixer::render`/`JitterBuffer::render_into`.
     pub local_volume: f32,
 }
@@ -423,7 +423,7 @@ impl SettingsStore {
 
     /// For tests: a store rooted at an arbitrary path, so tests never touch the real per-user config
     /// directory `open()` resolves to — same rationale as `IdentityStore::at`. `pub(crate)` (not
-    /// private): `main.rs`'s own window-level test needs this too, now that `RumbleWindow`'s PTT
+    /// private): `ui/main_window.rs`'s own window-level test needs this too, now that `RumbleWindow`'s PTT
     /// handling reads `SettingsStore` on every keystroke (STEP 7.1).
     #[cfg(test)]
     pub(crate) fn at(path: PathBuf) -> Self {
@@ -778,7 +778,7 @@ impl SettingsStore {
     }
 
     /// STEP 9: captures the main window's current size/position — called once, right before the window
-    /// actually closes (`main.rs`'s `on_window_should_close` hook), not on every resize/move.
+    /// actually closes (`ui/main_window.rs`'s `on_window_should_close` hook), not on every resize/move.
     pub fn set_window_geometry(&mut self, geometry: WindowGeometry) {
         self.settings.window_geometry = Some(geometry);
         self.changed();

@@ -51,7 +51,7 @@ pub enum ConnectionState {
 impl ConnectionState {
     /// Folds one [`NetEvent`] into the next connection state. Roster-shaped events (`ChannelState` and
     /// friends) don't affect connection state — that's `Roster::apply_*`'s job, driven separately from
-    /// the same event stream (see `main.rs`).
+    /// the same event stream (see `event_loop.rs`).
     pub fn apply(&mut self, event: &NetEvent) {
         match event {
             NetEvent::ServerConnected { .. } => *self = ConnectionState::Connected,

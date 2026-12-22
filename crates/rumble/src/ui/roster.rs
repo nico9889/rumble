@@ -149,7 +149,7 @@ pub(crate) fn roster_nav(
 }
 
 /// Owns the roster plus the UI-only state (collapse/selection/self-mute-deaf toolbar display) that must
-/// survive a `Roster` refresh — `main.rs` folds every `NetEvent` into `roster_mut()` and plays whatever
+/// survive a `Roster` refresh — `event_loop.rs` folds every `NetEvent` into `roster_mut()` and plays whatever
 /// sounds come back; this view only ever reads the roster to render, never folds server events itself.
 /// The one exception is the mute/deafen toolbar: per the original client, `SelfMute`/`SelfUnmute`/
 /// `SelfDeaf`/`SelfUndeaf` are never emitted from the server's `UserState` echo — they fire optimistically
@@ -179,7 +179,7 @@ pub struct RosterView {
     /// STEP 8.1: the chat log, for local echo of a private/arbitrary-channel message sent via a
     /// context-menu action (`ui::roster_actions`) — `None` until `set_chat` wires it in, since
     /// `ChatView` itself is constructed *after* `RosterView` (it takes an `Entity<RosterView>`, see
-    /// `main.rs`'s `RumbleWindow::new`) and can't be a constructor parameter here without a cycle.
+    /// `ui/main_window.rs`'s `RumbleWindow::new`) and can't be a constructor parameter here without a cycle.
     chat: Option<Entity<ChatView>>,
     /// STEP 8.1: Local Mute/Ignore/Ignore TTS/Nickname/Volume for a certificate-less (anonymous) user,
     /// who has no `cert_hash` to key `state::Settings::local_user_prefs` under — kept in-memory only for
@@ -282,7 +282,7 @@ impl RosterView {
     /// Bugfix: `self_mute`/`self_deaf` seed the toolbar's initial state from `state::Settings` (the
     /// caller's job to read — this type has no `cx` of its own) so a persisted mute survives a
     /// restart, matching the original client's own `bMute`/`bDeaf`. The *server* doesn't learn about
-    /// this until an actual connection sends it (`main.rs`'s `NetEvent::ServerConnected` handler).
+    /// this until an actual connection sends it (`event_loop.rs`'s `NetEvent::ServerConnected` handler).
     pub fn new(net: Rc<NetworkBridge>, sound_engine: Rc<Option<SoundEngine>>, self_mute: bool, self_deaf: bool, cx: &mut Context<Self>) -> Self {
         Self {
             roster: Roster::default(),
@@ -390,7 +390,7 @@ impl RosterView {
     }
 
     /// STEP 8.1: wires in the `ChatView` entity for outgoing private/arbitrary-channel message local
-    /// echo — called once from `main.rs`'s `RumbleWindow::new`, right after `ChatView` is constructed
+    /// echo — called once from `ui/main_window.rs`'s `RumbleWindow::new`, right after `ChatView` is constructed
     /// (see `chat`'s own field doc for why this can't just be a constructor parameter).
     pub fn set_chat(&mut self, chat: Entity<ChatView>) {
         self.chat = Some(chat);
@@ -398,7 +398,7 @@ impl RosterView {
 
     /// STEP 8.1: read-only access for `ui::roster_actions`'s private/channel message dialogs — `None`
     /// only in the `#[cfg(test)]` construction path that never calls `set_chat` (there's no window to
-    /// send a message from in that test), never during real app use (`main.rs` always wires it before
+    /// send a message from in that test), never during real app use (`ui/main_window.rs` always wires it before
     /// the window can render, let alone a user right-click it).
     pub(crate) fn chat_entity(&self) -> Option<&Entity<ChatView>> {
         self.chat.as_ref()
@@ -546,7 +546,7 @@ impl RosterView {
     /// STEP 8.1: re-applies this user's persisted Local Mute/Volume to the network thread's per-session
     /// state. Needed because `drive_connection` resets both on every reconnect (a session id is only
     /// valid for the connection it was assigned in) while `state::Settings::local_user_prefs` (keyed by
-    /// certificate hash) persists across them — called from `main.rs`'s event loop whenever a
+    /// certificate hash) persists across them — called from the event loop (`event_loop.rs`) whenever a
     /// `UserState` carrying a `hash` is folded. A cheap no-op if nothing's actually changed (both
     /// `ConnectionCommand`s just overwrite/no-op the same already-correct value in `drive_connection`).
     pub fn reapply_local_prefs(&self, cx: &App, session: u32) {
@@ -558,7 +558,7 @@ impl RosterView {
     }
 
     /// Forgets this view's per-session state for a departed user (upstream Mumble PR #7402: the server
-    /// recycles session ids) — called from `main.rs`'s `NetEvent::UserRemove` handler.
+    /// recycles session ids) — called from `event_loop.rs`'s `NetEvent::UserRemove` handler.
     pub fn forget_session(&mut self, session: u32) {
         forget_session(session, &mut self.session_only_prefs, &mut self.selected);
     }
@@ -583,7 +583,7 @@ impl RosterView {
         &self.roster
     }
 
-    /// Bugfix: read access for `main.rs`'s `NetEvent::ServerConnected` handler, which re-sends the
+    /// Bugfix: read access for `event_loop.rs`'s `NetEvent::ServerConnected` handler, which re-sends the
     /// toolbar's current mute/deafen state to a freshly connected server — see `Settings::self_mute`'s
     /// doc for why this needs re-sending at all (the server has no memory of a previous session).
     pub fn self_mute(&self) -> bool {
@@ -757,7 +757,7 @@ impl RosterView {
     /// unmuting while deafened clears *both* flags and plays `SelfUndeaf` (not `SelfUnmute`); unmuting
     /// otherwise just clears mute; muting never touches the deafen flag.
     ///
-    /// `pub(crate)` (STEP 9): also called from `main.rs`'s `ShortcutAction::MuteSelf` dispatch, not just
+    /// `pub(crate)` (STEP 9): also called from `ui/main_window.rs`'s `ShortcutAction::MuteSelf` dispatch, not just
     /// the toolbar button below.
     pub(crate) fn toggle_self_mute(&mut self, cx: &mut App) {
         if self.self_mute {
@@ -785,7 +785,7 @@ impl RosterView {
     /// undeafening only clears the deafen flag — the original does *not* auto-unmute, so a still-muted
     /// user stays muted after undeafening and needs a separate mute-button click to unmute.
     ///
-    /// `pub(crate)` (STEP 9): also called from `main.rs`'s `ShortcutAction::DeafenSelf` dispatch, not
+    /// `pub(crate)` (STEP 9): also called from `ui/main_window.rs`'s `ShortcutAction::DeafenSelf` dispatch, not
     /// just the toolbar button below.
     pub(crate) fn toggle_self_deaf(&mut self, cx: &mut App) {
         if self.self_deaf {

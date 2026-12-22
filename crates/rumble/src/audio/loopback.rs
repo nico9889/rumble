@@ -5,7 +5,7 @@
 //! independent: it only touches [`crate::audio::VoiceEndpoints`] (the same capture/playback rings
 //! `audio::AudioController` already owns), never anything in `net::`, so it can run from the Settings
 //! window — or a future first-run wizard — with no server connection at all. See
-//! `net::bridge::command_loop`'s own pump timer, the one caller, for how this is driven without a
+//! `net::command_loop`'s own pump timer, the one caller, for how this is driven without a
 //! dedicated thread of its own (piggybacking the network thread's existing Tokio runtime, since that
 //! thread already owns the same `VoiceEndpoints` handle every real connection uses).
 //!
@@ -29,7 +29,7 @@
 //! **Mutual exclusion with a live connection**: both this controller and a connection's own
 //! `net::voice::VoicePath` pump want the *same* physical capture ring (one `rtrb` consumer) and
 //! playback ring (one producer) — running both at once would split a single stream of mic samples
-//! between two independent consumers, corrupting both. `net::bridge` treats them as mutually
+//! between two independent consumers, corrupting both. The network thread treats them as mutually
 //! exclusive instead: while the test runs ([`crate::audio::VoiceEndpoints::echo_test`]), a connection sends
 //! nothing of the microphone and plays nobody, whose audio waits in its own jitter buffer.
 
@@ -112,7 +112,7 @@ struct Pending {
 /// DSP/VAD configuration [`LoopbackController::new`]/[`LoopbackController::update_dsp`] need from the
 /// live `net::voice::VoiceOptions` — expressed in `audio::`-only primitives rather than taking
 /// `VoiceOptions` (or `net::voice::TransmitMode`) directly, so this module stays free of any `net::`
-/// dependency (see the module doc's "deliberately connection-independent" note). `net::bridge` does the
+/// dependency (see the module doc's "deliberately connection-independent" note). `net::command_loop` does the
 /// one-line field-by-field translation at its two call sites instead.
 #[derive(Debug, Clone, Copy)]
 pub struct LoopbackDspOptions {
@@ -139,7 +139,7 @@ fn build_vad(voice_activation_enabled: bool) -> Option<Vad> {
 }
 
 /// Owns everything the loopback path needs beyond the shared `VoiceEndpoints` rings — one instance,
-/// built lazily by `net::bridge::command_loop` the first time loopback is enabled and dropped when
+/// built lazily by `net::command_loop` the first time loopback is enabled and dropped when
 /// it's disabled again (cheap: no device I/O, only buffers — same "rebuild is cheap" precedent
 /// `net::voice::VoicePath::update_options` already established for its own `DspStage`).
 pub struct LoopbackController {
@@ -251,11 +251,11 @@ impl LoopbackController {
         }
     }
 
-    /// One pump tick (`net::bridge::command_loop`'s loopback timer, same `FRAME_MS` cadence as a live
+    /// One pump tick (`net::command_loop`'s loopback timer, same `FRAME_MS` cadence as a live
     /// connection's own voice pump): drains whatever whole 20ms frames the capture ring has ready,
     /// DSPs each one, rolls the loss/delay decision per frame, flushes whatever pending frames have
     /// reached their virtual arrival time into the jitter buffer, then renders one block back out to
-    /// `playback` — mirroring `net::bridge::drive_connection`'s own "skip the render if there's not
+    /// `playback` — mirroring `net::connection::drive_connection`'s own "skip the render if there's not
     /// room for a whole block" pacing (`audio::playback`'s module doc: the ring's own fill level is
     /// the playback device's consumption clock). `output` is the output volume.
     pub fn tick(&mut self, capture: &mut rtrb::Consumer<i16>, playback: &mut rtrb::Producer<f32>, options: LoopbackOptions, output: f32, now: Instant) {

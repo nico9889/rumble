@@ -738,7 +738,7 @@ impl NotSent {
 }
 
 impl ChatView {
-    /// Notification sounds for incoming messages are triggered centrally by `main.rs`'s event loop
+    /// Notification sounds for incoming messages are triggered centrally by the event loop (`event_loop.rs`)
     /// (mirroring `NetEvent::TextMessage` straight into `state::ChatLog::push_incoming`'s returned
     /// `SoundEvent`) — unlike `RosterView`'s mute/deafen toolbar, nothing in this view plays a sound
     /// from a local, non-network-driven action, so it has no need for its own `SoundEngine` handle.
@@ -991,7 +991,7 @@ impl ChatView {
     }
 
     /// STEP 8.1: the log context menu's "Clear" — see `state::ChatLog::clear`'s doc for why this needs
-    /// no confirmation. Also ends the selection. `pub(crate)` for the `ClearLog` shortcut (`main.rs`).
+    /// no confirmation. Also ends the selection. `pub(crate)` for the `ClearLog` shortcut (`ui/main_window.rs`).
     pub(crate) fn clear_log(&mut self, cx: &mut Context<Self>) {
         self.log.clear();
         self.selection.clear();
@@ -1583,9 +1583,9 @@ fn render_list(rows: &mut Rows, list: &List, base_style: &TextStyle, look: Messa
     // no percentage width) already sizes correctly from an unstyled child stretching to the column's
     // resolved width (see this module's `v_flex`/`h_flex` conventions) and never needed `min_w_0()` at
     // all; adding it anyway, *and* adding it to the row as well as the column, made every bubble
-    // collapse to the same near-minimum width regardless of content once nested under `main.rs`'s real
+    // collapse to the same near-minimum width regardless of content once nested under `ui/main_window.rs`'s real
     // `h_resizable` roster/chat split (never caught by `ui::chat`'s own tests, which exercise `ChatView`
-    // in isolation — `main.rs`'s `full_window_long_list_message_bubble_is_wider_than_a_short_message` is
+    // in isolation — `ui/main_window.rs`'s `full_window_long_list_message_bubble_is_wider_than_a_short_message` is
     // what actually caught it). Bisected down to exactly this: `min_w_0()` belongs only on the single
     // element that carries `flex_1()`, nowhere else.
     v_flex()
@@ -2024,7 +2024,7 @@ mod tests {
     /// strictly increasing bubble widths (rules out "collapsed to minimum"), and the longest — long
     /// enough that its natural unwrapped width exceeds the cap — must land at (not past) `max_w_1_2()`
     /// (50% of the chat panel, rules out "overflows the bubble" and "no cap at all"). This exercises
-    /// `ChatView` in isolation (no `h_resizable` split) — see `main.rs`'s
+    /// `ChatView` in isolation (no `h_resizable` split) — see `ui/main_window.rs`'s
     /// `full_window_long_list_message_bubble_is_wider_than_a_short_message` for the faithful
     /// full-window version, which is what actually caught the collapse-to-minimum regression this test
     /// alone missed.
