@@ -2003,7 +2003,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             ban_questions.refused();
                         }
                         if permission_denied.permission == Some(Permissions::WRITE.bits()) {
-                            rules_questions.refused();
+                            rules_questions.refused(permission_denied.channel_id);
                         }
                         let _ = events.send(NetEvent::PermissionDenied(permission_denied)).await;
                     }

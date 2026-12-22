@@ -349,9 +349,10 @@ impl RulesQuestions {
         question(channel_id)
     }
 
-    /// The server does not let this user do it: the change is off.
-    pub fn refused(&mut self) {
-        self.0 = None;
+    /// The server does not let this user write in `channel_id`: a change there is off. The message can be about anything
+    /// done in that channel, but it always names the channel; one that does not counts for all of them.
+    pub fn refused(&mut self, channel_id: Option<u32>) {
+        self.0.take_if(|(asked, _)| channel_id.is_none_or(|refused| refused == *asked));
     }
 
     /// What to tell the user, or what to send: the change, and then the question what became of it.
@@ -532,9 +533,17 @@ mod tests {
         questions.change(3, replace());
         assert_eq!(questions.answered(known.to_message()), Err([new.to_message(), question(3)]));
 
+        // Something else was refused, in another channel.
+        questions.change(3, replace());
+        questions.refused(Some(4));
+        assert_eq!(questions.answered(known.to_message()), Err([new.to_message(), question(3)]));
+
         // Neither a refused change nor one that nobody waits for any more is made later.
         questions.change(3, replace());
-        questions.refused();
+        questions.refused(Some(3));
+        assert_eq!(questions.answered(known.to_message()), Ok(RulesAnswer::Present(known.clone())));
+        questions.change(3, replace());
+        questions.refused(None);
         assert_eq!(questions.answered(known.to_message()), Ok(RulesAnswer::Present(known.clone())));
         questions.change(3, replace());
         questions.ask(3);
