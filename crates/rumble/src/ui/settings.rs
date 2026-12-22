@@ -54,16 +54,18 @@ use crate::audio::{self, AudioController};
 use crate::identity::{self, IdentityStore, StoredIdentity};
 use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::{Favorite, FavoritesStore};
-use crate::state::{KeyCombo, ShortcutAction, SettingsStore};
+use crate::state::{KeyCombo, KeyOwner, ShortcutAction, SettingsStore};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
+use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
 use crate::ui::vu_meter::VuMeter;
+use crate::ui::RosterView;
 
 type SettingsWindowState = SingleWindow<SettingsWindow, Root>;
 
 /// Opens the settings window, or brings it to the front if already open — the one entry point
 /// `ui::app_menu`'s new "Settings..." item calls into.
-pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, cx: &mut App) {
+pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, roster: Entity<RosterView>, cx: &mut App) {
     if SettingsWindowState::is_opening(cx) || SettingsWindowState::update_open(cx, |_, window, _cx| window.activate_window()) {
         return;
     }
@@ -78,7 +80,7 @@ pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<A
             ..Default::default()
         },
         move |window, cx| {
-            let settings_window = cx.new(|cx| SettingsWindow::new(net_bridge.clone(), audio_controller.clone(), window, cx));
+            let settings_window = cx.new(|cx| SettingsWindow::new(net_bridge.clone(), audio_controller.clone(), roster.clone(), window, cx));
             cx.new(|cx| Root::new(settings_window, window, cx))
         },
     );
@@ -86,6 +88,8 @@ pub fn open(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<A
 
 struct SettingsWindow {
     net_bridge: Rc<NetworkBridge>,
+    /// The users and channels to choose from for a key.
+    roster: Entity<RosterView>,
     audio_controller: Option<Rc<RefCell<AudioController>>>,
     identity_store: Option<IdentityStore>,
     identities: Vec<StoredIdentity>,
@@ -128,10 +132,11 @@ struct SettingsWindow {
     /// (`load_user_themes` above is itself only ever called once, at construction).
     theme_bundled: Vec<SharedString>,
     theme_user: Vec<SharedString>,
+    _settings_subscription: Subscription,
 }
 
 impl SettingsWindow {
-    fn new(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(net_bridge: Rc<NetworkBridge>, audio_controller: Option<Rc<RefCell<AudioController>>>, roster: Entity<RosterView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // STEP 9 follow-up: re-scans the user themes folder every time this window opens, so a theme
         // dropped in since the last time Settings was open (or since startup) shows up on the Appearance
         // page without needing to restart the app — see `load_user_themes`'s own doc.
@@ -199,8 +204,17 @@ impl SettingsWindow {
             }
         }
 
+        // A key can also lose its action, or get one, in the dialog for the keys of users and channels.
+        let settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
+            for action in ShortcutAction::ALL {
+                this.sync_shortcut_capture(action, cx);
+            }
+            cx.notify();
+        });
+
         Self {
             net_bridge,
+            roster,
             audio_controller,
             identity_store,
             identities,
@@ -212,6 +226,7 @@ impl SettingsWindow {
             last_error,
             theme_bundled,
             theme_user,
+            _settings_subscription: settings_subscription,
         }
     }
 
@@ -260,29 +275,26 @@ fn make_shortcut_on_change(action: ShortcutAction, entity: Entity<SettingsWindow
             cx.global_mut::<SettingsStore>().unbind_shortcut(action);
             return;
         }
-        let shortcuts = cx.global::<SettingsStore>().settings().shortcuts.clone();
-        let conflict = shortcuts.iter().find(|(&other, existing)| other != action && **existing == combo).map(|(&other, _)| other);
-
+        let store = cx.global::<SettingsStore>();
+        let conflict = store.key_owner(&combo).filter(|owner| *owner != KeyOwner::Shortcut(action));
         let Some(other) = conflict else {
             cx.global_mut::<SettingsStore>().bind_shortcut(action, combo);
             return;
         };
 
+        let other_label = store.key_owner_label(other);
         let combo_label = format_combo(&combo);
-        let entity_for_ok = entity.clone();
         let entity_for_cancel = entity.clone();
         window.open_alert_dialog(cx, move |alert, _window, _cx| {
             let combo = combo.clone();
-            let entity_for_ok = entity_for_ok.clone();
             let entity_for_cancel = entity_for_cancel.clone();
             alert
                 .confirm()
                 .title("Shortcut already in use")
-                .description(format!("{combo_label} is already bound to \"{}\". Reassign it to \"{}\"?", other.label(), action.label()))
+                .description(format!("{combo_label} is already bound to \"{}\". Reassign it to \"{}\"?", other_label, action.label()))
                 .on_ok(move |_, _window, cx| {
-                    cx.global_mut::<SettingsStore>().unbind_shortcut(other);
+                    cx.global_mut::<SettingsStore>().free_key(other);
                     cx.global_mut::<SettingsStore>().bind_shortcut(action, combo.clone());
-                    entity_for_ok.update(cx, |this, cx| this.sync_shortcut_capture(other, cx));
                     true
                 })
                 .on_cancel(move |_, _window, cx| {
@@ -1126,6 +1138,17 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
         .description("Also while someone whispers to you. Each listened channel has its own volume in its menu, too."),
     );
 
+    let whisper_group = SettingGroup::new().title("Whispers").item(
+        SettingItem::new(
+            "Whispers only from friends",
+            SettingField::switch(|cx: &App| cx.global::<SettingsStore>().settings().voice_options.whispers_only_from_friends, {
+                let net_bridge = net_bridge.clone();
+                move |enabled: bool, cx: &mut App| update_voice_options(&net_bridge, cx, |o| o.whispers_only_from_friends = enabled)
+            }),
+        )
+        .description("You do not hear the whispers of anybody else. Shouts to your channel are always heard."),
+    );
+
     let quality_group = SettingGroup::new()
         .title("Quality & latency")
         .item(quality_preset_field(net_bridge.clone()))
@@ -1189,6 +1212,7 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
         .group(transmit_group)
         .group(priority_group)
         .group(listening_group)
+        .group(whisper_group)
         .group(quality_group)
         .group(processing_group)
         .group(playback_group)
@@ -1300,7 +1324,7 @@ fn voice_icon() -> Icon {
 /// the action set is still small (see PLAN.md's STEP 9 entry for why it was scoped to seven actions; STEP 9.8 added "Clear chat log").
 /// Capturing a combo already bound to a different action doesn't happen inline here — see
 /// `make_shortcut_on_change`'s doc for the confirm-and-reassign flow.
-fn shortcuts_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, _cx: &App) -> SettingPage {
+fn shortcuts_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
     // UX-04 (STEP 9.5, review F04d/F27): the instructions are said once for the group instead of on every
     // row, together with the window-focus limit (no global shortcuts yet, PLAN.md STEP 12).
     let mut group = SettingGroup::new().title("Key bindings").description(
@@ -1311,7 +1335,39 @@ fn shortcuts_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, _cx: &
         group = group.item(SettingItem::new(action.label(), SettingField::render(move |_options, _window, _cx| capture.clone())));
     }
 
-    SettingPage::new("Shortcuts").icon(shortcuts_icon()).group(group)
+    SettingPage::new("Shortcuts").icon(shortcuts_icon()).group(group).group(target_keys_group(this, cx))
+}
+
+/// The keys that whisper, shout, listen and join.
+fn target_keys_group(this: &SettingsWindow, cx: &App) -> SettingGroup {
+    let keys = &cx.global::<SettingsStore>().settings().target_keys;
+    let mut group = SettingGroup::new().title("Users and channels").description("Keys to whisper to users, shout to a channel, listen to one or join it.");
+    for (index, key) in keys.iter().enumerate() {
+        let (roster, combo) = (this.roster.clone(), format_combo(&key.combo));
+        let buttons = SettingField::render(move |_, _, cx| {
+            let roster = roster.clone();
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().px_2().py_1().rounded_md().border_1().border_color(cx.theme().border).bg(cx.theme().muted).text_sm().child(combo.clone()))
+                .child(Button::new(("edit-key", index)).small().label("Edit…").on_click(move |_, window, cx| {
+                    open_target_key_dialog(Start::Edit(index), roster.clone(), window, cx);
+                }))
+                .child(Button::new(("remove-key", index)).small().ghost().label("Remove").on_click(move |_, _, cx| {
+                    cx.global_mut::<SettingsStore>().remove_target_key(index);
+                }))
+        });
+        let item = SettingItem::new(key.action.label(), buttons);
+        group = group.item(match key.action.server() {
+            Some(server) => item.description(format!("On {server}")),
+            None => item,
+        });
+    }
+    let roster = this.roster.clone();
+    group.item(SettingItem::render(move |_, _, _| {
+        let roster = roster.clone();
+        h_flex().child(Button::new("add-key").small().label("Add…").on_click(move |_, window, cx| open_target_key_dialog(Start::New, roster.clone(), window, cx)))
+    }))
 }
 
 /// No `IconName` variant covers a keyboard/shortcuts concept (checked against the full enum, same as

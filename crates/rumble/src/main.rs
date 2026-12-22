@@ -33,7 +33,7 @@ use net::{NetEvent, NetworkBridge, TransmitMode};
 #[cfg(test)]
 use net::VoiceOptions;
 use sound::{SoundEngine, SoundEvent};
-use state::{ConnectionState, RosterEvent, ShortcutAction, TriggerKind};
+use state::{ChannelChoice, ConnectionState, RosterEvent, ShortcutAction, SpeechTarget, TargetAction, TriggerKind};
 use ui::{ChatView, RosterView, assets::Assets};
 
 /// STEP 9: `ShortcutAction::CycleTransmitMode` walks this fixed order, matching the top-to-bottom order
@@ -91,6 +91,11 @@ struct RumbleWindow {
     sound_engine: Rc<Option<SoundEngine>>,
     /// The `Hold` shortcuts engaged now, with the key that ends each.
     held: BTreeMap<ShortcutAction, String>,
+    /// The whisper and shout keys held now, and whom each is for.
+    held_speech: Vec<(String, SpeechTarget)>,
+    /// Has the focus while nothing else in the window does. Without any, gpui gives the keys to nobody, and no shortcut
+    /// would work until the first click.
+    idle_focus: gpui::FocusHandle,
     /// UX-03 (STEP 9.5): the OS window title last set, so `render` only calls `set_window_title` on change.
     window_title: String,
     /// Keeps the system-appearance observer (see `new`) alive for the window's lifetime — dropping a
@@ -123,11 +128,15 @@ impl RumbleWindow {
         });
         // A key let go of in another window never says so here: without this, the user would keep talking, or stay
         // muted, without knowing.
+        let idle_focus = cx.focus_handle();
+        idle_focus.focus(window, cx);
+        let focus_subscription = cx.on_focus_lost(window, |this, window, cx| this.idle_focus.focus(window, cx));
         let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 for action in std::mem::take(&mut this.held).into_keys() {
                     this.release_shortcut(action, cx);
                 }
+                this.release_speech(|_| true, cx);
             }
         });
         // UX-03 (STEP 9.5): the title bar shows `ui::connection_status`, which other windows also change.
@@ -151,8 +160,10 @@ impl RumbleWindow {
             sound_engine,
             app_menu_bar,
             held: BTreeMap::new(),
+            held_speech: Vec::new(),
+            idle_focus,
             window_title: String::new(),
-            _subscriptions: vec![activation_subscription, appearance_subscription, status_subscription, roster_subscription, settings_subscription, details_subscription],
+            _subscriptions: vec![focus_subscription, activation_subscription, appearance_subscription, status_subscription, roster_subscription, settings_subscription, details_subscription],
         }
     }
 
@@ -166,9 +177,7 @@ impl RumbleWindow {
         match action {
             ShortcutAction::PushToTalk => {
                 self.net_bridge.set_push_to_talk(true);
-                if let Some(engine) = self.sound_engine.as_ref() {
-                    engine.play(SoundEvent::PttOn);
-                }
+                self.play(SoundEvent::PttOn);
             }
             ShortcutAction::MuteSelf => {
                 self.roster.update(cx, |view, cx| view.toggle_self_mute(cx));
@@ -198,6 +207,60 @@ impl RumbleWindow {
         }
     }
 
+    /// The key-down edge of a key for users and channels.
+    fn fire_target_key(&mut self, key: String, action: TargetAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            TargetAction::Speak(target) => {
+                self.held_speech.push((key, target));
+                self.play(SoundEvent::PttOn);
+                self.tell_speech_targets(cx);
+            }
+            TargetAction::Listen(channel) => {
+                if let Some(channel_id) = self.channel_of(&channel, window, cx) {
+                    let listening = self.roster.read(cx).roster().is_listening_to(channel_id);
+                    self.net_bridge.toggle_channel_listening(channel_id, !listening);
+                }
+            }
+            TargetAction::Join(channel) => {
+                if let Some(channel_id) = self.channel_of(&channel, window, cx) {
+                    self.net_bridge.move_to_channel(channel_id);
+                }
+            }
+        }
+    }
+
+    /// The channel of a key on the present connection. Says so if this server does not have it; without a connection it is
+    /// plain why nothing happens.
+    fn channel_of(&self, channel: &ChannelChoice, window: &mut Window, cx: &mut Context<Self>) -> Option<u32> {
+        let server = ui::connection_status::connected_server_key(cx)?;
+        let found = channel.resolve(self.roster.read(cx).roster(), &server);
+        if found.is_none() {
+            window.push_notification(Notification::new().message("This server does not have the channel of this key."), cx);
+        }
+        found
+    }
+
+    /// Ends the whispers and shouts whose key is `ended`.
+    fn release_speech(&mut self, ended: impl Fn(&str) -> bool, cx: &mut Context<Self>) {
+        let held = self.held_speech.len();
+        self.held_speech.retain(|(key, _)| !ended(key));
+        if self.held_speech.len() < held {
+            self.play(SoundEvent::PttOff);
+            self.tell_speech_targets(cx);
+        }
+    }
+
+    fn tell_speech_targets(&self, cx: &mut Context<Self>) {
+        let targets = self.held_speech.iter().map(|(_, target)| target.clone()).collect();
+        self.roster.update(cx, |view, cx| view.speak_to(targets, cx));
+    }
+
+    fn play(&self, sound: SoundEvent) {
+        if let Some(engine) = self.sound_engine.as_ref() {
+            engine.play(sound);
+        }
+    }
+
     fn set_push_to_mute(&mut self, held: bool, cx: &mut Context<Self>) {
         self.net_bridge.set_push_to_mute(held);
         self.roster.update(cx, |view, cx| view.set_push_to_mute(held, cx));
@@ -219,9 +282,7 @@ impl RumbleWindow {
         match action {
             ShortcutAction::PushToTalk => {
                 self.net_bridge.set_push_to_talk(false);
-                if let Some(engine) = self.sound_engine.as_ref() {
-                    engine.play(SoundEvent::PttOff);
-                }
+                self.play(SoundEvent::PttOff);
             }
             ShortcutAction::PushToMute => self.set_push_to_mute(false, cx),
             ShortcutAction::MuteSelf
@@ -314,6 +375,12 @@ impl Render for RumbleWindow {
                         this.fire_shortcut(action, window, cx);
                     }
                 }
+                let target_keys = cx.global::<state::SettingsStore>().settings().target_keys.clone();
+                for state::TargetKey { combo, action } in target_keys {
+                    if combo.matches(&event.keystroke) && (!composing || fires_while_composing(&combo)) {
+                        this.fire_target_key(combo.key, action, window, cx);
+                    }
+                }
             }))
             // The end of a `Hold` action never starts anything, so it is processed while composing too. Only the key
             // counts, not its modifiers: they may be let go of first.
@@ -322,7 +389,10 @@ impl Render for RumbleWindow {
                 for (action, _) in ended.collect::<Vec<_>>() {
                     this.release_shortcut(action, cx);
                 }
+                this.release_speech(|key| *key == event.keystroke.key, cx);
             }))
+            // Not the whole window: a click anywhere would take the focus away from the message being written.
+            .child(div().absolute().size_0().track_focus(&self.idle_focus))
             .child(
                 TitleBar::new()
                     // The title bar's own close button (client-side decorations, e.g. GNOME on Wayland)
@@ -1386,6 +1456,60 @@ mod tests {
         cx.update(|_window, cx| cx.global_mut::<state::SettingsStore>().set_confirm_quit_while_connected(false));
         let may_close = cx.update(|window, cx| close_requested(&rumble_window, &net_bridge, window, cx));
         assert!(may_close, "connected with the prompt turned off: the window closes at once");
+    }
+
+    #[gpui::test]
+    async fn a_whisper_key_reaches_the_selection_and_ends_with_the_focus(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(crate::ui::init);
+        let settings_dir = TestSettingsDir::new();
+        cx.update(|cx| {
+            let mut store = state::SettingsStore::at(settings_dir.path.join("settings.toml"));
+            let action = TargetAction::Speak(SpeechTarget::Selected);
+            store.save_target_key(None, state::TargetKey { combo: state::KeyCombo::bare("f7"), action });
+            cx.set_global(store);
+        });
+        let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
+        let holder: Rc<RefCell<Option<Entity<RosterView>>>> = Rc::default();
+        let (_root_view, cx) = {
+            let holder = holder.clone();
+            cx.add_window_view(move |window, cx| {
+                let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), Rc::new(None), false, false, cx));
+                roster.update(cx, |view, _cx| {
+                    view.roster_mut().my_session = Some(1);
+                    for (session, name) in [(1, "me"), (2, "Anna"), (3, "Bob")] {
+                        view.roster_mut().apply_user_state(&UserState { session: Some(session), name: Some(name.into()), channel_id: Some(0), ..Default::default() });
+                    }
+                    view.select(state::RowKind::User(2));
+                });
+                *holder.borrow_mut() = Some(roster.clone());
+                let app_menu_bar = AppMenuBar::new(cx);
+                let rumble_window = cx.new(|cx| RumbleWindow::new(window, cx, roster, net_bridge.clone(), Rc::new(None), app_menu_bar));
+                Root::new(rumble_window, window, cx)
+            })
+        };
+        let roster = holder.borrow_mut().take().unwrap();
+        let users = |cx: &mut gpui::VisualTestContext| roster.read_with(cx, |view, _| view.reach().map(|reach| reach.users.clone()));
+        let bounds = cx.debug_bounds("chat-input").expect("chat-input element should have rendered bounds");
+        let f7 = || gpui::Keystroke::parse("f7").unwrap();
+
+        cx.simulate_event(gpui::KeyDownEvent { keystroke: f7(), is_held: false, prefer_character_input: false });
+        assert_eq!(users(cx), Some(vec!["Anna".to_string()]), "nothing was clicked since the start");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        roster.update(cx, |view, cx| {
+            view.select(state::RowKind::User(3));
+            cx.notify();
+        });
+        assert_eq!(users(cx), Some(vec!["Bob".to_string()]), "the selection has changed while the key is held");
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: f7() });
+        assert_eq!(users(cx), None);
+
+        cx.simulate_event(gpui::KeyDownEvent { keystroke: f7(), is_held: false, prefer_character_input: false });
+        assert!(users(cx).is_some());
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.deactivate_window();
+        assert_eq!(users(cx), None, "the key may be let go of in another window");
     }
 
     /// UX-04 (STEP 9.5) regression test: a shortcut on a function key (push-to-talk's default, F8, is one) must

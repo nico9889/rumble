@@ -17,7 +17,7 @@ use gpui_component::{v_flex, WindowExt};
 use crate::audio::levels::MAX_VOLUME;
 use crate::net::listening::MIN_LISTENING_VOLUME;
 use crate::net::{NetworkBridge, UserContent};
-use crate::state::{LocalUserPrefs, RowKind};
+use crate::state::{ChannelChoice, LocalUserPrefs, RowKind, SavedUser};
 use crate::ui::ban_dialog::open_ban_dialog;
 use crate::ui::access_rules::open_access_rules;
 use crate::ui::channel_dialog::{open_channel_dialog, open_remove_dialog, Purpose};
@@ -26,7 +26,8 @@ use crate::ui::message_dialog::{open_message_dialog, Recipient};
 use crate::ui::pick_image::{pick_image, room_for_image};
 use crate::ui::roster::PermissionsChanged;
 use crate::ui::roster_menu::{self, ChannelEntry, ListenerEntry, ModerationEntry, UserEntry, UserMenu};
-use crate::ui::{percent_text, RosterView};
+use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
+use crate::ui::{connection_status, percent_text, RosterView};
 
 /// Builds the context menu of the user `session`, and builds it again when the server's answer about permissions
 /// changes what it should show.
@@ -144,6 +145,11 @@ fn user_item(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge
             let friend_name = (!prefs.is_friend()).then(|| name.clone());
             let prefs = LocalUserPrefs { friend_name, ..prefs.clone() };
             view.update(cx, |view, cx| view.set_local_prefs(cx, session, cert_hash.as_deref(), prefs));
+        }),
+        UserEntry::WhisperKey => PopupMenuItem::new("Whisper key…").on_click(move |_, window, cx| {
+            if let Some(cert_hash) = cert_hash.clone() {
+                open_target_key_dialog(Start::WhisperTo(SavedUser { cert_hash, name: name.clone() }), view.clone(), window, cx);
+            }
         }),
         UserEntry::JoinTheirChannel => {
             PopupMenuItem::new("Join their channel").on_click(move |_, _window, _cx| net.move_to_channel(channel_id))
@@ -312,6 +318,11 @@ fn channel_item(entry: ChannelEntry, view: &Entity<RosterView>, net: &Rc<Network
         }
         ChannelEntry::SendMessage => PopupMenuItem::new("Send message…").on_click(move |_, window, cx| {
             open_message_dialog(window, cx, Recipient::Channel(channel_id), view.clone(), net.clone());
+        }),
+        ChannelEntry::ShoutKey => PopupMenuItem::new("Shout key…").on_click(move |_, window, cx| {
+            if let Some(server) = connection_status::connected_server_key(cx) {
+                open_target_key_dialog(Start::ShoutTo(ChannelChoice::Saved { server, id: channel_id, name: name.clone() }), view.clone(), window, cx);
+            }
         }),
         ChannelEntry::CopyLink => PopupMenuItem::new("Copy link").on_click(move |_, _window, cx| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(channel_url(channel_id, &name)));

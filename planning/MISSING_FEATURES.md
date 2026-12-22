@@ -17,10 +17,9 @@ shortcut:
 - **Global output volume control**: **done** in STEP 9.22, with its two shortcuts.
 - **In-app search** (original: `ToggleSearch`, `Search::SearchDialog`). No search dialog
   (roster/channels/messages) exists in `rumble`.
-- **Whisper/Shout** (original: `Whisper_Shout`, configurable `ShortcutTarget` — speak towards a
-  specific target, e.g. a channel or a group of users, instead of the current channel). Not
-  implemented.
-- **Listen to Channel**: **done**, with its volume, in STEP 9.22. Upstream's shortcut that turns listening on and off is left for wave 10.
+- **Whisper/Shout**: **done** in STEP 9.27. Upstream's targets "Subchannel #1" to "#8" and its keys that change a held whisper are left out
+  (`WP-R14-whisper-and-shout.md`, section 5).
+- **Listen to Channel**: **done**, with its volume, in STEP 9.22. Its key, and one to join a channel, came with STEP 9.27.
 - **Sending preset text messages** (original: `SendTextMessage`/`SendTextMessageClipboard`,
   text and target configured in advance, sent with a shortcut). Not implemented — today
   the only way to send a message in `rumble` is to compose it by hand in `ui::chat`.

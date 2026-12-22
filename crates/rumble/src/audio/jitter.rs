@@ -19,7 +19,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crate::audio::SAMPLES_PER_10MS;
-use crate::audio::levels::{PacketLevel, VoiceLevels};
+use crate::audio::levels::{HeardAs, PacketLevel, VoiceLevels};
 
 /// A gap this large between the next expected `frame_number` and one just received is treated as
 /// upstream's `iFrameCounter` reset after 500 silent 10ms frames (`AudioInput.cpp:1004`) — a restart,
@@ -277,7 +277,7 @@ pub enum RenderStatus {
 pub struct JitterBuffer {
     speakers: HashMap<u32, SpeakerStream>,
     config: JitterConfig,
-    talking_changes: Vec<(u32, bool)>,
+    talking_changes: Vec<(u32, Option<HeardAs>)>,
     /// Emptied PCM buffers of frames already rendered, dropped or replaced, handed out again by
     /// [`Self::take_pcm_buffer`] so the receive path decodes into a reused buffer instead of a fresh
     /// `Vec` per packet (STEP 9.6, CLAUDE.md hot-path rule). At most [`MAX_SPARE_PCM_BUFFERS`].
@@ -303,7 +303,7 @@ impl JitterBuffer {
     }
 
     /// Caps the speaker streams at `max`: a packet from a new speaker while `max` streams exist first
-    /// removes the stream of the speaker heard least recently, reporting `(session, false)` for it so a
+    /// removes the stream of the speaker heard least recently, reporting `(session, None)` for it so a
     /// talking indicator cannot stick. Streams above a lowered cap are removed at once, least recently
     /// heard first. Reserves room for `2 × max + 2` streams (as librumble's decoder table), so a new
     /// speaker at the cap does not grow the map; call it when the connection is set up, not per packet.
@@ -372,7 +372,7 @@ impl JitterBuffer {
         let speaker = self.speakers.entry(sender_session).or_insert_with(|| SpeakerStream::new(now, &config));
         speaker.heard = self.heard;
         if is_new {
-            self.talking_changes.push((sender_session, true));
+            self.talking_changes.push((sender_session, Some(HeardAs::default())));
         }
         speaker.push(frame_number, pcm, is_terminator, now, &config, &mut self.spare_pcm);
     }
@@ -381,6 +381,13 @@ impl JitterBuffer {
     /// wait in the queue; between a speech and a whisper there is a pause anyway.
     pub fn set_level(&mut self, sender_session: u32, level: PacketLevel) {
         if let Some(speaker) = self.speakers.get_mut(&sender_session) {
+            if speaker.level.heard_as != level.heard_as {
+                match self.talking_changes.last_mut() {
+                    // The packet that has just made them begin.
+                    Some((session, Some(heard_as))) if *session == sender_session => *heard_as = level.heard_as,
+                    _ => self.talking_changes.push((sender_session, Some(level.heard_as))),
+                }
+            }
             speaker.level = level;
         }
     }
@@ -420,7 +427,7 @@ impl JitterBuffer {
                     for (slot, sample) in out.iter_mut().zip(speaker.residual.drain(..took)) {
                         *slot += crate::audio::convert::i16_to_f32(sample) * ramp.next_gain();
                     }
-                    if took > 0 && !levels.is_muted(session) {
+                    if took > 0 && !levels.is_silent(session, speaker.level.heard_as) {
                         contributors += 1;
                     }
                     if speaker.terminated && speaker.queue.is_empty() && speaker.residual.is_empty() {
@@ -438,14 +445,14 @@ impl JitterBuffer {
 
         for session in finished {
             self.speakers.remove(&session);
-            self.talking_changes.push((session, false));
+            self.talking_changes.push((session, None));
         }
 
         contributors
     }
 
-    /// Drains the `(session, now_talking)` transitions accumulated since the last call.
-    pub fn take_talking_changes(&mut self) -> Vec<(u32, bool)> {
+    /// Drains who began or ended talking, or is heard in another way, since the last call. `None` for the end.
+    pub fn take_talking_changes(&mut self) -> Vec<(u32, Option<HeardAs>)> {
         std::mem::take(&mut self.talking_changes)
     }
 
@@ -466,7 +473,7 @@ impl JitterBuffer {
             for pcm in speaker.queue.into_values() {
                 recycle(&mut self.spare_pcm, pcm);
             }
-            self.talking_changes.push((session, false));
+            self.talking_changes.push((session, None));
         }
     }
 }
@@ -695,14 +702,14 @@ mod tests {
         buffer.push(1, 0, frame(1, 111), false, t0);
         buffer.push(1, 1, frame(1, 222), true, t0); // reaches target and terminates
 
-        assert_eq!(buffer.take_talking_changes(), vec![(1, true)]);
+        assert_eq!(buffer.take_talking_changes(), vec![(1, Some(HeardAs::Speech))]);
 
         render(&mut buffer, SAMPLES_PER_10MS, t0); // frame 0
         assert!(buffer.speakers.contains_key(&1), "must not remove before its audio has actually drained");
         render(&mut buffer, SAMPLES_PER_10MS, t0); // frame 1 (the terminator's own payload) drains it
 
         assert!(!buffer.speakers.contains_key(&1), "speaker should be removed once fully drained");
-        assert_eq!(buffer.take_talking_changes(), vec![(1, false)]);
+        assert_eq!(buffer.take_talking_changes(), vec![(1, None)]);
     }
 
     #[test]
@@ -949,7 +956,7 @@ mod tests {
         buffer.push(1, 1, frame(1, 1), false, t0);
         assert_eq!(
             buffer.take_talking_changes(),
-            vec![(1, true), (2, true), (3, true)]
+            vec![(1, Some(HeardAs::Speech)), (2, Some(HeardAs::Speech)), (3, Some(HeardAs::Speech))]
         );
 
         buffer.push(4, 0, frame(1, 1), false, t0);
@@ -958,7 +965,7 @@ mod tests {
             !buffer.speakers.contains_key(&2),
             "the least recently heard speaker is evicted"
         );
-        assert_eq!(buffer.take_talking_changes(), vec![(2, false), (4, true)]);
+        assert_eq!(buffer.take_talking_changes(), vec![(2, None), (4, Some(HeardAs::Speech))]);
 
         // A known speaker's next packet never evicts anyone.
         buffer.push(3, 1, frame(1, 1), false, t0);
@@ -982,7 +989,7 @@ mod tests {
         assert_eq!(buffer.speakers.len(), 2);
         assert_eq!(
             buffer.take_talking_changes(),
-            vec![(1, false), (2, false), (3, false)]
+            vec![(1, None), (2, None), (3, None)]
         );
         assert!(
             buffer.speakers.capacity() >= 2 * 2 + 2,

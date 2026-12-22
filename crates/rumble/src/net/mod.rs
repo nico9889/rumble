@@ -24,6 +24,7 @@ mod server_watch;
 pub mod trust_store;
 mod user_stats;
 mod voice;
+mod voice_targets;
 
 #[cfg(test)]
 pub use user_stats::ClientDetails;
@@ -34,6 +35,7 @@ pub use connection_report::ConnectionReport;
 pub use reconnect::DisconnectCause;
 pub use registered_users::{RegisteredUser, RegistrationChange};
 pub use server_watch::{ServerAddress, ServerStatus};
+pub use voice_targets::{Audience, AudienceChannel};
 pub use user_stats::{PacketCount, Packets, Ping, UserStats};
 pub use bridge::{
     server_key, ConnectParams, ContentRequest, FallbackReason, MuteChange, NetEvent, NetworkBridge, QualityPreset, SelfAudioState, StatsScope, TransmitMode, TransportTransition,

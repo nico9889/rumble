@@ -20,6 +20,7 @@ use crate::audio::capture::CaptureChannels;
 use crate::audio::levels::valid_volume;
 use crate::audio::loopback::LoopbackOptions;
 use crate::net::VoiceOptions;
+use crate::state::TargetKey;
 
 /// The default hold-to-talk key (STEP 6b's own former `RUMBLE_PTT_KEY` default) — produces no text, so
 /// it never interferes with the chat compose box.
@@ -64,6 +65,8 @@ pub struct Settings {
     /// nothing else bound, same as any other pre-STEP-9 settings file. Read fresh from here on every
     /// key event so a settings change takes effect immediately with no extra plumbing.
     pub shortcuts: BTreeMap<ShortcutAction, KeyCombo>,
+    /// The keys for users and channels: whisper, shout, listen, join.
+    pub target_keys: Vec<TargetKey>,
     /// STEP 7.1: transmission mode/VAD threshold/AEC/noise-suppression/AGC — see `net::voice::
     /// VoiceOptions`'s own doc for why this is hot-applied over the existing command channels rather
     /// than shared behind an `Arc<Mutex<_>>`.
@@ -238,6 +241,7 @@ impl Default for Settings {
             output_device: None,
             capture_channels: CaptureChannels::default(),
             shortcuts: default_shortcuts(),
+            target_keys: Vec::new(),
             voice_options: VoiceOptions::default(),
             loopback_options: LoopbackOptions::default(),
             audio_wizard_shown: false,
@@ -257,6 +261,14 @@ impl Default for Settings {
             output_volume: 1.0,
         }
     }
+}
+
+/// Who uses a key combination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOwner {
+    Shortcut(ShortcutAction),
+    /// The one at this place in [`Settings::target_keys`].
+    Target(usize),
 }
 
 /// Owns the current in-memory [`Settings`] plus where they're persisted, as a `gpui::Global` so any
@@ -381,6 +393,55 @@ impl SettingsStore {
     pub fn unbind_shortcut(&mut self, action: ShortcutAction) {
         self.settings.shortcuts.remove(&action);
         self.save();
+    }
+
+    /// Who has `combo`. An empty one, for no key, belongs to nobody.
+    pub fn key_owner(&self, combo: &KeyCombo) -> Option<KeyOwner> {
+        if combo.key.is_empty() {
+            return None;
+        }
+        let shortcut = self.settings.shortcuts.iter().find(|(_, used)| *used == combo).map(|(action, _)| KeyOwner::Shortcut(*action));
+        shortcut.or_else(|| self.settings.target_keys.iter().position(|key| key.combo == *combo).map(KeyOwner::Target))
+    }
+
+    /// What `owner` does, in words.
+    pub fn key_owner_label(&self, owner: KeyOwner) -> String {
+        match owner {
+            KeyOwner::Shortcut(action) => action.label().to_string(),
+            KeyOwner::Target(index) => self.settings.target_keys.get(index).map(|key| key.action.label()).unwrap_or_default(),
+        }
+    }
+
+    /// Takes the key from `owner`, which stays without one.
+    pub fn free_key(&mut self, owner: KeyOwner) {
+        match owner {
+            KeyOwner::Shortcut(action) => self.unbind_shortcut(action),
+            KeyOwner::Target(index) => {
+                if let Some(key) = self.settings.target_keys.get_mut(index) {
+                    key.combo = KeyCombo::default();
+                    self.save();
+                }
+            }
+        }
+    }
+
+    /// Saves `key` in place of the one at `index`, or as a new one, and takes its combination from whoever had it.
+    pub fn save_target_key(&mut self, index: Option<usize>, key: TargetKey) {
+        if let Some(owner) = self.key_owner(&key.combo).filter(|owner| index.map(KeyOwner::Target) != Some(*owner)) {
+            self.free_key(owner);
+        }
+        match index.and_then(|index| self.settings.target_keys.get_mut(index)) {
+            Some(present) => *present = key,
+            None => self.settings.target_keys.push(key),
+        }
+        self.save();
+    }
+
+    pub fn remove_target_key(&mut self, index: usize) {
+        if index < self.settings.target_keys.len() {
+            self.settings.target_keys.remove(index);
+            self.save();
+        }
     }
 
     pub fn set_voice_options(&mut self, options: VoiceOptions) {
@@ -1050,6 +1111,36 @@ mod tests {
 
     /// STEP 9: `unbind_shortcut` removes the entry entirely rather than leaving a stale/empty one
     /// behind — matches `set_local_user_prefs`'s "absence, not a placeholder" convention.
+    #[test]
+    fn a_key_has_one_owner_among_both_lists() {
+        use crate::state::{ChannelChoice, SavedUser, ShoutTarget, SpeechTarget, TargetAction};
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+        let mut store = SettingsStore::at(path.clone());
+        let key = |combo: &str, action| TargetKey { combo: KeyCombo::bare(combo), action };
+        let staff = ChannelChoice::Saved { server: "here:64738".into(), id: 2, name: "Staff".into() };
+        let anna = SavedUser { cert_hash: "abc".into(), name: "Anna".into() };
+        store.bind_shortcut(ShortcutAction::MuteSelf, KeyCombo::bare("m"));
+        store.save_target_key(None, key("m", TargetAction::Speak(SpeechTarget::Users(vec![anna]))));
+        assert!(!store.settings().shortcuts.contains_key(&ShortcutAction::MuteSelf));
+        assert_eq!(store.key_owner(&KeyCombo::bare("m")), Some(KeyOwner::Target(0)));
+
+        let shout = ShoutTarget { linked: true, below: false, group: Some("admin".into()), channel: staff.clone() };
+        store.save_target_key(None, key("m", TargetAction::Speak(SpeechTarget::Channel(shout))));
+        assert_eq!(store.key_owner(&KeyCombo::bare("m")), Some(KeyOwner::Target(1)));
+        assert_eq!(store.settings().target_keys[0].combo, KeyCombo::default());
+        assert_eq!(store.key_owner(&KeyCombo::default()), None, "no key is nobody's");
+
+        // Its own key is no conflict.
+        store.save_target_key(Some(1), key("m", TargetAction::Listen(staff)));
+        store.save_target_key(None, key("j", TargetAction::Join(ChannelChoice::Mine)));
+        store.save_target_key(None, key("s", TargetAction::Speak(SpeechTarget::Selected)));
+        store.remove_target_key(2);
+        let saved = store.settings().target_keys.clone();
+        assert_eq!(saved.iter().map(|key| key.combo.key.as_str()).collect::<Vec<_>>(), ["", "m", "s"]);
+        assert_eq!(SettingsStore::at(path).settings().target_keys, saved);
+    }
+
     #[test]
     fn unbinding_a_shortcut_removes_it_and_persists() {
         let dir = TestDir::new();

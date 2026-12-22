@@ -12,6 +12,7 @@ mod roster;
 mod server_limits;
 mod settings;
 mod shortcuts;
+mod target_keys;
 mod window_geometry;
 
 #[cfg(test)]
@@ -24,8 +25,9 @@ pub use permissions::KnownPermissions;
 pub use preferences::LinkWarningPreference;
 pub use roster::{forget_channels, forget_session, Roster, RosterEvent, Channel, Row, RowFilters, RowKind, User};
 pub use server_limits::{ServerLimits, TooLong};
-pub use settings::{LocalUserPrefs, OtherName, Settings, SettingsStore};
+pub use settings::{KeyOwner, LocalUserPrefs, OtherName, Settings, SettingsStore};
 pub use shortcuts::{ShortcutAction, TriggerKind};
+pub use target_keys::{in_words, ChannelChoice, Reach, SavedUser, ShoutTarget, SpeechTarget, TargetAction, TargetKey};
 pub use window_geometry::WindowGeometry;
 
 use crate::net::NetEvent;
@@ -110,7 +112,7 @@ mod tests {
     #[test]
     fn talking_changed_does_not_affect_connection_state() {
         let mut state = ConnectionState::Connected;
-        state.apply(&NetEvent::TalkingChanged { session: 1, talking: true });
+        state.apply(&NetEvent::TalkingChanged { session: 1, talking: Some(crate::audio::levels::HeardAs::Speech) });
         assert_eq!(state, ConnectionState::Connected);
     }
 }

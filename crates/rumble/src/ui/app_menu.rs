@@ -90,7 +90,7 @@ pub fn init(
     });
 
     cx.on_action({
-        let app_menu_bar = app_menu_bar.clone();
+        let (app_menu_bar, roster) = (app_menu_bar.clone(), roster.clone());
         move |_: &ToggleTalkingUi, cx: &mut App| {
             let show = !cx.global::<SettingsStore>().settings().show_talking_ui;
             cx.global_mut::<SettingsStore>().set_show_talking_ui(show);
@@ -110,7 +110,7 @@ pub fn init(
     cx.on_action({
         let net_bridge = net_bridge.clone();
         move |_: &OpenSettings, cx: &mut App| {
-            settings::open(net_bridge.clone(), audio_controller.clone(), cx);
+            settings::open(net_bridge.clone(), audio_controller.clone(), roster.clone(), cx);
         }
     });
 

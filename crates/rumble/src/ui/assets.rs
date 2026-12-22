@@ -30,7 +30,8 @@
 //!
 //! STEP 9.23 adds `type.svg`, `code.svg`, `list.svg` and `text-quote.svg` for the message box.
 //!
-//! STEP 9.22 adds `headphones.svg`, for a user who listens to a channel (owner, 2026-12-22).
+//! STEP 9.22 adds `headphones.svg`, for a user who listens to a channel (owner, 2026-12-22). STEP 9.27 adds `speech.svg` for a
+//! whisper and `megaphone.svg` for a shout.
 //!
 //! STEP 9.17 adds `ear-off.svg` and `message-square-off.svg` (Lucide, as vendored by `gpui-kit-assets`): the
 //! user is muted for me, or their messages are ignored.
@@ -53,6 +54,8 @@ use gpui::{AssetSource, Result, SharedString};
 const MIC: &[u8] = include_bytes!("../../assets/icons/rumble/mic.svg");
 const MIC_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/mic-off.svg");
 const VOLUME_2: &[u8] = include_bytes!("../../assets/icons/rumble/volume-2.svg");
+const SPEECH: &[u8] = include_bytes!("../../assets/icons/rumble/speech.svg");
+const MEGAPHONE: &[u8] = include_bytes!("../../assets/icons/rumble/megaphone.svg");
 const HEADPHONES: &[u8] = include_bytes!("../../assets/icons/rumble/headphones.svg");
 const VOLUME_1: &[u8] = include_bytes!("../../assets/icons/rumble/volume-1.svg");
 const VOLUME_X: &[u8] = include_bytes!("../../assets/icons/rumble/volume-x.svg");
@@ -98,6 +101,8 @@ impl AssetSource for Assets {
             "icons/rumble/mic-off.svg" => Some(MIC_OFF),
             "icons/rumble/volume-2.svg" => Some(VOLUME_2),
             "icons/rumble/headphones.svg" => Some(HEADPHONES),
+            "icons/rumble/speech.svg" => Some(SPEECH),
+            "icons/rumble/megaphone.svg" => Some(MEGAPHONE),
             "icons/rumble/volume-1.svg" => Some(VOLUME_1),
             "icons/rumble/volume-x.svg" => Some(VOLUME_X),
             "icons/rumble/users.svg" => Some(USERS),
@@ -147,6 +152,8 @@ impl AssetSource for Assets {
             "icons/rumble/mic-off.svg",
             "icons/rumble/volume-2.svg",
             "icons/rumble/headphones.svg",
+            "icons/rumble/speech.svg",
+            "icons/rumble/megaphone.svg",
             "icons/rumble/volume-1.svg",
             "icons/rumble/volume-x.svg",
             "icons/rumble/users.svg",

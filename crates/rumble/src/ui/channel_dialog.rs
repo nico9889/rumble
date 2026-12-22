@@ -6,7 +6,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, App, Context, Entity, Focusable, SharedString, Subscription, Task, Window};
+use gpui::{div, prelude::*, px, App, Context, Entity, Focusable, Pixels, SharedString, Subscription, Task, Window};
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::{DialogButtonProps, DialogId};
@@ -447,6 +447,11 @@ impl ChannelDialog {
     }
 }
 
+/// How far a channel at `depth` in the tree is moved to the right in a list.
+pub(crate) fn indent(depth: usize) -> Pixels {
+    px(INDENT * depth.min(MAX_INDENTS) as f32)
+}
+
 /// A channel in the list of "Inside".
 #[derive(Clone)]
 struct Place {
@@ -464,7 +469,7 @@ impl SearchableListItem for Place {
 
     /// Indented like the tree, because channels in different places can have the same name.
     fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div().pl(px(INDENT * self.depth.min(MAX_INDENTS) as f32)).child(self.name.clone())
+        div().pl(indent(self.depth)).child(self.name.clone())
     }
 
     fn value(&self) -> &u32 {
@@ -503,11 +508,11 @@ fn number<T: std::str::FromStr + Default>(text: &str) -> Option<T> {
     }
 }
 
-fn hint(text: &'static str, cx: &App) -> impl IntoElement {
+pub(crate) fn hint(text: &'static str, cx: &App) -> impl IntoElement {
     div().text_sm().text_color(cx.theme().muted_foreground).child(text)
 }
 
-fn field(label: &'static str, input: impl IntoElement) -> gpui::Div {
+pub(crate) fn field(label: &'static str, input: impl IntoElement) -> gpui::Div {
     v_flex().gap_1().child(div().text_sm().child(label)).child(input)
 }
 

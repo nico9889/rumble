@@ -105,6 +105,7 @@ use gpui::{
 };
 use gpui_component::{avatar::Avatar, button::Button, h_flex, v_flex, window_border, ActiveTheme, Icon, IconName, Sizable, Size};
 
+use crate::audio::levels::HeardAs;
 use crate::state::{LocalUserPrefs, Roster, User};
 use crate::ui::single_window::SingleWindow;
 use crate::ui::RosterView;
@@ -187,7 +188,7 @@ impl Render for TalkingUiWindow {
         self.roster.update(cx, |view, _| {
             let roster = view.roster();
             let channel_id = roster.my_channel_id();
-            let talkers: Vec<u32> = channel_id.map(|id| talking_users_in_channel(roster, id).iter().map(|user| user.session).collect()).unwrap_or_default();
+            let talkers: Vec<u32> = channel_id.map(|id| users_to_show(roster, id).iter().map(|user| user.session).collect()).unwrap_or_default();
             view.request_avatars(talkers);
         });
         let roster_view = self.roster.read(cx);
@@ -197,13 +198,13 @@ impl Render for TalkingUiWindow {
             None => div().text_sm().text_color(cx.theme().muted_foreground).child("Not connected").into_any_element(),
             Some(channel_id) => {
                 let channel_name = roster.channel_display_name(channel_id).unwrap_or("channel").to_string();
-                let talkers = talking_users_in_channel(roster, channel_id);
+                let talkers = users_to_show(roster, channel_id);
                 v_flex()
                     .gap_1()
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child(channel_name))
                     .children(talkers.into_iter().map(|user| {
                         let prefs = roster_view.effective_local_prefs(cx, user.session, user.cert_hash.as_deref());
-                        render_talker(user, &prefs, cx)
+                        render_talker(user, roster.my_session == Some(user.session), &prefs, cx)
                     }))
                     .into_any_element()
             }
@@ -243,13 +244,21 @@ impl Render for TalkingUiWindow {
     }
 }
 
-/// The users to show: only those in `channel_id` who are *currently* talking (see the module doc's
-/// content decision), sorted by name for a stable, readable order. Factored out from `Render::render`
+/// The users to show: those in `channel_id` who are *currently* talking (see the module doc's content decision), and
+/// whoever whispers or shouts from another channel, sorted by name for a stable, readable order. Factored out from `Render::render`
 /// so it's testable without a real window.
-fn talking_users_in_channel(roster: &Roster, channel_id: u32) -> Vec<&User> {
-    let mut talkers: Vec<&User> = roster.users.values().filter(|u| u.channel_id == channel_id && u.talking).collect();
+fn users_to_show(roster: &Roster, channel_id: u32) -> Vec<&User> {
+    let mut talkers: Vec<&User> = roster.users.values().filter(|u| is_shown(u, channel_id)).collect();
     talkers.sort_by_cached_key(|u| u.name.clone());
     talkers
+}
+
+fn is_shown(user: &User, channel_id: u32) -> bool {
+    match user.talking {
+        Some(HeardAs::Whisper | HeardAs::Shout) => true,
+        Some(HeardAs::Speech | HeardAs::Listened) => user.channel_id == channel_id,
+        None => false,
+    }
 }
 
 /// One talker row — avatar/icon, name, mute/deafen status icon, same building blocks
@@ -257,7 +266,7 @@ fn talking_users_in_channel(roster: &Roster, channel_id: u32) -> Vec<&User> {
 /// for its own user rows, minus the click/selection handling this read-only window has no use for.
 /// Every user reaching this function is already known to be talking (the caller already filtered), so
 /// the talking-border highlight is unconditional here, unlike `ui::roster`'s own conditional one.
-fn render_talker(user: &User, prefs: &LocalUserPrefs, cx: &App) -> impl IntoElement {
+fn render_talker(user: &User, is_self: bool, prefs: &LocalUserPrefs, cx: &App) -> impl IntoElement {
     let avatar = user.avatar.value().map(|avatar| avatar.image().clone());
     let status_icon = super::user_status_icon_path(user);
 
@@ -274,6 +283,13 @@ fn render_talker(user: &User, prefs: &LocalUserPrefs, cx: &App) -> impl IntoElem
         )
         // STEP 9.5 (F08): bold as well as ringed, so the state isn't carried by colour alone.
         .child(div().font_weight(gpui::FontWeight::BOLD).child(user.name.clone()))
+        .children(super::voice_icon(user.talking, is_self).map(|icon| {
+            div()
+                .id(("voice", u64::from(user.session)))
+                .aria_label(icon.label)
+                .child(Icon::empty().path(icon.path).text_color(cx.theme().foreground))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.label).build(window, cx))
+        }))
         .children(prefs.other_name(&user.name).map(|other| div().text_color(cx.theme().muted_foreground).child(other.text().to_string())))
         .children(
             status_icon
@@ -304,7 +320,7 @@ mod tests {
             listening_channels: Default::default(),
             avatar: Default::default(),
             comment: Default::default(),
-            talking,
+            talking: talking.then_some(HeardAs::Speech),
             cert_hash: None,
             user_id: None,
         }
@@ -326,22 +342,31 @@ mod tests {
             user(3, 20, "carol", true),
         ]);
 
-        let talkers = talking_users_in_channel(&roster, 10);
+        let talkers = users_to_show(&roster, 10);
         assert_eq!(talkers.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), vec!["alice"]);
+    }
+
+    #[test]
+    fn whoever_whispers_or_shouts_is_shown_wherever_they_are() {
+        let mut others: Vec<User> = (1..).zip(["whispers", "shouts", "is listened to"]).map(|(session, name)| user(session, 20, name, true)).collect();
+        others[0].talking = Some(HeardAs::Whisper);
+        others[1].talking = Some(HeardAs::Shout);
+        others[2].talking = Some(HeardAs::Listened);
+        assert_eq!(users_to_show(&roster_with(others), 10).iter().map(|user| user.name.as_str()).collect::<Vec<_>>(), ["shouts", "whispers"]);
     }
 
     #[test]
     fn talkers_are_sorted_by_name() {
         let roster = roster_with(vec![user(1, 10, "zara", true), user(2, 10, "amir", true)]);
 
-        let talkers = talking_users_in_channel(&roster, 10);
+        let talkers = users_to_show(&roster, 10);
         assert_eq!(talkers.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), vec!["amir", "zara"]);
     }
 
     #[test]
     fn an_empty_channel_produces_no_talkers() {
         let roster = roster_with(vec![user(1, 10, "alice", false)]);
-        assert!(talking_users_in_channel(&roster, 10).is_empty());
-        assert!(talking_users_in_channel(&roster, 999).is_empty());
+        assert!(users_to_show(&roster, 10).is_empty());
+        assert!(users_to_show(&roster, 999).is_empty());
     }
 }

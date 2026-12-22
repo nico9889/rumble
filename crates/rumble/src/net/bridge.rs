@@ -8,7 +8,7 @@ use mumble_client::connection::{Connection, ConnectionOptions, Event};
 use mumble_client::handshake::{HandshakeError, HandshakeOutcome, RejectKind};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp::{
-    self, permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, QueryUsers, RequestBlob, ServerConfig, TextMessage, UserList, UserRemove, UserState,
+    self, permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, QueryUsers, RequestBlob, ServerConfig, TextMessage, UserList, UserRemove, UserState, VoiceTarget,
 };
 use mumble_client::permissions::Permissions;
 use mumble_client::ping;
@@ -27,7 +27,9 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant as ClockInstant;
 use zeroize::Zeroizing;
 
-use crate::audio::levels::{OutputVolume, VoiceLevels};
+use crate::audio::levels::{HeardAs, OutputVolume, VoiceLevels};
+use crate::net::voice::Destination;
+use crate::net::voice_targets::{Audience, VoiceTargets};
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
 use crate::net::access_rules::{RulesAnswer, RulesChange, RulesQuestions};
@@ -132,6 +134,8 @@ pub(super) struct Carried {
     tokens: AccessTokens,
     /// How the running connection is protected. Set anew by each one.
     encryption: Option<Encryption>,
+    /// A whisper or shout key is held.
+    whispering: bool,
 }
 
 impl Carried {
@@ -146,6 +150,7 @@ impl Carried {
             listened: Vec::new(),
             tokens: AccessTokens::default(),
             encryption: None,
+            whispering: false,
         }
     }
 
@@ -158,7 +163,20 @@ impl Carried {
             ConnectionCommand::UpdateVoiceOptions(options) => self.options = *options,
             ConnectionCommand::SetAutoReconnect(enabled) => self.auto_reconnect = *enabled,
             ConnectionCommand::SetAccessTokens(tokens) => self.tokens = tokens.clone(),
+            ConnectionCommand::SetAudience(audience) => self.whispering = audience.is_some(),
             _ => {}
+        }
+    }
+}
+
+/// Where the voice for `audience` goes, and what the server must be told first.
+fn destination_for(audience: Option<Audience>, targets: &mut VoiceTargets) -> (Destination, Option<VoiceTarget>) {
+    match audience {
+        None => (Destination::Channel, None),
+        Some(audience) if audience.is_empty() => (Destination::Nobody, None),
+        Some(audience) => {
+            let (number, message) = targets.number_for(&audience);
+            (Destination::Audience { number, heard_as: audience.heard_as() }, message)
         }
     }
 }
@@ -303,6 +321,9 @@ pub enum ConnectionCommand {
     SetPushToTalk(bool),
     /// The push-to-mute key: while held, nothing is transmitted, whatever the transmit mode. The server is not told.
     SetPushToMute(bool),
+    /// Sends the voice to these users and channels, or to nobody if there are none, whatever the transmit mode. `None`
+    /// for the own channel again.
+    SetAudience(Option<Audience>),
     /// STEP 7.1: applies a new `VoiceOptions` to the currently active connection's `VoicePath`
     /// immediately (`net::voice::VoicePath::update_options`) — the "already connected" half of
     /// hot-apply, see `NetCommand::UpdateVoiceOptions`'s doc for the other half. A no-op if
@@ -381,6 +402,8 @@ pub enum ConnectionCommand {
     /// `drive_connection` is the single owner of the `JitterBuffer`/`Mixer` this needs to reach — see
     /// PLAN.md's STEP 8.1 entry on why this is a plain `HashSet<u32>` here, not a new `Arc<Mutex<_>>`).
     SetLocalMute { session: u32, muted: bool },
+    /// Whether `session` is a friend, who may whisper even with "Whispers only from friends".
+    SetFriend { session: u32, friend: bool },
     /// STEP 8.1: Local Volume — scales `session`'s incoming voice for this client only, same purely-local
     /// category as `SetLocalMute` (no wire message, `drive_connection`-owned state). `volume`'s meaningful
     /// default is `1.0`, not `0.0` — see `state::settings::LocalUserPrefs::local_volume`'s doc.
@@ -474,8 +497,8 @@ pub enum NetEvent {
     /// key edge — wrong once `TransmitMode::Voice`/`Continuous` exist, since actual transmission no
     /// longer always matches the key state); for everyone else, from the jitter buffer's own
     /// talk-spurt boundaries (`JitterBuffer::take_talking_changes` — first frame in, or a
-    /// terminator/timeout out).
-    TalkingChanged { session: u32, talking: bool },
+    /// terminator/timeout out). Sent again when somebody goes on in another way, `None` when they end.
+    TalkingChanged { session: u32, talking: Option<HeardAs> },
     /// Bugfix (user-reported: "connecting to a server never shows its welcome message"): the server's
     /// welcome text, from whichever of `ServerSync.welcome_text` (handshake, `HandshakeOutcome` —
     /// already decoded by `librumble`, just never read by `rumble`) or `ServerConfig.welcome_text`
@@ -865,6 +888,11 @@ impl NetworkBridge {
         let _ = self.connection_commands.try_send(ConnectionCommand::SetPushToMute(held));
     }
 
+    /// Sends the voice to `audience` while a whisper or shout key is held, `None` for the own channel again.
+    pub fn set_audience(&self, audience: Option<Audience>) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetAudience(audience));
+    }
+
     /// The volume of everything rumble plays. Whoever holds it, sets it or follows it at once.
     pub fn output_volume(&self) -> &OutputVolume {
         &self.output
@@ -1026,6 +1054,10 @@ impl NetworkBridge {
         let _ = self.connection_commands.try_send(ConnectionCommand::SetLocalMute { session, muted });
     }
 
+    pub fn set_friend(&self, session: u32, friend: bool) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::SetFriend { session, friend });
+    }
+
     /// STEP 8.1: Local Volume — scales `session`'s incoming voice for this client only, purely local
     /// state (see `ConnectionCommand::SetLocalVolume`'s doc). A no-op if disconnected.
     pub fn set_local_volume(&self, session: u32, volume: f32) {
@@ -1152,7 +1184,7 @@ async fn command_loop(
 fn first_choices(params: &ConnectParams, options: VoiceOptions, choices: StartChoices) -> Carried {
     let StartChoices { self_audio, force_tcp, auto_reconnect } = choices;
     let transport = TransportStart { server: params.server_key(), force_tcp, udp_known_broken: params.udp_known_broken };
-    Carried { options, self_audio, transport, auto_reconnect, channel: None, listened: Vec::new(), tokens: params.tokens.clone(), encryption: None }
+    Carried { options, self_audio, transport, auto_reconnect, channel: None, listened: Vec::new(), tokens: params.tokens.clone(), encryption: None, whispering: false }
 }
 
 /// Aborts whichever connection task `previous` names (if any) and its stale `ConnectionCommand`
@@ -1508,7 +1540,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     carried: &mut Carried,
     audio: AudioHandles,
 ) -> DisconnectCause {
-    let Carried { options: voice_options, self_audio, transport: transport_start, .. } = carried.clone();
+    let Carried { options: voice_options, self_audio, transport: transport_start, whispering, .. } = carried.clone();
     // STEP 9.21: where the previous connection to this server left the user, if this one replaces it.
     let return_to = carried.channel.take();
     let listen_to = std::mem::take(&mut carried.listened);
@@ -1588,6 +1620,11 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // dropped, so nothing recorded before this connection (or while muted) is ever transmitted.
     if let Some(path) = voice_path.as_mut() {
         path.set_self_mute(self_audio.mute || self_audio.deaf);
+        if whispering {
+            // The users have new sessions. What was meant for a few must not reach the channel until the key's audience
+            // is known again.
+            path.start_with_nobody();
+        }
         if let Some(endpoints) = audio.endpoints.as_ref() {
             let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let dropped = crate::audio::capture::discard_buffered(&mut guard.capture, capture_channels);
@@ -1632,7 +1669,8 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // STEP 6c: the local user's last-reported `NetEvent::TalkingChanged` value, so the pump tick
     // below only sends on an actual edge — mirrors how the jitter buffer only reports remote
     // speakers' talk-spurt *boundaries*, not their steady-state per tick.
-    let mut reported_local_talking = false;
+    let mut reported_local_talking = None;
+    let mut voice_targets = VoiceTargets::default();
     // It forgets a session on `UserRemove`, since the server recycles session ids: upstream PR #7402.
     let mut levels = VoiceLevels::default();
 
@@ -1739,6 +1777,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             let i_talk_first = carried.options.lower_others_with_priority && path.is_transmitting() && levels.has_priority(my_session);
                             levels.set_lowered_by_me(i_talk_first);
                             levels.set_lower_listened(carried.options.lower_listened_channels);
+                            levels.set_whispers_only_from_friends(carried.options.whispers_only_from_friends);
                             mixer.render(path.jitter_mut(), ClockInstant::now().into_std(), &mut playback_block, &levels, audio.output.value());
                             // Deafened: still render (so the jitter buffer keeps draining normally
                             // and remote speakers still correctly report talking/not-talking) but
@@ -1845,7 +1884,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 // stopped being the same thing the moment `Voice`/`Continuous` existed. Only sent on
                 // an actual change, same "edge, not steady-state" precedent as the remote-speaker
                 // loop just below.
-                let now_talking = path.is_transmitting();
+                let now_talking = path.talking_as();
                 if now_talking != reported_local_talking {
                     reported_local_talking = now_talking;
                     let _ = events.send(NetEvent::TalkingChanged { session: my_session, talking: now_talking }).await;
@@ -2196,6 +2235,19 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         Ok(())
                     }
+                    ConnectionCommand::SetAudience(audience) => match voice_path.as_mut() {
+                        Some(path) => {
+                            let (destination, message) = destination_for(audience, &mut voice_targets);
+                            // The server hears about the target before the voice for it.
+                            let told = match message {
+                                Some(message) => connection.send_raw(MessageType::VoiceTarget, &message).await,
+                                None => Ok(()),
+                            };
+                            path.set_destination(if told.is_ok() { destination } else { Destination::Nobody });
+                            told
+                        }
+                        None => Ok(()),
+                    },
                     ConnectionCommand::UpdateVoiceOptions(options) => {
                         // A no-op if no voice path is active (e.g. no audio device was opened at
                         // startup) — same "settings apply where they can, silently skip where they
@@ -2318,6 +2370,10 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     ConnectionCommand::SetLocalMute { session, muted } => {
                         levels.set_mute(session, muted);
+                        Ok(())
+                    }
+                    ConnectionCommand::SetFriend { session, friend } => {
+                        levels.set_friend(session, friend);
                         Ok(())
                     }
                     ConnectionCommand::SetLocalVolume { session, volume } => {
@@ -3114,12 +3170,12 @@ mod tests {
         assert!(of(9).is_empty(), "never announced: {talking:?}");
         assert_eq!(
             of(5),
-            vec![true, false],
+            vec![Some(HeardAs::Speech), None],
             "plays, stops at its UserRemove, and stays silent after it"
         );
         assert_eq!(
             of(10).first(),
-            Some(&true),
+            Some(&Some(HeardAs::Speech)),
             "announced by a later UserState: {talking:?}"
         );
     }
@@ -3802,6 +3858,23 @@ mod tests {
             let (sent, _, _) = return_to(last.clone(), me.clone(), None).await;
             assert!(sent.is_empty(), "{last:?}: {sent:?}");
         }
+    }
+
+    #[test]
+    fn a_held_key_that_reaches_nobody_does_not_fall_back_to_the_channel() {
+        let mut targets = VoiceTargets::default();
+        assert_eq!(destination_for(None, &mut targets), (Destination::Channel, None));
+        assert_eq!(destination_for(Some(Audience::default()), &mut targets), (Destination::Nobody, None));
+        let anna = Audience { sessions: [5].into(), ..Default::default() };
+        let (destination, message) = destination_for(Some(anna.clone()), &mut targets);
+        assert_eq!(destination, Destination::Audience { number: 1, heard_as: HeardAs::Whisper });
+        assert!(message.is_some());
+
+        let mut carried = Carried::test();
+        carried.remember(&ConnectionCommand::SetAudience(Some(anna)));
+        assert!(carried.whispering, "the next connection starts silent");
+        carried.remember(&ConnectionCommand::SetAudience(None));
+        assert!(!carried.whispering);
     }
 
     #[tokio::test]

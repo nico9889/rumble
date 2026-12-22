@@ -38,14 +38,15 @@ use gpui_component::{avatar::Avatar, ActiveTheme, Disableable, Icon, IconName, S
 use mumble_client::mumble_proto::tcp::ChannelState;
 use mumble_client::permissions::Permissions;
 
-use crate::net::{Ban, ContentRequest, FallbackReason, NetworkBridge, RegisteredUser, RulesAnswer, TransmitMode, TransportTransition, UserStats, VoiceTransportState};
+use crate::net::{Audience, Ban, ContentRequest, FallbackReason, NetworkBridge, RegisteredUser, RulesAnswer, TransmitMode, TransportTransition, UserStats, VoiceTransportState};
 use crate::audio::levels::valid_volume;
 use crate::sound::{SoundEngine, SoundEvent};
+use crate::state::{in_words, Reach, SpeechTarget};
 use crate::state::{
     forget_channels, forget_session, Channel, KeyCombo, LocalUserPrefs, OtherName, Roster, RowFilters, RowKind, SettingsStore, ShortcutAction, User,
 };
 use crate::ui::colors::TransportIconTone;
-use crate::ui::ChatView;
+use crate::ui::{connection_status, ChatView};
 use crate::ui::message_dialog::{open_message_dialog, Recipient};
 use crate::ui::roster_actions;
 use crate::ui::roster_menu::ROOT_CHANNEL;
@@ -155,6 +156,12 @@ pub struct RosterView {
     sound_engine: Rc<Option<SoundEngine>>,
     /// The push-to-mute key is held.
     push_to_mute: bool,
+    /// Whom the whisper and shout keys held now are for.
+    speaking_to: Vec<SpeechTarget>,
+    /// Whom they reach. `None` while no such key is held.
+    reach: Option<Reach>,
+    /// What the network thread was told last about it. `None` when the connection has changed since.
+    told_audience: Option<Option<Audience>>,
     /// The part of a volume step that the wheel turned so far.
     wheel: f32,
     /// App-level double-click tracking for channel rows (STEP 5.5) — see this module's doc for why
@@ -196,6 +203,7 @@ pub struct RosterView {
     drawn_avatars: BTreeMap<usize, Arc<gpui::Image>>,
     /// F34 (STEP 9.8): re-renders the empty state when the connection status changes.
     _status_subscription: Subscription,
+    _audience_subscription: Subscription,
 }
 
 /// What the server lets the local user do has changed: an open context menu checks its entries again.
@@ -272,6 +280,9 @@ impl RosterView {
             net,
             sound_engine,
             push_to_mute: false,
+            speaking_to: Vec::new(),
+            reach: None,
+            told_audience: Some(None),
             wheel: 0.0,
             last_channel_click: None,
             chat: None,
@@ -285,6 +296,7 @@ impl RosterView {
             visible_users: BTreeSet::new(),
             drawn_avatars: BTreeMap::new(),
             _status_subscription: crate::ui::connection_status::observe(cx),
+            _audience_subscription: cx.observe_self(Self::follow_audience),
         }
     }
 
@@ -444,6 +456,7 @@ impl RosterView {
         }
         self.net.set_local_mute(session, prefs.local_mute);
         self.net.set_local_volume(session, prefs.local_volume);
+        self.net.set_friend(session, prefs.is_friend());
         cx.notify();
     }
 
@@ -451,6 +464,39 @@ impl RosterView {
     pub(crate) fn set_push_to_mute(&mut self, held: bool, cx: &mut Context<Self>) {
         self.push_to_mute = held;
         cx.notify();
+    }
+
+    /// Sends the voice to `targets` from now on, which are those of all the keys held, or to the own channel again if there
+    /// are none.
+    pub(crate) fn speak_to(&mut self, targets: Vec<SpeechTarget>, cx: &mut Context<Self>) {
+        self.speaking_to = targets;
+        self.follow_audience(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reach(&self) -> Option<&Reach> {
+        self.reach.as_ref()
+    }
+
+    /// Finds again whom the held keys reach. Runs after every change of this view, because people come, go and move, and
+    /// the selection changes, while a key is held.
+    fn follow_audience(&mut self, cx: &mut Context<Self>) {
+        let reach = (!self.speaking_to.is_empty()).then(|| {
+            let server = connection_status::connected_server_key(cx).unwrap_or_default();
+            Reach::of(&self.speaking_to, &self.roster, self.selected, &server)
+        });
+        for channel_id in reach.iter().flat_map(|reach| &reach.unknown) {
+            self.request_permissions(*channel_id);
+        }
+        let audience = reach.as_ref().map(|reach| reach.audience.clone());
+        if self.told_audience.as_ref() != Some(&audience) {
+            self.net.set_audience(audience.clone());
+            self.told_audience = Some(audience);
+        }
+        if self.reach != reach {
+            self.reach = reach;
+            cx.notify();
+        }
     }
 
     /// The wheel turned over `session` with Ctrl held (Command on macOS): changes that user's volume.
@@ -476,6 +522,7 @@ impl RosterView {
         let prefs = self.effective_local_prefs(cx, session, Some(cert_hash));
         self.net.set_local_mute(session, prefs.local_mute);
         self.net.set_local_volume(session, prefs.local_volume);
+        self.net.set_friend(session, prefs.is_friend());
     }
 
     /// Forgets this view's per-session state for a departed user (upstream Mumble PR #7402: the server
@@ -588,7 +635,7 @@ impl RosterView {
         let loaded = |users: &BTreeMap<u32, User>| users.values().filter_map(|user| user.avatar.value()).map(crate::state::Avatar::decoded_size).sum::<usize>();
         if loaded(&self.roster.users) > limit {
             for (session, user) in &mut self.roster.users {
-                let in_use = self.visible_users.contains(session) || user.talking || self.selected.and_then(RowKind::session) == Some(*session);
+                let in_use = self.visible_users.contains(session) || user.talking.is_some() || self.selected.and_then(RowKind::session) == Some(*session);
                 if !in_use {
                     user.avatar.unload();
                 }
@@ -630,6 +677,7 @@ impl RosterView {
     /// Folds the server's answer about `channel_id`.
     pub fn apply_permissions(&mut self, channel_id: u32, permissions: Permissions, cx: &mut Context<Self>) {
         self.roster.apply_permissions(channel_id, permissions);
+        self.follow_audience(cx);
         cx.emit(PermissionsChanged);
     }
 
@@ -656,6 +704,7 @@ impl RosterView {
     /// anew, and every user has a new session. Which channels are collapsed, hidden or pinned stays (STEP 9.21).
     pub fn reset_for_reconnection(&mut self) {
         self.roster = Roster::default();
+        self.told_audience = None;
         self.selected = None;
         self.last_channel_click = None;
         self.session_only_prefs.clear();
@@ -904,11 +953,13 @@ pub(crate) enum Silence {
     KeyHeld,
 }
 
-pub(crate) fn transmit_indicator(mode: TransmitMode, ptt: Option<&KeyCombo>, silence: Silence, transmitting: bool) -> TransmitIndicator {
+pub(crate) fn transmit_indicator(mode: TransmitMode, ptt: Option<&KeyCombo>, silence: Silence, reach: Option<&Reach>, transmitting: bool) -> TransmitIndicator {
     let label = if silence == Silence::Muted {
         "Muted".to_string()
     } else if silence == Silence::KeyHeld {
         "Muted while you hold the key".to_string()
+    } else if let Some(reach) = reach {
+        reach_text(reach)
     } else if transmitting {
         "Talking".to_string()
     } else {
@@ -924,6 +975,27 @@ pub(crate) fn transmit_indicator(mode: TransmitMode, ptt: Option<&KeyCombo>, sil
     TransmitIndicator { label, transmitting: transmitting && silence == Silence::No }
 }
 
+/// Whom the whisper and shout keys held now reach, in words.
+fn reach_text(reach: &Reach) -> String {
+    /// More names than this do not fit.
+    const MOST_NAMES: usize = 3;
+    let names = |names: &[String]| {
+        let rest = names.len().saturating_sub(MOST_NAMES - 1);
+        if names.len() <= MOST_NAMES {
+            in_words(names.iter().map(String::as_str))
+        } else {
+            in_words(names[..MOST_NAMES - 1].iter().map(String::as_str).chain([format!("{rest} others").as_str()]))
+        }
+    };
+    match (reach.users.is_empty(), reach.channels.is_empty()) {
+        (true, true) if reach.refused => "Not allowed to whisper".to_string(),
+        (true, true) => "This key reaches nobody".to_string(),
+        (false, true) => format!("Whispering to {}", names(&reach.users)),
+        (true, false) => format!("Shouting to {}", names(&reach.channels)),
+        (false, false) => format!("Speaking to {}", names(&[reach.users.as_slice(), reach.channels.as_slice()].concat())),
+    }
+}
+
 /// The transmit indicator row: a mic icon and [`transmit_indicator`]'s text. While transmitting the text
 /// says "Talking" in bold and the row gets the selected-row background — the state never depends on
 /// colour alone.
@@ -933,14 +1005,20 @@ fn transmit_indicator_row(view: &RosterView, cx: &App) -> impl IntoElement {
         Some(store) => (store.settings().voice_options.transmit_mode, store.settings().shortcuts.get(&ShortcutAction::PushToTalk).cloned()),
         None => (TransmitMode::Ptt, None),
     };
-    let transmitting = view.roster.my_session.and_then(|session| view.roster.users.get(&session)).is_some_and(|user| user.talking);
+    let transmitting = view.roster.my_session.and_then(|session| view.roster.users.get(&session)).is_some_and(|user| user.talking.is_some());
     let silence = match (view.self_mute, view.push_to_mute) {
         (true, _) => Silence::Muted,
         (false, true) => Silence::KeyHeld,
         (false, false) => Silence::No,
     };
-    let indicator = transmit_indicator(mode, ptt.as_ref(), silence, transmitting);
-    let icon_path = if silence != Silence::No { "icons/rumble/mic-off.svg" } else { "icons/rumble/mic.svg" };
+    let indicator = transmit_indicator(mode, ptt.as_ref(), silence, view.reach.as_ref(), transmitting);
+    let icon_path = match (silence, &view.reach) {
+        (Silence::Muted | Silence::KeyHeld, _) => "icons/rumble/mic-off.svg",
+        (Silence::No, Some(reach)) if reach.audience.is_empty() => "icons/rumble/mic-off.svg",
+        (Silence::No, Some(reach)) if reach.channels.is_empty() => crate::ui::WHISPER_ICON,
+        (Silence::No, Some(_)) => crate::ui::SHOUT_ICON,
+        (Silence::No, None) => "icons/rumble/mic.svg",
+    };
     h_flex()
         .id("transmit-indicator")
         .debug_selector(|| "transmit-indicator".to_string())
@@ -954,7 +1032,9 @@ fn transmit_indicator_row(view: &RosterView, cx: &App) -> impl IntoElement {
         .text_color(cx.theme().sidebar_foreground)
         .when(indicator.transmitting, |this| this.bg(cx.theme().sidebar_accent).text_color(cx.theme().sidebar_accent_foreground).font_weight(FontWeight::BOLD))
         .child(Icon::empty().path(icon_path))
-        .child(indicator.label)
+        .child(div().min_w_0().text_ellipsis().child(indicator.label.clone()))
+        // Names can be longer than the row.
+        .when(view.reach.is_some(), |row| row.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(indicator.label.clone()).build(window, cx)))
 }
 
 /// Icon paths recycled from the original client's toolbar (STEP 5.1): `gpui-component`'s bundled
@@ -1055,8 +1135,10 @@ pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool, prefs: &L
     if is_self {
         label.push_str(" (you)");
     }
-    if user.talking {
-        label.push_str(", talking");
+    match (super::voice_icon(user.talking, is_self), user.talking) {
+        (Some(icon), _) => label.push_str(&format!(", {}", icon.label.to_lowercase())),
+        (None, Some(_)) => label.push_str(", talking"),
+        (None, None) => {}
     }
     if user.deaf || user.self_deaf {
         label.push_str(", deafened");
@@ -1255,7 +1337,8 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
         RowKind::User(session) => {
             let user = roster.users.get(&session);
             let name = user.map(|u| u.name.clone()).unwrap_or_default();
-            let talking = user.is_some_and(|u| u.talking);
+            let talking = user.is_some_and(|u| u.talking.is_some());
+            let voice_icon = user.and_then(|u| super::voice_icon(u.talking, roster.my_session == Some(session)));
             let status_icon = user.and_then(super::user_status_icon_path);
             let prefs = view.read(cx).effective_local_prefs(cx, session, user.and_then(|u| u.cert_hash.as_deref()));
             let row_label = user.map(|u| user_row_label(u, roster.my_session == Some(session), &prefs, roster.voice_transport)).unwrap_or_default();
@@ -1301,6 +1384,12 @@ fn render_row(row: crate::state::Row, state: &RowRenderState, view: Entity<Roste
                         // STEP 9.5 (F08): a talking user's name is also bold, so the state isn't carried by
                         // the ring's colour alone (the row's accessible name says "talking" too).
                         .child(div().when(talking, |el| el.font_weight(FontWeight::BOLD)).child(name.clone()))
+                        .children(voice_icon.map(|icon| {
+                            div()
+                                .id(icon.path)
+                                .child(Icon::empty().path(icon.path).text_color(cx.theme().sidebar_foreground))
+                                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.label).build(window, cx))
+                        }))
                         .children(prefs.other_name(&name).map(|other| div().text_color(cx.theme().muted_foreground).child(other.text().to_string())))
                         .children(
                             user.is_some_and(|user| user.comment.exists())
@@ -1493,6 +1582,7 @@ mod tests {
     use gpui::AppContext as _;
 
     use super::*;
+    use crate::audio::levels::HeardAs;
     use crate::net::VoiceOptions;
     use crate::state::Row;
 
@@ -1565,7 +1655,7 @@ mod tests {
         let roster = roster();
         let mut me = roster.users[&1].clone();
         assert_eq!(user_row_label(&me, true, &LocalUserPrefs::default(), None), "me (you)");
-        me.talking = true;
+        me.talking = Some(HeardAs::Speech);
         me.self_mute = true;
         assert_eq!(user_row_label(&me, true, &LocalUserPrefs::default(), None), "me (you), talking, muted");
         me.self_deaf = true;
@@ -1833,14 +1923,14 @@ mod tests {
     #[test]
     fn the_transmit_indicator_names_the_mode_the_key_and_the_live_state() {
         let f8 = KeyCombo::bare("f8");
-        assert_eq!(transmit_indicator(TransmitMode::Ptt, Some(&f8), Silence::No, false).label, "Hold F8 to talk");
-        assert_eq!(transmit_indicator(TransmitMode::Ptt, None, Silence::No, false).label, "Push-to-talk: no key set");
-        assert_eq!(transmit_indicator(TransmitMode::Voice, None, Silence::No, false).label, "Voice activation");
-        let talking = transmit_indicator(TransmitMode::Ptt, Some(&f8), Silence::No, true);
+        assert_eq!(transmit_indicator(TransmitMode::Ptt, Some(&f8), Silence::No, None, false).label, "Hold F8 to talk");
+        assert_eq!(transmit_indicator(TransmitMode::Ptt, None, Silence::No, None, false).label, "Push-to-talk: no key set");
+        assert_eq!(transmit_indicator(TransmitMode::Voice, None, Silence::No, None, false).label, "Voice activation");
+        let talking = transmit_indicator(TransmitMode::Ptt, Some(&f8), Silence::No, None, true);
         assert_eq!((talking.label.as_str(), talking.transmitting), ("Talking", true));
-        let held = transmit_indicator(TransmitMode::Continuous, None, Silence::KeyHeld, true);
+        let held = transmit_indicator(TransmitMode::Continuous, None, Silence::KeyHeld, None, true);
         assert_eq!((held.label.as_str(), held.transmitting), ("Muted while you hold the key", false));
-        let muted = transmit_indicator(TransmitMode::Continuous, None, Silence::Muted, true);
+        let muted = transmit_indicator(TransmitMode::Continuous, None, Silence::Muted, None, true);
         assert_eq!((muted.label.as_str(), muted.transmitting), ("Muted", false));
     }
 
@@ -1885,5 +1975,21 @@ mod tests {
         cx.simulate_click(chevron.center(), gpui::Modifiers::default());
         view.update(cx, |view, _| assert!(view.is_collapsed(1), "clicking the chevron collapses the channel"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_indicator_says_whom_the_held_key_reaches() {
+        let names = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
+        let text = |users: &[&str], channels: &[&str], refused| reach_text(&Reach { users: names(users), channels: names(channels), refused, ..Default::default() });
+        assert_eq!(text(&["Anna"], &[], true), "Whispering to Anna");
+        assert_eq!(text(&["Anna", "Bob", "Lia"], &[], false), "Whispering to Anna, Bob and Lia");
+        assert_eq!(text(&["Anna", "Bob", "Lia", "Zoe"], &[], false), "Whispering to Anna, Bob and 2 others");
+        assert_eq!(text(&[], &["Lobby"], false), "Shouting to Lobby");
+        assert_eq!(text(&["Anna"], &["Lobby"], false), "Speaking to Anna and Lobby");
+        assert_eq!(text(&[], &[], true), "Not allowed to whisper");
+        assert_eq!(text(&[], &[], false), "This key reaches nobody");
+
+        let anna = Reach { users: names(&["Anna"]), ..Default::default() };
+        assert_eq!(transmit_indicator(TransmitMode::Ptt, None, Silence::Muted, Some(&anna), false).label, "Muted");
     }
 }
