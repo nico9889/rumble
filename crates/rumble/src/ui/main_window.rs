@@ -523,13 +523,36 @@ pub(crate) fn close_requested(root: &Entity<RumbleWindow>, net_bridge: &Rc<Netwo
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::PathBuf;
+
+    /// A temporary directory of its own for the settings, removed on drop.
+    pub(crate) struct TestSettingsDir {
+        pub(crate) path: PathBuf,
+    }
+
+    impl TestSettingsDir {
+        pub(crate) fn new() -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            Self { path: std::env::temp_dir().join(format!("rumble-main-test-{nanos}")) }
+        }
+    }
+
+    impl Drop for TestSettingsDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::path::PathBuf;
 
     use gpui_component::Root;
     use mumble_client::mumble_proto::tcp::UserState;
 
+    use super::test_support::TestSettingsDir;
     use super::*;
     use crate::chat;
     use crate::event_loop::tell;
@@ -1090,25 +1113,5 @@ mod tests {
         cx.update(|_window, cx| {
             assert_eq!(rumble_window.read(cx).window_title, "Connecting to Home… - rumble");
         });
-    }
-
-    /// A unique temp directory, removed on drop — same rationale/shape as `state::settings`'s own
-    /// private `TestDir` and `identity::test_support::TestDir`, duplicated here since neither is
-    /// visible from here.
-    struct TestSettingsDir {
-        path: PathBuf,
-    }
-
-    impl TestSettingsDir {
-        fn new() -> Self {
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            Self { path: std::env::temp_dir().join(format!("rumble-main-test-{nanos}")) }
-        }
-    }
-
-    impl Drop for TestSettingsDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
     }
 }

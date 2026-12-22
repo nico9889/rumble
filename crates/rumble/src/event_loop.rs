@@ -444,7 +444,209 @@ fn message_notification(from: &str, place: Option<&str>, text: Option<String>) -
 
 #[cfg(test)]
 mod tests {
+    use gpui::prelude::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use gpui_component::menu::AppMenuBar;
+    use mumble_client::mumble_proto::tcp::{ChannelRemove, ChannelState, TextMessage, UserRemove, UserState};
+
     use super::*;
+    use crate::audio::levels::HeardAs;
+    use crate::net::{DisconnectCause, VoiceOptions};
+    use crate::state::{LocalUserPrefs, SettingsStore};
+    use crate::ui::main_window::test_support::TestSettingsDir;
+
+    /// The loop running behind a real main window that nobody looks at, fed by hand.
+    struct Running {
+        net: async_channel::Sender<NetEvent>,
+        window: WindowHandle<Root>,
+        roster: Entity<RosterView>,
+        chat: Entity<ChatView>,
+        _settings_dir: TestSettingsDir,
+    }
+
+    impl Running {
+        fn new(cx: &mut TestAppContext) -> Self {
+            let settings_dir = TestSettingsDir::new();
+            cx.update(|cx| {
+                gpui_component::init(cx);
+                cx.set_global(SettingsStore::at(settings_dir.path.join("settings.toml")));
+                cx.set_app_identity("me.nico9889.rumble", "rumble");
+            });
+            let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
+            let sound_engine = Rc::new(None);
+            let roster = cx.new(|cx| RosterView::new(net_bridge.clone(), sound_engine.clone(), false, false, cx));
+            let mut built = None;
+            let window = cx.add_window(|window, cx| {
+                let app_menu_bar = AppMenuBar::new(cx);
+                let root = cx.new(|cx| RumbleWindow::new(window, cx, roster.clone(), net_bridge.clone(), sound_engine.clone(), app_menu_bar));
+                built = Some(root.clone());
+                Root::new(root, window, cx)
+            });
+            let root = built.expect("the window's builder has run");
+            let chat = root.read_with(cx, |root, _| root.chat.clone());
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.update(|window, _| window.activate_window());
+            visual.run_until_parked();
+            visual.deactivate_window();
+
+            let (net, net_events) = async_channel::unbounded();
+            let events = EventLoop { audio_controller: None, net_bridge, chat: chat.clone(), root, window, roster: roster.clone(), sound_engine, net_events };
+            cx.update(|cx| cx.spawn(async move |cx| events.run(cx).await).detach());
+            Self { net, window, roster, chat, _settings_dir: settings_dir }
+        }
+
+        /// Connected as session 1 in the root, with Anna (2) in the channel `anna_in`: the root (0) or "Games" (1).
+        fn connected(cx: &mut TestAppContext, anna_in: u32) -> Self {
+            let running = Self::new(cx);
+            running.send(NetEvent::ServerConnected { session: 1 }, cx);
+            running.send_roster(anna_in, cx);
+            running
+        }
+
+        fn send(&self, event: NetEvent, cx: &mut TestAppContext) {
+            self.net.try_send(event).expect("the loop runs");
+            cx.run_until_parked();
+        }
+
+        fn send_roster(&self, anna_in: u32, cx: &mut TestAppContext) {
+            for (id, parent, name) in [(0, None, "Root"), (1, Some(0), "Games")] {
+                self.send(NetEvent::ChannelState(ChannelState { channel_id: Some(id), parent, name: Some(name.into()), ..Default::default() }), cx);
+            }
+            self.send(user(1, "me", 0), cx);
+            self.send(user(2, "Anna", anna_in), cx);
+            self.send(NetEvent::InitialSyncComplete, cx);
+        }
+
+        fn chat_lines(&self, cx: &mut TestAppContext) -> Vec<String> {
+            self.chat.read_with(cx, |chat, _| chat.log().messages.iter().map(|message| message.document.to_plain_text()).collect())
+        }
+
+        fn users(&self, cx: &mut TestAppContext) -> Vec<u32> {
+            self.roster.read_with(cx, |view, _| {
+                let mut users: Vec<_> = view.roster().users.keys().copied().collect();
+                users.sort_unstable();
+                users
+            })
+        }
+
+        fn ignore_messages_of(&self, session: u32, cx: &mut TestAppContext) {
+            let prefs = LocalUserPrefs { local_ignore: true, ..Default::default() };
+            self.roster.update(cx, |view, cx| view.set_local_prefs(cx, session, None, prefs));
+        }
+    }
+
+    fn user(session: u32, name: &str, channel_id: u32) -> NetEvent {
+        NetEvent::UserState(UserState { session: Some(session), name: Some(name.into()), channel_id: Some(channel_id), ..Default::default() })
+    }
+
+    fn message(from: u32, text: &str) -> NetEvent {
+        NetEvent::TextMessage(TextMessage { actor: Some(from), channel_id: vec![0], message: text.into(), ..Default::default() })
+    }
+
+    fn lost(retry_in: Option<u64>) -> NetEvent {
+        NetEvent::ServerDisconnected { cause: DisconnectCause::Lost(Some("Timed out.".into())), retry_in: retry_in.map(std::time::Duration::from_secs) }
+    }
+
+    /// The titles and texts of the notifications of the desktop so far.
+    fn notifications(cx: &mut TestAppContext) -> Vec<String> {
+        // Those that come together are sent as one: past the interval nothing waits any more.
+        cx.executor().advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        cx.shown_system_notifications().into_iter().map(|shown| format!("{}: {}", shown.title, shown.body)).collect()
+    }
+
+    #[gpui::test]
+    async fn only_changes_after_the_roster_has_arrived_are_told(cx: &mut TestAppContext) {
+        let running = Running::connected(cx, 0);
+        assert_eq!(running.users(cx), [1, 2]);
+        assert_eq!(running.chat_lines(cx), [""; 0], "the initial burst");
+
+        running.send(user(3, "Bob", 0), cx);
+        let told = running.chat_lines(cx);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("Bob"), "{told:?}");
+
+        // Another connection brings a roster of its own, with the same sessions for others.
+        running.send(NetEvent::ServerConnected { session: 1 }, cx);
+        running.send_roster(0, cx);
+        assert_eq!(running.users(cx), [1, 2]);
+        assert_eq!(running.chat_lines(cx), told);
+    }
+
+    #[gpui::test]
+    async fn a_lost_connection_is_told_once_until_it_is_back(cx: &mut TestAppContext) {
+        let running = Running::connected(cx, 0);
+        running.send(lost(Some(5)), cx);
+        assert_eq!(running.users(cx), [0; 0]);
+        assert_eq!(running.chat_lines(cx), ["Timed out."]);
+        assert_eq!(notifications(cx), ["Connection lost: Timed out."]);
+
+        running.send(NetEvent::Reconnecting, cx);
+        running.send(lost(Some(10)), cx);
+        assert_eq!(running.chat_lines(cx).len(), 1, "an attempt that will be repeated says nothing new");
+        running.send(NetEvent::ServerConnected { session: 7 }, cx);
+        assert_eq!(notifications(cx).last().map(String::as_str), Some("Connected again: "));
+        assert_eq!(running.roster.read_with(cx, |view, _| view.roster().my_session), Some(7));
+
+        running.send(lost(Some(5)), cx);
+        running.send(lost(None), cx);
+        assert_eq!(running.chat_lines(cx), ["Timed out."; 3], "the end of the attempts is told too");
+    }
+
+    #[gpui::test]
+    async fn who_is_ignored_neither_writes_nor_is_told_about_on_the_desktop(cx: &mut TestAppContext) {
+        let running = Running::connected(cx, 0);
+        running.send(message(2, "Hi"), cx);
+        assert_eq!(notifications(cx), ["Anna in Root: Hi"]);
+        running.ignore_messages_of(2, cx);
+        running.send(message(2, "Are you there?"), cx);
+        assert_eq!(running.chat_lines(cx), ["Hi"]);
+
+        // The choice is gone together with the user, so it must be looked up before.
+        let ways = state::Ways { chat: true, sound: false, desktop: true };
+        cx.update(|cx| cx.global_mut::<SettingsStore>().change_notices(|notices| notices.set_ways(NoticeKind::ChannelTraffic, ways)));
+        running.send(NetEvent::UserRemove(UserRemove { session: 2, ..Default::default() }), cx);
+        assert_eq!(running.chat_lines(cx).len(), 2, "the chat says that Anna left");
+        assert_eq!(notifications(cx).len(), 1);
+    }
+
+    #[gpui::test]
+    async fn an_occupied_channel_is_not_removed(cx: &mut TestAppContext) {
+        let running = Running::connected(cx, 1);
+        running.send(NetEvent::ChannelRemove(ChannelRemove { channel_id: 1 }), cx);
+        assert_eq!(running.chat_lines(cx), ["Protocol violation: server sent remove for an occupied channel. Disconnecting."]);
+        assert!(running.roster.read_with(cx, |view, _| view.roster().channel_display_name(1).is_some()));
+    }
+
+    #[gpui::test]
+    async fn a_whisper_is_told_once_and_not_from_somebody_muted(cx: &mut TestAppContext) {
+        let running = Running::connected(cx, 0);
+        let whispers = |session| NetEvent::TalkingChanged { session, talking: Some(HeardAs::Whisper) };
+        running.send(whispers(1), cx);
+        assert_eq!(running.chat_lines(cx), [""; 0], "the local user's own");
+        for _ in 0..2 {
+            running.send(whispers(2), cx);
+            running.send(NetEvent::TalkingChanged { session: 2, talking: None }, cx);
+        }
+        assert_eq!(running.chat_lines(cx), ["Anna whispers to you."]);
+
+        running.send(user(3, "Bob", 1), cx);
+        let before = running.chat_lines(cx);
+        running.roster.update(cx, |view, cx| view.set_local_prefs(cx, 3, None, LocalUserPrefs { local_mute: true, ..Default::default() }));
+        running.send(whispers(3), cx);
+        assert_eq!(running.chat_lines(cx), before);
+    }
+
+    #[gpui::test]
+    async fn the_loop_ends_with_the_main_window(cx: &mut TestAppContext) {
+        let running = Running::connected(cx, 0);
+        running.window.update(cx, |_, window, _| window.remove_window()).expect("the window is open");
+        cx.run_until_parked();
+        assert!(!running.net.is_closed(), "it is noticed at the next event");
+        running.send(user(3, "Bob", 0), cx);
+        assert_eq!(running.users(cx), [1, 2, 3], "which is still applied");
+        assert!(running.net.is_closed());
+    }
 
     #[test]
     fn a_notification_says_who_wrote_and_what_only_if_wanted() {
