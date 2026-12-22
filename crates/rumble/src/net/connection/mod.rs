@@ -1,38 +1,32 @@
 //! A connection that is up, from the end of the handshake to its end.
 
+mod commands;
+mod messages;
 mod voice_link;
 
+use std::net::SocketAddr;
+
 use mumble_client::connect::Timeouts;
-use mumble_client::connection::{Connection, Event};
+use mumble_client::connection::{Connection, Event, SendError};
 use mumble_client::handshake::HandshakeOutcome;
-use mumble_client::message::Message;
-use mumble_client::mumble_proto::tcp::{
-    self, permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, QueryUsers, RequestBlob, TextMessage, UserList, UserRemove, UserState,
-};
+use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
 use mumble_client::permissions::Permissions;
 use mumble_client::ping;
 use mumble_client::tcp::MessageType;
-use mumble_client::transport::VoiceRoute;
-use mumble_client::voice::CryptSetupUpdate;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UdpSocket;
 use tokio::time::Instant as ClockInstant;
 
-use crate::audio::levels::VoiceLevels;
 use crate::net::access_rules::RulesQuestions;
-use crate::net::bans::{BanAnswer, BanQuestions};
-use crate::net::command::{ConnectionCommand, StatsScope, UserContent};
-use crate::net::connection_report::{ConnectionReport, Latency, ServerFacts};
+use crate::net::bans::BanQuestions;
+use crate::net::command::ConnectionCommand;
+use crate::net::connection_report::{Latency, ServerFacts};
 use crate::net::event::NetEvent;
-use crate::net::listening::listening_volume;
-use crate::net::reconnect::{DisconnectCause, OwnChannels};
-use crate::net::registered_users::RegisteredUser;
-use crate::net::start::{AudioHandles, Carried};
-use crate::net::user_stats::UserStats;
-use crate::net::voice::{self, Destination, Transport, TransportTransition, VoicePath, VoiceSetup, VoiceTransportState};
-use crate::net::voice_targets::VoiceTargets;
-use crate::net::{PacketCount, Packets};
-use voice_link::{destination_for, handle_voice_incoming, note_priority, refuse_outgoing_voice, report_transport, report_voice_limit, send_tunnel_ping};
+use crate::net::reconnect::{DisconnectCause, LastChannel, ListenedChannel, OwnChannels};
+use crate::net::start::{AudioHandles, Carried, SelfAudioState};
+use crate::net::voice::{Transport, VoiceSetup};
+use crate::net::PacketCount;
+use voice_link::VoiceLink;
 
 /// How many events may wait for the interface before a connection stops reading from the server. TCP then holds the server
 /// back. The channel itself has no limit: a full one would stop the voice and the pings, and for good if the interface was
@@ -42,12 +36,9 @@ const MAX_WAITING_EVENTS: usize = 256;
 /// How often a connection that stopped reading looks whether the interface has caught up.
 const CATCH_UP_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Reports the connection as established, replays the handshake's initial channel/user roster burst
-/// (§6.1 point 3 — `HandshakeOutcome::channel_states`/`user_states`), then loops on the ongoing event
-/// stream (periodic keepalive `Ping`, `Connection::next_event`, and incoming `ConnectionCommand`s) until
-/// the server closes the connection, an error occurs, or the task is aborted by a `Disconnect` command.
-/// Generic over the transport so it's testable with `tokio::io::duplex` instead of a real socket, unlike
-/// `run_connection`'s TCP+TLS setup.
+/// Runs a connection from the end of the handshake to its end: reports it as established, starts the voice, replays the
+/// channels and users of the handshake, goes back to where the user was, then runs until the server closes the connection,
+/// an error occurs, or the task is aborted. Generic over the transport so that a test can use `tokio::io::duplex`.
 pub(super) async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut connection: Connection<S>,
     mut outcome: HandshakeOutcome,
@@ -57,141 +48,57 @@ pub(super) async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     carried: &mut Carried,
     audio: AudioHandles,
 ) -> DisconnectCause {
-    let Carried { options: voice_options, self_audio, transport: transport_start, held, .. } = carried.clone();
-    // STEP 9.21: where the previous connection to this server left the user, if this one replaces it.
+    // Where the previous connection to this server left the user, if this one replaces it.
     let return_to = carried.channel.take();
     let listen_to = std::mem::take(&mut carried.listened);
-    let mut own_channels = OwnChannels::default();
-    // Set by a kick or ban, which the server follows by closing the connection.
-    let mut removed: Option<DisconnectCause> = None;
-    let mut ban_questions = BanQuestions::default();
-    let mut rules_questions = RulesQuestions::default();
     let my_session = outcome.session;
-    let mut server_facts = ServerFacts::new(outcome.server_version.as_ref(), outcome.max_bandwidth);
+    let server_facts = ServerFacts::new(outcome.server_version.as_ref(), outcome.max_bandwidth);
     let peer = voice_setup.as_ref().map(|setup| setup.peer);
-    let (mut tcp_latency, mut udp_latency) = (Latency::default(), Latency::default());
-    // The server's count of the voice packets that reached it.
-    let mut received_by_server = PacketCount::default();
-    let _ = events.send(NetEvent::ServerConnected { session: my_session }).await;
-    // Bugfix: `HandshakeOutcome::welcome_text` was already decoded by `librumble` (`ServerSync.
-    // welcome_text`) but never read — see `NetEvent::WelcomeText`'s doc.
+
+    report_established(&outcome, events).await;
+    let mut voice = VoiceLink::start(voice_setup, &mut outcome, server_facts.max_bandwidth(), carried, audio, events).await;
+    send_self_audio(&mut connection, my_session, carried.self_audio).await;
+    let own_channels = replay_roster(my_session, outcome.channel_states, outcome.user_states, voice.as_mut(), events).await;
+    go_back(&mut connection, my_session, &own_channels, return_to, &listen_to).await;
+
+    let mut running = RunningConnection {
+        connection,
+        events,
+        carried,
+        my_session,
+        peer,
+        server_facts,
+        own_channels,
+        removed: None,
+        ban_questions: BanQuestions::default(),
+        rules_questions: RulesQuestions::default(),
+        pings: Pings::start(),
+        voice,
+    };
+    let reason = running.run(&connection_commands).await;
+
+    tracing::debug!("disconnected: {}", reason.as_deref().unwrap_or("clean disconnect"));
+    running.carried.channel = running.own_channels.last();
+    running.carried.listened = running.own_channels.listened();
+    running.removed.unwrap_or(DisconnectCause::Lost(reason))
+}
+
+/// Tells the interface that the connection is up, and what the end of the handshake said.
+async fn report_established(outcome: &HandshakeOutcome, events: &async_channel::Sender<NetEvent>) {
+    let _ = events.send(NetEvent::ServerConnected { session: outcome.session }).await;
     if let Some(welcome_text) = outcome.welcome_text.as_deref().filter(|text| !text.is_empty()) {
         let _ = events.send(NetEvent::WelcomeText(welcome_text.to_string())).await;
     }
-
     // A `uint64` here only: every permission fits in the 32 bits `PermissionQuery` uses.
     if let Some(bits) = outcome.permissions {
         let permissions = Permissions::from_bits((bits & u64::from(u32::MAX)) as u32);
         let _ = events.send(NetEvent::PermissionsGranted { channel_id: 0, permissions }).await;
     }
+}
 
-    // STEP 6b: built from `&outcome` before the roster-burst replay below moves `outcome.channel_states`/
-    // `user_states` out by value. `voice_setup` is `None` for every `tokio::io::duplex`-based test
-    // below and whenever `run_connection` didn't ask for voice at all — `udp_socket`/`voice_path` then
-    // stay `None` for the connection's whole lifetime, and every `select!` branch below that touches
-    // them is gated on `.is_some()` so it's simply never polled (`tokio::select!`'s `if` guard), not
-    // merely a no-op.
-    // STEP 7.5: the capture ring's channel count (`1` mono, `2` stereo — real or duplicated-from-mono,
-    // see `audio::capture::CaptureChannels`'s doc) is a stream-level fact read once here, the same way
-    // `playback_channels` is read just below for `Mixer` — `1` when there's no audio device at all
-    // (`voice_path` still starts in that case; it just never gets fed any real capture, same as before
-    // this STEP), never a `VoiceOptions` field (see `VoicePath::update_options`'s doc for why).
-    let capture_channels = audio
-        .endpoints
-        .as_ref()
-        .map(|endpoints| endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).capture_channels)
-        .unwrap_or(1);
-    // STEP 9.9 (WP-R03 D-7): the handshake's `CryptSetup` carries the voice key and nonces. It is taken
-    // out of `outcome` into a local that lends it to `VoicePath::start` and is dropped (and the copy
-    // zeroed) at the end of this block, on every path: started, failed, or no voice at all. Since STEP
-    // 9.12 the value is librumble's `SecretCryptSetup`, which wipes itself on drop (WP-L07), so the
-    // `Zeroizing` guard of STEP 9.9 is gone; the `take()` stays so the key does not live on in
-    // `outcome` for the whole connection.
-    let (udp_socket, mut voice_path): (Option<UdpSocket>, Option<VoicePath>) = {
-        let crypt_setup = outcome.crypt_setup.take();
-        match voice_setup {
-            Some(setup) => match VoicePath::start(
-                &setup,
-                crypt_setup.as_ref(),
-                outcome.server_version.as_ref(),
-                voice_options.within_bandwidth(server_facts.max_bandwidth()),
-                audio.level_stats.clone(),
-                capture_channels,
-                &transport_start,
-            )
-            .await
-            {
-                Ok((socket, path)) => (Some(socket), Some(path)),
-                Err(e) => {
-                    let reason = e.to_string();
-                    tracing::warn!("voice path unavailable: {reason}");
-                    let _ = events.send(NetEvent::VoiceUnavailable { reason }).await;
-                    (None, None)
-                }
-            },
-            None => (None, None),
-        }
-    };
-    // Review M9: the voice path starts in the user's self-mute state (deafened implies muted, as in the
-    // official client) before its first pump tick, and capture audio buffered while disconnected is
-    // dropped, so nothing recorded before this connection (or while muted) is ever transmitted.
-    if let Some(path) = voice_path.as_mut() {
-        path.set_self_mute(self_audio.mute || self_audio.deaf);
-        path.set_push_to_mute(held.push_to_mute);
-        if held.whisper {
-            // The users have new sessions. What was meant for a few must not reach the channel until the key's audience
-            // is known again.
-            path.start_with_nobody();
-        }
-        if let Some(endpoints) = audio.endpoints.as_ref() {
-            let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let dropped = crate::audio::capture::discard_buffered(&mut guard.capture, capture_channels);
-            tracing::debug!(dropped, "stale capture samples dropped at voice start");
-        }
-    }
-    // WP-R02 part 2: the voice transport the connection starts with (UDP, the tunnel for a server
-    // remembered as UDP-broken, or Force TCP), reported once now and then on every change.
-    let server = transport_start.server;
-    let mut reported_transport: Option<VoiceTransportState> = None;
-    let mut reported_limit = None;
-    if let Some(path) = voice_path.as_ref() {
-        report_transport(path.transport_state(), &mut reported_transport, None, &server, events).await;
-        report_voice_limit(&voice_options, server_facts.max_bandwidth(), &mut reported_limit, events).await;
-    }
-    let mut udp_recv_buf = [0u8; 2048];
-    // Servers older than Mumble 1.5 only accept the legacy voice format, which librumble does not send by
-    // design (`LegacySendingNotSupported`; owner decision recorded in PLAN.md). The first refusal shows one
-    // notice and stops outgoing voice for this connection; receiving voice, chat and the roster keep working.
-    let mut outgoing_voice_refused = false;
-
-    // STEP 6b: `Mixer` is sized from the output device's own channel count (`audio::AudioController`'s
-    // doc) — `None` whenever no voice I/O was available at startup, in which case the pump tick below
-    // simply never touches capture/playback (same "state stays None, branch does nothing" pattern as
-    // `voice_path`/`udp_socket` above).
-    let mut mixer = audio.endpoints.as_ref().map(|endpoints| {
-        let channels = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner).playback_channels;
-        crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, channels)
-    });
-    let mut playback_block: Vec<f32> = Vec::new();
-    // STEP 6c phase 3: reused across ticks like `playback_block` -- the far-end reference signal fed
-    // to `VoicePath::process_render`, converted from `Mixer::last_rendered_mono`'s `f32` to the `i16`
-    // the DSP pipeline works in.
-    let mut far_end_scratch: Vec<i16> = Vec::new();
-    // The packets one pump tick captured, reused across ticks (CLAUDE.md hot-path rule).
-    let mut outgoing = voice::OutgoingFrames::default();
-    let mut ptt_down = held.push_to_talk;
-    let mut self_deaf = self_audio.deaf;
-    // STEP 6c: the local user's last-reported `NetEvent::TalkingChanged` value, so the pump tick
-    // below only sends on an actual edge — mirrors how the jitter buffer only reports remote
-    // speakers' talk-spurt *boundaries*, not their steady-state per tick.
-    let mut reported_local_talking = None;
-    let mut voice_targets = VoiceTargets::default();
-    // It forgets a session on `UserRemove`, since the server recycles session ids: upstream PR #7402.
-    let mut levels = VoiceLevels::default();
-
-    // The server keeps no mute state across sessions: tell it right away, before the roster burst, so
-    // other users never see this user unmuted. A failed send also breaks `next_event` below, which
-    // reports the disconnect.
+/// The server keeps no mute state across sessions: tell it right away, before the roster burst, so other users never see
+/// this user unmuted. A failed send also breaks `next_event` later, which reports the disconnect.
+async fn send_self_audio<S: AsyncRead + AsyncWrite + Unpin>(connection: &mut Connection<S>, my_session: u32, self_audio: SelfAudioState) {
     if self_audio.mute || self_audio.deaf {
         let user_state = UserState {
             session: Some(my_session),
@@ -203,750 +110,209 @@ pub(super) async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
             tracing::warn!("failed to send the initial self-mute state: {e}");
         }
     }
+}
 
-    for channel_state in outcome.channel_states {
+/// Hands on the channels and users the handshake announced. Returns the user's own channels among them.
+async fn replay_roster(
+    my_session: u32,
+    channel_states: Vec<ChannelState>,
+    user_states: Vec<UserState>,
+    mut voice: Option<&mut VoiceLink<'_>>,
+    events: &async_channel::Sender<NetEvent>,
+) -> OwnChannels {
+    let mut own_channels = OwnChannels::default();
+    for channel_state in channel_states {
         own_channels.channel_state(&channel_state);
         let _ = events.send(NetEvent::ChannelState(channel_state)).await;
     }
-    // STEP 9.9 (WP-R03 D-5): the users the handshake announced are the sessions whose voice plays.
-    if let Some(path) = voice_path.as_mut() {
-        for session in outcome
-            .user_states
-            .iter()
-            .filter_map(|user_state| user_state.session)
-        {
-            path.add_known_session(session);
-        }
-    }
-    for user_state in outcome.user_states {
+    for user_state in user_states {
         if user_state.session == Some(my_session) {
             own_channels.user_state(&user_state);
         }
-        note_priority(&mut levels, &user_state);
+        if let Some(voice) = voice.as_mut() {
+            voice.user_announced(&user_state);
+        }
         let _ = events.send(NetEvent::UserState(user_state)).await;
     }
     let _ = events.send(NetEvent::InitialSyncComplete).await;
+    own_channels
+}
+
+/// Asks for the channel the user was in and for the ones they listened to, if this connection replaces another.
+async fn go_back<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: &mut Connection<S>,
+    my_session: u32,
+    own_channels: &OwnChannels,
+    return_to: Option<LastChannel>,
+    listen_to: &[ListenedChannel],
+) {
     if let Some(last) = return_to.filter(|last| own_channels.should_return_to(last)) {
         let user_state = UserState { session: Some(my_session), channel_id: Some(last.id), ..Default::default() };
         if let Err(e) = connection.send_raw(MessageType::UserState, &user_state).await {
             tracing::warn!("failed to ask for the previous channel: {e}");
         }
     }
-    if let Some(listening) = own_channels.listen_again(&listen_to) {
+    if let Some(listening) = own_channels.listen_again(listen_to) {
         let user_state = UserState { session: Some(my_session), ..listening };
         if let Err(e) = connection.send_raw(MessageType::UserState, &user_state).await {
             tracing::warn!("failed to ask for the listened channels: {e}");
         }
     }
+}
 
-    // Keep-alive and dead-connection detection, librumble's `ping::KeepAlive` (WP-L03): a TCP `Ping`
-    // every 5 s, the first one 5 s from now; a tick that finds 4 unanswered (`ping::MAX_IN_FLIGHT_PINGS`,
-    // the original client's `iMaxInFlightTCPPings`, checked in `ServerHandler::sendPingInternal`) ends the
-    // connection. Catches a peer that vanished without closing the socket, which the OS would otherwise
-    // only notice after its own (minutes-long) TCP retransmission timeout. A late tick (stalled process)
-    // is delayed, not burst, so a stall cannot count several pings at once and drop a healthy server.
-    // WP-R02 part 2: the same tick also sends the voice pings the transport policy asks for (a UDP ping
-    // unless Force TCP is on, a tunnelled one while voice is on the tunnel), replacing rumble's own 1 s
-    // UDP ping timer; every TCP pong feeds the policy.
-    let mut keepalive = ping::KeepAlive::new(&Timeouts::default());
-    let mut timestamp: u64 = 0;
+/// A connection that is up, and what it keeps until it ends.
+struct RunningConnection<'a, S> {
+    connection: Connection<S>,
+    events: &'a async_channel::Sender<NetEvent>,
+    /// Kept up to date for the connection that replaces this one.
+    carried: &'a mut Carried,
+    my_session: u32,
+    peer: Option<SocketAddr>,
+    server_facts: ServerFacts,
+    own_channels: OwnChannels,
+    /// Set by a kick or ban, which the server follows by closing the connection.
+    removed: Option<DisconnectCause>,
+    ban_questions: BanQuestions,
+    rules_questions: RulesQuestions,
+    pings: Pings,
+    /// `None` for the whole connection if the voice could not start.
+    voice: Option<VoiceLink<'a>>,
+}
 
-    // STEP 6b: drains capture, encodes+sends whatever's ready, and refills the playback ring, every
-    // `audio::FRAME_MS`. Ticks even with no voice path (`if voice_path.is_some()` below gates whether
-    // it does anything).
-    let mut voice_pump_timer = tokio::time::interval(std::time::Duration::from_millis(crate::audio::FRAME_MS));
-    voice_pump_timer.tick().await;
+/// The pings of a connection, and what their answers tell.
+///
+/// The TCP ping goes out every 5 s, the first one 5 s after the start; a tick that finds `ping::MAX_IN_FLIGHT_PINGS`
+/// unanswered, as many as the original client allows, ends the connection. This catches a peer that vanished without
+/// closing the socket, which the system would only notice minutes later. A late tick (stalled process) is delayed, not
+/// burst, so a stall cannot count several pings at once and drop a healthy server. The voice pings go with it.
+struct Pings {
+    keepalive: ping::KeepAlive,
+    /// The number of the last ping, which its answer brings back.
+    timestamp: u64,
+    tcp: Latency,
+    udp: Latency,
+    /// The server's count of the voice packets that reached it.
+    received_by_server: PacketCount,
+}
 
-    let reason = 'connection: loop {
-        let interface_is_behind = events.len() >= MAX_WAITING_EVENTS;
-        if interface_is_behind {
-            // A pong could be among what is not read now: its absence says nothing about the server.
-            keepalive.on_pong();
+impl Pings {
+    fn start() -> Self {
+        Self {
+            keepalive: ping::KeepAlive::new(&Timeouts::default()),
+            timestamp: 0,
+            tcp: Latency::default(),
+            udp: Latency::default(),
+            received_by_server: PacketCount::default(),
         }
-        // `biased;`: the arms are polled in the order written, not at random. The two periodic voice
-        // timers come first: each is ready at most once per period, so they cannot starve the others,
-        // and a busy TCP stream can no longer delay the 20 ms voice pump. `next_event` comes before the
-        // keep-alive tick, so a pong that has already arrived is counted before a tick that would
-        // otherwise find it missing (librumble's `ping` docs). Both arms are cancel-safe.
-        tokio::select! {
-            biased;
-            _ = voice_pump_timer.tick(), if voice_path.is_some() => {
-                let path = voice_path.as_mut().unwrap();
+    }
+}
 
-                // STEP 6b: capture drain + playback render both happen here, synchronously, while
-                // holding the `VoiceEndpoints` mutex guard -- `drain_capture`/`Mixer::render` never
-                // await, so the guard is dropped before the `socket.send` below, never held across an
-                // `.await` (a `std::sync::Mutex` guard must not be). The playback refill only happens
-                // if there's room for a full block: the ring's own fill level *is* the playback
-                // device's consumption clock, observed from this safe (non-realtime-thread) side, so
-                // skipping a render when the ring is already full enough makes this pump's refill rate
-                // converge on the device rate by itself (see `net::voice`'s and `audio::playback`'s
-                // module docs).
-                // STEP 7.2: while the echo test uses the rings, this connection's own capture-drain/send
-                // *and* incoming-audio render both stand down (one physical ring pair, one user at a time).
-                outgoing.clear();
-                if let Some(endpoints) = audio.endpoints.as_ref() {
-                    let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard.echo_test {
-                        path.stop_speaking(&mut outgoing);
-                    } else {
-                        path.drain_capture(&mut guard.capture, ptt_down, ClockInstant::now().into_std(), &mut outgoing);
-                    }
+impl<S: AsyncRead + AsyncWrite + Unpin> RunningConnection<'_, S> {
+    /// Runs until the connection ends. Returns why; `None` when the server closed it properly.
+    async fn run(&mut self, commands: &async_channel::Receiver<ConnectionCommand>) -> Option<String> {
+        let mut voice_pump_timer = tokio::time::interval(std::time::Duration::from_millis(crate::audio::FRAME_MS));
+        voice_pump_timer.tick().await;
+        let mut datagram = [0u8; 2048];
 
-                    if let Some(mixer) = mixer.as_mut().filter(|_| !guard.echo_test) {
-                        let block_len = guard.playback_channels * crate::audio::FRAME_SAMPLES;
-                        if guard.playback.slots() >= block_len {
-                            let i_talk_first = carried.options.lower_others_with_priority && path.is_transmitting() && levels.has_priority(my_session);
-                            levels.set_lowered_by_me(i_talk_first);
-                            levels.set_lower_listened(carried.options.lower_listened_channels);
-                            levels.set_whispers_only_from_friends(carried.options.whispers_only_from_friends);
-                            mixer.render(path.jitter_mut(), ClockInstant::now().into_std(), &mut playback_block, &levels, audio.output.value());
-                            // Deafened: still render (so the jitter buffer keeps draining normally
-                            // and remote speakers still correctly report talking/not-talking) but
-                            // discard the mixed audio instead of pushing it to the device -- silence,
-                            // without letting each speaker's queue build up a backlog while deaf.
-                            if !self_deaf {
-                                let _ = guard.playback.push_partial_slice(&playback_block);
-
-                                // STEP 6c phase 3: feeds the AEC's render-side pipeline with exactly
-                                // what was just pushed to the device -- the mono pre-interleave mix
-                                // (`Mixer::last_rendered_mono`'s doc explains why that tap point, not
-                                // the per-device-channel expansion). Only when actually played: a
-                                // self-deafened block never reaches the speaker, so there's no real
-                                // echo to model and feeding it as one would misinform the estimate.
-                                far_end_scratch.clear();
-                                far_end_scratch
-                                    .extend(mixer.last_rendered_mono().iter().map(|&s| crate::audio::convert::saturate_to_i16(s)));
-                                path.process_render(&far_end_scratch);
-
-                                // Delay estimate: `sonora`'s own doc defines this as
-                                // `(t_render - t_analyze) + (t_process - t_capture)`, approximated
-                                // here by how much audio waits in the two rings plus a fixed margin for
-                                // device I/O latency neither ring accounts for. Recomputed every tick
-                                // -- it's not a constant, it tracks the actual buffered depth, which
-                                // drifts with device/scheduling jitter.
-                                const DEVICE_IO_MARGIN_MS: f64 = 20.0;
-                                path.set_echo_delay_ms((guard.buffered_ms() + DEVICE_IO_MARGIN_MS).round() as i32);
-                            }
-                        }
-                    }
-                }
-
-                let socket = udp_socket.as_ref().unwrap();
-                if outgoing_voice_refused {
-                    outgoing.clear();
-                }
-                for (pcm, is_terminator) in outgoing.iter() {
-                    // Bugfix: this used to always go straight to the UDP socket regardless of
-                    // confirmed state, so voice silently stopped working entirely whenever real UDP
-                    // was lost (e.g. a restrictive NAT/firewall) — even though the TCP `UDPTunnel`
-                    // fallback (`Connection::send_udp_tunnel`) has existed since STEP 6b for exactly
-                    // this case, nothing ever routed through it.
-                    // WP-R02 part 2: librumble's transport policy decides per frame (`path.route()`);
-                    // the keep-alive tick keeps probing UDP while voice is on the tunnel, so voice
-                    // returns to UDP on its own once UDP works again. A dropped UDP datagram stays
-                    // best-effort (never fatal, matching real-world UDP semantics); a failed tunnel
-                    // write is a broken TCP stream — same fatal treatment as every other `connection.*`
-                    // call in this loop, since a partial write corrupts the frame boundary for
-                    // everything sent after it.
-                    // WP-R02: the tunnel carries the plaintext packet, so the frame is encoded for the
-                    // transport chosen here rather than once for both.
-                    if path.route() == VoiceRoute::Udp {
-                        match path.encode_frame(pcm, is_terminator) {
-                            Ok(packet) => {
-                                let _ = socket.send(packet).await;
-                            }
-                            Err(e) => {
-                                if refuse_outgoing_voice(&e, &mut outgoing_voice_refused, events).await {
-                                    break;
-                                }
-                                tracing::warn!("voice encode failed: {e}");
-                            }
-                        }
-                        continue;
-                    }
-                    let payload = match path.encode_tunnel_frame(pcm, is_terminator) {
-                        Ok(payload) => payload,
-                        Err(e) => {
-                            if refuse_outgoing_voice(&e, &mut outgoing_voice_refused, events).await {
-                                break;
-                            }
-                            tracing::warn!("voice encode failed: {e}");
-                            continue;
-                        }
-                    };
-                    // Murmur silently drops tunnel payloads above 1024 bytes (ADR-0015 D-L9); the Opus cap
-                    // keeps every frame below it, so this only guards against a future regression.
-                    if payload.len() > voice::MAX_UDP_PACKET_SIZE {
-                        tracing::warn!(len = payload.len(), "tunnelled voice frame exceeds MAX_UDP_PACKET_SIZE, dropped");
-                        continue;
-                    }
-                    if let Err(e) = connection.send_udp_tunnel(payload).await {
-                        // A locally refused frame never reached the wire: drop it, as UDP would.
-                        if !e.is_fatal() {
-                            tracing::warn!("tunnelled voice frame refused locally: {e}");
-                            continue;
-                        }
-                        // Labeled: this `break` is inside the `for` loop above, not directly inside
-                        // the outer `'connection: loop` — an unlabeled `break` here would only exit
-                        // the `for`, silently continuing the connection with a broken TCP stream.
-                        break 'connection Some(e.to_string());
-                    }
-                }
-
-                // STEP 6c: the local user's talking indicator now follows `VoicePath`'s actual
-                // transmit decision (`ptt_down` under `TransmitMode::Ptt`, the VAD gate under
-                // `Voice`, always-on under `Continuous`) rather than the raw PTT key edge -- those
-                // stopped being the same thing the moment `Voice`/`Continuous` existed. Only sent on
-                // an actual change, same "edge, not steady-state" precedent as the remote-speaker
-                // loop just below.
-                let now_talking = path.talking_as();
-                if now_talking != reported_local_talking {
-                    reported_local_talking = now_talking;
-                    let _ = events.send(NetEvent::TalkingChanged { session: my_session, talking: now_talking }).await;
-                }
-
-                // Remote speakers' talk-spurt boundaries -- accumulated by `JitterBuffer::push`
-                // independently of whether a render happened to run this tick (see its own doc), so
-                // this drains every tick regardless of the `voice_endpoints`/`mixer` branch above.
-                // They wait there while the interface is behind.
-                if !interface_is_behind {
-                    for (session, talking) in path.jitter_mut().take_talking_changes() {
-                        let _ = events.send(NetEvent::TalkingChanged { session, talking }).await;
-                    }
-                }
+        loop {
+            let interface_is_behind = self.events.len() >= MAX_WAITING_EVENTS;
+            if interface_is_behind {
+                // A pong could be among what is not read now: its absence says nothing about the server.
+                self.pings.keepalive.on_pong();
             }
-            () = tokio::time::sleep(CATCH_UP_POLL), if interface_is_behind => {}
-            event = connection.next_event(), if !interface_is_behind => match event {
-                Ok(Event::Message(message)) => match *message {
-                    Message::ChannelState(channel_state) => {
-                        own_channels.channel_state(&channel_state);
-                        let _ = events.send(NetEvent::ChannelState(channel_state)).await;
-                    }
-                    Message::ChannelRemove(channel_remove) => {
-                        own_channels.channel_removed(channel_remove.channel_id);
-                        let _ = events.send(NetEvent::ChannelRemove(channel_remove)).await;
-                    }
-                    Message::UserState(user_state) => {
-                        if user_state.session == Some(my_session) {
-                            own_channels.user_state(&user_state);
-                        }
-                        // STEP 9.9 (WP-R03 D-5): a user the server announces (new or updated) is a
-                        // session whose voice plays; `UserRemove` below forgets it again.
-                        if let (Some(path), Some(session)) = (voice_path.as_mut(), user_state.session) {
-                            path.add_known_session(session);
-                        }
-                        note_priority(&mut levels, &user_state);
-                        let _ = events.send(NetEvent::UserState(user_state)).await;
-                    }
-                    Message::UserRemove(user_remove) => {
-                        if user_remove.session == my_session {
-                            removed = Some(DisconnectCause::Removed { ban: user_remove.ban() });
-                        }
-                        // A departed user's `session` is exactly the `sender_session` their voice
-                        // packets carried — drop their jitter buffer now instead of waiting out
-                        // `SPURT_TIMEOUT` on a stream that will never receive its terminator.
-                        // The Opus decoder goes too: a recycled session id must not inherit its state.
-                        // STEP 9.9: and the session is no longer announced, so its voice stops playing.
-                        if let Some(path) = voice_path.as_mut() {
-                            path.forget_sender(user_remove.session);
-                        }
-                        // The server hands this session id to the next user who connects — Local
-                        // Mute/Volume must not carry over to them.
-                        levels.forget_session(user_remove.session);
-                        let _ = events.send(NetEvent::UserRemove(user_remove)).await;
-                    }
-                    Message::PermissionQuery(answer) => {
-                        // One message can carry both: "forget everything", then the channel asked about last.
-                        if answer.flush() {
-                            let _ = events.send(NetEvent::PermissionsDropped).await;
-                        }
-                        if let (Some(channel_id), Some(bits)) = (answer.channel_id, answer.permissions) {
-                            let permissions = Permissions::from_bits(bits);
-                            let _ = events.send(NetEvent::PermissionsGranted { channel_id, permissions }).await;
-                        }
-                    }
-                    Message::BanList(present) => {
-                        match ban_questions.answered(present) {
-                            BanAnswer::Outdated => {}
-                            BanAnswer::List(bans) => {
-                                let _ = events.send(NetEvent::BanList(bans)).await;
-                            }
-                            BanAnswer::Update { list, kicks } => {
-                                let mut sent = connection.send_raw(MessageType::BanList, &list).await;
-                                for (session, reason) in kicks {
-                                    if sent.is_ok() {
-                                        let user_remove = UserRemove { session, reason: Some(reason), ban: Some(false), ..Default::default() };
-                                        sent = connection.send_raw(MessageType::UserRemove, &user_remove).await;
-                                    }
-                                }
-                                // The server does not say what it made of the list.
-                                if sent.is_ok() {
-                                    sent = connection.send_raw(MessageType::BanList, &ban_questions.ask()).await;
-                                }
-                                if let Err(e) = sent {
-                                    break Some(e.to_string());
-                                }
-                            }
-                        }
-                    }
-                    Message::Acl(present) => match rules_questions.answered(present) {
-                        Ok(answer) => {
-                            let _ = events.send(NetEvent::AccessRules(answer)).await;
-                        }
-                        Err([change, question]) => {
-                            let mut sent = connection.send_raw(MessageType::Acl, &change).await;
-                            if sent.is_ok() {
-                                sent = connection.send_raw(MessageType::Acl, &question).await;
-                            }
-                            if let Err(e) = sent {
-                                break Some(e.to_string());
-                            }
-                        }
-                    },
-                    Message::QueryUsers(answer) => {
-                        let names = answer.ids.into_iter().zip(answer.names).collect();
-                        let _ = events.send(NetEvent::RegisteredNames(names)).await;
-                    }
-                    Message::UserList(list) => {
-                        let users = list.users.into_iter().map(RegisteredUser::from).collect();
-                        let _ = events.send(NetEvent::RegisteredUsers(users)).await;
-                    }
-                    Message::UserStats(answer) => {
-                        if let Some(session) = answer.session {
-                            let stats = Box::new(UserStats::from(&answer));
-                            let _ = events.send(NetEvent::UserStats { session, stats }).await;
-                        }
-                    }
-                    Message::PermissionDenied(permission_denied) => {
-                        if permission_denied.permission == Some(Permissions::BAN.bits()) {
-                            ban_questions.refused();
-                        }
-                        if permission_denied.permission == Some(Permissions::WRITE.bits()) {
-                            rules_questions.refused(permission_denied.channel_id);
-                        }
-                        let _ = events.send(NetEvent::PermissionDenied(permission_denied)).await;
-                    }
-                    Message::TextMessage(text_message) => {
-                        let _ = events.send(NetEvent::TextMessage(text_message)).await;
-                    }
-                    Message::ServerConfig(server_config) => {
-                        tracing::debug!(allow_html = ?server_config.allow_html, "server config received");
-                        let limit = server_facts.max_bandwidth();
-                        server_facts.apply(&server_config);
-                        if server_facts.max_bandwidth() != limit {
-                            let limited = carried.options.within_bandwidth(server_facts.max_bandwidth());
-                            if let Some(path) = voice_path.as_mut() {
-                                if limited != carried.options.within_bandwidth(limit) {
-                                    path.update_options(limited);
-                                }
-                                report_voice_limit(&carried.options, server_facts.max_bandwidth(), &mut reported_limit, events).await;
-                            }
-                        }
-                        // Bugfix: `ServerConfig.welcome_text` is the other place the original client
-                        // reads the welcome text from (`MainWindow::msgServerConfig`, alongside
-                        // `msgServerSync`) — see `NetEvent::WelcomeText`'s doc for why both matter.
-                        if let Some(welcome_text) = server_config.welcome_text.as_deref().filter(|text| !text.is_empty()) {
-                            let _ = events.send(NetEvent::WelcomeText(welcome_text.to_string())).await;
-                        }
-                        let _ = events.send(NetEvent::ServerConfig(server_config)).await;
-                    }
-                    // §6.1 point 4 shapes 2/3 arriving over the *ongoing* connection (shape 1, the
-                    // initial key exchange, was already consumed by `Connection::from_stream`). Shape
-                    // 3 (`UnexpectedShape`) requires a reply carrying our own current encrypt IV
-                    // (`Messages.cpp:1096-1098`).
-                    Message::CryptSetup(crypt_setup) => {
-                        // STEP 9.9 (WP-R03 D-7): this copy of the key material is wiped when the arm
-                        // ends, also without a voice path and on the `break` below. Since STEP 9.12 it
-                        // is librumble's self-wiping `SecretCryptSetup` (WP-L07), so no guard is needed.
-                        if let Some(path) = voice_path.as_mut() {
-                            match path.apply_crypt_setup_update(&crypt_setup) {
-                                Ok(CryptSetupUpdate::UnexpectedShape) => {
-                                    let reply = path.build_decrypt_iv_reply();
-                                    if let Err(e) = connection.send_raw(MessageType::CryptSetup, &reply).await {
-                                        break Some(e.to_string());
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(e) => tracing::warn!("bad CryptSetup: {e}"),
-                            }
-                        }
-                    }
-                    // Incoming tunnelled voice: a plaintext voice packet (WP-R02), decoded without
-                    // decryption by `VoicePath::handle_incoming`, so it never triggers a resync request.
-                    Message::UdpTunnel(payload) => {
-                        if let Some(path) = voice_path.as_mut() {
-                            let resend_resync = handle_voice_incoming(path, &payload, Transport::Tunnel, &mut udp_latency);
-                            if resend_resync {
-                                let reply = voice::build_resync_request();
-                                if let Err(e) = connection.send_raw(MessageType::CryptSetup, &reply).await {
-                                    break Some(e.to_string());
-                                }
-                            }
-                        }
-                    }
-                    // A Ping reply proves the server is still there (`ServerHandler::message`
-                    // resets `iInFlightTCPPings` the same way). WP-R02 part 2: its `good` count (the
-                    // server's count of our UDP datagrams) and ours feed the transport policy; a
-                    // fallback sends one tunnelled ping at once, so that the server moves our incoming
-                    // voice to TCP too (ADR-0052 D-10).
-                    Message::Ping(ping) => {
-                        keepalive.on_pong();
-                        tcp_latency.answered(ping.timestamp(), ClockInstant::now());
-                        received_by_server = PacketCount { good: ping.good(), late: ping.late(), lost: ping.lost() };
-                        if let Some(path) = voice_path.as_mut() {
-                            let transition = path.on_tcp_pong(&ping, ClockInstant::now());
-                            if matches!(transition, Some(TransportTransition::FellBack { .. })) && path.ping_plan().tunnel {
-                                if let Err(e) = send_tunnel_ping(&mut connection, path, timestamp).await {
-                                    break Some(e.to_string());
-                                }
-                            }
-                            if let Some(broken) = transition.and_then(TransportTransition::memory_update) {
-                                carried.transport.udp_known_broken = broken;
-                            }
-                            report_transport(path.transport_state(), &mut reported_transport, transition, &server, events).await;
-                        }
-                    }
-                    // Version/Authenticate/Reject/ServerSync only matter during the handshake
-                    // (already consumed by `Connection::from_stream`). Everything else here is now
-                    // decoded by `librumble` (STEP 5.7's dependency — see `mumble_client::message`'s
-                    // doc) but not yet something `rumble` itself has a use for:
-                    // `ContextAction(Modify)`/`VoiceTarget`/`RequestBlob`/
-                    // `SuggestConfig`/`PluginDataTransmission` are all later-STEP admin/plugin
-                    // territory, `CodecVersion` has no current consumer
-                    // either. `Other` is any wire type outside the known catalog.
-                    Message::Version(_)
-                    | Message::Authenticate(_)
-                    | Message::Reject(_)
-                    | Message::ServerSync(_)
-                    | Message::ContextActionModify(_)
-                    | Message::ContextAction(_)
-                    | Message::VoiceTarget(_)
-                    | Message::CodecVersion(_)
-                    | Message::RequestBlob(_)
-                    | Message::SuggestConfig(_)
-                    | Message::PluginDataTransmission(_)
-                    | Message::Other(_) => {}
+            // `biased;`: the arms are polled in the order written, not at random. The voice pump comes first: it is ready
+            // at most once per period, so it cannot starve the others, and a busy TCP stream cannot delay it. `next_event`
+            // comes before the keep-alive tick, so a pong that has already arrived is counted before a tick that would
+            // otherwise find it missing (librumble's `ping` docs). What is awaited here is cancel-safe; the methods run
+            // once their arm has been chosen, and are never cancelled by another one.
+            let handled = tokio::select! {
+                biased;
+                _ = voice_pump_timer.tick(), if self.voice.is_some() => self.pump_voice(interface_is_behind).await,
+                () = tokio::time::sleep(CATCH_UP_POLL), if interface_is_behind => Ok(()),
+                event = self.connection.next_event(), if !interface_is_behind => match event {
+                    Ok(Event::Message(message)) => self.message(*message).await,
+                    Ok(Event::Closed) => return None,
+                    Err(e) => return Some(e.to_string()),
                 },
-                Ok(Event::Closed) => break None,
-                Err(e) => break Some(e.to_string()),
-            },
-            tick = keepalive.tick() => match tick {
-                ping::Tick::Ping => {
-                    timestamp += 1;
-                    // The voice pings go first, so the reply to this TCP ping usually counts them.
-                    if let (Some(path), Some(socket)) = (voice_path.as_mut(), udp_socket.as_ref()) {
-                        let plan = path.ping_plan();
-                        if plan.tunnel {
-                            if let Err(e) = send_tunnel_ping(&mut connection, path, timestamp).await {
-                                break Some(e.to_string());
-                            }
-                        }
-                        if plan.udp {
-                            udp_latency.sent(timestamp, ClockInstant::now());
-                            if let Err(e) = path.send_udp_ping(socket, timestamp).await {
-                                tracing::warn!("voice ping failed: {e}");
-                            }
-                        }
+                tick = self.pings.keepalive.tick() => match tick {
+                    ping::Tick::Ping => self.ping().await,
+                    ping::Tick::Dead { unanswered } => {
+                        tracing::warn!(unanswered, "server stopped answering TCP pings");
+                        return Some("Server is not responding to TCP pings.".to_string());
                     }
-                    let stats = voice_path.as_ref().map(VoicePath::ping_stats).unwrap_or_default();
-                    tcp_latency.sent(timestamp, ClockInstant::now());
-                    if let Err(e) = connection.send_ping(timestamp, &stats).await {
-                        break Some(e.to_string());
-                    }
-                }
-                ping::Tick::Dead { unanswered } => {
-                    tracing::warn!(unanswered, "server stopped answering TCP pings");
-                    break Some("Server is not responding to TCP pings.".to_string());
-                }
-            },
-            result = async { udp_socket.as_ref().unwrap().recv(&mut udp_recv_buf).await }, if udp_socket.is_some() => {
-                match result {
-                    Ok(n) => {
-                        let path = voice_path.as_mut().unwrap();
-                        let resend_resync = handle_voice_incoming(path, &udp_recv_buf[..n], Transport::Udp, &mut udp_latency);
-                        if resend_resync {
-                            let reply = voice::build_resync_request();
-                            if let Err(e) = connection.send_raw(MessageType::CryptSetup, &reply).await {
-                                break Some(e.to_string());
-                            }
-                        }
-                    }
-                    // A UDP error is never fatal to the connection — the TCP control channel is
-                    // unaffected.
-                    Err(e) => tracing::warn!("UDP recv failed: {e}"),
-                }
-            }
-            command = connection_commands.recv() => {
-                let Ok(command) = command else { continue };
-                carried.remember(&command);
-                let result = match command {
-                    ConnectionCommand::SetAutoReconnect(_) | ConnectionCommand::ReconnectNow => Ok(()),
-                    ConnectionCommand::SetAccessTokens(tokens) => connection.send_access_tokens(tokens.as_slice()).await,
-                    ConnectionCommand::DescribeConnection(answer) => {
-                        let received = voice_path.as_ref().map(VoicePath::ping_stats).unwrap_or_default();
-                        let report = ConnectionReport {
-                            address: peer,
-                            voice_bandwidth: voice_path.as_ref().map(|_| carried.options.within_bandwidth(server_facts.max_bandwidth()).network_bandwidth()),
-                            transport: voice_path.as_ref().and_then(VoicePath::transport_state),
-                            udp: udp_latency.ping(),
-                            tcp: tcp_latency.ping(),
-                            packets: Packets {
-                                from_client: received_by_server,
-                                to_client: PacketCount { good: received.good, late: received.late, lost: received.lost },
-                            },
-                            encryption: carried.encryption.clone(),
-                            ..server_facts.report()
-                        };
-                        // Nobody waits for it any more if this fails.
-                        let _ = answer.try_send(report);
+                },
+                received = next_datagram(self.voice.as_ref().map(|voice| &voice.socket), &mut datagram) => match received {
+                    Ok(length) => self.voice_packet(&datagram[..length], Transport::Udp).await,
+                    // Never fatal to the connection: the TCP control channel is unaffected.
+                    Err(e) => {
+                        tracing::warn!("UDP recv failed: {e}");
                         Ok(())
                     }
-                    ConnectionCommand::AddChannel(channel) => connection.send_raw(MessageType::ChannelState, &channel.into_message()).await,
-                    ConnectionCommand::EditChannel { channel_id, edit } => {
-                        connection.send_raw(MessageType::ChannelState, &edit.into_message(channel_id)).await
-                    }
-                    ConnectionCommand::RemoveChannel(channel_id) => {
-                        connection.send_raw(MessageType::ChannelRemove, &ChannelRemove { channel_id }).await
-                    }
-                    ConnectionCommand::LinkChannels { channel_id, other } => {
-                        let state = ChannelState { channel_id: Some(channel_id), links_add: vec![other], ..Default::default() };
-                        connection.send_raw(MessageType::ChannelState, &state).await
-                    }
-                    ConnectionCommand::UnlinkChannels { channel_id, others } => {
-                        let state = ChannelState { channel_id: Some(channel_id), links_remove: others, ..Default::default() };
-                        connection.send_raw(MessageType::ChannelState, &state).await
-                    }
-                    ConnectionCommand::MoveToChannel(channel_id) => {
-                        let user_state =
-                            UserState { session: Some(my_session), channel_id: Some(channel_id), ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::SetSelfMute(mute) => {
-                        // Bugfix: this used to only ever reach the server — see `VoicePath::self_mute`'s
-                        // doc for why a self-muted user kept actually transmitting.
-                        if let Some(path) = voice_path.as_mut() {
-                            path.set_self_mute(mute);
-                        }
-                        let user_state = UserState { session: Some(my_session), self_mute: Some(mute), ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::SetSelfDeaf(deaf) => {
-                        self_deaf = deaf;
-                        let user_state = UserState { session: Some(my_session), self_deaf: Some(deaf), ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::SendTextMessage { channel_id, html } => {
-                        let text_message = TextMessage { channel_id: vec![channel_id], message: html, ..Default::default() };
-                        connection.send_text_message(&text_message).await
-                    }
-                    ConnectionCommand::SetPushToTalk(down) => {
-                        // STEP 6c: no longer sends `NetEvent::TalkingChanged` directly -- under
-                        // `TransmitMode::Ptt` the very next `voice_pump_timer` tick (at most
-                        // `FRAME_MS` away) reports the real edge once `drain_capture` observes it;
-                        // under `Voice`/`Continuous` this flag doesn't drive transmission at all, so
-                        // reporting it here would have been misleading.
-                        ptt_down = down;
-                        Ok(())
-                    }
-                    ConnectionCommand::SetPushToMute(held) => {
-                        if let Some(path) = voice_path.as_mut() {
-                            path.set_push_to_mute(held);
-                        }
-                        Ok(())
-                    }
-                    ConnectionCommand::SetAudience(audience) => match voice_path.as_mut() {
-                        Some(path) => {
-                            let (destination, message) = destination_for(audience, &mut voice_targets);
-                            // The server hears about the target before the voice for it.
-                            let told = match message {
-                                Some(message) => connection.send_raw(MessageType::VoiceTarget, &message).await,
-                                None => Ok(()),
-                            };
-                            path.set_destination(if told.is_ok() { destination } else { Destination::Nobody });
-                            told
-                        }
-                        None => Ok(()),
-                    },
-                    ConnectionCommand::UpdateVoiceOptions(options) => {
-                        // A no-op if no voice path is active (e.g. no audio device was opened at
-                        // startup) — same "settings apply where they can, silently skip where they
-                        // can't" precedent as every other `ConnectionCommand` while disconnected.
-                        if let Some(path) = voice_path.as_mut() {
-                            path.update_options(options.within_bandwidth(server_facts.max_bandwidth()));
-                            report_voice_limit(&options, server_facts.max_bandwidth(), &mut reported_limit, events).await;
-                        }
-                        Ok(())
-                    }
-                    ConnectionCommand::KickUser { session, reason } => {
-                        let user_remove = UserRemove { session, reason: Some(reason), ban: Some(false), ..Default::default() };
-                        connection.send_raw(MessageType::UserRemove, &user_remove).await
-                    }
-                    ConnectionCommand::MoveUserToChannel { session, channel_id } => {
-                        let user_state = UserState { session: Some(session), channel_id: Some(channel_id), ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::BanUser { session, reason } => {
-                        let user_remove = UserRemove { session, reason: Some(reason), ban: Some(true), ..Default::default() };
-                        connection.send_raw(MessageType::UserRemove, &user_remove).await
-                    }
-                    ConnectionCommand::RequestBanList => connection.send_raw(MessageType::BanList, &ban_questions.ask()).await,
-                    ConnectionCommand::ChangeBans(change) => {
-                        ban_questions.change(change);
-                        connection.send_raw(MessageType::BanList, &ban_questions.ask()).await
-                    }
-                    ConnectionCommand::RequestAccessRules(channel_id) => connection.send_raw(MessageType::Acl, &rules_questions.ask(channel_id)).await,
-                    ConnectionCommand::ChangeAccessRules { channel_id, change } => {
-                        connection.send_raw(MessageType::Acl, &rules_questions.change(channel_id, change)).await
-                    }
-                    ConnectionCommand::FindRegisteredUser(name) => {
-                        connection.send_raw(MessageType::QueryUsers, &QueryUsers { names: vec![name], ..Default::default() }).await
-                    }
-                    // An empty list is the question.
-                    ConnectionCommand::RequestRegisteredUsers => connection.send_raw(MessageType::UserList, &UserList::default()).await,
-                    ConnectionCommand::ChangeRegistration(change) => {
-                        let sent = connection.send_raw(MessageType::UserList, &UserList::from(change)).await;
-                        // The server does not say what it made of the change.
-                        if sent.is_ok() { connection.send_raw(MessageType::UserList, &UserList::default()).await } else { sent }
-                    }
-                    ConnectionCommand::RegisterUser(session) => {
-                        let user_state = UserState { session: Some(session), user_id: Some(0), ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::RemoveContent { session, content } => {
-                        let mut user_state = UserState { session: Some(session), ..Default::default() };
-                        match content {
-                            UserContent::Comment => user_state.comment = Some(String::new()),
-                            UserContent::Avatar => user_state.texture = Some(Vec::new()),
-                        }
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::QueryPermissions(channel_id) => {
-                        let query = PermissionQuery { channel_id: Some(channel_id), ..Default::default() };
-                        connection.send_raw(MessageType::PermissionQuery, &query).await
-                    }
-                    ConnectionCommand::SetMyAvatar(image) => {
-                        let user_state = UserState { session: Some(my_session), texture: Some(image), ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::SetMyComment(html) => {
-                        let user_state = UserState { session: Some(my_session), comment: Some(html), ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::RegisterMyself => {
-                        // Any number means "register"; the server chooses the real one. Zero as in the official client.
-                        let user_state = UserState { session: Some(my_session), user_id: Some(0), ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::RequestContent(request) => {
-                        connection.send_raw(MessageType::RequestBlob, &RequestBlob::from(request)).await
-                    }
-                    ConnectionCommand::RequestUserStats { session, scope } => {
-                        let stats_only = (scope == StatsScope::Counters).then_some(true);
-                        let request = tcp::UserStats { session: Some(session), stats_only, ..Default::default() };
-                        connection.send_raw(MessageType::UserStats, &request).await
-                    }
-                    ConnectionCommand::SetUserMute { session, change } => {
-                        let (mute, suppress) = change.wire_fields();
-                        let user_state = UserState { session: Some(session), mute, suppress, ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::SetUserDeaf { session, deafened } => {
-                        let user_state = UserState { session: Some(session), deaf: Some(deafened), ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::SetPrioritySpeaker { session, enabled } => {
-                        let user_state = UserState { session: Some(session), priority_speaker: Some(enabled), ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::ToggleChannelListening { channel_id, listening } => {
-                        let user_state = if listening {
-                            UserState { session: Some(my_session), listening_channel_add: vec![channel_id], ..Default::default() }
-                        } else {
-                            UserState { session: Some(my_session), listening_channel_remove: vec![channel_id], ..Default::default() }
-                        };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::SetListeningVolume { channel_id, volume } => {
-                        let adjustment = vec![listening_volume(channel_id, volume)];
-                        let user_state = UserState { session: Some(my_session), listening_volume_adjustment: adjustment, ..Default::default() };
-                        connection.send_raw(MessageType::UserState, &user_state).await
-                    }
-                    ConnectionCommand::SendPrivateMessage { sessions, html } => {
-                        let text_message = TextMessage { session: sessions, message: html, ..Default::default() };
-                        connection.send_text_message(&text_message).await
-                    }
-                    ConnectionCommand::SendChannelMessage { channel_id, html, recursive } => {
-                        let text_message = if recursive {
-                            TextMessage { tree_id: vec![channel_id], message: html, ..Default::default() }
-                        } else {
-                            TextMessage { channel_id: vec![channel_id], message: html, ..Default::default() }
-                        };
-                        connection.send_text_message(&text_message).await
-                    }
-                    ConnectionCommand::SetLocalMute { session, muted } => {
-                        levels.set_mute(session, muted);
-                        Ok(())
-                    }
-                    ConnectionCommand::SetFriend { session, friend } => {
-                        levels.set_friend(session, friend);
-                        Ok(())
-                    }
-                    ConnectionCommand::SetLocalVolume { session, volume } => {
-                        levels.set_volume(session, volume);
-                        Ok(())
-                    }
-                    ConnectionCommand::SetForceTcp(force_tcp) => match voice_path.as_mut() {
-                        Some(path) => {
-                            let plan = path.set_force_tcp(force_tcp, ClockInstant::now());
-                            report_transport(path.transport_state(), &mut reported_transport, None, &server, events).await;
-                            if plan.tunnel {
-                                send_tunnel_ping(&mut connection, path, timestamp).await
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        None => Ok(()),
-                    },
-                };
-                if let Err(e) = result {
-                    if e.is_fatal() {
-                        break Some(e.to_string());
-                    }
-                    // A rejected send never reached the wire and the connection is intact: report it
-                    // the way the server's own `TextTooLong` denial is reported and carry on.
-                    tracing::warn!("send refused locally: {e}");
-                    let denied = PermissionDenied {
-                        r#type: Some(permission_denied::DenyType::TextTooLong as i32),
-                        ..Default::default()
-                    };
-                    let _ = events.send(NetEvent::PermissionDenied(denied)).await;
-                }
+                },
+                command = commands.recv() => match command {
+                    Ok(command) => self.command(command).await,
+                    Err(_) => Ok(()),
+                },
+            };
+            if let Err(e) = handled {
+                return Some(e.to_string());
             }
         }
-    };
+    }
 
-    tracing::debug!("disconnected: {}", reason.as_deref().unwrap_or("clean disconnect"));
-    carried.channel = own_channels.last();
-    carried.listened = own_channels.listened();
-    removed.unwrap_or(DisconnectCause::Lost(reason))
+    async fn pump_voice(&mut self, interface_is_behind: bool) -> Result<(), SendError> {
+        match self.voice.as_mut() {
+            Some(voice) => voice.pump(&mut self.connection, &self.carried.options, interface_is_behind).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn voice_packet(&mut self, packet: &[u8], transport: Transport) -> Result<(), SendError> {
+        match self.voice.as_mut() {
+            Some(voice) => voice.incoming(&mut self.connection, packet, transport, &mut self.pings.udp).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The voice pings go first, so the reply to this TCP ping usually counts them.
+    async fn ping(&mut self) -> Result<(), SendError> {
+        self.pings.timestamp += 1;
+        let timestamp = self.pings.timestamp;
+        if let Some(voice) = self.voice.as_mut() {
+            voice.ping(&mut self.connection, timestamp, &mut self.pings.udp).await?;
+        }
+        let stats = self.voice.as_ref().map(|voice| voice.path.ping_stats()).unwrap_or_default();
+        self.pings.tcp.sent(timestamp, ClockInstant::now());
+        self.connection.send_ping(timestamp, &stats).await
+    }
+}
+
+/// The next voice datagram; waits forever if the connection has no voice.
+async fn next_datagram(socket: Option<&UdpSocket>, buffer: &mut [u8]) -> std::io::Result<usize> {
+    match socket {
+        Some(socket) => socket.recv(buffer).await,
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(test)]
 pub(in crate::net) mod tests {
     use mumble_client::handshake;
-    use mumble_client::mumble_proto::tcp::BanList;
+    use mumble_client::message::Message;
+    use mumble_client::mumble_proto::tcp::{self, BanList, ChannelRemove, PermissionDenied, PermissionQuery, RequestBlob, UserList, UserRemove};
 
     use super::*;
     use crate::audio::levels::OutputVolume;
     use crate::net::access_rules::{RulesAnswer, RulesChange};
     use crate::net::bans::BanChange;
     use crate::net::channel_edit::{ChannelEdit, NewChannel};
-    use crate::net::command::{ContentRequest, MuteChange};
+    use crate::net::command::{ContentRequest, MuteChange, StatsScope, UserContent};
+    use crate::net::listening::listening_volume;
     use crate::net::reconnect::{LastChannel, ListenedChannel};
     use crate::net::registered_users::RegistrationChange;
-    use crate::net::start::SelfAudioState;
-    use crate::net::voice::{TransmitMode, TransportStart, VoiceOptions};
+    use crate::net::registered_users::RegisteredUser;
+    use crate::net::user_stats::UserStats;
+    use crate::net::voice::{TransmitMode, TransportStart, VoiceOptions, VoiceTransportState};
     use crate::net::{NewBan, Token};
     use crate::servers::AccessTokens;
 
