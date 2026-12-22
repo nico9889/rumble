@@ -4,8 +4,6 @@
 //! Only Linux has this so far. Elsewhere rumble can be started several times, and comes back from the background through the
 //! icon in the tray.
 
-use gpui::App;
-
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -32,21 +30,6 @@ pub(crate) enum Claim {
     /// This is the rumble to run.
     Run(Session),
     /// Another one runs, and has been asked to show its window.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "nothing there finds another one"))]
     AlreadyRunning,
-}
-
-/// What the desktop asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Request {
-    Show,
-    Quit,
-}
-
-#[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "nobody asks there"))]
-fn answer(request: Request, cx: &mut App) {
-    match request {
-        Request::Show => crate::ui::background::show(cx),
-        // The desktop's close button for a program without a window: whoever presses it does not expect a question.
-        Request::Quit => crate::ui::background::quit(cx),
-    }
 }

@@ -11,8 +11,9 @@ use zbus::blocking::{Connection, MessageIterator, connection, fdo::DBusProxy};
 use zbus::names::BusName;
 use zbus::zvariant::{OwnedValue, Value};
 
-use super::{Claim, Instances, Request, answer};
+use super::{Claim, Instances};
 use crate::app_identity;
+use crate::ui::background;
 
 /// How long the bus, and the rumble that runs already, may take to answer.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -23,6 +24,13 @@ const PORTAL: (&str, &str, &str) = ("org.freedesktop.portal.Desktop", "/org/free
 
 /// The longest status that the portal takes, in characters.
 const STATUS_CHARS: usize = 96;
+
+/// What the desktop asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Show,
+    Quit,
+}
 
 pub(crate) struct Session(Option<Bus>);
 
@@ -130,7 +138,11 @@ pub(crate) fn start(session: Session, cx: &mut App) {
     cx.background_executor().spawn(tell_portal(connection.inner().clone(), statuses)).detach();
     cx.spawn(async move |cx| {
         while let Ok(request) = requests.recv().await {
-            cx.update(|cx| answer(request, cx));
+            cx.update(|cx| match request {
+                Request::Show => background::show(cx),
+                // The desktop's close button for a program without a window: whoever presses it does not expect a question.
+                Request::Quit => background::quit(cx),
+            });
         }
     })
     .detach();
@@ -175,7 +187,7 @@ pub(crate) fn set_status(text: &str, cx: &mut App) {
     if cx.try_global::<Desktop>().is_none_or(|desktop| desktop.status == text) {
         return;
     }
-    let in_background = !crate::ui::background::is_open(cx);
+    let in_background = !background::is_open(cx);
     let desktop = cx.global_mut::<Desktop>();
     desktop.status = text.to_string();
     if in_background {
