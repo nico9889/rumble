@@ -1,6 +1,6 @@
 # WP-R08: connecting (wave 5, STEP 9.21)
 
-**Status: accepted** (2026-12-22, section 6). Two builds; the first is done (`STEP_9.21_connecting.md`).
+**Status: accepted** (2026-12-22, section 6). Two builds, both done (`STEP_9.21_connecting.md`).
 
 Wave 5 of `WP-R04-parity-waves.md`: asking again after a refused name or password, access tokens, automatic reconnection,
 users and latency in the server list, "add this server", server information.

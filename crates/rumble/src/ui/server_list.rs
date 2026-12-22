@@ -8,28 +8,34 @@
 //! `NetEvent::ServerConnected` ([`close_if_open`]), mirroring the original client's own
 //! `ConnectDialog::accept()`, which closes the dialog the moment a connection succeeds.
 //!
-//! No Bonjour/zeroconf, no public server list, no ping — PLAN.md's STEP 8 scope is deliberately just the
+//! While it is open it asks the saved servers for their users and latency (STEP 9.21), unless the Network settings say
+//! otherwise.
+//!
+//! No Bonjour/zeroconf, no public server list — PLAN.md's STEP 8 scope is deliberately just the
 //! favorites the original keeps in its `ConnectDialog`'s "Favorite" tree, minus everything else that
 //! tree also shows.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Entity, IntoElement, Render, SharedString, Styled, Window, WindowBounds,
+    div, prelude::*, px, size, AnyElement, App, Bounds, Context, Entity, IntoElement, Render, SharedString, Styled, Task, Window, WindowBounds,
     WindowDecorations, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dialog::{DialogButtonProps, DialogFooter};
 use gpui_component::input::{Input, InputState};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Root, Sizable, TitleBar, WindowExt};
+use gpui_component::tooltip::Tooltip;
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Root, Sizable, TitleBar, WindowExt};
 
 use zeroize::Zeroizing;
 
 use crate::identity::StoredIdentity;
-use crate::net::NetworkBridge;
-use crate::servers::{self, Favorite, NewFavorite};
-use crate::state::SettingsStore;
+use crate::net::{NetworkBridge, ServerAddress, ServerStatus};
+use crate::servers::{self, AccessTokens, Favorite, NewFavorite};
+use crate::state::{Settings, SettingsStore};
 use crate::ui::connecting;
 use crate::ui::connection_status::{self, ConnectTarget};
 use crate::ui::single_window::SingleWindow;
@@ -77,6 +83,11 @@ pub(crate) fn window(cx: &mut App) -> Option<gpui::WindowHandle<Root>> {
 struct ServerListWindow {
     net_bridge: Rc<NetworkBridge>,
     last_error: Option<String>,
+    /// The servers being asked, and what they answered last. A server not in `answers` did not have the time yet.
+    watched: BTreeSet<ServerAddress>,
+    answers: HashMap<ServerAddress, ServerStatus>,
+    /// Ends the asking when dropped.
+    _watch: Option<Task<()>>,
     /// UX-03 (STEP 9.5): re-renders on connection status changes (Connecting… row, inline failure), and when a
     /// favorite is saved.
     _subscriptions: Vec<gpui::Subscription>,
@@ -84,8 +95,44 @@ struct ServerListWindow {
 
 impl ServerListWindow {
     fn new(net_bridge: Rc<NetworkBridge>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![connection_status::observe(cx), cx.observe_global::<SettingsStore>(|_, cx| cx.notify())];
-        Self { net_bridge, last_error: None, _subscriptions: subscriptions }
+        let settings_changed = cx.observe_global::<SettingsStore>(|this, cx| {
+            this.watch_servers(cx);
+            cx.notify();
+        });
+        let mut this = Self {
+            net_bridge,
+            last_error: None,
+            watched: BTreeSet::new(),
+            answers: HashMap::new(),
+            _watch: None,
+            _subscriptions: vec![connection_status::observe(cx), settings_changed],
+        };
+        this.watch_servers(cx);
+        this
+    }
+
+    /// Asks the servers that the settings say to ask, if they are not the ones being asked already.
+    fn watch_servers(&mut self, cx: &mut Context<Self>) {
+        let servers = servers_to_ask(cx.global::<SettingsStore>().settings());
+        if servers == self.watched {
+            return;
+        }
+        self.answers.retain(|server, _| servers.contains(server));
+        self._watch = (!servers.is_empty()).then(|| {
+            let answers = self.net_bridge.watch_servers(servers.iter().cloned().collect());
+            cx.spawn(async move |this, cx| {
+                while let Ok((server, status)) = answers.recv().await {
+                    let shown = this.update(cx, |this, cx| {
+                        this.answers.insert(server, status);
+                        cx.notify();
+                    });
+                    if shown.is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        self.watched = servers;
     }
 
     /// UX-03: the row then shows "Connecting…" with a Cancel button until the attempt ends; a failure is shown at the
@@ -95,10 +142,22 @@ impl ServerListWindow {
     }
 }
 
+/// The saved servers, unless the user does not want to show them their address. With Force TCP mode nothing is sent
+/// through UDP.
+fn servers_to_ask(settings: &Settings) -> BTreeSet<ServerAddress> {
+    let favorites = settings.favorites.iter().filter(|_| settings.ping_saved_servers && !settings.force_tcp);
+    favorites.map(|favorite| (favorite.host.clone(), favorite.port)).collect()
+}
+
 fn connect_favorite(favorite: &Favorite, net_bridge: &NetworkBridge, cx: &mut App) -> Result<(), String> {
     let password = connecting::favorites_store(cx).resolve_password(favorite).map_err(|e| format!("Unable to read the saved password: {e}"))?;
+    // Without its tokens the server only keeps some channels closed, and the dialog to replace them needs a connection.
+    let tokens = connecting::favorites_store(cx).resolve_tokens(favorite).unwrap_or_else(|e| {
+        tracing::warn!("connecting without the saved access tokens, which cannot be read: {e}");
+        AccessTokens::default()
+    });
     let server = favorite.clone().with_password(None);
-    connecting::connect(ConnectTarget::new(server), password.map(Zeroizing::new), net_bridge, cx)
+    connecting::connect(ConnectTarget { tokens, ..ConnectTarget::new(server) }, password.map(Zeroizing::new), net_bridge, cx)
 }
 
 fn remove_favorite(id: &str, cx: &mut App) {
@@ -139,7 +198,8 @@ impl Render for ServerListWindow {
                             .gap_2()
                             .children(sorted.into_iter().map(|favorite| {
                                 let connecting = status.is_connecting_to(&favorite.id);
-                                favorite_row(favorite, connecting, entity.clone(), cx)
+                                let answer = self.answers.get(&(favorite.host.clone(), favorite.port)).copied();
+                                favorite_row(favorite, answer, connecting, entity.clone(), cx)
                             })),
                     )
                     .child(
@@ -175,7 +235,7 @@ fn inline_error(message: String, cx: &App) -> impl IntoElement {
         .child(div().flex_1().min_w_0().text_color(cx.theme().foreground).child(message))
 }
 
-fn favorite_row(favorite: Favorite, connecting: bool, entity: Entity<ServerListWindow>, cx: &App) -> impl IntoElement {
+fn favorite_row(favorite: Favorite, answer: Option<ServerStatus>, connecting: bool, entity: Entity<ServerListWindow>, cx: &App) -> impl IntoElement {
     let id_for_remove = favorite.id.clone();
     let favorite_for_edit = favorite.clone();
     let entity_for_connect = entity.clone();
@@ -189,7 +249,14 @@ fn favorite_row(favorite: Favorite, connecting: bool, entity: Entity<ServerListW
             v_flex()
                 .gap_0p5()
                 .child(div().child(favorite.name.clone()))
-                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{}:{}", favorite.host, favorite.port))),
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{}:{}", favorite.host, favorite.port))
+                        .children(answer.map(|answer| server_status(&favorite.id, answer))),
+                ),
         )
         .child(
             h_flex()
@@ -244,6 +311,37 @@ fn favorite_row(favorite: Favorite, connecting: bool, entity: Entity<ServerListW
                     });
                 })),
         )
+}
+
+/// Users and latency. A server that does not answer shows a mark that explains itself.
+fn server_status(id: &str, status: ServerStatus) -> AnyElement {
+    let item = |name: &str, icon: Icon, text: Option<String>, tooltip: &'static str| {
+        h_flex()
+            .id(SharedString::from(format!("{name}-{id}")))
+            .gap_1()
+            .child(icon.xsmall())
+            .children(text)
+            .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+    };
+    let vendored = |name: &str| Icon::empty().path(format!("icons/rumble/{name}.svg"));
+    match status {
+        ServerStatus::Answered { users, max_users, latency } => h_flex()
+            .gap_3()
+            .child(item("users", vendored("users"), Some(format!("{users} of {max_users}")), "Users connected"))
+            .child(item("latency", vendored("timer"), Some(latency_text(latency)), "Latency"))
+            .into_any_element(),
+        ServerStatus::Silent => {
+            let explanation = "No answer. The server may be offline, or set not to answer.";
+            item("silent", vendored("wifi-off"), None, explanation).into_any_element()
+        }
+    }
+}
+
+fn latency_text(latency: Duration) -> String {
+    match latency.as_millis() {
+        0 => "under 1 ms".to_string(),
+        milliseconds => format!("{milliseconds} ms"),
+    }
 }
 
 const DEFAULT_MUMBLE_PORT: u16 = 64738;
@@ -557,6 +655,10 @@ pub(crate) fn open_favorite_dialog(purpose: FavoriteDialog, net_bridge: Rc<Netwo
                     let favorite = connecting::save_favorite(server, cx);
                     if keeps_current {
                         connection_status::saved_as(&favorite, cx);
+                        let tokens = connection_status::current(cx).target.map(|target| target.tokens).unwrap_or_default();
+                        if !tokens.is_empty() {
+                            connecting::save_tokens(favorite, &tokens, cx);
+                        }
                     }
                     Ok(())
                 })
@@ -594,7 +696,28 @@ pub(crate) fn open_favorite_dialog(purpose: FavoriteDialog, net_bridge: Rc<Netwo
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_favorite, FormField, DEFAULT_MUMBLE_PORT};
+    use super::{servers_to_ask, validate_favorite, FormField, DEFAULT_MUMBLE_PORT};
+    use crate::servers::{Favorite, SavedSecret};
+    use crate::state::Settings;
+
+    #[test]
+    fn only_saved_servers_are_asked_and_only_if_wanted() {
+        let favorite = |id: &str| Favorite {
+            id: id.into(),
+            name: id.into(),
+            host: "h.example".into(),
+            port: 64738,
+            username: "me".into(),
+            password: SavedSecret::None,
+            url: None,
+            identity_path: None,
+            tokens: SavedSecret::None,
+        };
+        let settings = Settings { favorites: vec![favorite("a"), favorite("b")], ..Default::default() };
+        assert_eq!(servers_to_ask(&settings).len(), 1, "one server, asked once");
+        assert!(servers_to_ask(&Settings { force_tcp: true, ..settings.clone() }).is_empty());
+        assert!(servers_to_ask(&Settings { ping_saved_servers: false, ..settings }).is_empty());
+    }
 
     #[test]
     fn a_favorite_needs_a_host_and_a_valid_port() {

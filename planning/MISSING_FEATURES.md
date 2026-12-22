@@ -56,6 +56,12 @@ The owner asked to record all of them; none is scheduled in a STEP yet.
 
 - **Password re-prompt and "don't save password"** (upstream PR #6820, `FailedConnectionDialog`). **Done** in STEP 9.21:
   the dialog asks for what was refused and saves it only if wanted, once the server has accepted it.
+- **The server's bandwidth limit** (found in STEP 9.21). Upstream lowers its bitrate, and lengthens its packets, to stay
+  under `max_bandwidth`. rumble shows the limit in the server information but does not apply it: with the "Ultra" quality
+  (about 101 kbit/s) a server with a lower limit may drop part of the voice.
+- **Ping times told to the server** (found in STEP 9.21). Upstream's TCP ping carries the mean and deviation of its UDP and
+  TCP pings, which others see in the user information. librumble's `PingStats` has no such fields, so others see none for a
+  rumble user. Needs a librumble work package first.
 - **Ctrl + mouse wheel adjusts a user's local volume** (upstream PR #6629), over a user in the roster and in the
   Talking UI. rumble has the per-user local volume only as a context-menu slider (STEP 8.1).
 - ~~**Force TCP mode**~~ (upstream setting, made consistent by PR #7302): **done in STEP 9.7**

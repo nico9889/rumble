@@ -36,6 +36,8 @@
 //!
 //! STEP 9.20 adds `star.svg` (a friend) and the toolbar of the rich text editor (`bold.svg`, `italic.svg`, `underline.svg`,
 //! `strikethrough.svg`, `baseline.svg` for the colour, `link.svg`, `image.svg`, `remove-formatting.svg`), from the same source.
+//!
+//! STEP 9.21 adds `timer.svg` (latency) and `wifi-off.svg` (no answer) for the server list, from the same source.
 
 use std::borrow::Cow;
 
@@ -66,6 +68,8 @@ const UNDERLINE: &[u8] = include_bytes!("../../assets/icons/rumble/underline.svg
 const STAR: &[u8] = include_bytes!("../../assets/icons/rumble/star.svg");
 const EAR_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/ear-off.svg");
 const MESSAGE_SQUARE_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/message-square-off.svg");
+const WIFI_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/wifi-off.svg");
+const TIMER: &[u8] = include_bytes!("../../assets/icons/rumble/timer.svg");
 
 pub struct Assets;
 
@@ -97,6 +101,8 @@ impl AssetSource for Assets {
             "icons/rumble/star.svg" => Some(STAR),
             "icons/rumble/ear-off.svg" => Some(EAR_OFF),
             "icons/rumble/message-square-off.svg" => Some(MESSAGE_SQUARE_OFF),
+            "icons/rumble/wifi-off.svg" => Some(WIFI_OFF),
+            "icons/rumble/timer.svg" => Some(TIMER),
             _ => None,
         };
         if let Some(bytes) = rumble_icon {
@@ -133,6 +139,8 @@ impl AssetSource for Assets {
             "icons/rumble/star.svg",
             "icons/rumble/ear-off.svg",
             "icons/rumble/message-square-off.svg",
+            "icons/rumble/wifi-off.svg",
+            "icons/rumble/timer.svg",
         ];
         items.extend(RUMBLE_ICONS.iter().filter(|p| p.starts_with(path)).map(|p| SharedString::from(*p)));
         Ok(items)

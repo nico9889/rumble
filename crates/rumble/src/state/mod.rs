@@ -24,7 +24,7 @@ pub use permissions::KnownPermissions;
 pub use preferences::LinkWarningPreference;
 pub use roster::{forget_channels, forget_session, Roster, RosterEvent, Channel, Row, RowFilters, RowKind, User};
 pub use server_limits::{ServerLimits, TooLong};
-pub use settings::{LocalUserPrefs, OtherName, SettingsStore};
+pub use settings::{LocalUserPrefs, OtherName, Settings, SettingsStore};
 pub use shortcuts::{ShortcutAction, TriggerKind};
 pub use window_geometry::WindowGeometry;
 

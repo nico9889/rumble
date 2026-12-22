@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::identity::{IdentityStore, StoredIdentity};
 use crate::net::{ConnectParams, NetworkBridge};
-use crate::servers::{FavoritesStore, NewFavorite};
+use crate::servers::{AccessTokens, Favorite, FavoritesStore, NewFavorite, SavedSecret};
 use crate::state::SettingsStore;
 use crate::ui::colors;
 use crate::ui::connection_status::{self, ConnectTarget};
@@ -41,6 +41,7 @@ pub(crate) fn connect(target: ConnectTarget, password: Option<Zeroizing<String>>
         identity,
         // WP-R02 part 2: a server remembered as having no working UDP starts its voice on the TCP tunnel.
         udp_known_broken: settings.udp_known_broken(&server.host, server.port),
+        tokens: target.tokens.clone(),
     });
     connection_status::begin_connecting(target, cx);
     Ok(())
@@ -53,24 +54,39 @@ pub(crate) fn favorites_store(cx: &App) -> FavoritesStore {
     store
 }
 
-/// Adds a favorite, or replaces the one with the same id.
-pub(crate) fn save_favorite(new: NewFavorite, cx: &mut App) -> crate::servers::Favorite {
-    let saved = favorites_store(cx).save(new);
+/// Adds a favorite, or replaces the one with the same id, whose access tokens stay.
+pub(crate) fn save_favorite(new: NewFavorite, cx: &mut App) -> Favorite {
+    let tokens = saved_server(new.id.as_ref(), cx).map(|favorite| favorite.tokens.clone()).unwrap_or_default();
+    let saved = favorites_store(cx).save(new, tokens);
+    put_favorite(saved.clone(), cx);
+    saved
+}
+
+/// Saves the access tokens of `favorite`.
+pub(crate) fn save_tokens(favorite: Favorite, tokens: &AccessTokens, cx: &mut App) {
+    let saved = favorites_store(cx).save_tokens(favorite, tokens);
+    put_favorite(saved, cx);
+}
+
+/// The favorite with this id.
+pub(crate) fn saved_server<'a>(id: Option<&String>, cx: &'a App) -> Option<&'a Favorite> {
+    cx.global::<SettingsStore>().settings().favorites.iter().find(|favorite| Some(&favorite.id) == id)
+}
+
+fn put_favorite(saved: Favorite, cx: &mut App) {
     let mut favorites = cx.global::<SettingsStore>().settings().favorites.clone();
     match favorites.iter_mut().find(|favorite| favorite.id == saved.id) {
-        Some(favorite) => *favorite = saved.clone(),
-        None => favorites.push(saved.clone()),
+        Some(favorite) => *favorite = saved,
+        None => favorites.push(saved),
     }
     cx.global_mut::<SettingsStore>().set_favorites(favorites);
-    saved
 }
 
 /// The server accepted the connection: saves the correction the user asked to remember, if any.
 pub fn remember_accepted(cx: &mut App) {
     let Some(target) = connection_status::take_correction(cx) else { return };
     // Removed meanwhile, or never saved: nothing to correct.
-    let favorite = cx.global::<SettingsStore>().settings().favorites.iter().find(|favorite| Some(&favorite.id) == target.server.id.as_ref()).cloned();
-    let Some(favorite) = favorite else { return };
+    let Some(favorite) = saved_server(target.server.id.as_ref(), cx).cloned() else { return };
     let password = match &target.server.password {
         Some(password) => Some(password.clone()),
         // Not asked again: the saved one stays. If it cannot be read, saving would lose it.
@@ -199,8 +215,7 @@ impl AskAgain {
     fn new(question: Question, explanation: String, target: ConnectTarget, sent_password: Option<Zeroizing<String>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let username = cx.new(|cx| InputState::new(window, cx).default_value(SharedString::from(target.server.username.clone())));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let favorite = cx.global::<SettingsStore>().settings().favorites.iter().find(|favorite| Some(&favorite.id) == target.server.id.as_ref());
-        let remember = favorite.map(|favorite| target.remember.unwrap_or(!matches!(favorite.password, crate::servers::FavoritePassword::None)));
+        let remember = saved_server(target.server.id.as_ref(), cx).map(|favorite| target.remember.unwrap_or(!matches!(favorite.password, SavedSecret::None)));
         let identities = match question {
             Question::Registered => list_identities(),
             Question::ServerPassword | Question::Name => Vec::new(),
@@ -251,7 +266,7 @@ impl AskAgain {
         } else {
             self.sent_password.clone()
         };
-        Ok((ConnectTarget { server: Rc::new(server), remember: self.remember }, password))
+        Ok((ConnectTarget { server: Rc::new(server), remember: self.remember, tokens: self.target.tokens.clone() }, password))
     }
 }
 

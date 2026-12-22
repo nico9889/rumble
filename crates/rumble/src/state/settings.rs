@@ -132,6 +132,9 @@ pub struct Settings {
     pub force_tcp: bool,
     /// Whether a connection that drops is made again on its own (STEP 9.21), upstream's "Reconnect automatically".
     pub auto_reconnect: bool,
+    /// Whether the open server list asks the saved servers for their users and latency (STEP 9.21, D-4). Each of them
+    /// then sees the user's address without a connection.
+    pub ping_saved_servers: bool,
     /// WP-R02 part 2: servers on which UDP did not work (a direction never counted a datagram before the
     /// fallback), keyed by `host:port` as typed (`net::server_key`, R-D3). A connection to one starts its
     /// voice on the TCP tunnel and probes UDP in the background; a return to UDP removes the entry.
@@ -238,6 +241,7 @@ impl Default for Settings {
             confirm_quit_while_connected: true,
             force_tcp: false,
             auto_reconnect: true,
+            ping_saved_servers: true,
             udp_broken_servers: BTreeSet::new(),
         }
     }
@@ -466,6 +470,11 @@ impl SettingsStore {
         self.save();
     }
 
+    pub fn set_ping_saved_servers(&mut self, enabled: bool) {
+        self.settings.ping_saved_servers = enabled;
+        self.save();
+    }
+
     /// The caller also tells the network bridge (`NetworkBridge::set_auto_reconnect`).
     pub fn set_auto_reconnect(&mut self, enabled: bool) {
         self.settings.auto_reconnect = enabled;
@@ -655,9 +664,10 @@ mod tests {
             host: "h.example".to_string(),
             port: 64738,
             username: "me".to_string(),
-            password: crate::servers::FavoritePassword::None,
+            password: crate::servers::SavedSecret::None,
             url: None,
             identity_path: None,
+            tokens: crate::servers::SavedSecret::None,
         };
 
         let mut store = SettingsStore::at(path.clone());
@@ -802,9 +812,10 @@ mod tests {
             host: "example.org".into(),
             port: 64738,
             username: "user".into(),
-            password: crate::servers::FavoritePassword::Plaintext("hunter2-very-secret".into()),
+            password: crate::servers::SavedSecret::Plaintext("hunter2-very-secret".into()),
             url: None,
             identity_path: None,
+            tokens: crate::servers::SavedSecret::None,
         };
         let settings = Settings { favorites: vec![favorite], ..Default::default() };
         let output = format!("{settings:?}");

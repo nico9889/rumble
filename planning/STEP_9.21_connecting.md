@@ -1,7 +1,6 @@
 # STEP 9.21: Connecting (WP-R08)
 
-Status: first build done on 2026-12-22. The second build (access tokens, users and latency in the server list, server
-information) is still to do. Wave 5 of `WP-R04-parity-waves.md`.
+Status: both builds done on 2026-12-22. Wave 5 of `WP-R04-parity-waves.md`.
 
 ## Library
 
@@ -41,3 +40,33 @@ librumble-bot follows it since WP-B09.
   and adding the server, server stopped and started again with the return to the last channel, "Reconnect now", "Cancel", a kick, and
   the same user connecting from elsewhere (the server removes the older connection, and rumble does not fight for it).
 - Not checked: a network that really drops (Wi-Fi, suspend), Wayland, a password stored in the Keychain.
+
+## Second build
+
+- **Access tokens** (D-3). "Access tokens…" in the Server menu, while connected. Saving sends them at once: a channel opens
+  without connecting again. They are stored with the favorite where its password is (settings file or Keychain, and the
+  Keychain switch moves both or neither), and used at every login. On a server that is not saved they last until the
+  connection ends, or until "Add this server…" saves them too. `FavoritePassword` is now `SavedSecret`, with the same form in
+  the settings file. Saved tokens that cannot be read do not stop the connection: the dialog says so.
+- **Users and latency in the server list** (D-4, `net::server_watch`). While the list is open, each saved server is asked
+  every 5 seconds through UDP, with a random number that the answer must repeat. The latency is the mean of the last 6
+  answers. After 2 requests without an answer an icon says so. "Show users and latency" in the Network settings turns it
+  off; it also stays off with Force TCP mode. A server that is not saved is never asked.
+- **Server information** (D-6, `net::connection_report`). Server, voice and encryption, read again every 5 seconds only
+  while the dialog is open. The bandwidth of the own voice is computed with upstream's formula.
+
+## Checks of the second build
+
+- 772 tests pass; clippy reports only the known `enum_variant_names`.
+- Tried against the official server 1.5.517: a token opened a closed channel at once, opened it again after a restart of
+  rumble, and closed it when removed; users and latency of a running server, the icon for one that does not answer; the
+  three groups of the server information.
+- A listener in place of a server counted the requests: one pair every 5 seconds with the list open, none after it closed,
+  none with the setting off, and the switch works at once with the list open.
+- Not checked: tokens in a real Keychain, the latency against that of the official client on a real network, Force TCP
+  mode with the list open (only by a test).
+
+## Found on the way
+
+- rumble does not keep its bitrate under the server's bandwidth limit, and does not tell other users its ping. Both are in
+  `MISSING_FEATURES.md`.

@@ -222,6 +222,14 @@ impl Render for RumbleWindow {
             .size_full()
             .on_action({
                 let net_bridge = self.net_bridge.clone();
+                move |_: &ui::app_menu::EditAccessTokens, window, cx| ui::open_access_tokens(net_bridge.clone(), window, cx)
+            })
+            .on_action({
+                let (roster, net_bridge) = (self.roster.clone(), self.net_bridge.clone());
+                move |_: &ui::app_menu::ShowServerInformation, window, cx| ui::open_server_information(roster.clone(), net_bridge.clone(), window, cx)
+            })
+            .on_action({
+                let net_bridge = self.net_bridge.clone();
                 move |_: &ui::app_menu::AddThisServer, window, cx| {
                     if let Some(server) = ui::connection_status::current(cx).unsaved_server() {
                         ui::server_list::open_favorite_dialog(ui::server_list::FavoriteDialog::Keep(server.clone()), net_bridge.clone(), window, cx);
