@@ -20,6 +20,7 @@ Fedora and the choice of the icon.
 
 ## Found on the way
 
+- `flatpak-builder` does not notice new sources in a local archive and packs its earlier build. The script turns its cache off.
 - "Copy image" closed the clipboard at once: the image was lost wherever no clipboard manager took it over. Now it stays while rumble runs.
 - A file dropped on the window cannot be read in the sandbox, since gpui does not use the portal for it. The message says to
   use the Image button.
@@ -30,5 +31,6 @@ Fedora and the choice of the icon.
 
 - 1017 tests; clippy with only the known `enum_variant_names`; `desktop-file-validate`, `appstreamcli validate`.
 - In the sandbox, with the official server 1.5.517: a call between two Flatpaks, a tone without gaps over UDP; an identity moved to
-  GNOME Keyring; an identity exported and an image chosen through the system's dialogs; a notification and its click.
+  GNOME Keyring; an identity exported and an image chosen through the system's dialogs; an image copied and
+  pasted; a notification and its click.
 - Not checked: a real desktop, Wayland, a graphics card, a device unplugged, the themes folder.
