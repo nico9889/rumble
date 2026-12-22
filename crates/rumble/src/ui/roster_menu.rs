@@ -18,11 +18,15 @@ pub(crate) const ROOT_CHANNEL: u32 = 0;
 pub(crate) enum UserEntry {
     MuteMyself,
     DeafenMyself,
+    ChooseAvatar,
+    RemoveAvatar,
+    Register,
     SendMessage,
     MuteForMe,
     IgnoreMessages,
     Volume,
     Nickname,
+    Friend,
     JoinTheirChannel,
     MoveToMyChannel,
     Information,
@@ -90,7 +94,13 @@ pub(crate) fn user_menu(roster: &Roster, session: u32) -> UserMenu {
             (UserEntry::Moderate(ModerationEntry::ServerDeafen), moderates_there && user.deaf),
             (UserEntry::Moderate(ModerationEntry::PrioritySpeaker), moderates_there),
         ]);
-        let groups = [vec![UserEntry::MuteMyself, UserEntry::DeafenMyself], lifting, vec![UserEntry::Information]];
+        let profile = present(&[
+            // The server drops an avatar of the SuperUser without a word.
+            (UserEntry::ChooseAvatar, !user.is_superuser()),
+            (UserEntry::RemoveAvatar, !user.is_superuser() && user.avatar.exists()),
+            (UserEntry::Register, may_register(roster, user)),
+        ]);
+        let groups = [vec![UserEntry::MuteMyself, UserEntry::DeafenMyself], profile, lifting, vec![UserEntry::Information]];
         return UserMenu { groups: groups.into_iter().filter(|group| !group.is_empty()).collect(), moderation: Vec::new() };
     }
 
@@ -102,6 +112,8 @@ pub(crate) fn user_menu(roster: &Roster, session: u32) -> UserMenu {
         (UserEntry::IgnoreMessages, true),
         (UserEntry::Volume, true),
         (UserEntry::Nickname, true),
+        // Someone without a certificate cannot be recognised the next time.
+        (UserEntry::Friend, user.cert_hash.is_some()),
     ]);
     let moving = present(&[
         (UserEntry::JoinTheirChannel, elsewhere && may(there, Permissions::ENTER)),
@@ -119,6 +131,12 @@ pub(crate) fn user_menu(roster: &Roster, session: u32) -> UserMenu {
         (ModerationEntry::Ban, may_ban),
     ]);
     UserMenu { groups: [everyday, moving, vec![UserEntry::Information]].into_iter().filter(|group| !group.is_empty()).collect(), moderation }
+}
+
+/// Whether the server will let `user`, who is the local user, register. It cannot be undone, so it is offered only once
+/// the server has said yes.
+fn may_register(roster: &Roster, user: &User) -> bool {
+    user.user_id.is_none() && user.cert_hash.is_some() && may_administer(roster.permissions_in(ROOT_CHANNEL), Permissions::SELF_REGISTER)
 }
 
 /// The menu of the channel `channel_id`, in groups. Empty for a channel that is gone.
@@ -321,16 +339,55 @@ mod tests {
     #[test]
     fn my_own_menu_has_my_switches_and_lifts_what_the_server_did() {
         let switches = vec![UserEntry::MuteMyself, UserEntry::DeafenMyself];
+        let profile = vec![UserEntry::ChooseAvatar];
         let information = vec![UserEntry::Information];
-        assert_eq!(user_menu(&roster_with(ordinary(), ordinary()), ME).groups, vec![switches.clone(), information.clone()]);
+        assert_eq!(user_menu(&roster_with(ordinary(), ordinary()), ME).groups, vec![switches.clone(), profile.clone(), information.clone()]);
 
         let mut roster = roster_with(Permissions::WRITE, Permissions::NONE);
         let priority = UserEntry::Moderate(ModerationEntry::PrioritySpeaker);
-        assert_eq!(user_menu(&roster, ME).groups, vec![switches.clone(), vec![priority], information.clone()]);
+        assert_eq!(user_menu(&roster, ME).groups, vec![switches.clone(), profile.clone(), vec![priority], information.clone()]);
 
         roster.apply_user_state(&UserState { session: Some(ME), suppress: Some(true), deaf: Some(true), ..Default::default() });
         let (mute, deafen) = (UserEntry::Moderate(ModerationEntry::ServerMute), UserEntry::Moderate(ModerationEntry::ServerDeafen));
-        assert_eq!(user_menu(&roster, ME).groups, vec![switches, vec![mute, deafen, priority], information]);
+        assert_eq!(user_menu(&roster, ME).groups, vec![switches, profile, vec![mute, deafen, priority], information]);
+    }
+
+    #[test]
+    fn registering_is_offered_only_when_it_can_work() {
+        let certificate = UserState { session: Some(ME), hash: Some("aa".into()), ..Default::default() };
+        let allowed = Permissions::SELF_REGISTER;
+        let mut roster = roster_with(allowed, Permissions::NONE);
+        assert!(!has(&user_menu(&roster, ME), UserEntry::Register), "no certificate");
+        roster.apply_user_state(&certificate);
+        assert!(has(&user_menu(&roster, ME), UserEntry::Register));
+        roster.apply_user_state(&UserState { session: Some(ME), user_id: Some(4), ..Default::default() });
+        assert!(!has(&user_menu(&roster, ME), UserEntry::Register), "registered already");
+
+        for mut roster in [self::roster(), roster_with(ordinary(), allowed)] {
+            roster.apply_user_state(&certificate);
+            assert!(!has(&user_menu(&roster, ME), UserEntry::Register), "unknown or refused in the root");
+        }
+    }
+
+    #[test]
+    fn an_avatar_is_removed_only_if_there_is_one_and_the_superuser_has_none() {
+        let mut roster = roster();
+        assert!(!has(&user_menu(&roster, ME), UserEntry::RemoveAvatar));
+        roster.apply_user_state(&UserState { session: Some(ME), texture_hash: Some(vec![1]), ..Default::default() });
+        assert!(has(&user_menu(&roster, ME), UserEntry::RemoveAvatar));
+        roster.apply_user_state(&UserState { session: Some(ME), user_id: Some(0), ..Default::default() });
+        let menu = user_menu(&roster, ME);
+        assert!(!has(&menu, UserEntry::ChooseAvatar) && !has(&menu, UserEntry::RemoveAvatar));
+    }
+
+    #[test]
+    fn only_someone_with_a_certificate_can_be_a_friend() {
+        let mut roster = roster();
+        assert!(!has(&user_menu(&roster, BOB), UserEntry::Friend));
+        roster.apply_user_state(&UserState { session: Some(BOB), hash: Some("bb".into()), ..Default::default() });
+        assert!(has(&user_menu(&roster, BOB), UserEntry::Friend));
+        roster.apply_user_state(&UserState { session: Some(ME), hash: Some("aa".into()), ..Default::default() });
+        assert!(!has(&user_menu(&roster, ME), UserEntry::Friend));
     }
 
     #[test]

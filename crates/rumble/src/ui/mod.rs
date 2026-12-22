@@ -71,6 +71,7 @@ pub(crate) struct LocalPrefIcon {
 /// The icons for `prefs`, in the order they are shown. Shared by `ui::roster` and `ui::talking_ui`.
 pub(crate) fn local_pref_icons(prefs: &LocalUserPrefs) -> impl Iterator<Item = LocalPrefIcon> {
     [
+        prefs.is_friend().then_some(LocalPrefIcon { path: "icons/rumble/star.svg", label: "Friend" }),
         prefs.local_mute.then_some(LocalPrefIcon { path: "icons/rumble/ear-off.svg", label: "Muted for me" }),
         prefs.local_ignore.then_some(LocalPrefIcon { path: "icons/rumble/message-square-off.svg", label: "Messages ignored" }),
     ]

@@ -9,6 +9,7 @@
 
 pub mod compose;
 mod escape;
+pub(crate) mod fit_image;
 pub mod markdown;
 pub mod model;
 pub mod sanitize;

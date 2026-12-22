@@ -33,6 +33,8 @@
 //!
 //! STEP 9.19 adds `lock.svg` (a channel one may not enter) and `message-square-text.svg` (a comment or a
 //! description to read), from the same source.
+//!
+//! STEP 9.20 adds `star.svg` (a friend), from the same source.
 
 use std::borrow::Cow;
 
@@ -52,6 +54,7 @@ const CALENDAR: &[u8] = include_bytes!("../../assets/icons/rumble/calendar.svg")
 const FINGERPRINT: &[u8] = include_bytes!("../../assets/icons/rumble/fingerprint.svg");
 const LOCK: &[u8] = include_bytes!("../../assets/icons/rumble/lock.svg");
 const MESSAGE_SQUARE_TEXT: &[u8] = include_bytes!("../../assets/icons/rumble/message-square-text.svg");
+const STAR: &[u8] = include_bytes!("../../assets/icons/rumble/star.svg");
 const EAR_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/ear-off.svg");
 const MESSAGE_SQUARE_OFF: &[u8] = include_bytes!("../../assets/icons/rumble/message-square-off.svg");
 
@@ -74,6 +77,7 @@ impl AssetSource for Assets {
             "icons/rumble/fingerprint.svg" => Some(FINGERPRINT),
             "icons/rumble/lock.svg" => Some(LOCK),
             "icons/rumble/message-square-text.svg" => Some(MESSAGE_SQUARE_TEXT),
+            "icons/rumble/star.svg" => Some(STAR),
             "icons/rumble/ear-off.svg" => Some(EAR_OFF),
             "icons/rumble/message-square-off.svg" => Some(MESSAGE_SQUARE_OFF),
             _ => None,
@@ -101,6 +105,7 @@ impl AssetSource for Assets {
             "icons/rumble/fingerprint.svg",
             "icons/rumble/lock.svg",
             "icons/rumble/message-square-text.svg",
+            "icons/rumble/star.svg",
             "icons/rumble/ear-off.svg",
             "icons/rumble/message-square-off.svg",
         ];

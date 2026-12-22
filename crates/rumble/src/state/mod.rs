@@ -22,7 +22,7 @@ pub use key_combo::KeyCombo;
 pub use permissions::KnownPermissions;
 pub use preferences::LinkWarningPreference;
 pub use roster::{forget_channels, forget_session, Roster, RosterEvent, Channel, Row, RowFilters, RowKind, User};
-pub use settings::{LocalUserPrefs, SettingsStore};
+pub use settings::{LocalUserPrefs, OtherName, SettingsStore};
 pub use shortcuts::{ShortcutAction, TriggerKind};
 pub use window_geometry::WindowGeometry;
 

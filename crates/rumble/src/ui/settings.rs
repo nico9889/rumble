@@ -421,6 +421,8 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
         let is_active = active_path.as_deref() == Some(stored.path.as_path());
         let entity_for_select = entity.clone();
         let entity_for_delete = entity.clone();
+        let entity_for_export = entity.clone();
+        let path_for_export = stored.path.clone();
         let path_for_select = stored.path.clone();
         let path_for_delete = stored.path.clone();
         let name = stored.display_name().to_string();
@@ -433,6 +435,8 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
             let path_for_delete = path_for_delete.clone();
             let entity_for_select = entity_for_select.clone();
             let entity_for_delete = entity_for_delete.clone();
+            let entity_for_export = entity_for_export.clone();
+            let path_for_export = path_for_export.clone();
             h_flex()
                 .gap_2()
                 .items_center()
@@ -500,8 +504,10 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                         ),
                 )
                 .child(
-                    h_flex()
+                    // Two rows: three buttons side by side would leave the details no width in a small window.
+                    v_flex()
                         .flex_none()
+                        .items_end()
                         .gap_1()
                         .child(Button::new("select").small().label("Use this identity").disabled(is_active).on_click(
                             move |_, _, cx| {
@@ -509,31 +515,40 @@ fn identity_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App
                                 entity_for_select.update(cx, |_, cx| cx.notify());
                             },
                         ))
-                        // UX-02 (STEP 9.5, review F02): deleting an identity destroys the private key that servers
-                        // use to recognise registered accounts, so it is confirmed first — same `AlertDialog`
-                        // pattern as `ui::server_list`'s "Remove favorite?" confirmation.
-                        .child(Button::new("delete").small().danger().label("Delete…").on_click({
-                            let distinct_name = distinct_name.clone();
-                            move |_, window, cx| {
-                                let entity_for_delete = entity_for_delete.clone();
-                                let path_for_delete = path_for_delete.clone();
-                                let (title, description) = delete_identity_copy(&distinct_name);
-                                window.open_alert_dialog(cx, move |alert, _window, _cx| {
-                                    let entity_for_delete = entity_for_delete.clone();
-                                    let path_for_delete = path_for_delete.clone();
-                                    alert
-                                        .title(title.clone())
-                                        .description(description.clone())
-                                        .ok_text("Delete identity")
-                                        .ok_variant(ButtonVariant::Danger)
-                                        .show_cancel(true)
-                                        .on_ok(move |_, _window, cx| {
-                                            entity_for_delete.update(cx, |this, cx| this.delete_identity(&path_for_delete, cx));
-                                            true
-                                        })
-                                });
-                            }
-                        })),
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                // The registrations on every server are lost with the key, so a copy is worth keeping.
+                                .child(Button::new("export").small().label("Export…").on_click({
+                                    let suggested_name = format!("{}.p12", file_name_for(&name));
+                                    move |_, _, cx| export_identity(entity_for_export.clone(), path_for_export.clone(), &suggested_name, cx)
+                                }))
+                                // UX-02 (STEP 9.5, review F02): deleting an identity destroys the private key that servers
+                                // use to recognise registered accounts, so it is confirmed first — same `AlertDialog`
+                                // pattern as `ui::server_list`'s "Remove favorite?" confirmation.
+                                .child(Button::new("delete").small().danger().label("Delete…").on_click({
+                                    let distinct_name = distinct_name.clone();
+                                    move |_, window, cx| {
+                                        let entity_for_delete = entity_for_delete.clone();
+                                        let path_for_delete = path_for_delete.clone();
+                                        let (title, description) = delete_identity_copy(&distinct_name);
+                                        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+                                            let entity_for_delete = entity_for_delete.clone();
+                                            let path_for_delete = path_for_delete.clone();
+                                            alert
+                                                .title(title.clone())
+                                                .description(description.clone())
+                                                .ok_text("Delete identity")
+                                                .ok_variant(ButtonVariant::Danger)
+                                                .show_cancel(true)
+                                                .on_ok(move |_, _window, cx| {
+                                                    entity_for_delete.update(cx, |this, cx| this.delete_identity(&path_for_delete, cx));
+                                                    true
+                                                })
+                                        });
+                                    }
+                                })),
+                        ),
                 )
                 .into_any_element()
         }));
@@ -703,6 +718,37 @@ fn merge_migrated_favorites(favorites: &[Favorite], migrated: Vec<Favorite>) -> 
 fn chrono_like_label() -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     format!("{nanos}")
+}
+
+/// `name` as a file name: what a file system or a shell could misread becomes a dash.
+fn file_name_for(name: &str) -> String {
+    let safe: String = name.chars().take(64).map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '_' | '-') { c } else { '-' }).collect();
+    match safe.trim() {
+        "" => "identity".to_string(),
+        safe => safe.to_string(),
+    }
+}
+
+/// Asks where to put a copy of the identity at `path` and writes it there.
+fn export_identity(entity: Entity<SettingsWindow>, path: std::path::PathBuf, suggested_name: &str, cx: &mut App) {
+    let start_dir = directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()).unwrap_or_default();
+    let destination = cx.prompt_for_new_path(&start_dir, Some(suggested_name));
+    cx.spawn(async move |cx| {
+        let destination = match destination.await {
+            Ok(Ok(Some(destination))) => Ok(destination),
+            Ok(Err(e)) => Err(format!("Unable to open the file chooser: {e}")),
+            // Cancelled.
+            Ok(Ok(None)) | Err(_) => return,
+        };
+        entity.update(cx, |this, cx| {
+            let Some(store) = this.identity_store.as_ref() else { return };
+            let exported = destination
+                .and_then(|destination| store.export(&path, &destination).map_err(|e| format!("Unable to export identity: {e}")));
+            this.last_error = exported.err();
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// Default label for an identity imported from an arbitrary user-picked file — derived from the
@@ -1778,13 +1824,21 @@ fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_vad_threshold, default_label_for_path, delete_identity_copy, identity_details,
+        clamp_vad_threshold, default_label_for_path, delete_identity_copy, file_name_for, identity_details,
         load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options,
     };
     use crate::net::TransmitMode;
     use gpui::SharedString;
     use gpui_component::ThemeRegistry;
     use std::path::Path;
+
+    #[test]
+    fn an_exported_identity_gets_a_safe_file_name() {
+        assert_eq!(file_name_for("Zoë Rossi"), "Zoë Rossi");
+        assert_eq!(file_name_for("../../etc/passwd"), "------etc-passwd");
+        assert_eq!(file_name_for("  "), "identity");
+        assert_eq!(file_name_for(&"x".repeat(500)).len(), 64);
+    }
 
     #[test]
     fn the_delete_identity_confirmation_names_the_identity_and_the_consequence() {
