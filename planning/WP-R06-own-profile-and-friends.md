@@ -1,9 +1,10 @@
 # WP-R06: own profile and friends (wave 4, STEP 9.20)
 
-**Status: Proposed** (2026-12-22). No code before the owner's answers to section 6.
+**Status: decisions taken** (2026-12-22, section 6). The comment waits for the editor of `WP-R07-rich-text-editor.md`,
+which the owner asked to see first. No code before the owner's go on that proposal.
 
 Wave 4 of `WP-R04-parity-waves.md`: setting one's own comment and avatar, registering oneself, friends. Resetting the
-comment or avatar of others and registering others are wave 8. The rich text editor is wave 12.
+comment or avatar of others and registering others are wave 8.
 
 **Sources.** Upstream `master` read on 2026-12-22: `murmur/Messages.cpp` (`msgUserState`), `murmur/Server.cpp`
 (`isTextAllowed`, `setTexture`, `setComment`), `mumble/MainWindow.cpp`, `mumble/ServerHandler.cpp`, `mumble/UserModel.cpp`,
@@ -24,23 +25,22 @@ comment or avatar of others and registering others are wave 8. The rich text edi
 
 ## 2. What the user sees
 
-- **"Comment…"** in one's own menu. A dialog with the text, written in Markdown as in the chat, the result below it as
-  others will see it, and "Save" and "Cancel". Saving an empty text removes the comment.
+- **The commands about oneself** are a group of their own in the menu of one's row, between two separators.
+- **"Comment…"** opens a dialog with the rich text editor of `WP-R07`, "Save" and "Cancel". Saving an empty text removes the
+  comment. Without registration the dialog says that the server forgets it.
 - **"Choose avatar…"** opens the system's file chooser. **"Remove avatar"** is present only if there is one.
 - **"Register…"**, present only when it can work. It asks for confirmation and says that the name stays tied to the present
   certificate, and that only an administrator can change it.
 - **"Friend"** with a check mark in the menu of every other user who has a certificate. A friend's row has a star, also in
-  the Talking UI. If a friend uses another name, the name they had when added is shown beside it, as a nickname is; a
-  nickname of one's own choice wins.
+  the Talking UI. If a friend uses another name, that new name is what the row shows, and the name
+  they had when added is beside it in muted text. The current name is never hidden.
 
 The accessible name of a row also says "friend".
 
 ## 3. How it is built
 
-- **Editing a comment someone wrote elsewhere.** Comments are HTML and rumble writes Markdown, so the current comment is
-  turned into Markdown. Colours, images and nested formatting have no Markdown form here. The result is turned back and
-  compared with the original. If they differ, the dialog says "Some formatting of the current comment will be lost". Until
-  "Save", nothing changes on the server.
+- **Editing a comment someone wrote elsewhere:** see `WP-R07`, section 3. The comment stays HTML and is not turned into
+  Markdown.
 - **The current comment may not be here yet** (announced by hash, see `state::Blob`): the dialog waits for it instead of
   opening empty, which would invite overwriting it.
 - **Avatar.** The file is read and decoded outside the interface thread, after the checks of `chat::sanitize::check_image`.
@@ -55,9 +55,9 @@ No new dependency and no change in librumble, so librumble-bot has nothing to fo
 ## 4. Tasks
 
 1. Bridge: own comment, avatar and registration; `ServerConfig` limits in the state; `tokio::io::duplex` tests.
-2. `Document` to Markdown, with round-trip tests, nested and hostile input included.
+2. The editor: tasks in `WP-R07`, section 5, as a second build.
 3. Avatar preparation: orientation, size, format, metadata gone; tests with files just inside and outside the limits.
-4. The comment dialog with its preview (`DocumentView`), the file chooser, the registration dialog.
+4. The file chooser, the registration dialog, "Export…" for identities.
 5. Friends: setting, menu entry, star, name, accessible name.
 6. Menu entries with their tests.
 7. `beautiful-rust:rust-review` of the diff, a live check against the official server, the STEP log, a release build.
@@ -71,7 +71,15 @@ avatar, registering with a test identity.
 - A list of friends who are not connected, and importing upstream's friends.
 - Global shortcuts for the comment and avatar, which upstream has.
 
-## 6. Decisions for the owner
+## 6. Decisions of the owner
+
+**Answers (2026-12-22):**
+- **D-1:** the first, as a group set apart by a separator.
+- **D-2:** the first, with a rich text editor. The comment keeps HTML as in the original client, for colours above all.
+- **D-3, D-4, D-6:** the first.
+- **D-5:** a star, and the old name as muted text beside the current one, so that the new name is always visible.
+
+The options as they were proposed:
 
 **D-1. Where the commands about oneself are.**
 1. **(recommended)** In the menu of one's own row, where Mute, Deafen and Information already are.

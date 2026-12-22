@@ -46,7 +46,7 @@ rumble: bridge, state, interface.
 | 1 | 9.16 | **Context menus that fit the target**: permissions, no stubs, B1, B3 | shared `Permissions` type |
 | 2 | 9.17, 9.18 | **Interface fixes**: what the owner reports, and B4 (see 5) | none |
 | 3 | 9.19 | **Seeing people and channels**: large avatars (B2), comments, channel descriptions, User information, a mark on channels one may not enter. Plan: `WP-R05-seeing-people-and-channels.md`. Done | the blob rule (`WP-L09`) |
-| 4 | 9.20 | **Own profile and friends**: own comment and avatar, registering oneself, friends. Plan: `WP-R06-own-profile-and-friends.md` | none |
+| 4 | 9.20 | **Own profile and friends**: own comment and avatar, registering oneself, friends. Plan: `WP-R06-own-profile-and-friends.md`, editor of the comment: `WP-R07-rich-text-editor.md` | none |
 | 5 | 9.21 | **Connecting**: ask again after a wrong password or name, "do not save the password", access tokens, automatic reconnection, users and latency in the server list, "add this server", server information | to be checked (server ping) |
 | 6 | 9.22 | **Listening and volume**: master output volume, push to mute, quieter others while someone talks, Ctrl and wheel on a user, listened channels in the tree with their volume | none |
 | 7 | 9.23 | **Channels**: add, edit (name, description, position, maximum users, temporary), remove, link and unlink | none |
@@ -67,6 +67,8 @@ needs. Wave 2 comes before the new windows, so they are designed once. Waves 3 t
 The owner asked for a rich text editor, to send well-formatted messages, and for emoji suggestions while typing, like
 `:heart` in other applications. The list may be aligned to the message box instead of the text cursor, if that is
 simpler. Today the box takes Markdown and sends HTML (`chat/markdown.rs`), without any help or preview.
+
+The editor itself is proposed in `WP-R07-rich-text-editor.md` (2026-12-22), for the comment of wave 4 first.
 
 To settle in the wave's plan:
 - **Kind of editor:** a formatting toolbar and shortcuts over the present Markdown, or an editor that shows the formatting
