@@ -1201,7 +1201,7 @@ fn main() {
                             let (sound, text) = chat.update(cx, |view, cx| {
                                 let sound = view.push_incoming(&text_message, sender_name.clone());
                                 cx.notify();
-                                (sound, view.log().messages.last().map(|message| message.document.to_plain_text()))
+                                (sound, view.log().messages.back().map(|message| message.document.to_plain_text()))
                             });
                             let kind = if sound == SoundEvent::PrivateTextMessage { NoticeKind::PrivateMessage } else { NoticeKind::ChannelMessage };
                             let place = text_message.channel_id.first().or(text_message.tree_id.first());

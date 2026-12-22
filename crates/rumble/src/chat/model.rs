@@ -1,4 +1,5 @@
-//! The sanitized chat message AST. Deliberately HTML-agnostic and `gpui`-agnostic — `sanitize`/
+//! The sanitized chat message AST. Deliberately HTML-agnostic and, but for the picture in
+//! [`Image`], `gpui`-agnostic — `sanitize`/
 //! `markdown` build it from untrusted/composed markup, `ui::chat` is the only place that turns it into
 //! actual widgets. Mirrors the tag set the original Qt client's own `Markdown.cpp` composer emits
 //! (header/link/bold/italic/strikethrough/blockquote/code) plus `<span style="color">`, `<img data:>`,
@@ -8,6 +9,8 @@
 //! clients, not just this port).
 
 use std::sync::Arc;
+
+use super::sanitize::CheckedImage;
 
 /// A parsed chat message: a sequence of block-level elements. `Markdown.cpp`'s only block-level
 /// constructs are headers, blockquotes and fenced code — everything else (including a message with no
@@ -25,6 +28,64 @@ impl Document {
     /// render as visually separate blocks.
     pub fn to_plain_text(&self) -> String {
         self.0.iter().map(block_to_plain_text).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// All images, in reading order.
+    pub fn images(&self) -> Vec<&Image> {
+        let mut images = Vec::new();
+        for block in &self.0 {
+            match block {
+                Block::Paragraph(inlines) | Block::Header(_, inlines) | Block::Blockquote(inlines) => images.extend(images_in(inlines)),
+                Block::CodeBlock(_) => {}
+                Block::List(list) => images_in_list(list, &mut images),
+            }
+        }
+        images
+    }
+
+    /// Lets go of the files of all images, see [`Image::is_forgotten`].
+    pub fn forget_images(&mut self) {
+        for block in &mut self.0 {
+            match block {
+                Block::Paragraph(inlines) | Block::Header(_, inlines) | Block::Blockquote(inlines) => forget_images_in(inlines),
+                Block::CodeBlock(_) => {}
+                Block::List(list) => forget_images_in_list(list),
+            }
+        }
+    }
+}
+
+fn images_in(inlines: &[Inline]) -> impl Iterator<Item = &Image> {
+    inlines.iter().filter_map(|inline| match inline {
+        Inline::Image(image) => Some(image),
+        Inline::Text(_) | Inline::Link { .. } | Inline::Break => None,
+    })
+}
+
+/// The depth of a list is limited by `sanitize`.
+fn images_in_list<'a>(list: &'a List, images: &mut Vec<&'a Image>) {
+    for item in &list.items {
+        images.extend(images_in(&item.inlines));
+        if let Some(sublist) = &item.sublist {
+            images_in_list(sublist, images);
+        }
+    }
+}
+
+fn forget_images_in(inlines: &mut [Inline]) {
+    for inline in inlines {
+        if let Inline::Image(image) = inline {
+            image.forget();
+        }
+    }
+}
+
+fn forget_images_in_list(list: &mut List) {
+    for item in &mut list.items {
+        forget_images_in(&mut item.inlines);
+        if let Some(sublist) = &mut item.sublist {
+            forget_images_in_list(sublist);
+        }
     }
 }
 
@@ -161,7 +222,10 @@ pub struct Rgb {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Image {
     pub mime: ImageMime,
-    pub bytes: Arc<[u8]>,
+    /// The file, in the form gpui draws. Its id is a hash of the whole file, so it is made once and shared.
+    pub source: Arc<gpui::Image>,
+    /// The memory the image takes once decoded, all its frames together.
+    pub decoded_bytes: usize,
     /// Natural pixel dimensions, already known from `sanitize`'s own decode/size-check pass — spares
     /// `ui::chat`/`ui::image_viewer` a second decode just to lay out or size-to-fit the image.
     pub width: u32,
@@ -172,6 +236,30 @@ pub struct Image {
     /// instead of the zoom viewer when present, matching Qt's own anchor-click behavior for an image
     /// wrapped in a hyperlink.
     pub link: Option<String>,
+}
+
+impl Image {
+    /// An image that passed [`check_image`](super::sanitize::check_image), which gave `checked`.
+    pub(crate) fn new(bytes: Vec<u8>, checked: CheckedImage) -> Self {
+        let CheckedImage { mime, width, height, decoded_bytes } = checked;
+        Self { mime, source: Arc::new(gpui::Image::from_bytes(mime.into(), bytes)), decoded_bytes, width, height, link: None }
+    }
+
+    /// The image file.
+    pub fn bytes(&self) -> &[u8] {
+        self.source.bytes()
+    }
+
+    /// Lets go of the file. The size and the link stay, so the image keeps its place in the message.
+    fn forget(&mut self) {
+        self.source = Arc::new(gpui::Image::empty());
+        self.decoded_bytes = 0;
+    }
+
+    /// Whether the file was let go, see [`Document::forget_images`]. No checked image is empty.
+    pub fn is_forgotten(&self) -> bool {
+        self.bytes().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +314,18 @@ impl ImageMime {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::chat::sanitize::check_image;
+
+    pub(crate) fn image(width: u32, height: u32) -> Image {
+        let png = crate::state::avatar_test_support::png(width, height);
+        let checked = check_image(&png).expect("a valid image");
+        Image::new(png, checked)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -269,9 +369,28 @@ mod tests {
     fn an_image_becomes_a_placeholder() {
         let doc = Document(vec![Block::Paragraph(vec![
             Inline::Text(TextRun::plain("look: ")),
-            Inline::Image(Image { mime: ImageMime::Png, bytes: Arc::from([]), width: 1, height: 1, link: None }),
+            Inline::Image(test_support::image(1, 1)),
         ])]);
         assert_eq!(doc.to_plain_text(), "look: [image]");
+    }
+
+    #[test]
+    fn images_are_found_and_forgotten_wherever_they_are() {
+        let picture = |side| Inline::Image(Image { link: Some("https://example.com".into()), ..test_support::image(side, side) });
+        let sublist = List { ordered: false, items: vec![ListItem { inlines: vec![picture(4)], sublist: None }] };
+        let list = List { ordered: false, items: vec![ListItem { inlines: vec![picture(3)], sublist: Some(Box::new(sublist)) }] };
+        let mut doc = Document(vec![
+            Block::Paragraph(vec![picture(1), Inline::Text(TextRun::plain("text")), picture(2)]),
+            Block::List(list),
+            Block::Blockquote(vec![picture(5)]),
+        ]);
+        let text = doc.to_plain_text();
+        assert!(doc.images().iter().all(|image| !image.is_forgotten()));
+        doc.forget_images();
+        let images = doc.images();
+        assert_eq!(images.iter().map(|image| image.width).collect::<Vec<_>>(), [1, 2, 3, 4, 5], "each keeps its size");
+        assert!(images.iter().all(|image| image.is_forgotten() && image.decoded_bytes == 0 && image.link.is_some()));
+        assert_eq!(doc.to_plain_text(), text);
     }
 
     #[test]

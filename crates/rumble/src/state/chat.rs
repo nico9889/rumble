@@ -7,6 +7,8 @@
 //! `pSrc->bLocalIgnore` (a per-user ignore list rumble doesn't have yet) and everything TTS-related
 //! (`overrideTTS`/`bTTSNoScope`/`bTTSNoAuthor` — PLAN.md's post-v1 STEP 14).
 
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::SystemTime;
 
 use mumble_client::mumble_proto::tcp::{permission_denied::DenyType, PermissionDenied, TextMessage};
@@ -69,18 +71,66 @@ pub struct ChatMessage {
     pub own: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// How many messages the log keeps: far more than anyone scrolls back through in a session, while a busy or hostile server
+/// cannot make it grow without end.
+pub const MAX_MESSAGES: usize = 1000;
+
+/// How much the image files of all kept messages may take together: eight of the largest images rumble accepts (8 MiB
+/// each), or about 700 that just fit the 128 KiB a server allows for an image unless its operator changes it.
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The latest messages. A message is known by its id: ids go up by one and are never used twice, so an id still names the
+/// same message, or none, after older messages were dropped.
+#[derive(Debug, Default)]
 pub struct ChatLog {
-    pub messages: Vec<ChatMessage>,
+    pub messages: VecDeque<ChatMessage>,
+    /// The id of the oldest message, or of the next one if there is none.
+    first_id: u32,
+    /// The size of all image files in `messages`.
+    image_bytes: usize,
 }
 
 impl ChatLog {
+    /// The ids of the kept messages.
+    pub fn ids(&self) -> Range<u32> {
+        self.first_id..self.first_id + self.messages.len() as u32
+    }
+
+    pub fn get(&self, id: u32) -> Option<&ChatMessage> {
+        self.messages.get(id.checked_sub(self.first_id)? as usize)
+    }
+
+    pub(crate) fn push(&mut self, message: ChatMessage) {
+        self.push_within(message, MAX_MESSAGES, MAX_IMAGE_BYTES);
+    }
+
+    /// Adds a message at the end. Of more than `max_messages` the oldest is dropped; while the images take more than
+    /// `max_image_bytes`, the oldest messages lose their images but keep their text. The new message always stays whole.
+    fn push_within(&mut self, message: ChatMessage, max_messages: usize, max_image_bytes: usize) {
+        while self.messages.len() >= max_messages {
+            let Some(dropped) = self.messages.pop_front() else { break };
+            self.first_id += 1;
+            self.image_bytes -= image_bytes(&dropped.document);
+        }
+        self.image_bytes += image_bytes(&message.document);
+        for older in &mut self.messages {
+            if self.image_bytes <= max_image_bytes {
+                break;
+            }
+            self.image_bytes -= image_bytes(&older.document);
+            older.document.forget_images();
+        }
+        self.messages.push_back(message);
+    }
+
     /// STEP 8.1: the log context menu's "Clear" — wipes the scrollback immediately, no confirmation
     /// dialog (mirrors the original client's own `MainWindow::on_qaLogClear_triggered`, `mumble/src/
     /// mumble/MainWindow.cpp`, which likewise doesn't ask). Client-side only: nothing is sent to the
     /// server, and other clients' scrollback is unaffected.
     pub fn clear(&mut self) {
+        self.first_id = self.ids().end;
         self.messages.clear();
+        self.image_bytes = 0;
     }
 
     /// Folds one incoming `TextMessage` into the log, returning the sound it should play.
@@ -96,7 +146,7 @@ impl ChatLog {
         };
         let document = sanitize::sanitize(&message.message);
         let channel_id = message.channel_id.first().copied();
-        self.messages.push(ChatMessage {
+        self.push(ChatMessage {
             scope,
             is_system: false,
             sender_name,
@@ -125,7 +175,7 @@ impl ChatLog {
         target_session: Option<u32>,
         html: &str,
     ) {
-        self.messages.push(ChatMessage {
+        self.push(ChatMessage {
             scope,
             is_system: false,
             sender_name: Some(sender_name),
@@ -168,18 +218,27 @@ impl ChatLog {
     /// only in how `document` gets built — every other field of a system notice (unscoped, no
     /// sender, timestamped now) is identical between the two.
     fn push_system(&mut self, document: Document) {
-        self.messages.push(ChatMessage {
-            scope: MessageScope::Unscoped,
-            is_system: true,
-            sender_name: None,
-            sender_session: None,
-            channel_id: None,
-            target_session: None,
-            document,
-            timestamp: SystemTime::now(),
-            own: false,
-        });
+        self.push(notice(document));
     }
+}
+
+fn notice(document: Document) -> ChatMessage {
+    ChatMessage {
+        scope: MessageScope::Unscoped,
+        is_system: true,
+        sender_name: None,
+        sender_session: None,
+        channel_id: None,
+        target_session: None,
+        document,
+        timestamp: SystemTime::now(),
+        own: false,
+    }
+}
+
+/// The size of the image files in `document`.
+fn image_bytes(document: &Document) -> usize {
+    document.images().iter().map(|image| image.bytes().len()).sum()
 }
 
 /// Formats a message timestamp as local `HH:MM` (STEP 5.1), matching the original client's log
@@ -336,6 +395,57 @@ mod tests {
 
         log.clear();
         assert!(log.messages.is_empty());
+    }
+
+    fn texts(log: &ChatLog) -> Vec<String> {
+        log.messages.iter().map(|message| message.document.to_plain_text()).collect()
+    }
+
+    #[test]
+    fn only_the_latest_messages_are_kept_and_their_ids_stay() {
+        let mut log = ChatLog::default();
+        for n in 0..MAX_MESSAGES + 3 {
+            log.push_system_message(format!("{n}"));
+        }
+        assert_eq!(log.messages.len(), MAX_MESSAGES);
+        assert_eq!(log.ids(), 3..MAX_MESSAGES as u32 + 3);
+        assert_eq!(log.get(2), None, "dropped");
+        assert_eq!(log.get(3).map(|message| message.document.to_plain_text()).as_deref(), Some("3"));
+        assert_eq!(log.get(MAX_MESSAGES as u32 + 3), None, "not there yet");
+
+        log.clear();
+        log.push_system_message("after");
+        assert_eq!(log.ids(), MAX_MESSAGES as u32 + 3..MAX_MESSAGES as u32 + 4, "an id is not used again after clearing");
+    }
+
+    #[test]
+    fn the_oldest_images_go_first_when_they_take_too_much_and_the_text_stays() {
+        let picture = |text: &str| {
+            let html = format!("{text}{}", crate::chat::rich_text::image_html(&crate::chat::model::test_support::image(20, 20)));
+            ChatMessage { document: sanitize::sanitize(&html), ..notice(Document::default()) }
+        };
+        let one = image_bytes(&picture("").document);
+        assert!(one > 0);
+        let forgotten = |log: &ChatLog| log.messages.iter().map(|message| message.document.images()[0].is_forgotten()).collect::<Vec<_>>();
+
+        let mut log = ChatLog::default();
+        for text in ["a", "b", "c"] {
+            log.push_within(picture(text), 3, 2 * one);
+        }
+        assert_eq!(forgotten(&log), [true, false, false]);
+        assert_eq!(texts(&log), ["a[image]", "b[image]", "c[image]"]);
+        assert_eq!(log.image_bytes, 2 * one);
+
+        log.push_within(picture("d"), 3, 2 * one);
+        assert_eq!(texts(&log), ["b[image]", "c[image]", "d[image]"]);
+        assert_eq!(forgotten(&log), [true, false, false]);
+        assert_eq!(log.image_bytes, 2 * one, "a dropped message is no longer counted");
+
+        log.push_within(picture("e"), 3, one - 1);
+        assert_eq!(forgotten(&log), [true, true, false], "the new message stays whole");
+        assert_eq!(log.image_bytes, one);
+        log.clear();
+        assert_eq!(log.image_bytes, 0);
     }
 
     #[test]

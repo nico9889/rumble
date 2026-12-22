@@ -5,7 +5,6 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::Arc;
 
 use gpui::{
     actions, deferred, div, img, prelude::*, px, App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontStyle, FontWeight,
@@ -20,7 +19,7 @@ use crate::chat::markdown::{self, MarkdownStyle};
 use crate::chat::markdown_edit::{self, Command, Link, Replacement};
 use crate::chat::model::Image;
 use crate::chat::rich_text::{image_bytes_for, image_html, HtmlLength};
-use crate::chat::sanitize::{check_image, link_address, CheckedImage};
+use crate::chat::sanitize::{check_image, link_address};
 use crate::chat::suggestions::{self, Suggestion};
 use crate::chat::{markdown_to_html, plain_to_html};
 use crate::state::{ServerLimits, SettingsStore};
@@ -66,11 +65,6 @@ pub(crate) enum MessageBoxEvent {
     Changed,
     /// An image was offered to a server that takes none.
     ImageRefused,
-}
-
-struct Attachment {
-    image: Image,
-    drawn: Arc<gpui::Image>,
 }
 
 /// The texts sent since rumble started, the latest last.
@@ -134,7 +128,7 @@ pub(crate) struct MessageBox {
     /// The text before the last change.
     previous_text: String,
     limits: ServerLimits,
-    images: Vec<Attachment>,
+    images: Vec<Image>,
     history: History,
     bar_shown: bool,
     _subscriptions: Vec<Subscription>,
@@ -200,7 +194,7 @@ impl MessageBox {
                 Reading::Plain => plain_to_html(&text),
             });
         }
-        parts.extend(self.images.iter().map(|attachment| image_html(&attachment.image)));
+        parts.extend(self.images.iter().map(image_html));
         (!parts.is_empty()).then(|| parts.join("<br/>"))
     }
 
@@ -391,18 +385,17 @@ impl MessageBox {
     }
 
     fn attach(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        let Some(CheckedImage { mime, width, height, .. }) = check_image(&bytes) else {
+        let Some(checked) = check_image(&bytes) else {
             tracing::warn!("an image rumble wrote itself is not one it can read");
             return;
         };
-        let drawn = Arc::new(gpui::Image::from_bytes(mime.into(), bytes.clone()));
-        self.images.push(Attachment { image: Image { mime, bytes: bytes.into(), width, height, link: None }, drawn });
+        self.images.push(Image::new(bytes, checked));
         cx.emit(MessageBoxEvent::Changed);
         cx.notify();
     }
 
     fn attachments(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex().flex_wrap().gap_2().children(self.images.iter().enumerate().map(|(index, attachment)| {
+        h_flex().flex_wrap().gap_2().children(self.images.iter().enumerate().map(|(index, image)| {
             h_flex()
                 .debug_selector(move || format!("message-image-{index}"))
                 .gap_1()
@@ -411,7 +404,7 @@ impl MessageBox {
                 .border_1()
                 .border_color(cx.theme().border)
                 .rounded(cx.theme().radius)
-                .child(img(attachment.drawn.clone()).h(px(64.)).max_w(px(160.)).object_fit(gpui::ObjectFit::Contain))
+                .child(img(image.source.clone()).h(px(64.)).max_w(px(160.)).object_fit(gpui::ObjectFit::Contain))
                 .child(
                     Button::new(("remove-image", index))
                         .ghost()

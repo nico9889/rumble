@@ -30,7 +30,6 @@
 //!   per-image cap is the more useful failure boundary for "one huge pasted image" than "many small
 //!   ones". A rejected image is dropped silently, same as the original's fallback.
 
-use std::sync::Arc;
 
 use ego_tree::NodeRef;
 use scraper::{ElementRef, Html, Node};
@@ -411,8 +410,8 @@ fn decode_data_image(src: &str) -> Option<Image> {
 fn decode_base64_image(unwrapped: &str) -> Option<Image> {
     let decoded_str = percent_encoding::percent_decode_str(unwrapped).decode_utf8().ok()?;
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, decoded_str.as_ref()).ok()?;
-    let CheckedImage { mime, width, height, .. } = check_image(&bytes)?;
-    Some(Image { mime, bytes: Arc::from(bytes), width, height, link: None })
+    let checked = check_image(&bytes)?;
+    Some(Image::new(bytes, checked))
 }
 
 /// What [`check_image`] found out about an image.
@@ -844,7 +843,7 @@ mod tests {
         match &runs[0] {
             Inline::Image(image) => {
                 assert_eq!(image.mime, ImageMime::Png);
-                assert_eq!(&*image.bytes, png_bytes);
+                assert_eq!(image.bytes(), png_bytes);
             }
             other => panic!("expected an image, got {other:?}"),
         }
@@ -876,7 +875,7 @@ mod tests {
         match &runs[0] {
             Inline::Image(image) => {
                 assert_eq!(image.mime, ImageMime::Png);
-                assert_eq!(&*image.bytes, png_bytes);
+                assert_eq!(image.bytes(), png_bytes);
             }
             other => panic!("expected an image, got {other:?}"),
         }
@@ -905,7 +904,7 @@ mod tests {
         match &runs[0] {
             Inline::Image(image) => {
                 assert_eq!(image.mime, ImageMime::Png);
-                assert_eq!(&*image.bytes, png_bytes);
+                assert_eq!(image.bytes(), png_bytes);
             }
             other => panic!("expected an image, got {other:?}"),
         }
@@ -932,7 +931,7 @@ mod tests {
         let Document(blocks) = sanitize(&html);
         let Block::Paragraph(runs) = &blocks[0] else { panic!("expected a paragraph") };
         match &runs[0] {
-            Inline::Image(image) => assert_eq!(&*image.bytes, png_bytes),
+            Inline::Image(image) => assert_eq!(image.bytes(), png_bytes),
             other => panic!("expected an image, got {other:?}"),
         }
     }
