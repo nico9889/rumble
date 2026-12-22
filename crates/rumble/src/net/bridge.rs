@@ -8,7 +8,7 @@ use mumble_client::connection::{Connection, ConnectionOptions, Event};
 use mumble_client::handshake::{HandshakeError, HandshakeOutcome, RejectKind};
 use mumble_client::message::Message;
 use mumble_client::mumble_proto::tcp::{
-    self, permission_denied, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, RequestBlob, ServerConfig, TextMessage, UserRemove, UserState,
+    self, permission_denied, BanList, ChannelRemove, ChannelState, PermissionDenied, PermissionQuery, RequestBlob, ServerConfig, TextMessage, UserRemove, UserState,
 };
 use mumble_client::permissions::Permissions;
 use mumble_client::ping;
@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 use crate::audio::levels::{OutputVolume, VoiceLevels};
 use crate::audio::loopback::{LoopbackController, LoopbackDspOptions, LoopbackOptions};
 use crate::identity::ClientCertificate;
+use crate::net::bans::{BanUpdate, NewBan, PendingBans};
 use crate::net::channel_edit::{ChannelEdit, NewChannel};
 use crate::net::client_cert_tls;
 use crate::net::connection_report::{ConnectionReport, Encryption, Latency, ServerFacts};
@@ -197,6 +198,13 @@ pub enum NetCommand {
     },
 }
 
+/// What a user shows of themselves, and an administrator can remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserContent {
+    Comment,
+    Avatar,
+}
+
 /// What a server-side mute of another user should become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MuteChange {
@@ -327,6 +335,12 @@ pub enum ConnectionCommand {
     /// STEP offers (reason only, no IP/duration/existing-ban-list management; that's the full
     /// `BanDialog`, deferred to STEP 11 per PLAN.md).
     BanUser { session: u32, reason: String },
+    /// Adds a ban to the server's list, then takes `kick` off the server.
+    AddBan { ban: NewBan, kick: Option<u32> },
+    /// Registers the user with the certificate they are connected with. The answer is a [`NetEvent::UserState`].
+    RegisterUser(u32),
+    /// Removes the comment or the avatar of somebody else.
+    RemoveContent { session: u32, content: UserContent },
     /// STEP 8.1: server-side mute/deafen toggle for another user (admin action, `UserState` targeting
     /// their `session` — distinct from `SetSelfMute`/`SetSelfDeaf`, which always target `my_session`).
     SetUserMute { session: u32, change: MuteChange },
@@ -870,6 +884,19 @@ impl NetworkBridge {
     }
 
     /// STEP 8.1: kicks and bans `session` (simplified — reason only, see `ConnectionCommand::BanUser`).
+    /// Bans for a time, or only one of certificate and address. The server's own message for a ban cannot say either.
+    pub fn add_ban(&self, ban: NewBan, kick: Option<u32>) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::AddBan { ban, kick });
+    }
+
+    pub fn register_user(&self, session: u32) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::RegisterUser(session));
+    }
+
+    pub fn remove_content(&self, session: u32, content: UserContent) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::RemoveContent { session, content });
+    }
+
     pub fn ban_user(&self, session: u32, reason: String) {
         let _ = self.connection_commands.try_send(ConnectionCommand::BanUser { session, reason });
     }
@@ -1438,6 +1465,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut own_channels = OwnChannels::default();
     // Set by a kick or ban, which the server follows by closing the connection.
     let mut removed: Option<DisconnectCause> = None;
+    let mut pending_bans = PendingBans::default();
     let my_session = outcome.session;
     let mut server_facts = ServerFacts::new(outcome.server_version.as_ref(), outcome.max_bandwidth);
     let peer = voice_setup.as_ref().map(|setup| setup.peer);
@@ -1828,6 +1856,20 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             let _ = events.send(NetEvent::PermissionsGranted { channel_id, permissions }).await;
                         }
                     }
+                    Message::BanList(present) => {
+                        if let Some(BanUpdate { list, kicks }) = pending_bans.apply_to(present) {
+                            let mut sent = connection.send_raw(MessageType::BanList, &list).await;
+                            for (session, reason) in kicks {
+                                if sent.is_ok() {
+                                    let user_remove = UserRemove { session, reason: Some(reason), ban: Some(false), ..Default::default() };
+                                    sent = connection.send_raw(MessageType::UserRemove, &user_remove).await;
+                                }
+                            }
+                            if let Err(e) = sent {
+                                break Some(e.to_string());
+                            }
+                        }
+                    }
                     Message::UserStats(answer) => {
                         if let Some(session) = answer.session {
                             let stats = Box::new(UserStats::from(&answer));
@@ -1835,6 +1877,9 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                     Message::PermissionDenied(permission_denied) => {
+                        if permission_denied.permission == Some(Permissions::BAN.bits()) {
+                            pending_bans.clear();
+                        }
                         let _ = events.send(NetEvent::PermissionDenied(permission_denied)).await;
                     }
                     Message::TextMessage(text_message) => {
@@ -1920,7 +1965,7 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     // Version/Authenticate/Reject/ServerSync only matter during the handshake
                     // (already consumed by `Connection::from_stream`). Everything else here is now
                     // decoded by `librumble` (STEP 5.7's dependency — see `mumble_client::message`'s
-                    // doc) but not yet something `rumble` itself has a use for: `BanList`/`Acl`/
+                    // doc) but not yet something `rumble` itself has a use for: `Acl`/
                     // `ContextAction(Modify)`/`UserList`/`VoiceTarget`/`RequestBlob`/
                     // `SuggestConfig`/`PluginDataTransmission` are all later-STEP admin/plugin
                     // territory, `QueryUsers`/`CodecVersion` have no current consumer
@@ -1929,7 +1974,6 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     | Message::Authenticate(_)
                     | Message::Reject(_)
                     | Message::ServerSync(_)
-                    | Message::BanList(_)
                     | Message::Acl(_)
                     | Message::QueryUsers(_)
                     | Message::ContextActionModify(_)
@@ -2094,6 +2138,22 @@ async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     ConnectionCommand::BanUser { session, reason } => {
                         let user_remove = UserRemove { session, reason: Some(reason), ban: Some(true), ..Default::default() };
                         connection.send_raw(MessageType::UserRemove, &user_remove).await
+                    }
+                    ConnectionCommand::AddBan { ban, kick } => {
+                        pending_bans.add(ban.into(), kick);
+                        connection.send_raw(MessageType::BanList, &BanList { query: Some(true), ..Default::default() }).await
+                    }
+                    ConnectionCommand::RegisterUser(session) => {
+                        let user_state = UserState { session: Some(session), user_id: Some(0), ..Default::default() };
+                        connection.send_raw(MessageType::UserState, &user_state).await
+                    }
+                    ConnectionCommand::RemoveContent { session, content } => {
+                        let mut user_state = UserState { session: Some(session), ..Default::default() };
+                        match content {
+                            UserContent::Comment => user_state.comment = Some(String::new()),
+                            UserContent::Avatar => user_state.texture = Some(Vec::new()),
+                        }
+                        connection.send_raw(MessageType::UserState, &user_state).await
                     }
                     ConnectionCommand::QueryPermissions(channel_id) => {
                         let query = PermissionQuery { channel_id: Some(channel_id), ..Default::default() };
@@ -3292,6 +3352,8 @@ mod tests {
     enum ServerAnswer {
         Permissions(PermissionQuery),
         Stats(Box<tcp::UserStats>),
+        Bans(BanList),
+        Denied(PermissionDenied),
     }
 
     /// Runs a connection against a server that sends `sync`, reads one message per command in `commands`, sends
@@ -3300,6 +3362,16 @@ mod tests {
         sync: mumble_client::mumble_proto::tcp::ServerSync,
         commands: Vec<ConnectionCommand>,
         answers: Vec<ServerAnswer>,
+    ) -> (Vec<Message>, Vec<NetEvent>) {
+        exchange_and_follow_up(sync, commands, answers, 0).await
+    }
+
+    /// Like [`exchange`], but the server waits for `followed_up` more messages after its answers.
+    async fn exchange_and_follow_up(
+        sync: mumble_client::mumble_proto::tcp::ServerSync,
+        commands: Vec<ConnectionCommand>,
+        answers: Vec<ServerAnswer>,
+        followed_up: usize,
     ) -> (Vec<Message>, Vec<NetEvent>) {
         let (client_io, mut server_io) = tokio::io::duplex(4096);
         let expected = commands.len();
@@ -3319,7 +3391,16 @@ mod tests {
                     ServerAnswer::Stats(answer) => {
                         mumble_client::message::write_message(&mut server_io, MessageType::UserStats, &*answer).await.unwrap();
                     }
+                    ServerAnswer::Bans(answer) => {
+                        mumble_client::message::write_message(&mut server_io, MessageType::BanList, &answer).await.unwrap();
+                    }
+                    ServerAnswer::Denied(answer) => {
+                        mumble_client::message::write_message(&mut server_io, MessageType::PermissionDenied, &answer).await.unwrap();
+                    }
                 }
+            }
+            for _ in 0..followed_up {
+                read.push(mumble_client::message::read_message(&mut server_io).await.unwrap());
             }
             read
         });
@@ -3360,6 +3441,49 @@ mod tests {
                 about_me(UserState { texture: Some(Vec::new()), ..Default::default() }),
                 about_me(UserState { comment: Some("<b>hi</b>".into()), ..Default::default() }),
                 about_me(UserState { user_id: Some(0), ..Default::default() }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ban_joins_the_present_list_and_then_kicks() {
+        let sync = || tcp::ServerSync { session: Some(7), ..Default::default() };
+        let ban = || {
+            let start = chrono::DateTime::UNIX_EPOCH;
+            let ban = NewBan { address: None, certificate: Some("ab".into()), name: "bob".into(), reason: "spam".into(), start, duration: None };
+            ConnectionCommand::AddBan { ban, kick: Some(4) }
+        };
+        let present = tcp::ban_list::BanEntry { hash: Some("cd".into()), ..Default::default() };
+        let answers = vec![ServerAnswer::Bans(BanList { bans: vec![present.clone()], query: None })];
+        let (read, _) = exchange_and_follow_up(sync(), vec![ban()], answers, 2).await;
+        let [Message::BanList(question), Message::BanList(list), Message::UserRemove(kick)] = read.as_slice() else { panic!("{read:?}") };
+        assert!(question.query() && question.bans.is_empty());
+        assert!(!list.query() && list.bans.len() == 2 && list.bans[0] == present);
+        assert_eq!((kick.session, kick.reason(), kick.ban()), (4, "spam", false));
+
+        // Refused: the ban must not join a list that arrives later.
+        let denied = PermissionDenied { permission: Some(Permissions::BAN.bits()), ..Default::default() };
+        let answers = vec![ServerAnswer::Denied(denied), ServerAnswer::Bans(BanList::default()), ServerAnswer::Permissions(PermissionQuery::default())];
+        let (read, _) = exchange(sync(), vec![ban()], answers).await;
+        assert_eq!(read.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn others_are_registered_and_lose_their_content() {
+        let sync = tcp::ServerSync { session: Some(7), ..Default::default() };
+        let commands = vec![
+            ConnectionCommand::RegisterUser(4),
+            ConnectionCommand::RemoveContent { session: 4, content: UserContent::Comment },
+            ConnectionCommand::RemoveContent { session: 4, content: UserContent::Avatar },
+        ];
+        let (read, _) = exchange(sync, commands, Vec::new()).await;
+        let about = |state: UserState| Message::UserState(UserState { session: Some(4), ..state });
+        assert_eq!(
+            read,
+            [
+                about(UserState { user_id: Some(0), ..Default::default() }),
+                about(UserState { comment: Some(String::new()), ..Default::default() }),
+                about(UserState { texture: Some(Vec::new()), ..Default::default() }),
             ]
         );
     }

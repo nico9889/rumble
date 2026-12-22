@@ -7,6 +7,7 @@
 use std::rc::Rc;
 
 use gpui::{div, prelude::*, px, App, Context, Entity, Window};
+use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputState};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
@@ -15,8 +16,9 @@ use gpui_component::{v_flex, WindowExt};
 
 use crate::audio::levels::MAX_VOLUME;
 use crate::net::listening::MIN_LISTENING_VOLUME;
-use crate::net::NetworkBridge;
+use crate::net::{NetworkBridge, UserContent};
 use crate::state::{LocalUserPrefs, RowKind};
+use crate::ui::ban_dialog::open_ban_dialog;
 use crate::ui::channel_dialog::{open_channel_dialog, open_remove_dialog, Purpose};
 use crate::ui::comment_dialog::open_comment_dialog;
 use crate::ui::message_dialog::{open_message_dialog, Recipient};
@@ -179,13 +181,52 @@ fn moderation_item(entry: ModerationEntry, view: &Entity<RosterView>, net: &Rc<N
                 .checked(enabled)
                 .on_click(move |_, _window, _cx| net.set_priority_speaker(session, !enabled))
         }
-        ModerationEntry::Kick => removal_item("Kick…", Removal::Kick, user.name.clone(), net, session),
-        ModerationEntry::Ban => removal_item("Ban…", Removal::Ban, user.name.clone(), net, session),
+        ModerationEntry::Register => question_item("Register…", view, session, {
+            let question = Question {
+                title: format!("Register {}?", user.name),
+                description: "The name will belong to the certificate of this user, who can then enter even if the server's password changes. An administrator can undo it.",
+                ok: "Register",
+                variant: ButtonVariant::Primary,
+            };
+            (question, move || net.register_user(session))
+        }),
+        ModerationEntry::RemoveComment => question_item("Remove comment…", view, session, {
+            let question = Question {
+                title: format!("Remove the comment of {}?", user.name),
+                description: "This can't be undone.",
+                ok: "Remove",
+                variant: ButtonVariant::Danger,
+            };
+            (question, move || net.remove_content(session, UserContent::Comment))
+        }),
+        ModerationEntry::RemoveAvatar => question_item("Remove avatar…", view, session, {
+            let question = Question {
+                title: format!("Remove the avatar of {}?", user.name),
+                description: "This can't be undone.",
+                ok: "Remove",
+                variant: ButtonVariant::Danger,
+            };
+            (question, move || net.remove_content(session, UserContent::Avatar))
+        }),
+        ModerationEntry::Kick => {
+            let name = user.name.clone();
+            PopupMenuItem::new("Kick…").on_click(move |_, window, cx| open_kick_dialog(window, cx, &name, net.clone(), session))
+        }
+        ModerationEntry::Ban => {
+            let view = view.clone();
+            PopupMenuItem::new("Ban…").on_click(move |_, window, cx| open_ban_dialog(window, cx, session, view.clone(), net.clone()))
+        }
     }
 }
 
-fn removal_item(label: &'static str, removal: Removal, name: String, net: Rc<NetworkBridge>, session: u32) -> PopupMenuItem {
-    PopupMenuItem::new(label).on_click(move |_, window, cx| open_reason_dialog(window, cx, &name, net.clone(), session, removal))
+fn question_item(
+    label: &'static str,
+    view: &Entity<RosterView>,
+    session: u32,
+    (question, act): (Question, impl Fn() + Clone + 'static),
+) -> PopupMenuItem {
+    let view = view.clone();
+    PopupMenuItem::new(label).on_click(move |_, window, cx| ask_about_user(window, cx, session, view.clone(), question.clone(), act.clone()))
 }
 
 /// Builds the context menu of the local user's own row under a channel they listen to.
@@ -372,21 +413,9 @@ fn open_register_dialog(window: &mut Window, cx: &mut App, name: &str, net: Rc<N
     });
 }
 
-/// How a user is taken off the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Removal {
-    Kick,
-    Ban,
-}
-
-/// Asks for the reason of a kick or a ban; an empty one is allowed, as in the official client. The ban has no address
-/// or duration yet (WP-R04, wave 8).
-fn open_reason_dialog(window: &mut Window, cx: &mut App, name: &str, net: Rc<NetworkBridge>, session: u32, removal: Removal) {
-    let label = match removal {
-        Removal::Kick => "Kick",
-        Removal::Ban => "Ban",
-    };
-    let title = format!("{label} {name}");
+/// Asks for the reason of a kick; an empty one is allowed, as in the official client.
+fn open_kick_dialog(window: &mut Window, cx: &mut App, name: &str, net: Rc<NetworkBridge>, session: u32) {
+    let title = format!("Kick {name}");
     let reason_input = cx.new(|cx| InputState::new(window, cx).placeholder("Reason (optional)"));
     window.open_alert_dialog(cx, move |alert, _window, _cx| {
         let reason_input = reason_input.clone();
@@ -395,12 +424,39 @@ fn open_reason_dialog(window: &mut Window, cx: &mut App, name: &str, net: Rc<Net
             .title(title.clone())
             .close_button(true)
             .child(v_flex().gap_1().child(Input::new(&reason_input)))
-            .button_props(DialogButtonProps::default().ok_text(label).show_cancel(true))
+            .button_props(DialogButtonProps::default().ok_text("Kick").show_cancel(true))
             .on_ok(move |_, _window, cx| {
-                let reason = reason_input.read(cx).value().to_string();
-                match removal {
-                    Removal::Kick => net.kick_user(session, reason),
-                    Removal::Ban => net.ban_user(session, reason),
+                net.kick_user(session, reason_input.read(cx).value().to_string());
+                true
+            })
+    });
+}
+
+/// Asked before something that whoever chose it cannot simply undo.
+#[derive(Clone)]
+struct Question {
+    title: String,
+    description: &'static str,
+    ok: &'static str,
+    variant: ButtonVariant,
+}
+
+/// Asks, and does it if the user is still the same: the server gives the number of who leaves to the next one who comes.
+fn ask_about_user(window: &mut Window, cx: &mut App, session: u32, view: Entity<RosterView>, question: Question, act: impl Fn() + Clone + 'static) {
+    let who = move |view: &Entity<RosterView>, cx: &App| {
+        let roster = view.read(cx).roster();
+        roster.users.get(&session).map(|user| (roster.my_session, user.name.clone(), user.cert_hash.clone()))
+    };
+    let asked_about = who(&view, cx);
+    window.open_alert_dialog(cx, move |alert, _window, _cx| {
+        let (view, asked_about, act) = (view.clone(), asked_about.clone(), act.clone());
+        alert
+            .title(question.title.clone())
+            .description(question.description)
+            .button_props(DialogButtonProps::default().ok_text(question.ok).ok_variant(question.variant).show_cancel(true))
+            .on_ok(move |_, _window, cx| {
+                if asked_about.is_some() && who(&view, cx) == asked_about {
+                    act();
                 }
                 true
             })

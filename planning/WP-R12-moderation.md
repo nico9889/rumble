@@ -1,6 +1,6 @@
 # WP-R12: moderation (wave 8, STEP 9.25)
 
-**Status: proposed** (2026-12-22). Section 7 has the decisions for the owner.
+**Status: accepted** (owner, 2026-12-22): all four decisions as recommended.
 
 Wave 8 of `WP-R04-parity-waves.md`: registering other users, removing their comment and avatar, a ban with duration and address,
 the list of bans and the list of registered users.
@@ -25,6 +25,9 @@ All of it needs a right in the root channel.
 - A ban has an address with a mask, a certificate, or both; a name and a reason, which only inform; a start and a duration in
   seconds, 0 for ever. An address needs a mask of at least 8 bits. IPv4 addresses travel inside IPv6 ones, so the server's mask is
   96 bits longer than the one people write.
+- Server 1.5 takes a ban without a valid address for an invalid one, even with a certificate; it compares the certificate
+  whatever the address is. So a ban of the certificate alone carries `100::`, which nobody can have (RFC 6666). Other clients show
+  that address in the list. Server 1.6 would not need it, but it does no harm there.
 - The server does not answer a new list, and drops invalid bans in silence. Expired bans go away when somebody connects.
 - A new ban in the list does not disconnect anybody.
 

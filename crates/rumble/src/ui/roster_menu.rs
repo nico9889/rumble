@@ -39,6 +39,9 @@ pub(crate) enum ModerationEntry {
     ServerMute,
     ServerDeafen,
     PrioritySpeaker,
+    Register,
+    RemoveComment,
+    RemoveAvatar,
     Kick,
     Ban,
 }
@@ -139,10 +142,15 @@ pub(crate) fn user_menu(roster: &Roster, session: u32) -> UserMenu {
     ]);
     let may_ban = !user.is_superuser() && may_administer(root, Permissions::BAN);
     let may_kick = may_ban || (!user.is_superuser() && may_administer(root, Permissions::KICK));
+    let may_reset = !user.is_superuser() && may_administer(root, Permissions::RESET_USER_CONTENT);
     let moderation = present(&[
         (ModerationEntry::ServerMute, moderates_there),
         (ModerationEntry::ServerDeafen, moderates_there),
         (ModerationEntry::PrioritySpeaker, moderates_there),
+        // The server knows a registered user by the certificate.
+        (ModerationEntry::Register, user.user_id.is_none() && user.cert_hash.is_some() && may_administer(root, Permissions::REGISTER)),
+        (ModerationEntry::RemoveComment, may_reset && user.comment.exists()),
+        (ModerationEntry::RemoveAvatar, may_reset && user.avatar.exists()),
         (ModerationEntry::Kick, may_kick),
         (ModerationEntry::Ban, may_ban),
     ]);
@@ -423,6 +431,26 @@ mod tests {
 
         let menu = user_menu(&roster_with(Permissions::BAN, Permissions::NONE), BOB);
         assert_eq!(menu.moderation, vec![ModerationEntry::Kick, ModerationEntry::Ban], "the server lets whoever bans kick");
+    }
+
+    #[test]
+    fn registering_and_removing_content_need_something_to_act_on() {
+        let menu = |bob: UserState, root| {
+            let mut roster = roster_with(root, Permissions::NONE);
+            roster.apply_user_state(&UserState { session: Some(BOB), ..bob });
+            user_menu(&roster, BOB).moderation
+        };
+        let known = UserState { hash: Some("ab".into()), ..Default::default() };
+        assert_eq!(menu(known.clone(), Permissions::REGISTER), [ModerationEntry::Register]);
+        assert!(menu(UserState::default(), Permissions::REGISTER).is_empty(), "no certificate");
+        assert!(menu(UserState { user_id: Some(5), ..known.clone() }, Permissions::REGISTER).is_empty(), "registered already");
+        assert!(menu(known, Permissions::SELF_REGISTER).is_empty());
+
+        let comment = UserState { comment: Some("hi".into()), ..Default::default() };
+        assert_eq!(menu(comment.clone(), Permissions::RESET_USER_CONTENT), [ModerationEntry::RemoveComment]);
+        assert!(menu(comment, Permissions::MOVE).is_empty());
+        let avatar = UserState { texture_hash: Some(vec![1; 20]), ..Default::default() };
+        assert_eq!(menu(avatar, Permissions::RESET_USER_CONTENT), [ModerationEntry::RemoveAvatar]);
     }
 
     #[test]

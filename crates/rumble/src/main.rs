@@ -960,6 +960,7 @@ fn main() {
                     }
                     NetEvent::UserStats { session, stats } => {
                         let (session, stats) = (*session, (**stats).clone());
+                        roster.update(cx, |_, cx| cx.emit(ui::StatsArrived { session, stats: stats.clone() }));
                         let details = root.read_with(cx, |window, _| window.details.clone());
                         details.update(cx, |panel, cx| panel.apply_stats(session, stats, cx));
                     }
