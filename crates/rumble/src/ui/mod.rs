@@ -37,6 +37,7 @@ pub mod server_list;
 pub mod settings;
 mod single_window;
 pub mod talking_ui;
+mod target_key_dialog;
 pub mod vu_meter;
 
 pub use access_tokens::open_access_tokens;
@@ -58,6 +59,8 @@ pub fn init(cx: &mut gpui::App) {
 }
 
 use std::rc::Rc;
+
+use crate::audio::levels::HeardAs;
 
 use gpui::{px, App, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window};
 use gpui_component::button::ButtonVariant;
@@ -148,6 +151,20 @@ pub(crate) struct LocalPrefIcon {
     /// The tooltip; in lower case, what a screen reader hears.
     pub label: &'static str,
 }
+
+/// The icon of somebody whom the local user hears without sharing a channel with them. `None` for ordinary speech.
+pub(crate) fn voice_icon(talking: Option<HeardAs>, is_self: bool) -> Option<LocalPrefIcon> {
+    let (path, label) = match (talking?, is_self) {
+        (HeardAs::Whisper, true) => (WHISPER_ICON, "Whispering"),
+        (HeardAs::Whisper, false) => (WHISPER_ICON, "Whispering to you"),
+        (HeardAs::Shout, _) => (SHOUT_ICON, "Shouting"),
+        (HeardAs::Speech | HeardAs::Listened, _) => return None,
+    };
+    Some(LocalPrefIcon { path, label })
+}
+
+const WHISPER_ICON: &str = "icons/rumble/speech.svg";
+const SHOUT_ICON: &str = "icons/rumble/megaphone.svg";
 
 /// The icons for `prefs`, in the order they are shown. Shared by `ui::roster` and `ui::talking_ui`.
 pub(crate) fn local_pref_icons(prefs: &LocalUserPrefs) -> impl Iterator<Item = LocalPrefIcon> {

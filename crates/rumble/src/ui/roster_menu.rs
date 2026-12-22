@@ -27,6 +27,7 @@ pub(crate) enum UserEntry {
     IgnoreMessages,
     Volume,
     Nickname,
+    WhisperKey,
     Friend,
     JoinTheirChannel,
     MoveToMyChannel,
@@ -51,6 +52,7 @@ pub(crate) enum ChannelEntry {
     Join,
     Listen,
     SendMessage,
+    ShoutKey,
     CopyLink,
     Description,
     Pin,
@@ -134,6 +136,7 @@ pub(crate) fn user_menu(roster: &Roster, session: u32) -> UserMenu {
         (UserEntry::Nickname, true),
         // Someone without a certificate cannot be recognised the next time.
         (UserEntry::Friend, user.cert_hash.is_some()),
+        (UserEntry::WhisperKey, user.cert_hash.is_some()),
     ]);
     let moving = present(&[
         (UserEntry::JoinTheirChannel, elsewhere && may(there, Permissions::ENTER)),
@@ -174,6 +177,8 @@ pub(crate) fn channel_menu(roster: &Roster, channel_id: u32) -> Vec<Vec<ChannelE
         // Whoever already listens can always stop.
         (ChannelEntry::Listen, listening || may(there, Permissions::LISTEN)),
         (ChannelEntry::SendMessage, may(there, Permissions::TEXT_MESSAGE)),
+        // Unlike the others, this right is not part of the right to change the channel.
+        (ChannelEntry::ShoutKey, there.is_none_or(|granted| granted.contains(Permissions::WHISPER))),
         (ChannelEntry::CopyLink, true),
         (ChannelEntry::Description, channel.description.exists()),
     ]);
@@ -553,7 +558,7 @@ mod tests {
         assert_eq!(
             channel_menu(&roster, OTHER_CHANNEL),
             vec![
-                vec![ChannelEntry::Join, ChannelEntry::Listen, ChannelEntry::SendMessage, ChannelEntry::CopyLink],
+                vec![ChannelEntry::Join, ChannelEntry::Listen, ChannelEntry::SendMessage, ChannelEntry::ShoutKey, ChannelEntry::CopyLink],
                 vec![ChannelEntry::Pin, ChannelEntry::Hide],
             ]
         );
@@ -568,7 +573,7 @@ mod tests {
         let roster = roster_with(ordinary(), ordinary());
         assert_eq!(
             channel_menu(&roster, ROOT_CHANNEL),
-            vec![vec![ChannelEntry::Listen, ChannelEntry::SendMessage, ChannelEntry::CopyLink]]
+            vec![vec![ChannelEntry::Listen, ChannelEntry::SendMessage, ChannelEntry::ShoutKey, ChannelEntry::CopyLink]]
         );
     }
 

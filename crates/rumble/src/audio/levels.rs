@@ -39,9 +39,12 @@ pub fn valid_volume(volume: f32) -> f32 {
 /// Why the local user hears a voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HeardAs {
-    /// Said or shouted to the local user's channel.
+    /// Said in the local user's channel or a linked one.
     #[default]
     Speech,
+    /// Sent to a channel from outside.
+    Shout,
+    /// Sent to the local user.
     Whisper,
     /// Said in a channel the local user listens to without being there.
     Listened,
@@ -51,6 +54,7 @@ impl HeardAs {
     /// From the context of a voice packet, as librumble hands it over.
     pub fn from_context(context: u32) -> Self {
         match context {
+            1 => Self::Shout,
             2 => Self::Whisper,
             3 => Self::Listened,
             _ => Self::Speech,
@@ -92,6 +96,9 @@ pub struct VoiceLevels {
     lowered_by_me: bool,
     /// Listened channels play lower while somebody else is heard.
     lower_listened: bool,
+    friends: HashSet<u32>,
+    /// Whispers from anybody else are not played.
+    whispers_only_from_friends: bool,
 }
 
 impl VoiceLevels {
@@ -132,21 +139,36 @@ impl VoiceLevels {
         self.lower_listened = lower;
     }
 
+    pub fn set_friend(&mut self, session: u32, friend: bool) {
+        if friend {
+            self.friends.insert(session);
+        } else {
+            self.friends.remove(&session);
+        }
+    }
+
+    pub fn set_whispers_only_from_friends(&mut self, only: bool) {
+        self.whispers_only_from_friends = only;
+    }
+
     /// Drops everything about a user who left: the server gives the session to somebody else (upstream PR #7402).
     pub fn forget_session(&mut self, session: u32) {
         self.muted.remove(&session);
         self.volumes.remove(&session);
         self.priority.remove(&session);
+        self.friends.remove(&session);
     }
 
-    pub fn is_muted(&self, session: u32) -> bool {
-        self.muted.contains(&session)
+    /// Whether the local user does not want to hear `session` in this way.
+    pub fn is_silent(&self, session: u32, heard_as: HeardAs) -> bool {
+        let unwanted_whisper = heard_as == HeardAs::Whisper && self.whispers_only_from_friends && !self.friends.contains(&session);
+        unwanted_whisper || self.muted.contains(&session)
     }
 
     /// Which voices play lower while `talking` play.
     pub fn lowered(&self, talking: impl Iterator<Item = (u32, HeardAs)>) -> Lowered {
         let mut lowered = Lowered { others: self.lowered_by_me, listened: false };
-        for (session, heard_as) in talking.filter(|(session, _)| !self.is_muted(*session)) {
+        for (session, heard_as) in talking.filter(|(session, heard_as)| !self.is_silent(*session, *heard_as)) {
             lowered.others |= self.has_priority(session);
             lowered.listened |= self.lower_listened && heard_as != HeardAs::Listened;
         }
@@ -155,7 +177,7 @@ impl VoiceLevels {
 
     /// How much to multiply the voice of `session` by. `lowered` comes from [`Self::lowered`].
     pub fn gain(&self, session: u32, packet: PacketLevel, lowered: Lowered) -> f32 {
-        if self.is_muted(session) {
+        if self.is_silent(session, packet.heard_as) {
             return 0.0;
         }
         let volume = self.volumes.get(&session).copied().unwrap_or(1.0) * valid_volume(packet.volume);
@@ -191,6 +213,20 @@ mod tests {
         assert_eq!(levels.gain(2, SPEECH, lowered), 0.5 * LOWERED);
         assert_eq!(levels.gain(2, WHISPER, lowered), 0.5);
         assert!((20.0 * levels.gain(3, SPEECH, lowered).log10() + 18.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn only_whispers_of_others_than_friends_can_be_unwanted() {
+        let mut levels = VoiceLevels::default();
+        levels.set_friend(1, true);
+        assert_eq!(levels.gain(2, WHISPER, Lowered::default()), 1.0, "everybody may, by default");
+        levels.set_whispers_only_from_friends(true);
+        assert_eq!(levels.gain(1, WHISPER, Lowered::default()), 1.0);
+        assert_eq!(levels.gain(2, WHISPER, Lowered::default()), 0.0);
+        assert_eq!(levels.gain(2, SPEECH, Lowered::default()), 1.0);
+        assert_eq!(levels.gain(2, PacketLevel { heard_as: HeardAs::Shout, volume: 1.0 }, Lowered::default()), 1.0);
+        levels.forget_session(1);
+        assert_eq!(levels.gain(1, WHISPER, Lowered::default()), 0.0, "the session belongs to somebody else now");
     }
 
     #[test]
@@ -242,7 +278,7 @@ mod tests {
         }
         levels.forget_session(7);
         assert_eq!((levels.gain(7, SPEECH, Lowered::default()), levels.has_priority(7)), (1.0, false));
-        assert!(levels.is_muted(8) && levels.has_priority(8), "other sessions are untouched");
+        assert!(levels.is_silent(8, HeardAs::Speech) && levels.has_priority(8), "other sessions are untouched");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # WP-R14: whisper and shout (wave 10, STEP 9.27)
 
-**Status: proposed** (2026-12-22), waiting for the owner.
+**Status: done** (`STEP_9.27_whisper_and_shout.md`). Accepted by the owner on 2026-12-22: D-1, D-2 and D-3 as recommended.
 
 Wave 10 of `WP-R04-parity-waves.md`: speaking to chosen people (whisper) or to another channel (shout) while a key is held,
 without leaving one's own channel. With it, showing who whispers or shouts, and the shortcut for listening to a channel that

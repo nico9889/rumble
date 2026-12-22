@@ -216,6 +216,12 @@ pub fn current(cx: &App) -> ConnectionStatus {
     cx.try_global::<ConnectionStatus>().cloned().unwrap_or_default()
 }
 
+/// Which server the connection is to, as `net::server_key` names it.
+pub fn connected_server_key(cx: &App) -> Option<String> {
+    let status = cx.try_global::<ConnectionStatus>()?;
+    status.connected_target().map(|target| crate::net::server_key(&target.server.host, target.server.port))
+}
+
 pub fn begin_connecting(target: ConnectTarget, cx: &mut App) {
     cx.default_global::<ConnectionStatus>().begin(target);
 }

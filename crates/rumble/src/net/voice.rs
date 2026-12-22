@@ -286,6 +286,9 @@ pub struct VoiceOptions {
     /// Whether listened channels play lower while somebody is heard without listening.
     #[serde(default)]
     pub lower_listened_channels: bool,
+    /// Whether whispers from anybody but friends are left out, as upstream's `bWhisperFriends`.
+    #[serde(default)]
+    pub whispers_only_from_friends: bool,
 }
 
 impl VoiceOptions {
@@ -376,6 +379,7 @@ impl Default for VoiceOptions {
             low_delay_mode: true,
             lower_others_with_priority: false,
             lower_listened_channels: false,
+            whispers_only_from_friends: false,
         }
     }
 }
@@ -563,6 +567,27 @@ impl OutgoingFrames {
     }
 }
 
+/// Where the voice of the local user goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Destination {
+    /// Their channel, when the transmit mode says so.
+    #[default]
+    Channel,
+    /// The audience the server knows by `number`, whatever the transmit mode: a key is held.
+    Audience { number: u32, heard_as: HeardAs },
+    /// A key is held, but it reaches nobody.
+    Nobody,
+}
+
+impl Destination {
+    fn number(self) -> u32 {
+        match self {
+            Self::Channel | Self::Nobody => 0,
+            Self::Audience { number, .. } => number,
+        }
+    }
+}
+
 /// The per-connection voice pipeline: one `VoiceSession`, librumble's transport policy and resync rule
 /// (WP-L05, ADR-0052), and outgoing `frame_number` sequencing. Does not own the `UdpSocket` — `drive_connection` does, exactly like it
 /// already owns the TCP `Connection` — so this stays a plain value `drive_connection`'s `select!` can
@@ -644,6 +669,11 @@ pub struct VoicePath {
     self_mute: bool,
     /// The push-to-mute key is held: silent like [`Self::self_mute`], but nobody is told.
     push_to_mute: bool,
+    destination: Destination,
+    /// What [`Self::destination`] becomes once the present speech has ended.
+    next_destination: Destination,
+    /// The target number of the packets of the last [`Self::drain_capture`].
+    packet_target: u32,
     /// STEP 7.5: reused downmix scratch for [`Self::should_transmit`]'s `Voice` branch — the VAD model
     /// is mono-only (`audio::vad::Vad`, not re-architected by this STEP), so a stereo capture's
     /// interleaved frame is downmixed to mono here before analysis. Only ever populated when
@@ -758,6 +788,9 @@ impl VoicePath {
                 capture_scratch: Vec::new(),
                 self_mute: false,
                 push_to_mute: false,
+                destination: Destination::default(),
+                next_destination: Destination::default(),
+                packet_target: 0,
             },
         ))
     }
@@ -773,6 +806,17 @@ impl VoicePath {
     /// Silences the microphone while the push-to-mute key is held.
     pub fn set_push_to_mute(&mut self, held: bool) {
         self.push_to_mute = held;
+    }
+
+    /// Sends the voice to `destination` from the next [`Self::drain_capture`] but one: the next one still sends what was
+    /// recorded before to the present destination, and ends the speech there.
+    pub fn set_destination(&mut self, destination: Destination) {
+        self.next_destination = destination;
+    }
+
+    /// Sends nothing to anybody, from the first frame, until [`Self::set_destination`].
+    pub fn start_with_nobody(&mut self) {
+        (self.destination, self.next_destination) = (Destination::Nobody, Destination::Nobody);
     }
 
     /// STEP 7.1: applies a new [`VoiceOptions`] to this already-running connection — the hot-apply half
@@ -927,10 +971,13 @@ impl VoicePath {
         // Taken out of `self` (no allocation: `take` leaves an empty, capacity-less `Vec`) so it can be
         // borrowed alongside `&mut self` methods, and put back at the end with its capacity intact.
         let mut scratch = std::mem::take(&mut self.capture_scratch);
-        let mut transmitting = match self.transmit_mode {
-            TransmitMode::Ptt => ptt_down,
-            TransmitMode::Continuous => true,
-            TransmitMode::Voice => self.was_talking,
+        self.packet_target = self.destination.number();
+        let mut transmitting = match (self.destination, self.transmit_mode) {
+            (Destination::Audience { .. }, _) => true,
+            (Destination::Nobody, _) => false,
+            (Destination::Channel, TransmitMode::Ptt) => ptt_down,
+            (Destination::Channel, TransmitMode::Continuous) => true,
+            (Destination::Channel, TransmitMode::Voice) => self.was_talking,
         };
         let mut got_frame = false;
         while self.capture_drain.next_frame(ring, &mut scratch) {
@@ -955,7 +1002,15 @@ impl VoicePath {
             // `should_transmit` itself (and its `set_vad` publish) is skipped entirely while muted, not
             // just its result discarded, so the VAD reading simply freezes rather than tracking mic
             // input nobody's decision depends on anymore.
-            transmitting = !self.self_mute && !self.push_to_mute && self.should_transmit(&scratch, ptt_down);
+            transmitting = !self.self_mute && !self.push_to_mute && {
+                // Asked also when a key decides, so that the voice activation keeps following the microphone.
+                let mode_allows = self.should_transmit(&scratch, ptt_down);
+                match self.destination {
+                    Destination::Channel => mode_allows,
+                    Destination::Audience { .. } => true,
+                    Destination::Nobody => false,
+                }
+            };
             if transmitting {
                 self.dsp.apply_gain(&mut scratch);
                 self.packet_acc.append(&mut scratch);
@@ -979,7 +1034,9 @@ impl VoicePath {
         if stalled {
             transmitting = false;
         }
-        if self.was_talking && !transmitting {
+        // Voice recorded for one destination must not reach the next one, so the speech ends in between.
+        let leaving = self.next_destination != self.destination;
+        if (self.was_talking && !transmitting) || (transmitting && leaving) {
             if self.capture_drain.flush_padded(&mut scratch) {
                 self.dsp.suppress_noise(&mut scratch);
                 self.dsp.apply_gain(&mut scratch);
@@ -991,7 +1048,8 @@ impl VoicePath {
                 self.packet_acc.clear();
             }
         }
-        self.was_talking = transmitting;
+        self.was_talking = transmitting && !leaving;
+        self.destination = self.next_destination;
         self.capture_scratch = scratch;
     }
 
@@ -1001,6 +1059,14 @@ impl VoicePath {
     /// edge, which was wrong under `Voice`/`Continuous` mode — this reports the real decision).
     pub fn is_transmitting(&self) -> bool {
         self.was_talking
+    }
+
+    /// How the others hear the local user, `None` while nothing is sent.
+    pub fn talking_as(&self) -> Option<HeardAs> {
+        self.is_transmitting().then_some(match self.destination {
+            Destination::Audience { heard_as, .. } => heard_as,
+            Destination::Channel | Destination::Nobody => HeardAs::Speech,
+        })
     }
 
     /// STEP 6c phase 3: feeds the mixed far-end (playback) signal to the DSP's render-side pipeline
@@ -1049,7 +1115,7 @@ impl VoicePath {
         }
     }
 
-    /// Encodes one outgoing frame (`target` fixed at 0 — normal talking, §4.3) as an OCB2-encrypted UDP
+    /// Encodes one outgoing frame (for the target of the last [`Self::drain_capture`]) as an OCB2-encrypted UDP
     /// datagram, without sending it itself. For the TCP `UDPTunnel` fallback use
     /// [`Self::encode_tunnel_frame`] instead: the tunnel carries the plaintext packet, not these bytes. Bugfix: this used to always send straight over the `UdpSocket`
     /// unconditionally, so voice stopped working entirely whenever UDP was lost, even though a TCP
@@ -1060,7 +1126,7 @@ impl VoicePath {
     /// scratch buffer that the next encode overwrites (STEP 9.6: no allocation per packet).
     pub fn encode_frame(&mut self, pcm: &[i16], is_terminator: bool) -> Result<&[u8], VoiceSessionError> {
         self.packet_scratch.clear();
-        self.session.encode_audio_frame_into(pcm, 0, self.frame_number, is_terminator, &mut self.packet_scratch)?;
+        self.session.encode_audio_frame_into(pcm, self.packet_target, self.frame_number, is_terminator, &mut self.packet_scratch)?;
         self.frame_number += self.frame_number_step;
         Ok(&self.packet_scratch)
     }
@@ -1071,7 +1137,7 @@ impl VoicePath {
     /// scratch buffer that the next call overwrites. The OCB2 state is not touched.
     pub fn encode_tunnel_frame(&mut self, pcm: &[i16], is_terminator: bool) -> Result<&[u8], VoiceSessionError> {
         self.packet_scratch.clear();
-        self.session.encode_tunnel_audio_frame_into(pcm, 0, self.frame_number, is_terminator, &mut self.packet_scratch)?;
+        self.session.encode_tunnel_audio_frame_into(pcm, self.packet_target, self.frame_number, is_terminator, &mut self.packet_scratch)?;
         self.frame_number += self.frame_number_step;
         Ok(&self.packet_scratch)
     }
@@ -2427,10 +2493,10 @@ mod tests {
             }
         ));
         assert_eq!(path.jitter.speaker_count(), 1);
-        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, true)]);
+        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, Some(HeardAs::Speech))]);
 
         path.forget_sender(21);
-        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, false)]);
+        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, None)]);
         assert!(matches!(
             next(&mut path, &mut encoder),
             IncomingOutcome::UnknownSender { sender_session: 21 }
@@ -2446,7 +2512,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, true)]);
+        assert_eq!(path.jitter_mut().take_talking_changes(), vec![(21, Some(HeardAs::Speech))]);
     }
 
     /// STEP 9.9 (WP-R03 D-5): the jitter buffer's streams are capped at the session's decoder cap. With
@@ -2480,7 +2546,7 @@ mod tests {
         assert_eq!(path.session.decoder_count(), 3);
         assert_eq!(
             path.jitter_mut().take_talking_changes(),
-            vec![(1, true), (2, true), (3, true), (2, false), (4, true)]
+            vec![(1, Some(HeardAs::Speech)), (2, Some(HeardAs::Speech)), (3, Some(HeardAs::Speech)), (2, None), (4, Some(HeardAs::Speech))]
         );
     }
 
@@ -2730,7 +2796,7 @@ mod tests {
                 edges += n;
                 talking.extend(changes);
             }
-            assert_eq!(talking, vec![(11, true), (11, false)], "spurt {spurt}");
+            assert_eq!(talking, vec![(11, Some(HeardAs::Speech)), (11, None)], "spurt {spurt}");
             per_spurt.push(edges);
         }
         // Measured on 2026-12-06: 10 for the first spurt (the PCM buffers and the maps warm up), then
@@ -2822,7 +2888,80 @@ mod tests {
             capture_scratch: Vec::new(),
             self_mute: false,
                 push_to_mute: false,
+                destination: Destination::default(),
+                next_destination: Destination::default(),
+                packet_target: 0,
         }
+    }
+
+    /// The target number an outgoing packet carries.
+    fn target_of(path: &mut VoicePath) -> u32 {
+        use mumble_client::mumble_proto::udp::audio::Header;
+        let packet = path.encode_tunnel_frame(&[0; crate::audio::FRAME_SAMPLES], false).unwrap().to_vec();
+        match mumble_client::udp::decode(&packet).unwrap() {
+            mumble_client::udp::UdpMessage::Audio(audio) => match audio.header {
+                Some(Header::Target(target)) => target,
+                other => panic!("expected a target, got {other:?}"),
+            },
+            other => panic!("expected audio, got {other:?}"),
+        }
+    }
+
+    const WHISPER: Destination = Destination::Audience { number: 4, heard_as: HeardAs::Whisper };
+
+    #[test]
+    fn a_whisper_ends_at_its_own_audience_in_every_transmit_mode() {
+        for mode in [TransmitMode::Ptt, TransmitMode::Continuous, TransmitMode::Voice] {
+            let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(48_000);
+            let mut record = |samples: usize| {
+                for _ in 0..samples {
+                    producer.push(0).unwrap();
+                }
+            };
+            let mut path = test_voice_path();
+            path.update_options(VoiceOptions { transmit_mode: mode, aec_enabled: false, ..Default::default() });
+            path.set_destination(WHISPER);
+            let now = Instant::now();
+            drain(&mut path, &mut consumer, false, now);
+
+            record(crate::audio::FRAME_SAMPLES);
+            let frames = drain(&mut path, &mut consumer, false, now);
+            assert_eq!(frames.iter().map(|(_, end)| *end).collect::<Vec<_>>(), [false], "{mode:?}: silence is sent too, the key decides");
+            assert_eq!((target_of(&mut path), path.talking_as()), (4, Some(HeardAs::Whisper)), "{mode:?}");
+
+            // Let go of with a frame and a half recorded and not sent yet.
+            record(crate::audio::FRAME_SAMPLES * 3 / 2);
+            path.set_destination(Destination::Channel);
+            let frames = drain(&mut path, &mut consumer, false, now);
+            assert_eq!(frames.iter().map(|(_, end)| *end).collect::<Vec<_>>(), [false, true], "{mode:?}");
+            assert_eq!(target_of(&mut path), 4, "{mode:?}");
+
+            record(crate::audio::FRAME_SAMPLES);
+            let frames = drain(&mut path, &mut consumer, false, now);
+            assert_eq!(frames.len(), usize::from(mode == TransmitMode::Continuous), "{mode:?}");
+            assert_eq!(target_of(&mut path), 0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_reaches_nobody_is_silent_and_mute_wins_over_a_whisper() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(48_000);
+        let mut path = test_voice_path();
+        path.update_options(VoiceOptions { transmit_mode: TransmitMode::Continuous, aec_enabled: false, ..Default::default() });
+        path.start_with_nobody();
+        let mut frames_with = |path: &mut VoicePath| {
+            for _ in 0..crate::audio::FRAME_SAMPLES {
+                producer.push(0).unwrap();
+            }
+            drain(path, &mut consumer, true, Instant::now()).len()
+        };
+        assert_eq!(frames_with(&mut path), 0, "from the first frame");
+        path.set_destination(WHISPER);
+        assert_eq!(frames_with(&mut path), 0);
+        path.set_self_mute(true);
+        assert_eq!(frames_with(&mut path), 0);
+        path.set_self_mute(false);
+        assert_eq!(frames_with(&mut path), 1);
     }
 
     /// Test adapter: one [`VoicePath::drain_capture`] call, returned as owned `(pcm, is_terminator)`

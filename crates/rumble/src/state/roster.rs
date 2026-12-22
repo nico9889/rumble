@@ -29,6 +29,7 @@ use mumble_client::permissions::Permissions;
 use crate::net::VoiceTransportState;
 use crate::net::listening::apply_listening;
 use crate::sound::SoundEvent;
+use crate::audio::levels::HeardAs;
 use crate::state::{Avatar, Blob, KnownPermissions, ServerLimits};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +97,8 @@ pub struct User {
     /// push-to-talk edge itself; for everyone else, by their jitter buffer's talk-spurt boundaries
     /// (`JitterBuffer::take_talking_changes`). Not wire state (`UserState` has no such field), so
     /// `apply_user_state` never touches it.
-    pub talking: bool,
+    /// How the local user hears them, `None` while they are silent. For the local user, how the others do.
+    pub talking: Option<HeardAs>,
     /// STEP 8.1: the user's certificate hash (`UserState.hash` on the wire), `None` for a certificate-less
     /// (anonymous) connection. Keys `state::Settings::local_user_prefs` — Local Mute/Ignore/Nickname are
     /// persisted per certificate, matching the original client's buddy-list-style identity, not per
@@ -126,7 +128,7 @@ impl User {
             listening_channels: BTreeMap::new(),
             avatar: Blob::default(),
             comment: Blob::default(),
-            talking: false,
+            talking: None,
             cert_hash: None,
             user_id: None,
         }
@@ -455,7 +457,7 @@ impl Roster {
     /// record of — same "unknown session, don't panic" precedent as [`Self::apply_user_remove`] (a
     /// `TalkingChanged{false}` can plausibly arrive right after the user's own `UserRemove` already
     /// dropped them from `self.users`, e.g. a departure mid-spurt).
-    pub fn apply_talking(&mut self, session: u32, talking: bool) {
+    pub fn apply_talking(&mut self, session: u32, talking: Option<HeardAs>) {
         if let Some(user) = self.users.get_mut(&session) {
             user.talking = talking;
         }
@@ -1748,17 +1750,17 @@ mod tests {
     #[test]
     fn apply_talking_sets_and_clears_the_flag() {
         let mut roster = synced_roster();
-        roster.apply_talking(1, true);
-        assert!(roster.users.get(&1).unwrap().talking);
+        roster.apply_talking(1, Some(HeardAs::Speech));
+        assert!(roster.users.get(&1).unwrap().talking.is_some());
 
-        roster.apply_talking(1, false);
-        assert!(!roster.users.get(&1).unwrap().talking);
+        roster.apply_talking(1, None);
+        assert!(!roster.users.get(&1).unwrap().talking.is_some());
     }
 
     #[test]
     fn apply_talking_on_an_unknown_session_is_silent_and_does_not_panic() {
         let mut roster = synced_roster();
-        roster.apply_talking(99, true);
+        roster.apply_talking(99, Some(HeardAs::Speech));
         assert!(!roster.users.contains_key(&99));
     }
 
