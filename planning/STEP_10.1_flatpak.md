@@ -1,7 +1,7 @@
 # STEP 10.1: a Flatpak for Linux
 
-The first part of STEP 10, planned in `WP-R17-flatpak.md`. Built and tried on 2026-12-22; the release 1.0.0 waits for the owner's check on
-Fedora.
+The first part of STEP 10, planned in `WP-R17-flatpak.md`. Built and tried on 2026-12-22.
+The owner tried it on Fedora and released it as 1.0.0 the same day.
 
 ## What there is now
 
@@ -37,4 +37,4 @@ Fedora.
 - In the sandbox, with the official server 1.5.517: a call between two Flatpaks, a tone without gaps over UDP; an identity moved to
   GNOME Keyring; an identity exported and an image chosen through the system's dialogs; an image copied and
   pasted; a notification and its click.
-- Not checked: a real desktop, Wayland, a graphics card, a device unplugged, the themes folder.
+- On Fedora, by the owner: approved for the release. GNOME Software shows the licence and the site once it is installed.
