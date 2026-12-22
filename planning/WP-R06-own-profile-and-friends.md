@@ -1,7 +1,7 @@
 # WP-R06: own profile and friends (wave 4, STEP 9.20)
 
-**Status: decisions taken** (2026-12-22, section 6). The comment waits for the editor of `WP-R07-rich-text-editor.md`,
-which the owner asked to see first. No code before the owner's go on that proposal.
+**Status: accepted** (2026-12-22, section 6). Two builds: first everything but the comment, then the comment with the editor
+of `WP-R07-rich-text-editor.md`.
 
 Wave 4 of `WP-R04-parity-waves.md`: setting one's own comment and avatar, registering oneself, friends. Resetting the
 comment or avatar of others and registering others are wave 8.

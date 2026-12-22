@@ -1,6 +1,6 @@
 # WP-R07: rich text editor
 
-**Status: Proposed** (2026-12-22). No code before the owner's answers to section 6.
+**Status: accepted** (2026-12-22, section 6).
 
 The owner asked for this proposal before wave 4 (`WP-R06`): the comment must keep HTML as in the original client, colours
 included, and it must be decided how much to filter.
@@ -63,7 +63,7 @@ It is a list of what is allowed; everything else loses its tag and keeps its tex
 forms, images that are not inside the message, links outside the allowed schemes. Limits on nesting and images stay.
 
 Today **underline is dropped**, and so is bold or italic written as a style (`font-weight`, `font-style`), which other
-programs use. Both are added whatever is decided below, and serve the chat and the channel descriptions too.
+programs use. Both are added, and serve the chat and the channel descriptions too.
 
 **Colours** are shown as chosen, but made lighter or darker when they could not be read on the present theme
 (`ui::colors::readable_on`). Black text from a light theme stays readable in a dark one, and nobody can hide text by giving
@@ -80,7 +80,16 @@ additions; toolbar and dialogs; the comment dialog; `rust-review`, live check, r
 
 **Not included:** emoji suggestions, which stay in wave 12. The same field offers the list for them.
 
-## 6. Decisions for the owner
+## 6. Decisions of the owner
+
+**Answers (2026-12-22):**
+- **D-1:** the first, in the comment dialog this wave introduces.
+- **D-2, D-4:** the first.
+- **D-3:** not a new question. It was settled in STEP 5 (`STEP_5_log_and_text_chat.md`, `PLAN.md`): `chat::sanitize` has an
+  explicit list of tags, tables are left out because no Mumble client produces them, and lists were added after STEP 9.
+  That filter stays. Only the additions of section 4 are made.
+
+The options as they were proposed:
 
 **D-1. Which editor.**
 1. **(recommended)** Our own, on the text field rumble already uses, with the original's toolbar. No new dependency, and it
