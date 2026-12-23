@@ -42,10 +42,11 @@ use mumble_client::permissions::Permissions;
 
 use crate::net::{Audience, Ban, ContentRequest, FallbackReason, NetworkBridge, RegisteredUser, RulesAnswer, TransmitMode, TransportTransition, UserStats, VoiceTransportState};
 use crate::audio::levels::valid_volume;
+use crate::global_shortcuts::{talk_key, TalkKey};
 use crate::sound::{SoundEngine, SoundEvent};
 use crate::state::{in_words, Reach, SpeechTarget};
 use crate::state::{
-    forget_channels, forget_session, Channel, EmptyChannels, KeyCombo, LocalUserPrefs, NoticeKind, OtherName, Roster, RowFilters, RowKind, SettingsStore, ShortcutAction, User,
+    forget_channels, forget_session, Channel, EmptyChannels, LocalUserPrefs, NoticeKind, OtherName, Roster, RowFilters, RowKind, SettingsStore, User,
 };
 use crate::ui::colors::TransportIconTone;
 use crate::ui::{connection_status, ChatView};
@@ -996,7 +997,7 @@ pub(crate) enum Silence {
     KeyHeld,
 }
 
-pub(crate) fn transmit_indicator(mode: TransmitMode, ptt: Option<&KeyCombo>, silence: Silence, reach: Option<&Reach>, transmitting: bool) -> TransmitIndicator {
+pub(crate) fn transmit_indicator(mode: TransmitMode, ptt: TalkKey<'_>, silence: Silence, reach: Option<&Reach>, transmitting: bool) -> TransmitIndicator {
     let label = if silence == Silence::Muted {
         "Muted".to_string()
     } else if silence == Silence::KeyHeld {
@@ -1007,9 +1008,11 @@ pub(crate) fn transmit_indicator(mode: TransmitMode, ptt: Option<&KeyCombo>, sil
         "Talking".to_string()
     } else {
         match mode {
-            TransmitMode::Ptt => match ptt.filter(|combo| !combo.key.is_empty()) {
-                Some(combo) => format!("Hold {} to talk", crate::ui::keystroke_capture::format_combo(combo)),
-                None => "Push-to-talk: no key set".to_string(),
+            TransmitMode::Ptt => match ptt {
+                TalkKey::Own(combo) => format!("Hold {} to talk", crate::ui::keystroke_capture::format_combo(combo)),
+                // Its text may be a whole sentence, in the language of the desktop.
+                TalkKey::Desktop(key) => format!("Push-to-talk: {key}"),
+                TalkKey::None => "Push-to-talk: no key set".to_string(),
             },
             TransmitMode::Voice => "Voice activation".to_string(),
             TransmitMode::Continuous => "Continuous transmission".to_string(),
@@ -1044,17 +1047,14 @@ fn reach_text(reach: &Reach) -> String {
 /// colour alone.
 fn transmit_indicator_row(view: &RosterView, cx: &App) -> impl IntoElement {
     // `try_global`: some window-level tests render the roster without a `SettingsStore`.
-    let (mode, ptt) = match cx.try_global::<SettingsStore>() {
-        Some(store) => (store.settings().voice_options.transmit_mode, store.settings().shortcuts.get(&ShortcutAction::PushToTalk).cloned()),
-        None => (TransmitMode::Ptt, None),
-    };
+    let mode = cx.try_global::<SettingsStore>().map_or(TransmitMode::Ptt, |store| store.settings().voice_options.transmit_mode);
     let transmitting = view.roster.my_session.and_then(|session| view.roster.users.get(&session)).is_some_and(|user| user.talking.is_some());
     let silence = match (view.self_mute, view.push_to_mute) {
         (true, _) => Silence::Muted,
         (false, true) => Silence::KeyHeld,
         (false, false) => Silence::No,
     };
-    let indicator = transmit_indicator(mode, ptt.as_ref(), silence, view.reach.as_ref(), transmitting);
+    let indicator = transmit_indicator(mode, talk_key(cx), silence, view.reach.as_ref(), transmitting);
     let icon_path = match (silence, &view.reach) {
         (Silence::Muted | Silence::KeyHeld, _) => "icons/rumble/mic-off.svg",
         (Silence::No, Some(reach)) if reach.audience.is_empty() => "icons/rumble/mic-off.svg",
@@ -1615,7 +1615,7 @@ mod tests {
     use super::*;
     use crate::audio::levels::HeardAs;
     use crate::net::VoiceOptions;
-    use crate::state::Row;
+    use crate::state::{KeyCombo, Row};
 
     /// Root(0) with "me"(1) and Other(1) as a sub-channel holding "bob"(2):
     /// rows Channel(0), User(1), Channel(1), User(2).
@@ -1954,14 +1954,15 @@ mod tests {
     #[test]
     fn the_transmit_indicator_names_the_mode_the_key_and_the_live_state() {
         let f8 = KeyCombo::bare("f8");
-        assert_eq!(transmit_indicator(TransmitMode::Ptt, Some(&f8), Silence::No, None, false).label, "Hold F8 to talk");
-        assert_eq!(transmit_indicator(TransmitMode::Ptt, None, Silence::No, None, false).label, "Push-to-talk: no key set");
-        assert_eq!(transmit_indicator(TransmitMode::Voice, None, Silence::No, None, false).label, "Voice activation");
-        let talking = transmit_indicator(TransmitMode::Ptt, Some(&f8), Silence::No, None, true);
+        assert_eq!(transmit_indicator(TransmitMode::Ptt, TalkKey::Own(&f8), Silence::No, None, false).label, "Hold F8 to talk");
+        assert_eq!(transmit_indicator(TransmitMode::Ptt, TalkKey::None, Silence::No, None, false).label, "Push-to-talk: no key set");
+        assert_eq!(transmit_indicator(TransmitMode::Ptt, TalkKey::Desktop("Press F9"), Silence::No, None, false).label, "Push-to-talk: Press F9");
+        assert_eq!(transmit_indicator(TransmitMode::Voice, TalkKey::None, Silence::No, None, false).label, "Voice activation");
+        let talking = transmit_indicator(TransmitMode::Ptt, TalkKey::Own(&f8), Silence::No, None, true);
         assert_eq!((talking.label.as_str(), talking.transmitting), ("Talking", true));
-        let held = transmit_indicator(TransmitMode::Continuous, None, Silence::KeyHeld, None, true);
+        let held = transmit_indicator(TransmitMode::Continuous, TalkKey::None, Silence::KeyHeld, None, true);
         assert_eq!((held.label.as_str(), held.transmitting), ("Muted while you hold the key", false));
-        let muted = transmit_indicator(TransmitMode::Continuous, None, Silence::Muted, None, true);
+        let muted = transmit_indicator(TransmitMode::Continuous, TalkKey::None, Silence::Muted, None, true);
         assert_eq!((muted.label.as_str(), muted.transmitting), ("Muted", false));
     }
 
@@ -2021,7 +2022,7 @@ mod tests {
         assert_eq!(text(&[], &[], false), "This key reaches nobody");
 
         let anna = Reach { users: names(&["Anna"]), ..Default::default() };
-        assert_eq!(transmit_indicator(TransmitMode::Ptt, None, Silence::Muted, Some(&anna), false).label, "Muted");
+        assert_eq!(transmit_indicator(TransmitMode::Ptt, TalkKey::None, Silence::Muted, Some(&anna), false).label, "Muted");
     }
 
     /// A search shows the rows in collapsed channels too, and says when there is nothing to show.

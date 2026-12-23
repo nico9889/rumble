@@ -75,6 +75,12 @@ pub struct Settings {
     pub shortcuts: BTreeMap<ShortcutAction, KeyCombo>,
     /// The keys for users and channels: whisper, shout, listen, join.
     pub target_keys: Vec<TargetKey>,
+    /// Whether the desktop is asked to let shortcuts work in every program (STEP 12). Off until the user wants it, because
+    /// the desktop then shows a dialog.
+    pub global_shortcuts: bool,
+    /// The names of what the user did not allow while the other shortcuts stayed. They are not offered again, or the desktop
+    /// would ask at each start.
+    pub declined_global_shortcuts: BTreeSet<String>,
     /// STEP 7.1: transmission mode/VAD threshold/AEC/noise-suppression/AGC — see `net::voice::
     /// VoiceOptions`'s own doc for why this is hot-applied over the existing command channels rather
     /// than shared behind an `Arc<Mutex<_>>`.
@@ -251,6 +257,8 @@ impl Default for Settings {
             capture_channels: CaptureChannels::default(),
             shortcuts: default_shortcuts(),
             target_keys: Vec::new(),
+            global_shortcuts: false,
+            declined_global_shortcuts: BTreeSet::new(),
             voice_options: VoiceOptions::default(),
             loopback_options: LoopbackOptions::default(),
             audio_wizard_shown: false,
@@ -483,7 +491,7 @@ impl SettingsStore {
             .map_err(|e| e.to_string())
             .and_then(|text| toml::from_str(text).map_err(|e| e.message().to_string()));
         let detail = match parsed {
-            Ok(settings) => return Self::new(Some(path), settings, true, None),
+            Ok(settings) => return Self::new(Some(path), settings, true, None).with_target_ids(),
             Err(detail) => detail,
         };
         let backup = backup_path(&path);
@@ -497,6 +505,18 @@ impl SettingsStore {
     fn new(path: Option<PathBuf>, settings: Settings, file_existed: bool, load_problem: Option<LoadProblem>) -> Self {
         let file = SettingsFile { path, writing: Mutex::new(()), saved: AtomicU64::new(0), oldest_wanted: AtomicU64::new(0) };
         Self { file: Arc::new(file), settings, revision: 0, file_existed, load_problem }
+    }
+
+    /// Gives the keys from before STEP 12 their ids.
+    fn with_target_ids(mut self) -> Self {
+        let without: Vec<&mut TargetKey> = self.settings.target_keys.iter_mut().filter(|key| key.id.is_empty()).collect();
+        if !without.is_empty() {
+            for key in without {
+                key.id = uuid::Uuid::new_v4().to_string();
+            }
+            self.changed();
+        }
+        self
     }
 
     /// Makes this the program's settings, and keeps them saved: a change is written [`SAVE_DELAY`] later away from the
@@ -733,12 +753,17 @@ impl SettingsStore {
     }
 
     /// Saves `key` in place of the one at `index`, or as a new one, and takes its combination from whoever had it.
-    pub fn save_target_key(&mut self, index: Option<usize>, key: TargetKey) {
+    pub fn save_target_key(&mut self, index: Option<usize>, mut key: TargetKey) {
         if let Some(owner) = self.key_owner(&key.combo).filter(|owner| index.map(KeyOwner::Target) != Some(*owner)) {
             self.free_key(owner);
         }
         match index.and_then(|index| self.settings.target_keys.get_mut(index)) {
-            Some(present) => *present = key,
+            Some(present) => {
+                if present.action == key.action {
+                    key.id = std::mem::take(&mut present.id);
+                }
+                *present = key;
+            }
             None => self.settings.target_keys.push(key),
         }
         self.changed();
@@ -819,6 +844,21 @@ impl SettingsStore {
 
     pub fn set_closing_while_connected(&mut self, choice: ClosingWhileConnected) {
         self.settings.closing_while_connected = choice;
+        self.changed();
+    }
+
+    /// Turns the shortcuts that work in every program on or off. Turning them on offers everything again.
+    pub fn set_global_shortcuts(&mut self, wanted: bool) {
+        self.settings.global_shortcuts = wanted;
+        if wanted {
+            self.settings.declined_global_shortcuts.clear();
+        }
+        self.changed();
+    }
+
+    /// The user did not allow the shortcuts with these names.
+    pub fn decline_global_shortcuts(&mut self, names: impl IntoIterator<Item = String>) {
+        self.settings.declined_global_shortcuts.extend(names);
         self.changed();
     }
 
@@ -1399,6 +1439,25 @@ mod tests {
         assert_eq!(reopened.settings().shortcuts.get(&ShortcutAction::PushToTalk), Some(&combo));
     }
 
+    #[test]
+    fn a_target_key_keeps_its_id_while_it_does_the_same() {
+        use crate::state::{ChannelChoice, TargetAction};
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.toml");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(&path, "[[target_keys]]\naction = { join = \"root\" }\n[target_keys.combo]\nkey = \"f7\"\n").unwrap();
+        let mut store = SettingsStore::at(path.clone());
+        let id = store.settings().target_keys[0].id.clone();
+        assert!(!id.is_empty() && store.has_unsaved_changes(), "one from before STEP 12 gets an id, for good");
+        store.save_now().unwrap();
+        assert_eq!(SettingsStore::at(path).settings().target_keys[0].id, id);
+
+        store.save_target_key(Some(0), TargetKey::new(KeyCombo::bare("f6"), TargetAction::Join(ChannelChoice::Root)));
+        assert_eq!(store.settings().target_keys[0].id, id);
+        store.save_target_key(Some(0), TargetKey::new(KeyCombo::bare("f6"), TargetAction::Listen(ChannelChoice::Root)));
+        assert_ne!(store.settings().target_keys[0].id, id, "the desktop would keep the old text");
+    }
+
     /// STEP 9: `unbind_shortcut` removes the entry entirely rather than leaving a stale/empty one
     /// behind — matches `set_local_user_prefs`'s "absence, not a placeholder" convention.
     #[test]
@@ -1407,7 +1466,7 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.0.join("settings.toml");
         let mut store = SettingsStore::at(path.clone());
-        let key = |combo: &str, action| TargetKey { combo: KeyCombo::bare(combo), action };
+        let key = |combo: &str, action| TargetKey::new(KeyCombo::bare(combo), action);
         let staff = ChannelChoice::Saved { server: "here:64738".into(), id: 2, name: "Staff".into() };
         let anna = SavedUser { cert_hash: "abc".into(), name: "Anna".into() };
         store.bind_shortcut(ShortcutAction::MuteSelf, KeyCombo::bare("m"));

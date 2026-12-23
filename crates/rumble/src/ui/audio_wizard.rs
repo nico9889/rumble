@@ -86,6 +86,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, Root, TitleBar};
 
 use crate::audio::loopback::LoopbackOptions;
 use crate::audio::{self, AudioController};
+use crate::global_shortcuts::{talk_key, TalkKey};
 use crate::net::{NetworkBridge, TransmitMode};
 use crate::state::SettingsStore;
 use crate::ui::settings::{
@@ -337,11 +338,8 @@ fn render_welcome() -> AnyElement {
 }
 
 fn render_done(cx: &App) -> AnyElement {
-    let settings = cx.global::<SettingsStore>().settings();
-    let hint = done_transmit_hint(
-        settings.voice_options.transmit_mode,
-        settings.shortcuts.get(&crate::state::ShortcutAction::PushToTalk),
-    );
+    let mode = cx.global::<SettingsStore>().settings().voice_options.transmit_mode;
+    let hint = done_transmit_hint(mode, talk_key(cx));
     v_flex()
         .gap_3()
         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("You're all set"))
@@ -354,14 +352,15 @@ fn render_done(cx: &App) -> AnyElement {
 
 /// The Done screen's "how you will be heard" line (UX-04, STEP 9.5, review F04c): push-to-talk is the
 /// default mode, so the key must be named here or a new user may speak and nobody hears them.
-fn done_transmit_hint(mode: TransmitMode, ptt: Option<&crate::state::KeyCombo>) -> String {
+fn done_transmit_hint(mode: TransmitMode, ptt: TalkKey<'_>) -> String {
     match mode {
-        TransmitMode::Ptt => match ptt.filter(|combo| !combo.key.is_empty()) {
-            Some(combo) => format!(
+        TransmitMode::Ptt => match ptt {
+            TalkKey::Desktop(key) => format!("Your push-to-talk key works in every program: {key}."),
+            TalkKey::Own(combo) => format!(
                 "Hold {} to talk. The key works while the rumble window is in front.",
                 crate::ui::keystroke_capture::format_combo(combo)
             ),
-            None => "Push-to-talk has no key yet. Set one in the Shortcuts settings before you connect.".to_string(),
+            TalkKey::None => "Push-to-talk has no key yet. Set one in the Shortcuts settings before you connect.".to_string(),
         },
         TransmitMode::Voice => "rumble sends your voice when it detects speech.".to_string(),
         TransmitMode::Continuous => "Your microphone is sent all the time while you are connected.".to_string(),
@@ -576,11 +575,11 @@ mod tests {
 
     #[test]
     fn the_done_screen_names_the_push_to_talk_key() {
-        let hint = done_transmit_hint(TransmitMode::Ptt, Some(&crate::state::KeyCombo::bare("f8")));
+        let hint = done_transmit_hint(TransmitMode::Ptt, TalkKey::Own(&crate::state::KeyCombo::bare("f8")));
         assert!(hint.starts_with("Hold F8 to talk."), "{hint}");
-        assert!(done_transmit_hint(TransmitMode::Ptt, None).contains("in the Shortcuts settings"));
-        assert!(done_transmit_hint(TransmitMode::Ptt, Some(&crate::state::KeyCombo::bare(""))).contains("no key"));
-        assert!(!done_transmit_hint(TransmitMode::Voice, None).contains("Hold"));
+        assert!(done_transmit_hint(TransmitMode::Ptt, TalkKey::None).contains("no key yet. Set one in the Shortcuts settings"));
+        assert_eq!(done_transmit_hint(TransmitMode::Ptt, TalkKey::Desktop("F9")), "Your push-to-talk key works in every program: F9.");
+        assert!(!done_transmit_hint(TransmitMode::Voice, TalkKey::None).contains("Hold"));
     }
 
     #[test]

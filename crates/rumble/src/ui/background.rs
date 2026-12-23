@@ -19,6 +19,7 @@ use crate::sound::SoundEngine;
 use crate::state::{ClosingWhileConnected, SettingsStore, WindowGeometry};
 use crate::ui::main_window::RumbleWindow;
 use crate::ui::{RosterView, app_menu, connection_status};
+use crate::global_shortcuts::{self, TalkKey};
 use crate::{desktop, tray};
 
 type WindowTask = Box<dyn FnOnce(&mut Window, &mut App)>;
@@ -137,6 +138,23 @@ pub(crate) fn show_then(task: impl FnOnce(&mut Window, &mut App) + 'static, cx: 
     );
     if cx.try_global::<MainWindow>().is_some_and(|main| matches!(main.place, Place::Closed)) {
         reopen(cx);
+    }
+}
+
+/// Runs `task` at once, with the main window if there is one. Not for a caller that is using the window.
+pub(crate) fn with_window(task: impl FnOnce(Option<&mut Window>, &mut App), cx: &mut App) {
+    let mut task = Some(task);
+    if let Some(MainWindow { place: Place::Open(window), .. }) = cx.try_global::<MainWindow>() {
+        let window = *window;
+        let _ = window.update(cx, |_, window, cx| {
+            if let Some(task) = task.take() {
+                task(Some(window), cx);
+            }
+        });
+    }
+    // Also if the window has just closed.
+    if let Some(task) = task {
+        task(None, cx);
     }
 }
 
@@ -273,10 +291,16 @@ fn ask(question: Question, window: &mut Window, cx: &mut App) {
     }
     let comes_back = can_come_back(cx);
     let push_to_talk = cx.global::<SettingsStore>().settings().voice_options.transmit_mode == TransmitMode::Ptt;
+    let needs_window = push_to_talk && !matches!(global_shortcuts::talk_key(cx), TalkKey::Desktop(_));
+    let could_be_everywhere = global_shortcuts::status(cx) != global_shortcuts::Status::Unavailable;
     let dialog = window.open_alert_dialog(cx, move |alert, _, _| {
         let (title, description) = match question {
             Question::Quit => ("Disconnect and quit?", "You are still connected to a server."),
-            Question::Close if comes_back && push_to_talk => (
+            Question::Close if comes_back && needs_window && could_be_everywhere => (
+                "Keep rumble running?",
+                "You are still connected to a server. In the background you hear the others, but push-to-talk needs the window. The Shortcuts settings can give it a key that works everywhere.",
+            ),
+            Question::Close if comes_back && needs_window => (
                 "Keep rumble running?",
                 "You are still connected to a server. In the background you hear the others, but push-to-talk needs the window.",
             ),

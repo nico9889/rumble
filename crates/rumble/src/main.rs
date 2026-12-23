@@ -13,6 +13,7 @@ mod chat;
 mod config_file;
 mod desktop;
 mod event_loop;
+mod global_shortcuts;
 mod identity;
 mod keychain;
 mod migration;
@@ -296,6 +297,7 @@ fn main() -> ExitCode {
                 show_sender_on_click(roster.clone(), cx);
                 tray::init(roster.clone(), cx);
                 desktop::start(session, cx);
+                global_shortcuts::init(root.clone(), cx);
 
                 // Not in `ui::app_menu::init`: the Talking UI needs a focused window to belong to.
                 ui::app_menu::show_talking_ui_if_wanted(cx);

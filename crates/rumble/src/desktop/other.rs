@@ -1,6 +1,6 @@
 use gpui::App;
 
-use super::{Claim, Instances};
+use super::{Claim, Instances, ShortcutOrder, ShortcutReport};
 
 pub(crate) struct Session;
 
@@ -19,3 +19,5 @@ pub(crate) fn is_reachable(_cx: &App) -> bool {
 pub(crate) fn enter_background(_cx: &mut App) {}
 
 pub(crate) fn set_status(_text: &str, _cx: &mut App) {}
+
+pub(crate) fn serve_shortcuts(_orders: async_channel::Receiver<ShortcutOrder>, _reports: async_channel::Sender<ShortcutReport>, _cx: &App) {}

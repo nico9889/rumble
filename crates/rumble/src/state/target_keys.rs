@@ -13,10 +13,20 @@ const ROOT_CHANNEL: u32 = 0;
 /// A key and what it does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetKey {
+    /// By which the desktop knows the key again, if it works in every program. Another action gets another id: the desktop
+    /// keeps the text that it was given first. Empty only in settings from before STEP 12, until they are loaded.
+    #[serde(default)]
+    pub id: String,
     /// Empty while no key is set.
     #[serde(default)]
     pub combo: KeyCombo,
     pub action: TargetAction,
+}
+
+impl TargetKey {
+    pub fn new(combo: KeyCombo, action: TargetAction) -> Self {
+        Self { id: uuid::Uuid::new_v4().to_string(), combo, action }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

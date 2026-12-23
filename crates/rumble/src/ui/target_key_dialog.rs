@@ -186,10 +186,10 @@ impl TargetKeyDialog {
         let (index, key) = match start {
             Start::New => (None, None),
             Start::Edit(index) => (Some(index), settings.target_keys.get(index).cloned()),
-            Start::WhisperTo(user) => (None, Some(TargetKey { combo: KeyCombo::default(), action: TargetAction::Speak(SpeechTarget::Users(vec![user])) })),
+            Start::WhisperTo(user) => (None, Some(TargetKey::new(KeyCombo::default(), TargetAction::Speak(SpeechTarget::Users(vec![user]))))),
             Start::ShoutTo(channel) => {
                 let target = ShoutTarget { linked: false, below: false, group: None, channel };
-                (None, Some(TargetKey { combo: KeyCombo::default(), action: TargetAction::Speak(SpeechTarget::Channel(target)) }))
+                (None, Some(TargetKey::new(KeyCombo::default(), TargetAction::Speak(SpeechTarget::Channel(target)))))
             }
         };
         let combo = key.as_ref().map(|key| key.combo.clone()).unwrap_or_default();
@@ -268,7 +268,7 @@ impl TargetKeyDialog {
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(action) = self.action(cx) else { return };
-        let key = TargetKey { combo: self.combo.clone(), action };
+        let key = TargetKey::new(self.combo.clone(), action);
         cx.global_mut::<SettingsStore>().save_target_key(self.index, key);
         self.close(window, cx);
     }

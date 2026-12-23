@@ -1,6 +1,7 @@
 # WP-R19: global shortcuts (STEP 12)
 
-**Status: waiting for the owner's decisions** (section 6).
+**Status: done**, see `STEP_12_global_shortcuts.md`. The owner chose the recommended option of all five decisions (section 6) on 2026-12-23.
+D-4 turned out not to work with GNOME, so its second option was built; the log says why.
 
 Shortcuts that work while another program has the keyboard, push to talk above all. Since STEP 10.2 rumble can go on without a window, and
 there nobody can push to talk.
