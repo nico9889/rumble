@@ -1,6 +1,6 @@
 # WP-R20: choosing the visible part of an avatar
 
-**Status: proposed.** Section 5 has the decisions for the owner. Asked for on 2026-12-23; `WP-R06-own-profile-and-friends.md` had left it out.
+**Status: done**, see `STEP_12.2_avatar_crop_and_text_chat.md`. Answers in section 5. Asked for on 2026-12-23; `WP-R06-own-profile-and-friends.md` had left it out.
 
 ## 1. How it is today
 
@@ -10,10 +10,10 @@
 
 ## 2. What the user sees
 
-- After the file is chosen, a dialog "Choose the visible part" shows the image, with a circle and everything outside it dimmed.
+- After the file is chosen, the dialog "Set your avatar" shows the image, with a circle and everything outside it dimmed.
 - The image is moved by dragging and made larger with the mouse wheel or a slider. The circle never leaves the image.
 - With the keyboard: arrows move, plus and minus change the size, Enter confirms, Escape cancels.
-- "Set avatar" sends it, "Cancel" changes nothing. At the start the circle covers the middle, as today: who is content with that presses Enter.
+- "Use this part" sends what is in the circle, "Use the whole image" sends all of it, "Cancel" changes nothing. At the start the circle covers the middle, as today: who is content with that presses Enter.
 
 ## 3. How it is built
 
@@ -30,7 +30,10 @@
 2. The dialog, with mouse and keyboard, and its tests.
 3. Review with `beautiful-rust:rust-review`, a live check with the official server, the log.
 
-## 5. Decisions for the owner
+## 5. Decisions of the owner
+
+**Answers (2026-12-23):** the first of both, but cutting is **not required**: Mumble takes images of any shape, so the dialog also has a
+button that sends the whole image.
 
 **D-1. What is sent.**
 1. **(recommended)** Only the chosen square. Everyone sees the same part, in the official client too, and the rest of the photo stays private.

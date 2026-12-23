@@ -20,10 +20,10 @@ use crate::net::{NetworkBridge, UserContent};
 use crate::state::{ChannelChoice, LocalUserPrefs, RowKind, SavedUser};
 use crate::ui::ban_dialog::open_ban_dialog;
 use crate::ui::access_rules::open_access_rules;
+use crate::ui::avatar_dialog::choose_avatar;
 use crate::ui::channel_dialog::{open_channel_dialog, open_remove_dialog, Purpose};
 use crate::ui::comment_dialog::open_comment_dialog;
 use crate::ui::message_dialog::{open_message_dialog, Recipient};
-use crate::ui::pick_image::{pick_image, room_for_image};
 use crate::ui::roster::PermissionsChanged;
 use crate::ui::roster_menu::{self, ChannelEntry, ListenerEntry, ModerationEntry, UserEntry, UserMenu};
 use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
@@ -394,18 +394,6 @@ fn channel_url(channel_id: u32, name: &str) -> String {
 /// (`servers::parse_mumble_url`).
 const CHANNEL_URL_ENCODE_SET: &percent_encoding::AsciiSet =
     &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
-
-/// Lets the user pick a file and sends it as their avatar, made to fit the server's limit.
-fn choose_avatar(window: &mut Window, cx: &mut App, view: Entity<RosterView>, net: Rc<NetworkBridge>) {
-    let my_session = view.read(cx).roster().my_session;
-    let limits_of = view.clone();
-    pick_image(window, cx, "Unable to set the avatar", move |cx| room_for_image(limits_of.read(cx).roster().limits), move |image, _window, cx| {
-        // Whoever left while choosing did not mean the picture for the next server.
-        if view.read(cx).roster().my_session == my_session {
-            net.set_my_avatar(image);
-        }
-    });
-}
 
 /// Registering cannot be undone by the user, so the dialog says what it means.
 fn open_register_dialog(window: &mut Window, cx: &mut App, name: &str, net: Rc<NetworkBridge>) {

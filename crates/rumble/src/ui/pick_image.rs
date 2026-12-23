@@ -47,6 +47,19 @@ pub(crate) fn pick_image(
     max_bytes: impl FnOnce(&mut App) -> usize + 'static,
     done: impl FnOnce(Vec<u8>, &mut Window, &mut App) + 'static,
 ) {
+    pick_file(window, cx, problem_title, move |path, window, cx| {
+        let max_bytes = max_bytes(cx);
+        prepare_image(window, cx, ImageSource::File(path), problem_title, max_bytes, done);
+    });
+}
+
+/// Lets the user pick a file. A problem is shown in a dialog with `problem_title`.
+pub(crate) fn pick_file(
+    window: &mut Window,
+    cx: &mut App,
+    problem_title: &'static str,
+    done: impl FnOnce(PathBuf, &mut Window, &mut App) + 'static,
+) {
     let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
     window
         .spawn(cx, async move |cx: &mut AsyncWindowContext| {
@@ -54,8 +67,7 @@ pub(crate) fn pick_image(
             let _ = match picked.await {
                 Ok(Ok(Some(paths))) => cx.update(|window, cx| {
                     if let Some(path) = paths.into_iter().next() {
-                        let max_bytes = max_bytes(cx);
-                        prepare_image(window, cx, ImageSource::File(path), problem_title, max_bytes, done);
+                        done(path, window, cx);
                     }
                 }),
                 Ok(Err(e)) => cx.update(|window, cx| report(window, cx, problem_title, format!("Unable to open the file chooser: {e}."))),
@@ -76,8 +88,25 @@ pub(crate) fn prepare_image(
     max_bytes: usize,
     done: impl FnOnce(Vec<u8>, &mut Window, &mut App) + 'static,
 ) {
-    let limit = ImageLimit { side: MAX_SIDE, bytes: max_bytes };
-    let prepared = cx.background_executor().spawn(async move { read_and_fit(source, limit) });
+    let limit = image_limit(max_bytes);
+    work_on_image(window, cx, problem_title, move || read_and_fit(source, limit), done);
+}
+
+/// What an image that is sent must respect on a server that takes `max_bytes`.
+pub(crate) fn image_limit(max_bytes: usize) -> ImageLimit {
+    ImageLimit { side: MAX_SIDE, bytes: max_bytes }
+}
+
+/// Runs `work` off the interface thread and hands the result to `done`. A problem, a sentence for the user, is shown in a
+/// dialog with `problem_title`.
+pub(crate) fn work_on_image<T: Send + 'static>(
+    window: &mut Window,
+    cx: &mut App,
+    problem_title: &'static str,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    done: impl FnOnce(T, &mut Window, &mut App) + 'static,
+) {
+    let prepared = cx.background_executor().spawn(async move { work() });
     window
         .spawn(cx, async move |cx: &mut AsyncWindowContext| {
             let prepared = prepared.await;
@@ -101,11 +130,16 @@ fn read_and_fit(source: ImageSource, limit: ImageLimit) -> Result<Vec<u8>, Strin
         ImageSource::File(path) => read_file(&path)?,
         ImageSource::Bytes(bytes) => bytes,
     };
-    fit_image(&bytes, limit).map_err(|e| match e {
+    fit_image(&bytes, None, limit).map_err(problem_text)
+}
+
+/// A sentence for the user.
+pub(crate) fn problem_text(e: FitImageError) -> String {
+    match e {
         FitImageError::Unreadable(_) => "It is not an image rumble can read, or it is damaged.".to_string(),
         FitImageError::LimitTooSmall { .. } => "The server's limit leaves no room for it.".to_string(),
         FitImageError::Unwritable(_) => format!("{e}."),
-    })
+    }
 }
 
 /// A Flatpak sees only the files chosen in the system's dialog, not one that was dropped on the window: for it that file
@@ -118,7 +152,7 @@ fn unreadable_text(error: &std::io::Error, in_flatpak: bool) -> String {
     format!("Unable to read the file: {error}.")
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     let in_flatpak = std::env::var_os("FLATPAK_ID").is_some();
     let unreadable = |e: std::io::Error| unreadable_text(&e, in_flatpak);
     if std::fs::metadata(path).map_err(unreadable)?.len() > MAX_FILE_BYTES {

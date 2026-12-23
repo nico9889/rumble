@@ -1,0 +1,28 @@
+# STEP 12.2: the visible part of an avatar, and a chat made of text
+
+Planned in `WP-R20-avatar-crop.md` and `WP-R21-text-chat.md`.
+
+## Avatar
+
+- `ui/avatar_dialog.rs`: after the file is chosen, the image is shown under a circle. Dragging, the wheel, a slider or the keyboard choose the
+  part. "Use the whole image" sends the image as it is, because Mumble takes any shape and cutting must not be required.
+- What is sent is the square around the circle, not a circle: other clients show avatars as rectangles.
+- `chat/fit_image.rs`: `preview` gives a reduced copy to show and the size of the image itself; `fit_image` cuts the `Part` out of the
+  original before it makes anything smaller. The file is decoded again for that, off the interface thread, instead of keeping a large
+  decoded photo in memory while the user chooses.
+- The smallest part is 48 pixels wide, so a very small image has no zoom.
+
+## Chat
+
+- Appearance settings, group "Chat", "Messages": "Bubbles" (the default) or "Text" (`Settings::chat_layout`). It takes effect at once.
+- `ui/chat.rs`, `render_text_message`: time, name, text. The channel is at the right edge instead of beside the name, so that the text begins
+  near the name. A long name or channel is cut off.
+- Both layouts share `message_head` (what a click on the name and the channel does) and `render_document`, so selection, links, images and
+  the context menu are the same. The texts for copying and for screen readers did not change.
+
+## Checks
+
+- 1047 tests pass, 6 of them new: the arithmetic of the part, the dialog with mouse and keyboard, the cut, the reduced copy; the existing
+  layout test now also switches to the text layout.
+- Seen live under X11 with the official server, in the light and the dark theme: a part and a whole image sent as avatar, messages with an
+  image and of several lines, the setting. Not tried under Wayland.

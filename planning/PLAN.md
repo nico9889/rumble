@@ -1897,8 +1897,8 @@ starting, since the design is still entirely to be defined.
 13. **Audio recording** of conversations.
 14. **Text-to-Speech** for messages/events.
 15. **Positional audio** — to be redefined without the excluded plugin system.
-16. **Choosing the visible part of an avatar**: proposed in `WP-R20-avatar-crop.md`.
-17. **A chat made of text, without bubbles**: proposed in `WP-R21-text-chat.md`.
+16. **Choosing the visible part of an avatar** and 17. **a chat made of text, without bubbles**: **done**
+    (`STEP_12.2_avatar_crop_and_text_chat.md`, planned in `WP-R20-avatar-crop.md` and `WP-R21-text-chat.md`).
 
 The **in-game overlay remains permanently out of scope** (replaced by the
 Talking UI, already in v1 — STEP 7).
