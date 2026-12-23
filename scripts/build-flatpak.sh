@@ -18,6 +18,10 @@ if git describe --tags --match 'v*' >/dev/null 2>&1; then
 else
     version=1.0.0-dev # before the first release
 fi
+if [[ $version == *-dev ]]; then
+    # Of several new features only the first changes the version, but GNOME Software must see every build as newer than the last.
+    version+=.$(git rev-list --count HEAD)
+fi
 echo "rumble $version"
 
 mkdir -p "$build"

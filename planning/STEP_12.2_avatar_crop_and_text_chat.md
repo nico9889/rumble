@@ -26,3 +26,9 @@ Planned in `WP-R20-avatar-crop.md` and `WP-R21-text-chat.md`.
   layout test now also switches to the text layout.
 - Seen live under X11 with the official server, in the light and the dark theme: a part and a whole image sent as avatar, messages with an
   image and of several lines, the setting. Not tried under Wayland.
+
+## Version of the builds
+
+The version counts only the first new feature after a release, so two builds with nothing but features between them had the same one, and
+GNOME Software did not see the second as an update. `scripts/build-flatpak.sh` now adds the number of commits to a build that is not a
+release, as in `1.1.10-dev.302`. `appstreamcli vercmp` orders these as they were built, and after the earlier builds without a number.
