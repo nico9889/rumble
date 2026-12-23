@@ -61,7 +61,7 @@ use crate::keychain::{self, Turn};
 use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::Favorite;
 use crate::ui::number_field::{as_written, NumberField};
-use crate::state::{ClosingWhileConnected, GlobalAction, KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
+use crate::state::{ChatLayout, ClosingWhileConnected, GlobalAction, KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
 use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
@@ -1966,6 +1966,23 @@ fn appearance_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &
         .title("Theme")
         .item(theme_field(cx, this.theme_bundled.clone(), this.theme_user.clone()))
         .item(open_themes_folder_item());
+    let messages = SettingItem::new(
+        "Messages",
+        SettingField::dropdown(
+            CHAT_LAYOUT_OPTIONS.iter().map(|(_, key, label)| (SharedString::from(*key), SharedString::from(*label))).collect(),
+            |cx: &App| {
+                let present = cx.global::<SettingsStore>().settings().chat_layout;
+                CHAT_LAYOUT_OPTIONS.iter().find(|(choice, ..)| *choice == present).map(|(_, key, _)| SharedString::from(*key)).unwrap_or_default()
+            },
+            |key: SharedString, cx: &mut App| {
+                if let Some((choice, ..)) = CHAT_LAYOUT_OPTIONS.iter().find(|(_, option, _)| *option == key.as_ref()) {
+                    cx.global_mut::<SettingsStore>().set_chat_layout(*choice);
+                }
+            },
+        ),
+    )
+    .description("\"Text\" shows one message below the other over the full width, without bubbles.");
+    let chat_group = SettingGroup::new().title("Chat").item(messages);
 
     let tray_icon = SettingItem::new(
         "Show an icon in the system tray",
@@ -1997,8 +2014,10 @@ fn appearance_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &
     .description("\"Keep running\" leaves rumble in the background, without a window. Start it again to get the window back.");
     let behavior_group = SettingGroup::new().title("Window behavior").item(closing).item(tray_icon);
 
-    SettingPage::new("Appearance").icon(IconName::Palette).group(theme_group).group(behavior_group)
+    SettingPage::new("Appearance").icon(IconName::Palette).group(theme_group).group(chat_group).group(behavior_group)
 }
+
+const CHAT_LAYOUT_OPTIONS: [(ChatLayout, &str, &str); 2] = [(ChatLayout::Bubbles, "bubbles", "Bubbles"), (ChatLayout::Text, "text", "Text")];
 
 const CLOSING_OPTIONS: [(ClosingWhileConnected, &str, &str); 3] = [
     (ClosingWhileConnected::Ask, "ask", "Ask"),

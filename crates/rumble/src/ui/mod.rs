@@ -9,6 +9,7 @@ pub mod assets;
 pub mod audio_wizard;
 pub(crate) mod background;
 pub mod cert_trust;
+mod avatar_dialog;
 mod ban_dialog;
 mod ban_editor;
 mod ban_length;
