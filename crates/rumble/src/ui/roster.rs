@@ -1340,17 +1340,28 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                         // STEP 5.5: a folder icon reads as a filesystem directory ("Cartella di utenti"),
                         // not a chat channel — a people/group icon carries the right meaning. Vendored
                         // (see `ui::assets`'s doc) since `gpui-component`'s `IconName` has no such icon.
-                        .child(Icon::empty().path("icons/rumble/users.svg").text_color(foreground))
-                        .child(div().font_weight(FontWeight::BOLD).text_color(foreground).child(name.clone()))
+                        .child(Icon::empty().path("icons/rumble/users.svg").flex_none().text_color(foreground))
+                        // The name takes the room, so that the icons after it are at the right edge in every row.
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(foreground)
+                                .child(name.clone()),
+                        )
                         .children(locked.then(|| {
                             div()
                                 .id("locked-channel")
+                                .flex_none()
                                 .child(Icon::empty().path("icons/rumble/lock.svg").text_color(foreground))
                                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("You can't enter this channel").build(window, cx))
                         }))
                         .children(linked.then(|| {
                             div()
                                 .id("linked-channel")
+                                .flex_none()
                                 .child(Icon::empty().path("icons/rumble/link.svg").text_color(foreground))
                                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Linked with your channel").build(window, cx))
                         }))
@@ -1358,6 +1369,7 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                         .children(hidden.then(|| {
                             div()
                                 .id("hidden-channel")
+                                .flex_none()
                                 .child(Icon::new(IconName::EyeOff).text_color(foreground))
                                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Hidden").build(window, cx))
                         })),
@@ -1569,6 +1581,7 @@ fn wrap_with_context_menu(
 fn details_icon(row: RowKind, tooltip: &'static str, color: gpui::Hsla, view: Entity<RosterView>) -> impl IntoElement {
     div()
         .id("details-icon")
+        .flex_none()
         .debug_selector(move || format!("details-icon-{row:?}"))
         .cursor_pointer()
         .child(Icon::empty().path("icons/rumble/message-square-text.svg").text_color(color))
@@ -2006,6 +2019,22 @@ mod tests {
         let chevron = cx.debug_bounds("roster-collapse-1").expect("Other has a chevron");
         cx.simulate_click(chevron.center(), gpui::Modifiers::default());
         view.update(cx, |view, _| assert!(view.is_collapsed(1), "clicking the chevron collapses the channel"));
+
+        // The icons of a channel are at the right edge, whatever the depth of the channel and the length of its name.
+        view.update(cx, |view, cx| {
+            for (channel_id, name) in [(0, "Root".to_string()), (1, "A long name ".repeat(40))] {
+                let description = Some("Text".into());
+                view.roster.apply_channel_state(&ChannelState { channel_id: Some(channel_id), name: Some(name), description, ..Default::default() });
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let width = cx.update(|window, _| window.viewport_size().width);
+        let ends = ["details-icon-Channel(0)", "details-icon-Channel(1)"].map(|icon| {
+            cx.debug_bounds(icon).expect("the channel has a description").right()
+        });
+        assert_eq!(ends[0], ends[1]);
+        assert!(ends[0] <= width && ends[0] > width - gpui::px(40.), "{ends:?} in {width:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -360,8 +360,8 @@ fn channel_item(entry: ChannelEntry, view: &Entity<RosterView>, net: &Rc<Network
         ChannelEntry::Edit => PopupMenuItem::new("Edit channel…").on_click(move |_, window, cx| {
             open_channel_dialog(window, cx, Purpose::Edit(channel_id), view.clone(), net.clone());
         }),
-        ChannelEntry::AccessRules => PopupMenuItem::new("Access rules…").on_click(move |_, window, cx| {
-            open_access_rules(channel_id, view.clone(), net.clone(), window, cx);
+        ChannelEntry::AccessRules => PopupMenuItem::new("Access rules…").on_click(move |_, _window, cx| {
+            open_access_rules(channel_id, view.clone(), net.clone(), cx);
         }),
         ChannelEntry::Remove => PopupMenuItem::new("Remove channel…").on_click(move |_, window, cx| {
             open_remove_dialog(window, cx, channel_id, view.clone(), net.clone());
