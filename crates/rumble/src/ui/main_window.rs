@@ -480,9 +480,12 @@ impl Render for RumbleWindow {
                     h_flex()
                         .gap_2()
                         .items_center()
+                        // The library's part of the bar around this one grows with its content, and would push the buttons of
+                        // the window out. Without a width of its own, this only takes what is left.
+                        .w_0()
                         .min_w_0()
                         .flex_1()
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Rumble"))
+                        .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).child("Rumble"))
                         // The menu bar would take the width the status needs.
                         .child(div().flex_none().child(self.app_menu_bar.clone()))
                         .children(status_element),
@@ -534,34 +537,47 @@ fn connection_status_element(
             .items_center()
             .min_w_0()
             .flex_1()
+            .overflow_hidden()
             .text_sm()
+            .when_some(error.clone(), |this, error| {
+                // It may be cut off.
+                this.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(error.clone()).build(window, cx))
+            })
             .child(crate::ui::toolbar_divider(cx))
-            .when(error.is_some() || reconnection.is_some(), |this| this.child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger)))
-            .child(div().whitespace_nowrap().text_color(cx.theme().foreground).child(line))
+            .when(error.is_some() || reconnection.is_some(), |this| this.child(Icon::new(IconName::TriangleAlert).flex_none().text_color(cx.theme().danger)))
+            .child(
+                div()
+                    .debug_selector(|| "connection-line".to_string())
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().foreground)
+                    .child(line),
+            )
             .when_some(error, |this, error| {
                 this.child(
                     div()
+                        // Gives way before the name of the server does.
+                        .flex_shrink(1000.)
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
+                        .truncate()
                         .text_color(cx.theme().muted_foreground)
                         .child(error),
                 )
             })
             .when_some(reconnection.clone(), |this, text| {
-                this.child(div().whitespace_nowrap().text_color(cx.theme().muted_foreground).child(text))
+                this.child(div().flex_none().whitespace_nowrap().text_color(cx.theme().muted_foreground).child(text))
             })
             .when(waiting, |this| {
                 this.child(
                     Button::new("reconnect-now")
+                        .flex_none()
                         .small()
                         .label("Reconnect now")
                         .on_click(move |_, _, _| bridge_for_reconnect.reconnect_now()),
                 )
             })
             .when(connecting || reconnection.is_some(), |this| {
-                this.child(Button::new("cancel-connect").small().label("Cancel").on_click(move |_, _, cx| {
+                this.child(Button::new("cancel-connect").flex_none().debug_selector(|| "cancel-connect".to_string()).small().label("Cancel").on_click(move |_, _, cx| {
                     // A reconnection ends with the event that `disconnect` causes; without it, that event would sound
                     // like a second disconnection.
                     if connecting {
@@ -1127,5 +1143,31 @@ mod tests {
         cx.update(|_window, cx| {
             assert_eq!(rumble_window.read(cx).window_title, "Connecting to Home… - rumble");
         });
+
+        // However long the texts are, the buttons of the window stay free, and so does Cancel.
+        let width = px(800.);
+        cx.simulate_resize(gpui::size(width, px(600.)));
+        // As on GNOME, where rumble draws them.
+        let handle = cx.update(|window, _| window.window_handle());
+        cx.simulate_window_decorations_change(handle, gpui::Decorations::Client { tiling: gpui::Tiling::default() });
+        cx.update(|window, _| window.refresh());
+        let free = width - gpui_component::TITLE_BAR_HEIGHT * 3.;
+        let long = "a name that goes on and on ".repeat(8);
+        let fits = |what: &str, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            for part in ["connection-status", "connection-line"] {
+                let right = cx.debug_bounds(part).expect("the status is drawn").right();
+                assert!(right <= free, "{part} ends at {right} while {what}");
+            }
+        };
+        cx.update(|_, cx| ui::connection_status::begin_connecting(ui::connection_status::ConnectTarget::test(&long), cx));
+        fits("connecting", cx);
+        let cancel = cx.debug_bounds("cancel-connect").expect("Cancel is drawn").right();
+        assert!(cancel <= free, "Cancel ends at {cancel}");
+        cx.update(|_, cx| {
+            let cause = crate::net::DisconnectCause::Unreachable("No route to host. ".repeat(20));
+            ui::connection_status::apply_event(&crate::net::NetEvent::ServerDisconnected { cause, retry_in: None }, cx);
+        });
+        fits("showing a reason", cx);
     }
 }

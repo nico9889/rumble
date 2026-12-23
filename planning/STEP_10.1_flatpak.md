@@ -18,9 +18,13 @@ The owner tried it on Fedora and released it as 1.0.0 the same day.
 - The crates are listed in `cargo-sources.json`, to be made again after each change of `Cargo.lock`. `mumble-proto` reads the protocol
   files from outside its own folder, so the recipe copies them by hand.
 - `version.rs` takes `RUMBLE_VERSION` from the build.
+- `scripts/add_release.py` writes the version into the metainfo of each build. Up to 1.1.5-dev every build told the desktop that it was 1.0.0.
 
 ## Found on the way
 
+- **GNOME Software never updates from a file** (sources of version 49 and `main`, `gs_plugin_flatpak_file_to_app_bundle`): if the program is
+  installed, it shows the installed one and does not read the version in the file. `flatpak install --user <file>` updates it, tried here.
+  Updates in GNOME Software need a repository, the second option of D-1 in `WP-R17-flatpak.md`.
 - `flatpak-builder` does not notice new sources in a local archive and packs its earlier build. The script turns its cache off.
 - "Copy image" closed the clipboard at once: the image was lost wherever no clipboard manager took it over. Now it stays while rumble runs.
 - A file dropped on the window cannot be read in the sandbox, since gpui does not use the portal for it. The message says to

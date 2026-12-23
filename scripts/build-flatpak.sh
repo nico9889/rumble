@@ -21,7 +21,8 @@ fi
 echo "rumble $version"
 
 mkdir -p "$build"
-git archive --format=tar --prefix=rumble/ --add-virtual-file="rumble/version:$version" -o "$build/rumble.tar" HEAD
+git archive --format=tar --prefix=rumble/ --add-virtual-file="rumble/version:$version" \
+    --add-virtual-file="rumble/timestamp:$(git log -1 --format=%ct)" -o "$build/rumble.tar" HEAD
 
 flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 # Without --disable-cache it would not notice new sources in the archive, and pack the program of the last time.
