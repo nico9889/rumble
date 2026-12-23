@@ -72,10 +72,13 @@
 //! ([`ImageViewer::set_image`], resetting zoom/pan) rather than opening another; clicking the same
 //! image already shown is a no-op; a dead handle (window already closed) falls through to opening a
 //! fresh one.
+//!
+//! **A click beside the image closes the viewer**, except on the buttons and on the strip that moves the window
+//! ([`ImageViewer::on_click_beside`]).
 
 
 use gpui::{
-    actions, div, img, point, prelude::*, px, size, AnyWindowHandle, App, Bounds, Context, DisplayId, IntoElement, KeyBinding, MouseButton,
+    actions, div, img, point, prelude::*, px, size, AnyWindowHandle, App, Bounds, ClickEvent, Context, DisplayId, IntoElement, KeyBinding, MouseButton,
     ParentElement, Pixels, Point, Render, ScrollDelta, Size, Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
     WindowOptions,
 };
@@ -89,6 +92,8 @@ use crate::ui::single_window::SingleWindow;
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
 const ZOOM_STEP: f32 = 0.1;
+/// How far the mouse can move between press and release for a click, in pixels.
+const MAX_CLICK_MOVE: f64 = 5.0;
 
 /// Height of the draggable top strip / button row — a bit more than the buttons' own height, not the
 /// whole background (see the "Resize/move when restored" module doc section for why the *whole*
@@ -121,6 +126,8 @@ struct ImageViewer {
     /// in progress.
     dragging: Option<(Point<Pixels>, Point<Pixels>)>,
     focus_handle: gpui::FocusHandle,
+    /// Whether the context menu was open when the mouse button went down: that click only closes the menu.
+    menu_was_open: bool,
 }
 
 /// Opens `image` in the singleton fullscreen-like viewer, on the same display as `window` — reuses the
@@ -227,7 +234,7 @@ impl ImageViewer {
         let natural_size = (source.width.max(1), source.height.max(1));
         source.source.claim_asset(cx);
         cx.on_release(|viewer, cx| viewer.source.source.clone().release_asset(cx)).detach();
-        Self { source, opened_from, natural_size, zoom: 1.0, pan_delta: point(px(0.), px(0.)), dragging: None, focus_handle }
+        Self { source, opened_from, natural_size, zoom: 1.0, pan_delta: point(px(0.), px(0.)), dragging: None, focus_handle, menu_was_open: false }
     }
 
     fn set_image(&mut self, source: ChatImage, cx: &mut Context<Self>) {
@@ -248,6 +255,16 @@ impl ImageViewer {
     fn on_close_action(&mut self, _: &CloseViewer, window: &mut Window, _cx: &mut Context<Self>) {
         Self::close(window);
     }
+
+    /// The image and the buttons keep their clicks for themselves.
+    fn on_click_beside(&mut self, event: &ClickEvent, window: &mut Window, _cx: &mut Context<Self>) {
+        // Not Space or Enter, and not the second click of a double click on the image in the chat, which opened the viewer.
+        let ClickEvent::Mouse(mouse) = event else { return };
+        let moved = (mouse.up.position - mouse.down.position).magnitude() > MAX_CLICK_MOVE;
+        if mouse.down.click_count == 1 && !moved && !self.menu_was_open {
+            Self::close(window);
+        }
+    }
 }
 
 impl Render for ImageViewer {
@@ -267,6 +284,9 @@ impl Render for ImageViewer {
                 .key_context(VIEWER_CONTEXT)
                 .track_focus(&self.focus_handle)
                 .on_action(cx.listener(Self::on_close_action))
+                // An open menu has the focus.
+                .capture_any_mouse_down(cx.listener(|viewer, _, window, _| viewer.menu_was_open = !viewer.focus_handle.is_focused(window)))
+                .on_click(cx.listener(Self::on_click_beside))
                 .size_full()
                 .bg(gpui::rgba(0x000000cc))
                 .overflow_hidden()
@@ -345,7 +365,10 @@ impl Render for ImageViewer {
                                 .id("image-viewer-drag-area")
                                 .flex_1()
                                 .h_full()
-                                .on_mouse_down(MouseButton::Left, |_event, window, _cx| window.start_window_move()),
+                                .on_mouse_down(MouseButton::Left, |_event, window, cx| {
+                                    cx.stop_propagation();
+                                    window.start_window_move();
+                                }),
                         )
                         .child(
                             div()
@@ -353,6 +376,7 @@ impl Render for ImageViewer {
                                 .items_center()
                                 .gap_2()
                                 .pr_4()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(
                                     Button::new("viewer-minimize")
                                         .icon(IconName::WindowMinimize)
@@ -377,7 +401,7 @@ impl Render for ImageViewer {
                         ),
                 )
                 .child(
-                    div().absolute().bottom_4().right_4().child(
+                    div().absolute().bottom_4().right_4().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
                         Button::new("viewer-save")
                             .icon(Icon::empty().path("icons/rumble/download.svg"))
                             .tooltip("Save image")
@@ -459,6 +483,39 @@ mod tests {
         cx.update(|window, _| window.remove_window());
         cx.run_until_parked();
         assert!(!cached(&second, cx));
+    }
+
+    #[gpui::test]
+    async fn a_click_beside_the_image_closes_the_viewer(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_viewer, cx) = cx.add_window_view(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            focus_handle.focus(window, cx);
+            ImageViewer::new(sample_image(100, 100), window.window_handle(), focus_handle, cx)
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.run_until_parked();
+        let none = gpui::Modifiers::default();
+        let beside = point(px(100.), px(300.));
+        let windows = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.windows().len()
+        };
+
+        cx.simulate_click(point(px(400.), px(300.)), none);
+        assert_eq!(windows(cx), 1, "on the image");
+        cx.simulate_mouse_down(beside, MouseButton::Left, none);
+        cx.simulate_mouse_up(point(px(200.), px(300.)), MouseButton::Left, none);
+        assert_eq!(windows(cx), 1, "the mouse moved");
+        cx.simulate_keystrokes("space");
+        assert_eq!(windows(cx), 1, "the keyboard");
+        cx.simulate_mouse_down(beside, MouseButton::Right, none);
+        cx.simulate_mouse_up(beside, MouseButton::Right, none);
+        cx.run_until_parked();
+        cx.simulate_click(point(px(100.), px(500.)), none);
+        assert_eq!(windows(cx), 1, "it closed the menu");
+        cx.simulate_click(beside, none);
+        assert_eq!(windows(cx), 0);
     }
 
     #[test]
