@@ -12,7 +12,7 @@ import sys
 def with_release(text, version, timestamp):
     if f'<release version="{version}"' in text:
         return text
-    kind = "development" if version.endswith("-dev") else "stable"
+    kind = "development" if "-dev" in version else "stable"
     line = f'    <release version="{version}" type="{kind}" timestamp="{int(timestamp)}"/>'
     text, found = re.subn(r"^  <releases>$", lambda tag: f"{tag.group()}\n{line}", text, flags=re.MULTILINE)
     if found != 1:
