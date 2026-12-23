@@ -3,6 +3,8 @@
 //!
 //! Without a session bus rumble runs as before, and cannot be reached without its window.
 
+mod shortcuts;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -11,7 +13,7 @@ use zbus::blocking::{Connection, MessageIterator, connection, fdo::DBusProxy};
 use zbus::names::BusName;
 use zbus::zvariant::{OwnedValue, Value};
 
-use super::{Claim, Instances};
+use super::{Claim, Instances, ShortcutOrder, ShortcutReport};
 use crate::app_identity;
 use crate::ui::background;
 
@@ -162,6 +164,11 @@ pub(crate) fn start(session: Session, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Carries the orders to the desktop, and its reports back. The orders end the service when nobody can give any more.
+pub(crate) fn serve_shortcuts(orders: async_channel::Receiver<ShortcutOrder>, reports: async_channel::Sender<ShortcutReport>, cx: &App) {
+    cx.background_executor().spawn(shortcuts::serve(orders, reports)).detach();
 }
 
 /// Whether starting rumble once more brings this one forward.

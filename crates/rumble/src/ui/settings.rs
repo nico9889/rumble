@@ -55,12 +55,13 @@ use crate::audio::dsp::NsLevel;
 use crate::audio::levels::MAX_VOLUME;
 use crate::audio::loopback::LoopbackOptions;
 use crate::audio::{self, AudioController};
+use crate::global_shortcuts::{self, Status};
 use crate::identity::{self, IdentityError, IdentityStore, Migrate, MigratedIdentity, StagedMigration, StoredIdentity};
 use crate::keychain::{self, Turn};
 use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::Favorite;
 use crate::ui::number_field::{as_written, NumberField};
-use crate::state::{ClosingWhileConnected, KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
+use crate::state::{ClosingWhileConnected, GlobalAction, KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
 use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
@@ -1575,14 +1576,59 @@ fn shortcuts_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &A
     // UX-04 (STEP 9.5, review F04d/F27): the instructions are said once for the group instead of on every
     // row, together with the window-focus limit (no global shortcuts yet, PLAN.md STEP 12).
     let mut group = SettingGroup::new().title("Key bindings").description(
-        "Select Record, then press the key combination. Esc cancels and keeps the previous binding; Clear removes it. Shortcuts work only while the rumble window is in front. Function keys (such as F8) also work while you type a message; other shortcuts don't.",
+        "Select Record, then press the key combination. Esc cancels and keeps the previous binding; Clear removes it. Keys recorded here work only while the rumble window is in front. Function keys (such as F8) also work while you type a message; other shortcuts don't.",
     );
     for action in ShortcutAction::ALL {
+        if let Some(key) = global_shortcuts::key_of(&GlobalAction::Shortcut(action), cx) {
+            group = group.item(SettingItem::new(action.label(), desktop_key_field(key)));
+            continue;
+        }
         let capture = this.shortcut_captures.get(&action).expect("every ShortcutAction has a capture entity, built in SettingsWindow::new").clone();
         group = group.item(SettingItem::new(action.label(), SettingField::render(move |_options, _window, _cx| capture.clone())));
     }
 
-    SettingPage::new("Shortcuts").icon(shortcuts_icon()).group(group).group(target_keys_group(this, cx))
+    SettingPage::new("Shortcuts").icon(shortcuts_icon()).group(everywhere_group(cx)).group(group).group(target_keys_group(this, cx))
+}
+
+/// The shortcuts that work while another program is in front (STEP 12).
+fn everywhere_group(cx: &App) -> SettingGroup {
+    let status = global_shortcuts::status(cx);
+    let switch = SettingField::switch(
+        |cx: &App| cx.global::<SettingsStore>().settings().global_shortcuts,
+        |wanted: bool, cx: &mut App| cx.global_mut::<SettingsStore>().set_global_shortcuts(wanted),
+    );
+    let can_configure = global_shortcuts::can_configure(cx);
+    let description = match status {
+        Status::Unavailable => "This desktop does not offer shortcuts that work in other programs.",
+        Status::Off => "Push-to-talk and the others work without the rumble window too. Your desktop asks you to confirm the keys.",
+        Status::Asking => "Confirm the keys in the dialog of your desktop.",
+        Status::On if can_configure => "Your desktop holds these keys. For push-to-talk choose one without Ctrl, Alt or Shift.",
+        Status::On => {
+            "Your desktop holds these keys. To change them, open its settings and look for rumble among the apps. For push-to-talk choose one without Ctrl, Alt or Shift."
+        }
+        Status::Refused => "The keys were not confirmed. Turn this on to be asked again.",
+        Status::Failed => "Your desktop could not set the keys. Turn this off and on to try again.",
+    };
+    let item = SettingItem::new("Use shortcuts in other programs", switch).description(description).disabled(status == Status::Unavailable);
+    let group = SettingGroup::new().title("Other programs").item(item);
+    if !can_configure {
+        return group;
+    }
+    group.item(SettingItem::render(|_, _, _| {
+        h_flex().child(Button::new("configure-global-shortcuts").small().label("Change the keys…").on_click(|_, _, cx| global_shortcuts::configure(cx)))
+    }))
+}
+
+/// The desktop's key for an action, which only the desktop can change.
+fn desktop_key_field(key: &str) -> SettingField<SharedString> {
+    let key = SharedString::from(key.to_string());
+    SettingField::render(move |_, _, cx| {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().px_2().py_1().rounded_md().border_1().border_color(cx.theme().border).bg(cx.theme().muted).text_sm().child(key.clone()))
+            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("In every program"))
+    })
 }
 
 /// The keys that whisper, shout, listen and join.
@@ -1590,7 +1636,9 @@ fn target_keys_group(this: &SettingsWindow, cx: &App) -> SettingGroup {
     let keys = &cx.global::<SettingsStore>().settings().target_keys;
     let mut group = SettingGroup::new().title("Users and channels").description("Keys to whisper to users, shout to a channel, listen to one or join it.");
     for (index, key) in keys.iter().enumerate() {
-        let (roster, combo) = (this.roster.clone(), format_combo(&key.combo));
+        let desktop_key = global_shortcuts::key_of(&GlobalAction::Target(key.id.clone()), cx);
+        let combo = desktop_key.map_or_else(|| format_combo(&key.combo), |key| key.to_string().into());
+        let roster = this.roster.clone();
         let buttons = SettingField::render(move |_, _, cx| {
             let roster = roster.clone();
             h_flex()

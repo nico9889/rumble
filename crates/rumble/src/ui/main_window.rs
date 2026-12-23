@@ -1,8 +1,9 @@
 //! The main window: the title bar with the connection's status, the channel tree, the chat and the details panel, and the
 //! shortcuts that work while it has the focus.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{App, Context, Entity, FontWeight, Subscription, Window, div, prelude::*, px};
 use gpui_component::menu::AppMenuBar;
@@ -12,9 +13,9 @@ use gpui_component::{Theme, TitleBar, WindowExt, h_flex, v_flex};
 
 use crate::net::{NetworkBridge, TransmitMode};
 use crate::sound::{SoundEngine, SoundEvent};
-use crate::state::{ChannelChoice, ConnectionState, NoticeKind, ShortcutAction, SpeechTarget, TargetAction, TriggerKind};
+use crate::state::{ChannelChoice, ConnectionState, GlobalAction, NoticeKind, Presses, ShortcutAction, SpeechTarget, TargetAction, TriggerKind};
 use crate::ui::{ChatView, RosterView};
-use crate::{state, ui};
+use crate::{global_shortcuts, state, ui};
 
 /// STEP 9: `ShortcutAction::CycleTransmitMode` walks this fixed order, matching the top-to-bottom order
 /// `ui::settings::transmit_mode_options` already lists on the Voice page's dropdown.
@@ -43,6 +44,21 @@ fn fires_while_writing(combo: &state::KeyCombo) -> bool {
     key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n))
 }
 
+/// What ends a held action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Holder {
+    /// This key, let go of in the window, or whatever takes the keyboard away from the window.
+    Key(String),
+    /// The desktop, which reports the key wherever the keyboard is.
+    Desktop(GlobalAction),
+}
+
+impl Holder {
+    fn is_key(&self) -> bool {
+        matches!(self, Self::Key(_))
+    }
+}
+
 pub(crate) struct RumbleWindow {
     pub(crate) connection: ConnectionState,
     pub(crate) roster: Entity<RosterView>,
@@ -58,9 +74,11 @@ pub(crate) struct RumbleWindow {
     /// exists for either, same reasoning as `SelfMute`/`SelfDeaf`).
     pub(crate) sound_engine: Rc<Option<SoundEngine>>,
     /// The `Hold` shortcuts engaged now, with the key that ends each.
-    held: BTreeMap<ShortcutAction, String>,
+    held: Vec<(Holder, ShortcutAction)>,
     /// The whisper and shout keys held now, and whom each is for.
-    held_speech: Vec<(String, SpeechTarget)>,
+    held_speech: Vec<(Holder, SpeechTarget)>,
+    /// The presses that the desktop reports.
+    presses: Presses,
     /// Has the focus while nothing else in the window does. Without any, gpui gives the keys to nobody, and no shortcut
     /// would work until the first click.
     idle_focus: gpui::FocusHandle,
@@ -112,8 +130,9 @@ impl RumbleWindow {
             net_bridge,
             sound_engine,
             app_menu_bar,
-            held: BTreeMap::new(),
+            held: Vec::new(),
             held_speech: Vec::new(),
+            presses: Presses::default(),
             idle_focus,
             split: cx.new(|_| ResizableState::default()),
             window_title: String::new(),
@@ -133,7 +152,7 @@ impl RumbleWindow {
             // muted, without knowing.
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
-                    this.release_all(cx);
+                    this.release(Holder::is_key, cx);
                 }
             }),
         ]
@@ -152,17 +171,14 @@ impl RumbleWindow {
 
     /// Ends what cannot outlive its window.
     pub(crate) fn leave_window(&mut self, cx: &mut Context<Self>) {
-        self.release_all(cx);
+        self.release(Holder::is_key, cx);
         self.roster.update(cx, |view, _| view.leave_window());
     }
 
     /// STEP 9: the key-down edge of `action` — `Hold` actions (`PushToTalk`) engage here, `release_shortcut`
     /// handles their key-up; every `Press` action does its whole job here and has no release counterpart.
-    /// `ToggleTalkingUi`/`ServerDisconnect`/`OpenSettings` reuse `ui::app_menu`'s existing actions via
-    /// `Window::dispatch_action` rather than duplicating their handler bodies — `dispatch_action_on_node`
-    /// (`gpui`) checks the app-global listeners `ui::app_menu::init` registers via `cx.on_action` before
-    /// anything element-local, so this reaches the exact same code path a menu click does.
-    fn fire_shortcut(&mut self, action: ShortcutAction, window: &mut Window, cx: &mut Context<Self>) {
+    /// There may be no window: the desktop reports its keys in the background too.
+    fn fire_shortcut(&mut self, action: ShortcutAction, window: Option<&mut Window>, cx: &mut Context<Self>) {
         match action {
             ShortcutAction::PushToTalk => {
                 self.net_bridge.set_push_to_talk(true);
@@ -174,14 +190,13 @@ impl RumbleWindow {
             ShortcutAction::DeafenSelf => {
                 self.roster.update(cx, |view, cx| view.toggle_self_deaf(cx));
             }
-            ShortcutAction::ToggleTalkingUi => {
-                window.dispatch_action(Box::new(ui::app_menu::ToggleTalkingUi), cx);
-            }
-            ShortcutAction::ServerDisconnect => {
-                window.dispatch_action(Box::new(ui::app_menu::Disconnect), cx);
-            }
+            // Not at once: both may come back to this view.
+            ShortcutAction::ToggleTalkingUi => cx.defer(ui::app_menu::toggle_talking_ui),
+            ShortcutAction::ServerDisconnect => cx.defer(ui::app_menu::disconnect),
             ShortcutAction::OpenSettings => {
-                window.dispatch_action(Box::new(ui::app_menu::OpenSettings), cx);
+                if let Some(window) = window {
+                    window.dispatch_action(Box::new(ui::app_menu::OpenSettings), cx);
+                }
             }
             ShortcutAction::CycleTransmitMode => {
                 let net_bridge = self.net_bridge.clone();
@@ -197,10 +212,10 @@ impl RumbleWindow {
     }
 
     /// The key-down edge of a key for users and channels.
-    fn fire_target_key(&mut self, key: String, action: TargetAction, window: &mut Window, cx: &mut Context<Self>) {
+    fn fire_target_key(&mut self, holder: Holder, action: TargetAction, window: Option<&mut Window>, cx: &mut Context<Self>) {
         match action {
             TargetAction::Speak(target) => {
-                self.held_speech.push((key, target));
+                self.held_speech.push((holder, target));
                 self.play(SoundEvent::PttOn, cx);
                 self.tell_speech_targets(cx);
             }
@@ -220,27 +235,79 @@ impl RumbleWindow {
 
     /// The channel of a key on the present connection. Says so if this server does not have it; without a connection it is
     /// plain why nothing happens.
-    fn channel_of(&self, channel: &ChannelChoice, window: &mut Window, cx: &mut Context<Self>) -> Option<u32> {
+    fn channel_of(&self, channel: &ChannelChoice, window: Option<&mut Window>, cx: &mut Context<Self>) -> Option<u32> {
         let server = ui::connection_status::connected_server_key(cx)?;
         let found = channel.resolve(self.roster.read(cx).roster(), &server);
-        if found.is_none() {
+        if let Some(window) = window.filter(|_| found.is_none()) {
             window.push_notification(Notification::new().message("This server does not have the channel of this key."), cx);
         }
         found
     }
 
-    /// Ends everything a held key does.
-    fn release_all(&mut self, cx: &mut Context<Self>) {
-        for action in std::mem::take(&mut self.held).into_keys() {
-            self.release_shortcut(action, cx);
+    /// A shortcut goes down. One that lasts starts only with its first holder.
+    fn engage(&mut self, holder: Holder, action: ShortcutAction, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if action.trigger_kind() == TriggerKind::Hold {
+            let is_on = self.held.iter().any(|(_, held)| *held == action);
+            self.held.push((holder, action));
+            if is_on {
+                return;
+            }
         }
-        self.release_speech(|_| true, cx);
+        self.fire_shortcut(action, window, cx);
     }
 
-    /// Ends the whispers and shouts whose key is `ended`.
-    fn release_speech(&mut self, ended: impl Fn(&str) -> bool, cx: &mut Context<Self>) {
+    /// The desktop reports that the key of `action` is down.
+    pub(crate) fn pressed_elsewhere(&mut self, action: GlobalAction, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let settings = cx.global::<state::SettingsStore>().settings();
+        let lasts = action.is_held(settings);
+        let target = match &action {
+            GlobalAction::Target(id) => settings.target_keys.iter().find(|key| key.id == *id).map(|key| key.action.clone()),
+            GlobalAction::Shortcut(_) => None,
+        };
+        if !self.presses.down(action.clone(), lasts, Instant::now()) {
+            return;
+        }
+        let holder = Holder::Desktop(action.clone());
+        match (action, target) {
+            (GlobalAction::Shortcut(action), _) => self.engage(holder, action, window, cx),
+            (GlobalAction::Target(_), Some(target)) => self.fire_target_key(holder, target, window, cx),
+            // Removed a moment ago.
+            (GlobalAction::Target(_), None) => {}
+        }
+    }
+
+    /// The desktop reports that the key of `action` is up.
+    pub(crate) fn released_elsewhere(&mut self, action: &GlobalAction, cx: &mut Context<Self>) {
+        if self.presses.up(action) {
+            self.release(|holder| matches!(holder, Holder::Desktop(held) if held == action), cx);
+        }
+    }
+
+    /// Lets go of all keys that the desktop reports.
+    pub(crate) fn release_elsewhere(&mut self, cx: &mut Context<Self>) {
+        self.presses.clear();
+        self.release(|holder| !holder.is_key(), cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds(&self, action: ShortcutAction) -> bool {
+        self.held.iter().any(|(_, held)| *held == action)
+    }
+
+    fn holders(&self) -> impl Iterator<Item = &Holder> {
+        self.held.iter().map(|(holder, _)| holder).chain(self.held_speech.iter().map(|(holder, _)| holder))
+    }
+
+    /// Ends what the holders that have `ended` held, unless another one holds it too.
+    fn release(&mut self, ended: impl Fn(&Holder) -> bool, cx: &mut Context<Self>) {
+        let released: BTreeSet<ShortcutAction> = self.held.extract_if(.., |(holder, _)| ended(holder)).map(|(_, action)| action).collect();
+        for action in released {
+            if !self.held.iter().any(|(_, held)| *held == action) {
+                self.release_shortcut(action, cx);
+            }
+        }
         let held = self.held_speech.len();
-        self.held_speech.retain(|(key, _)| !ended(key));
+        self.held_speech.retain(|(holder, _)| !ended(holder));
         if self.held_speech.len() < held {
             self.play(SoundEvent::PttOff, cx);
             self.tell_speech_targets(cx);
@@ -266,14 +333,16 @@ impl RumbleWindow {
     }
 
     /// Changes the output volume and shows the new one, which nothing else in this window does.
-    fn change_output_volume(&mut self, step: f32, window: &mut Window, cx: &mut Context<Self>) {
+    fn change_output_volume(&mut self, step: f32, window: Option<&mut Window>, cx: &mut Context<Self>) {
         struct OutputVolumeNotice;
         let output = self.net_bridge.output_volume();
         output.set(((output.value() + step) / VOLUME_STEP).round() * VOLUME_STEP);
         let volume = output.value();
         cx.global_mut::<state::SettingsStore>().set_output_volume(volume);
-        let notice = Notification::new().id::<OutputVolumeNotice>().message(format!("Output volume {}", ui::percent_text(volume)));
-        window.push_notification(notice, cx);
+        if let Some(window) = window {
+            let notice = Notification::new().id::<OutputVolumeNotice>().message(format!("Output volume {}", ui::percent_text(volume)));
+            window.push_notification(notice, cx);
+        }
     }
 
     /// STEP 9: the key-up edge — only ever called for the `Hold` actions in `held`.
@@ -307,8 +376,8 @@ impl Render for RumbleWindow {
         let status = ui::connection_status::current(cx);
         // A dialog takes the keyboard, so the end of a key held now would not be heard here either. Opening one draws the
         // whole window.
-        if window.has_active_dialog(cx) && !(self.held.is_empty() && self.held_speech.is_empty()) {
-            cx.defer_in(window, |this, _, cx| this.release_all(cx));
+        if window.has_active_dialog(cx) && self.holders().any(Holder::is_key) {
+            cx.defer_in(window, |this, _, cx| this.release(Holder::is_key, cx));
         }
         let channel = {
             let roster = self.roster.read(cx).roster();
@@ -350,8 +419,8 @@ impl Render for RumbleWindow {
                     }
                 }
             })
-            // STEP 9: general local-shortcut dispatch, only while this window has keyboard focus —
-            // `gpui` has no global-hotkey API, so true system-wide bindings are out of scope (PLAN.md's STEP 12).
+            // STEP 9: general local-shortcut dispatch, only while this window has keyboard focus. What the desktop has a key
+            // for comes through `crate::global_shortcuts` instead (STEP 12), also while this window is in front.
             // **Confirmed live on Wayland** (STEP 6b, still true): a key genuinely isn't delivered at
             // all while the window is unfocused — not a `rumble`/`gpui` bug but Wayland's own security
             // model. Every binding is read fresh from `SettingsStore` on every event (not cached) so a
@@ -372,28 +441,22 @@ impl Render for RumbleWindow {
                     if writing && !fires_while_writing(&combo) {
                         continue;
                     }
-                    if combo.matches(&event.keystroke) {
-                        if action.trigger_kind() == TriggerKind::Hold {
-                            this.held.insert(action, combo.key.clone());
-                        }
-                        this.fire_shortcut(action, window, cx);
+                    if combo.matches(&event.keystroke) && global_shortcuts::key_of(&GlobalAction::Shortcut(action), cx).is_none() {
+                        this.engage(Holder::Key(combo.key), action, Some(&mut *window), cx);
                     }
                 }
                 let target_keys = cx.global::<state::SettingsStore>().settings().target_keys.clone();
-                for state::TargetKey { combo, action } in target_keys {
-                    if combo.matches(&event.keystroke) && (!writing || fires_while_writing(&combo)) {
-                        this.fire_target_key(combo.key, action, window, cx);
+                for state::TargetKey { id, combo, action } in target_keys {
+                    let fires = combo.matches(&event.keystroke) && (!writing || fires_while_writing(&combo));
+                    if fires && global_shortcuts::key_of(&GlobalAction::Target(id), cx).is_none() {
+                        this.fire_target_key(Holder::Key(combo.key), action, Some(&mut *window), cx);
                     }
                 }
             }))
             // The end of a `Hold` action never starts anything, so it is processed while writing too. Only the key
             // counts, not its modifiers: they may be let go of first.
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _window, cx| {
-                let ended = this.held.extract_if(.., |_, key| *key == event.keystroke.key);
-                for (action, _) in ended.collect::<Vec<_>>() {
-                    this.release_shortcut(action, cx);
-                }
-                this.release_speech(|key| *key == event.keystroke.key, cx);
+                this.release(|holder| matches!(holder, Holder::Key(key) if *key == event.keystroke.key), cx);
             }))
             // Not the whole window: a click anywhere would take the focus away from the message being written.
             .child(div().absolute().size_0().track_focus(&self.idle_focus))
@@ -878,7 +941,7 @@ mod tests {
         cx.update(|cx| {
             let mut store = state::SettingsStore::at(settings_dir.path.join("settings.toml"));
             let action = TargetAction::Speak(SpeechTarget::Selected);
-            store.save_target_key(None, state::TargetKey { combo: state::KeyCombo::bare("f7"), action });
+            store.save_target_key(None, state::TargetKey::new(state::KeyCombo::bare("f7"), action));
             cx.set_global(store);
         });
         let net_bridge = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);

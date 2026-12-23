@@ -13,7 +13,9 @@ mod other;
 #[cfg(not(target_os = "linux"))]
 use other as system;
 
-pub(crate) use system::{Session, claim, enter_background, is_reachable, set_status, start};
+use crate::state::Offer;
+
+pub(crate) use system::{Session, claim, enter_background, is_reachable, serve_shortcuts, set_status, start};
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::make_reachable;
@@ -23,6 +25,37 @@ pub(crate) use linux::make_reachable;
 pub(crate) enum Instances {
     One,
     Several,
+}
+
+/// What rumble asks of the desktop about the shortcuts that work in every program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "no other system takes them yet"))]
+pub(crate) enum ShortcutOrder {
+    /// These, in place of the ones before. The desktop asks the user about those that it does not know yet.
+    Offer(Vec<Offer>),
+    Withdraw,
+    /// Shows the desktop's own page for the keys.
+    Configure,
+}
+
+/// What the desktop says about them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "no other system has them yet"))]
+pub(crate) enum ShortcutReport {
+    /// The desktop has such shortcuts.
+    Available { can_configure: bool },
+    /// It has none, or no longer.
+    Gone,
+    /// The names of all actions that it has taken, each with its text for the key, which is empty if there is none.
+    Keys(Vec<(String, String)>),
+    Refused,
+    Failed,
+    /// The desktop's service has ended. Once it is there again, it gets the same offer.
+    Interrupted,
+    CannotConfigure,
+    /// The key of the action with this name goes down. Comes again and again while it stays down.
+    Down(String),
+    Up(String),
 }
 
 /// What the start of rumble leads to.
