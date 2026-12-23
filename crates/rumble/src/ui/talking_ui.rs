@@ -221,6 +221,9 @@ impl Render for TalkingUiWindow {
         let content = v_flex()
             .size_full()
             .bg(cx.theme().background)
+            // This window has no `Root`, which would set these.
+            .text_color(cx.theme().foreground)
+            .font_family(cx.theme().font_family.clone())
             .child(
                 // Drag area + close button as flex siblings, never overlapping — see the module doc's
                 // "Chrome" section for why that geometric separation (not paint order) is load-bearing.
