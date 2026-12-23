@@ -25,7 +25,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    accesskit, actions, canvas, div, img, list, point, prelude::*, px, quad, App, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Edges,
+    accesskit, actions, canvas, div, img, list, point, prelude::*, px, quad, relative, App, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Edges,
     Element, Entity, FocusHandle, FollowMode, FontStyle, FontWeight, GlobalElementId, Half, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
     IntoElement, KeyBinding, LayoutId, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
     Pixels, Point, Render, Styled, SharedString, StrikethroughStyle, StyledText, Subscription, Task, TextLayout, TextStyle, Window,
@@ -42,7 +42,7 @@ use crate::chat::rich_text::HtmlLength;
 use crate::chat::{sanitize, Block, Document, Image as ChatImage, Inline, List, TextRun as ChatTextRun};
 use crate::net::NetworkBridge;
 use crate::sound::SoundEvent;
-use crate::state::{format_timestamp, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, Roster, RowKind, TooLong};
+use crate::state::{format_timestamp, ChatLayout, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, Roster, RowKind, SettingsStore, TooLong};
 use crate::ui::colors;
 use crate::ui::decoded_images::DecodedImages;
 use crate::ui::image_actions;
@@ -97,6 +97,8 @@ struct MessageLook {
     /// HTML itself*, nothing marking "this is a link". `render_inline_flow` now colors link text with
     /// this token and underlines it (see that function's `Inline::Link` arm).
     link: Hsla,
+    /// One's own name on the log.
+    own_name: Hsla,
     is_dark: bool,
     /// The longest side an image is drawn at, in pixels. It opens at full size on a click.
     max_image_size: f32,
@@ -124,6 +126,7 @@ impl MessageLook {
             link: colors::readable_on(theme.link, background, colors::TEXT),
             own_link: colors::readable_on(theme.link, own_bubble_bg, colors::TEXT),
             other_link: colors::readable_on(theme.link, other_bubble_bg, colors::TEXT),
+            own_name: colors::readable_on(theme.primary, background, colors::TEXT),
             is_dark: theme.is_dark(),
             max_image_size,
         }
@@ -650,6 +653,8 @@ pub struct ChatView {
     listed: Range<u32>,
     /// The text style the heights in `list` were measured with.
     measured_style: Option<(TextStyle, Pixels)>,
+    /// How the messages in `list` were measured.
+    layout: ChatLayout,
     /// Whether the end of the log was out of view when it was last drawn: the "Scroll to bottom" button is shown.
     scrolled_up: bool,
     images: DecodedImages,
@@ -745,6 +750,7 @@ impl ChatView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, net: Rc<NetworkBridge>, roster: Entity<RosterView>) -> Self {
         let message_box = cx.new(|cx| MessageBox::new(&roster, window, cx));
         let subscription = cx.subscribe_in(&message_box, window, Self::on_message_box_event);
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify()).detach();
         cx.on_release(|view, cx| view.images.clear(cx)).detach();
         Self {
             log: ChatLog::default(),
@@ -755,6 +761,7 @@ impl ChatView {
             list: Self::new_list(),
             listed: 0..0,
             measured_style: None,
+            layout: ChatLayout::default(),
             scrolled_up: false,
             images: DecodedImages::default(),
             selection: SelectionState::default(),
@@ -1028,12 +1035,18 @@ impl ChatView {
     }
 
     /// One row of the list.
-    fn render_row(&mut self, index: usize, base_style: &TextStyle, look: MessageLook, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, index: usize, base_style: &TextStyle, line_height: Pixels, look: MessageLook, cx: &mut Context<Self>) -> AnyElement {
         let id = self.log.ids().start + index as u32;
         let Some(message) = self.log.get(id) else { return div().into_any_element() };
         let mut rows = Rows::new(id, &self.selection, &mut self.images);
         // The space to the next message, which also ends the log.
-        div().w_full().pb_2().child(render_message(message, &mut rows, base_style, look, &self.roster, cx)).into_any_element()
+        let row = div().w_full();
+        match self.layout {
+            ChatLayout::Bubbles => row.pb_2().child(render_message(message, &mut rows, base_style, look, &self.roster, cx)),
+            ChatLayout::Text if message.is_system => row.pb_1().child(render_system_message(message, &mut rows, base_style, look)),
+            ChatLayout::Text => row.pb_1().child(render_text_message(message, &mut rows, base_style, line_height, look, &self.roster, cx)),
+        }
+        .into_any_element()
     }
 
     /// Runs once the messages of a frame are laid out.
@@ -1065,9 +1078,15 @@ impl Render for ChatView {
             self.measured_style = measured_style;
             self.list.remeasure();
         }
+        let layout = cx.try_global::<SettingsStore>().map(|store| store.settings().chat_layout).unwrap_or_default();
+        if self.layout != layout {
+            self.layout = layout;
+            self.list.remeasure();
+        }
+        let line_height = base_style.line_height_in_pixels(window.rem_size());
         self.images.start_frame();
         self.selection.start_frame();
-        let messages = list(self.list.clone(), cx.processor(move |view, index, _, cx| view.render_row(index, &base_style, look, cx)));
+        let messages = list(self.list.clone(), cx.processor(move |view, index, _, cx| view.render_row(index, &base_style, line_height, look, cx)));
         let accessible_messages = window.is_a11y_active().then(|| self.accessible_messages(window.scale_factor(), cx));
 
         // UX-01/F14: keep the placeholder naming the current target, and drop a "not sent" notice once a
@@ -1275,48 +1294,21 @@ fn message_accessible_name(message: &ChatMessage, roster: &Roster) -> String {
     format!("{header}{channel_suffix}, {time}: {body}")
 }
 
-/// Renders one message as a themed, padded bubble (STEP 5.1 — the log used to be a flat, undecorated
-/// list: no timestamp, no visual grouping, sender name the only thing distinguishing one message from the
-/// next). Own outgoing messages get the theme's accent tint, everyone else's (and server-originated system
-/// messages, `sender_name: None`) get a neutral one — `message.own` is set explicitly at push time (see
-/// `state::chat`'s doc) rather than compared against the local display name, to sidestep a false positive
-/// if another user happens to share it.
-///
-/// The bubble is in a full-width `h_flex` (own messages at the end, others at the start) and not a direct child of the
-/// row: in a column it would be stretched to the full width, here it is as wide as its content, up to `max_w`. `w_full()`
-/// on the header row inside keeps the time at the bubble's right edge.
-fn render_message(
+/// What both layouts show of a message beside its text and time.
+struct MessageHead {
+    sender: AnyElement,
+    channel: Option<AnyElement>,
+}
+
+/// The name and the channel of a message. A click on one selects it in the tree.
+fn message_head(
     message: &ChatMessage,
-    rows: &mut Rows,
-    base_style: &TextStyle,
-    look: MessageLook,
+    id: u32,
+    sender_color: Hsla,
+    muted_fg: Hsla,
     roster_entity: &Entity<RosterView>,
-    cx: &Context<ChatView>,
-) -> AnyElement {
-    let id = rows.message;
-    let roster = roster_entity.read(cx).roster();
-    // STEP 5.5 (round 2 of feedback): a server-originated notice (`push_system_message` — connection
-    // lifecycle, permission denials, roster activity) reads as a real chat message in a bubble, just
-    // italicized, which puts it visually on par with something an actual person said. Rendered as a
-    // single subtle inline line instead — "HH:MM Server: text", no bubble — confirmed with the user
-    // (`/grill-me`) to apply uniformly to every kind of system message, not just roster activity.
-    // Branches on the explicit `is_system` flag, not `sender_name.is_none()`: a real incoming message
-    // whose actor isn't yet resolved in the roster also has `sender_name: None` and must still render
-    // as a normal message, not an anonymized "Server:" line.
-    if message.is_system {
-        return render_system_message(message, rows, base_style, look);
-    }
-
-    let sender = message.sender_name.as_deref().unwrap_or("Server");
-    let (bg, fg) = if message.own { (look.own_bubble_bg, look.own_bubble_fg) } else { (look.other_bubble_bg, look.other_bubble_fg) };
-    let look = look.for_bubble(message.own);
-    // Sender name color (STEP 5.2): a deterministic hash→hue for *other* users' names, an intentional
-    // deviation from the reference client (which has no such algorithm at all — verified by searching
-    // `Log.cpp`/the bundled `.qss` themes; see this STEP's summary). Left off the local user's own
-    // messages, whose bubble has its own tint and uses the bubble's text colour instead. STEP 9.5 (F11):
-    // the hue is kept but its lightness is clamped to 4.5:1 against the bubble (`ui::colors`).
-    let sender_color = if message.own { fg } else { colors::username_color(sender, look.other_bubble_bg, look.is_dark) };
-
+    roster: &Roster,
+) -> MessageHead {
     // STEP 8.1: a private message's header reads "To <name>" (own — the recipient, via
     // `target_session`, see `ChatMessage::target_session`'s doc) or "From <name>" (incoming — the
     // sender) instead of the plain sender name every other scope uses, mirroring the original client's
@@ -1367,7 +1359,7 @@ fn render_message(
                 .id(("chat-channel-badge", id))
                 .cursor_pointer()
                 .text_xs()
-                .text_color(look.muted_fg)
+                .text_color(muted_fg)
                 .child(label)
                 .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
                     cx.stop_propagation();
@@ -1379,6 +1371,91 @@ fn render_message(
                 .into_any_element(),
         )
     });
+    MessageHead { sender: sender_name_el, channel: channel_badge }
+}
+
+/// A message in [`ChatLayout::Text`]: the time, the name, and the text in a column of its own, so that a long message
+/// continues below its own beginning. `line_height` is that of the text.
+fn render_text_message(
+    message: &ChatMessage,
+    rows: &mut Rows,
+    base_style: &TextStyle,
+    line_height: Pixels,
+    look: MessageLook,
+    roster_entity: &Entity<RosterView>,
+    cx: &Context<ChatView>,
+) -> AnyElement {
+    let id = rows.message;
+    let sender_color = if message.own {
+        look.own_name
+    } else {
+        colors::username_color(message.sender_name.as_deref().unwrap_or("Server"), look.background, look.is_dark)
+    };
+    let MessageHead { sender, channel } = message_head(message, id, sender_color, look.muted_fg, roster_entity, roster_entity.read(cx).roster());
+    // The small texts stand beside the first line of the message.
+    let beside_first_line = || h_flex().flex_none().h(line_height).items_center();
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap_2()
+        .debug_selector(move || format!("chat-text-{id}"))
+        .on_mouse_down(MouseButton::Right, cx.listener(move |view, _event, _window, _cx| view.record_right_clicked_message(id)))
+        .child(beside_first_line().text_xs().text_color(look.muted_fg).child(format_timestamp(message.timestamp)))
+        .child(div().flex_none().max_w(relative(0.3)).truncate().child(sender))
+        .child(
+            div()
+                .debug_selector(move || format!("chat-text-body-{id}"))
+                .flex_1()
+                .min_w_0()
+                .child(render_document(rows, &message.document, base_style, look)),
+        )
+        .children(channel.map(|channel| beside_first_line().max_w(relative(0.25)).child(div().min_w_0().truncate().child(channel))))
+        .into_any_element()
+}
+
+/// Renders one message as a themed, padded bubble (STEP 5.1 — the log used to be a flat, undecorated
+/// list: no timestamp, no visual grouping, sender name the only thing distinguishing one message from the
+/// next). Own outgoing messages get the theme's accent tint, everyone else's (and server-originated system
+/// messages, `sender_name: None`) get a neutral one — `message.own` is set explicitly at push time (see
+/// `state::chat`'s doc) rather than compared against the local display name, to sidestep a false positive
+/// if another user happens to share it.
+///
+/// The bubble is in a full-width `h_flex` (own messages at the end, others at the start) and not a direct child of the
+/// row: in a column it would be stretched to the full width, here it is as wide as its content, up to `max_w`. `w_full()`
+/// on the header row inside keeps the time at the bubble's right edge.
+fn render_message(
+    message: &ChatMessage,
+    rows: &mut Rows,
+    base_style: &TextStyle,
+    look: MessageLook,
+    roster_entity: &Entity<RosterView>,
+    cx: &Context<ChatView>,
+) -> AnyElement {
+    let id = rows.message;
+    let roster = roster_entity.read(cx).roster();
+    // STEP 5.5 (round 2 of feedback): a server-originated notice (`push_system_message` — connection
+    // lifecycle, permission denials, roster activity) reads as a real chat message in a bubble, just
+    // italicized, which puts it visually on par with something an actual person said. Rendered as a
+    // single subtle inline line instead — "HH:MM Server: text", no bubble — confirmed with the user
+    // (`/grill-me`) to apply uniformly to every kind of system message, not just roster activity.
+    // Branches on the explicit `is_system` flag, not `sender_name.is_none()`: a real incoming message
+    // whose actor isn't yet resolved in the roster also has `sender_name: None` and must still render
+    // as a normal message, not an anonymized "Server:" line.
+    if message.is_system {
+        return render_system_message(message, rows, base_style, look);
+    }
+
+    let sender = message.sender_name.as_deref().unwrap_or("Server");
+    let (bg, fg) = if message.own { (look.own_bubble_bg, look.own_bubble_fg) } else { (look.other_bubble_bg, look.other_bubble_fg) };
+    let look = look.for_bubble(message.own);
+    // Sender name color (STEP 5.2): a deterministic hash→hue for *other* users' names, an intentional
+    // deviation from the reference client (which has no such algorithm at all — verified by searching
+    // `Log.cpp`/the bundled `.qss` themes; see this STEP's summary). Left off the local user's own
+    // messages, whose bubble has its own tint and uses the bubble's text colour instead. STEP 9.5 (F11):
+    // the hue is kept but its lightness is clamped to 4.5:1 against the bubble (`ui::colors`).
+    let sender_color = if message.own { fg } else { colors::username_color(sender, look.other_bubble_bg, look.is_dark) };
+
+    let MessageHead { sender: sender_name_el, channel: channel_badge } = message_head(message, id, sender_color, look.muted_fg, roster_entity, roster);
 
     // Bugfix: per-message "Copy message" — always copies this message's own text regardless of any
     // active drag-selection, unlike the log's own container-level "Copy" (still there for Select
@@ -2086,6 +2163,23 @@ mod tests {
         // Cap is `max_w_1_2()` — 50% of the chat panel, not a fixed pixel value (explicit user decision).
         assert!(w_long <= w_panel / 2. + px(1.), "long bubble ({w_long:?}) should be capped at 50% of the panel ({w_panel:?}), not overflow it");
         assert!(w_long >= w_panel / 2. - px(60.), "long bubble ({w_long:?}) should expand up to the cap to wrap, not stay narrow");
+
+        // The other layout takes effect on the messages that are there.
+        cx.update(|_, cx| {
+            let mut store = SettingsStore::at(std::env::temp_dir().join(format!("rumble-chat-layout-test-{}/settings.toml", std::process::id())));
+            store.set_chat_layout(ChatLayout::Text);
+            cx.set_global(store);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("chat-bubble-0").is_none());
+        let line = |cx: &mut gpui::VisualTestContext, selector| cx.debug_bounds(selector).expect("the message is a line of text");
+        let (first, second, third) = (line(cx, "chat-text-0"), line(cx, "chat-text-1"), line(cx, "chat-text-2"));
+        assert!(first.size.width == third.size.width && first.size.width > w_panel * 0.9);
+        assert_eq!(first.size.height, second.size.height, "one line each");
+        assert!(third.size.height > first.size.height * 1.9, "the long one wraps");
+        let (body, long_body) = (line(cx, "chat-text-body-0"), line(cx, "chat-text-body-2"));
+        assert!(body.left() == long_body.left() && body.left() > first.left() + px(40.), "the time and the name have a place of their own");
+        assert!(long_body.right() <= third.right());
     }
 
     /// Regression test for STEP 5.3: Shift+Enter must insert a line into the compose box instead of

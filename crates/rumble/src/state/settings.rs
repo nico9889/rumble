@@ -141,6 +141,8 @@ pub struct Settings {
     /// `WindowGeometry` captured at close time, never a live-tracked value; see that type's own doc for
     /// why maximized/fullscreen state isn't remembered too.
     pub window_geometry: Option<WindowGeometry>,
+    /// How the messages of the chat are drawn.
+    pub chat_layout: ChatLayout,
     /// What closing the main window does while connected.
     #[serde(alias = "confirm_quit_while_connected")]
     pub closing_while_connected: ClosingWhileConnected,
@@ -270,6 +272,7 @@ impl Default for Settings {
             self_deaf: false,
             theme_name: None,
             window_geometry: None,
+            chat_layout: ChatLayout::default(),
             closing_while_connected: ClosingWhileConnected::default(),
             show_tray_icon: true,
             force_tcp: false,
@@ -280,6 +283,15 @@ impl Default for Settings {
             notices: NoticeSettings::default(),
         }
     }
+}
+
+/// How the messages of the chat are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChatLayout {
+    #[default]
+    Bubbles,
+    /// Lines of text, as in upstream's log.
+    Text,
 }
 
 /// What closing the main window does while connected. Without a connection it ends rumble.
@@ -842,6 +854,11 @@ impl SettingsStore {
         self.changed();
     }
 
+    pub fn set_chat_layout(&mut self, layout: ChatLayout) {
+        self.settings.chat_layout = layout;
+        self.changed();
+    }
+
     pub fn set_closing_while_connected(&mut self, choice: ClosingWhileConnected) {
         self.settings.closing_while_connected = choice;
         self.changed();
@@ -997,6 +1014,7 @@ mod tests {
         // matching the original's own default.
         assert_eq!(Settings::default().theme_name, None);
         assert_eq!(Settings::default().window_geometry, None);
+        assert_eq!(Settings::default().chat_layout, ChatLayout::Bubbles);
         assert_eq!(Settings::default().closing_while_connected, ClosingWhileConnected::Ask);
         assert!(Settings::default().show_tray_icon);
     }
@@ -1011,6 +1029,7 @@ mod tests {
         let mut store = SettingsStore::at(path.clone());
         store.set_theme_name(Some("Dracula".to_string()));
         store.set_window_geometry(WindowGeometry { x: 10.0, y: 20.0, width: 900.0, height: 700.0 });
+        store.set_chat_layout(ChatLayout::Text);
         store.set_closing_while_connected(ClosingWhileConnected::KeepRunning);
         store.set_show_tray_icon(false);
 
@@ -1018,6 +1037,7 @@ mod tests {
         let reopened = SettingsStore::at(path);
         assert_eq!(reopened.settings().theme_name.as_deref(), Some("Dracula"));
         assert_eq!(reopened.settings().window_geometry, Some(WindowGeometry { x: 10.0, y: 20.0, width: 900.0, height: 700.0 }));
+        assert_eq!(reopened.settings().chat_layout, ChatLayout::Text);
         assert_eq!(reopened.settings().closing_while_connected, ClosingWhileConnected::KeepRunning);
         assert!(!reopened.settings().show_tray_icon);
     }

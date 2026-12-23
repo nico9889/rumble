@@ -1,6 +1,6 @@
 # WP-R21: a chat made of text, without bubbles
 
-**Status: proposed.** Section 5 has the decisions for the owner. A user asked for it on 2026-12-23.
+**Status: done**, see `STEP_12.2_avatar_crop_and_text_chat.md`. Answers in section 5. A user asked for it on 2026-12-23.
 
 ## 1. How it is today
 
@@ -32,7 +32,9 @@
 2. The setting and the text layout, with tests of width, selection and a change of layout with messages present.
 3. Review with `beautiful-rust:rust-review`, a live check in a light and a dark theme, the log.
 
-## 5. Decisions for the owner
+## 5. Decisions of the owner
+
+**Answers (2026-12-23):** the first of all three.
 
 **D-1. The form of a message in the text layout.**
 1. **(recommended)** One line, as in Mumble and IRC: time, name, and the message right after it. A long message continues below its own
