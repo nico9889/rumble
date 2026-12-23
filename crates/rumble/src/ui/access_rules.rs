@@ -6,27 +6,27 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, AnyElement, App, Context, Entity, Hsla, SharedString, Subscription, Task, Window};
+use gpui::{
+    div, prelude::*, px, size, AnyElement, App, Bounds, Context, Entity, Hsla, SharedString, Subscription, Task, Window, WindowBounds,
+    WindowDecorations, WindowOptions,
+};
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
-use gpui_component::dialog::DialogId;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::spinner::Spinner;
 use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, IndexPath, Selectable, Sizable, WindowExt};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, IndexPath, Root, Selectable, Sizable, TitleBar, WindowExt};
 use mumble_client::permissions::Permissions;
 
 use crate::net::{Access, AccessRules, Group, NetworkBridge, Rule, RulesAnswer, RulesChange, Subject, Token};
 use crate::ui::roster::{AccessRulesArrived, ChannelNews, RegisteredNamesArrived};
 use crate::ui::roster_menu::ROOT_CHANNEL;
+use crate::ui::single_window::SingleWindow;
 use crate::ui::{colors, confirm_discard, RosterView};
 
-const WIDTH: f32 = 820.0;
 const LIST_WIDTH: f32 = 240.0;
-/// Of the lists and of what is beside them, which scroll.
-pub(super) const HEIGHT: f32 = 430.0;
 /// The server drops some messages without a word when they come too quickly.
 const ANSWER_TIME: Duration = Duration::from_secs(5);
 /// How long a name has to stay as it is before the server is asked for it.
@@ -59,24 +59,56 @@ const ON_SERVER: [Description; 5] = [
     (Permissions::RESET_USER_CONTENT, "Remove content", "Remove the comments and avatars of other users."),
 ];
 
-pub(crate) fn open_access_rules(channel_id: u32, roster: Entity<RosterView>, net: Rc<NetworkBridge>, window: &mut Window, cx: &mut App) {
-    let state = roster.read(cx).roster();
-    let (Some(my_session), Some(name)) = (state.my_session, state.channel_display_name(channel_id)) else { return };
-    let title = SharedString::from(format!("Access rules of {name}"));
-    let editor = cx.new(|cx| RulesEditor::new(channel_id, my_session, roster, net, window, cx));
-    let content = editor.clone();
-    let id = window.open_dialog(cx, move |dialog, _window, _cx| {
-        let content = content.clone();
-        dialog
-            .title(title.clone())
-            .w(px(WIDTH))
-            .overlay_closable(false)
-            .child(content.clone())
-            // The fields decide what Enter does.
-            .on_ok(|_, _window, _cx| false)
-            .on_cancel(move |_, window, cx| RulesEditor::may_close(&content, window, cx))
+type RulesWindow = SingleWindow<RulesEditor, Root>;
+
+/// Opens the rules of the channel in the window for them, in place of those of another channel.
+pub(crate) fn open_access_rules(channel_id: u32, roster: Entity<RosterView>, net: Rc<NetworkBridge>, cx: &mut App) {
+    let Some(my_session) = roster.read(cx).roster().my_session else { return };
+    let open = move |cx: &mut App| open_window(channel_id, my_session, roster.clone(), net.clone(), cx);
+    let waiting = open.clone();
+    let is_open = RulesWindow::update_open(cx, |root, window, cx| {
+        window.activate_window();
+        let Ok(editor) = root.view().clone().downcast::<RulesEditor>() else { return };
+        // Not from inside the update of the window's `Root`, which shows the question.
+        window.defer(cx, move |window, cx| {
+            let present = editor.read(cx);
+            if present.channel_id == channel_id && present.my_session == my_session {
+                return;
+            }
+            let replace = move |window: &mut Window, cx: &mut App| {
+                window.remove_window();
+                waiting(cx);
+            };
+            RulesEditor::when_unchanged(&editor, window, cx, replace);
+        });
     });
-    editor.update(cx, |editor, _| editor.id = Some(id));
+    if !is_open {
+        open(cx);
+    }
+}
+
+fn open_window(channel_id: u32, my_session: u32, roster: Entity<RosterView>, net: Rc<NetworkBridge>, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(860.0), px(640.0)), cx);
+    let options = WindowOptions {
+        app_id: Some(crate::app_identity::identifier()),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(680.0), px(440.0))),
+        titlebar: Some(TitleBar::title_bar_options()),
+        window_decorations: Some(WindowDecorations::Client),
+        ..Default::default()
+    };
+    RulesWindow::open(cx, options, move |window, cx| {
+        let editor = cx.new(|cx| RulesEditor::new(channel_id, my_session, roster, net, window, cx));
+        window.set_window_title(&editor.read(cx).title);
+        window.on_window_should_close(cx, {
+            let editor = editor.clone();
+            move |window, cx| {
+                RulesEditor::when_unchanged(&editor, window, cx, |window, _| window.remove_window());
+                false
+            }
+        });
+        cx.new(|cx| Root::new(editor, window, cx))
+    });
 }
 
 /// What the user can choose a rule to be for. The last four are completed in a second field.
@@ -202,7 +234,7 @@ enum Direction {
 }
 
 pub(super) struct RulesEditor {
-    id: Option<DialogId>,
+    title: SharedString,
     channel_id: u32,
     /// The connection the editor was opened in.
     my_session: u32,
@@ -237,7 +269,9 @@ pub(super) struct RulesEditor {
 
 impl RulesEditor {
     fn new(channel_id: u32, my_session: u32, roster: Entity<RosterView>, net: Rc<NetworkBridge>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let users = roster.read(cx).roster().users.values();
+        let state = roster.read(cx).roster();
+        let title = format!("Access rules of {}", state.channel_display_name(channel_id).unwrap_or("the channel")).into();
+        let users = state.users.values();
         let names = users.filter_map(|user| Some((user.user_id?, SharedString::from(user.name.clone())))).collect();
         let new_group = cx.new(|cx| InputState::new(window, cx).placeholder("New group"));
         let new_member = cx.new(|cx| InputState::new(window, cx).placeholder("Registered user"));
@@ -262,7 +296,7 @@ impl RulesEditor {
         ];
         net.request_access_rules(channel_id);
         Self {
-            id: None,
+            title,
             channel_id,
             my_session,
             roster,
@@ -651,19 +685,17 @@ impl RulesEditor {
     }
 
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.id {
-            window.close_dialog_by_id(id, cx);
-        }
+        // Not from inside this update, whose caller may still use the window.
+        window.defer(cx, |window, _| window.remove_window());
     }
 
-    /// Asks before a change is lost.
-    fn may_close(editor: &Entity<Self>, window: &mut Window, cx: &mut App) -> bool {
-        let modified = editor.read(cx).is_modified();
-        if modified {
-            let editor = editor.clone();
-            confirm_discard(window, cx, "Discard your changes?", move |window, cx| editor.update(cx, |editor, cx| editor.close(window, cx)));
+    /// Runs `then` at once if nothing would be lost, else after the user has agreed to that.
+    fn when_unchanged(editor: &Entity<Self>, window: &mut Window, cx: &mut App, then: impl Fn(&mut Window, &mut App) + 'static) {
+        if !editor.read(cx).is_modified() {
+            then(window, cx);
+        } else if !window.has_active_dialog(cx) {
+            confirm_discard(window, cx, "Discard your changes?", then);
         }
-        !modified
     }
 
     fn row_button(&self, row: &Row, cx: &mut Context<Self>) -> Button {
@@ -910,7 +942,10 @@ impl Render for RulesEditor {
             }
             (Some(_), Section::Groups) => self.groups_section(cx).into_any_element(),
         };
-        v_flex()
+        let body = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
             .gap_3()
             .child(
                 h_flex().child(
@@ -925,7 +960,7 @@ impl Render for RulesEditor {
                         .child(Tab::new().label("Groups")),
                 ),
             )
-            .child(div().h(px(HEIGHT)).child(content))
+            .child(div().flex_1().min_h_0().child(content))
             .children(self.others_question(cx))
             .children(problem.map(|problem| div().text_sm().text_color(colors::status_text(cx.theme().danger, cx)).child(problem)))
             .child(
@@ -934,12 +969,8 @@ impl Render for RulesEditor {
                     .gap_2()
                     .child(Button::new("cancel").label("Cancel").on_click(cx.listener(|_, _, window, cx| {
                         let editor = cx.entity();
-                        // Not from inside this entity's own update, which `may_close` reads.
-                        window.defer(cx, move |window, cx| {
-                            if Self::may_close(&editor, window, cx) {
-                                editor.update(cx, |editor, cx| editor.close(window, cx));
-                            }
-                        });
+                        // Not from inside this entity's own update, which `when_unchanged` reads.
+                        window.defer(cx, move |window, cx| Self::when_unchanged(&editor, window, cx, |window, _| window.remove_window()));
                     })))
                     .child(
                         Button::new("save")
@@ -949,7 +980,12 @@ impl Render for RulesEditor {
                             .disabled(!can_save)
                             .on_click(cx.listener(|editor, _, window, cx| editor.save(window, cx))),
                     ),
-            )
+            );
+        let editor = cx.entity();
+        let title_bar = TitleBar::new()
+            .on_close_window(move |_, window, cx| Self::when_unchanged(&editor, window, cx, |window, _| window.remove_window()))
+            .child(div().text_sm().min_w_0().truncate().child(self.title.clone()));
+        v_flex().size_full().child(title_bar).child(body)
     }
 }
 
@@ -1184,5 +1220,47 @@ mod tests {
         let late = editor.read_with(cx, |editor, _| editor.edited());
         answer(&roster, RulesAnswer::Changed(late), cx);
         assert!(!state(&editor, cx).0, "the change was made after all");
+    }
+
+    #[gpui::test]
+    async fn the_rules_have_a_window_which_asks_before_it_loses_changes(cx: &mut gpui::TestAppContext) {
+        let (embedded, roster, main) = editor(cx);
+        let net = embedded.read_with(main, |editor, _| editor.net.clone());
+        let open = |channel_id: u32, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| open_access_rules(channel_id, roster.clone(), net.clone(), cx));
+            cx.run_until_parked();
+            let handle = cx.update(|_, cx| RulesWindow::handle(cx)).expect("the window is open");
+            let root = handle.entity(cx).expect("the window has not closed");
+            let shown = root.read_with(cx, |root, _| root.view().clone().downcast::<RulesEditor>().expect("it shows the editor"));
+            (shown, gpui::VisualTestContext::from_window(handle.into(), cx))
+        };
+        let (first, _) = open(1, main);
+        let (second, _) = open(0, main);
+        assert_eq!(second.read_with(main, |editor, _| editor.channel_id), 0, "nothing was changed: the other channel takes the place");
+        assert_ne!(first, second);
+
+        let (changed, mut window) = open(1, main);
+        answer(&roster, RulesAnswer::Present(rules()), main);
+        changed.update_in(&mut window, |editor, window, cx| editor.add_rule(window, cx));
+        assert_eq!(open(1, main).0, changed, "the same channel");
+        assert_eq!(open(0, main).0, changed, "the user is asked first");
+        assert!(!window.simulate_close(), "nor does the window close");
+        window.run_until_parked();
+        assert!(window.update(|window, cx| window.has_active_dialog(cx)));
+        // The question comes in with an animation.
+        main.executor().advance_clock(Duration::from_secs(1));
+        window.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let discard = window.debug_bounds("dialog-0").expect("the question is shown").bottom_right() - gpui::point(px(50.), px(32.));
+        window.simulate_click(discard, gpui::Modifiers::default());
+        main.run_until_parked();
+        let (other, mut window) = open(0, main);
+        assert_eq!(other.read_with(main, |editor, _| editor.channel_id), 0);
+
+        other.update_in(&mut window, |editor, window, cx| editor.close(window, cx));
+        main.run_until_parked();
+        assert_eq!(main.windows().len(), 1);
     }
 }
