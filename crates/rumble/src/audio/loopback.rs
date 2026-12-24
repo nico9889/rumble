@@ -227,17 +227,13 @@ impl LoopbackController {
     pub fn tick(&mut self, capture: &mut rtrb::Consumer<i16>, playback: &mut rtrb::Producer<f32>, options: LoopbackOptions, output: f32, now: Instant) {
         while self.capture_drain.next_frame(capture, &mut self.frame_scratch) {
             self.dsp.suppress_noise(&mut self.frame_scratch);
-            // Published post-NS, pre-AGC -- same tap point `net::voice::VoicePath::drain_capture` uses
-            // for its own mic meter (see that method's doc): the signal already in hand right here,
-            // before the loss/delay roll below decides whether this frame goes anywhere at all. Computed
-            // over the raw (possibly interleaved) buffer -- same "peak across both channels" simplification
-            // `net::voice::VoicePath::drain_capture` makes for its own meter publish.
-            self.level_stats.set_mic_peak(peak_amplitude(&self.frame_scratch));
-
             let open = match self.voice_activation.as_mut() {
                 Some(activation) => activation.passes(&self.frame_scratch, self.capture_channels, &self.level_stats, now),
                 None => true,
             };
+            self.dsp.remove_noise(&mut self.frame_scratch);
+            // The same place as in `net::voice::VoicePath::drain_capture`; the peak is that of all channels together.
+            self.level_stats.set_mic_peak(peak_amplitude(&self.frame_scratch));
             let ends = self.was_open && !open;
             self.was_open = open;
             if open {

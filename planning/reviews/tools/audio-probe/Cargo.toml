@@ -8,6 +8,7 @@ publish = false
 sonora = { git = "https://github.com/dignifiedquire/sonora", rev = "6f6aaa807d4f35a68ccee6e646254d2b85c11698" }
 sonora-agc2 = { git = "https://github.com/dignifiedquire/sonora", rev = "6f6aaa807d4f35a68ccee6e646254d2b85c11698" }
 sonora-simd = { git = "https://github.com/dignifiedquire/sonora", rev = "6f6aaa807d4f35a68ccee6e646254d2b85c11698" }
+tracing = "0.1"
 serde = { version = "1", features = ["derive"] }
 nnnoiseless = { version = "0.5.2", default-features = false }
 earshot = "2.0.0"

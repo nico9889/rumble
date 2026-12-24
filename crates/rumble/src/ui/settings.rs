@@ -2282,7 +2282,7 @@ fn low_delay_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
 }
 
 const NS_LEVEL_OPTIONS: &[(&str, &str)] =
-    &[("off", "Off"), ("low", "Low"), ("moderate", "Moderate"), ("high", "High"), ("very_high", "Very high")];
+    &[("off", "Off"), ("low", "Low"), ("moderate", "Moderate"), ("high", "High"), ("very_high", "Very high"), ("rnnoise", "RNNoise")];
 
 fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
     let options = NS_LEVEL_OPTIONS.iter().map(|(v, l)| (SharedString::from(*v), SharedString::from(*l))).collect();
@@ -2297,6 +2297,7 @@ fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
                     NsLevel::Moderate => "moderate",
                     NsLevel::High => "high",
                     NsLevel::VeryHigh => "very_high",
+                    NsLevel::RnNoise => "rnnoise",
                 };
                 SharedString::from(key)
             },
@@ -2307,12 +2308,14 @@ fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
                         "low" => NsLevel::Low,
                         "moderate" => NsLevel::Moderate,
                         "very_high" => NsLevel::VeryHigh,
+                        "rnnoise" => NsLevel::RnNoise,
                         _ => NsLevel::High,
                     };
                 });
             },
         ),
     )
+    .description("RNNoise is a neural network. It removes more of a steady noise, and also lowers mouse and keyboard clicks while you speak.")
 }
 
 #[cfg(test)]

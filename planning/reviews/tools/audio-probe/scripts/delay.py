@@ -8,6 +8,6 @@ x.astype('<i2').tofile(f'{S}/dl.raw'); np.ones(300,'u1').tofile(f'{S}/ones.u8')
 def pk(y): 
     e=np.abs(hilbert(y)); return [int(np.argmax(e[FS+k*FS//2-2000:FS+k*FS//2+6000])) for k in range(8)]
 r=np.array(pk(x))
-for s in('nnn','webrtc','aec','ns'):
+for s in('nnn','webrtc','aec','ns','rnnoise','rnnoise-no-aec'):
     subprocess.run([P,'dump',s,f'{S}/dl.raw',f'{S}/dlo.raw'],check=True); y=np.fromfile(f'{S}/dlo.raw','<i2').astype(float); print(s,'delay ms',np.median(np.array(pk(y))-r)/48)
 subprocess.run([P,'gain','20','webrtc',f'{S}/dl.raw',f'{S}/ones.u8',f'{S}/dlo.raw'],check=True); y=np.fromfile(f'{S}/dlo.raw','<i2').astype(float); print('webrtc+agc','delay ms',np.median(np.array(pk(y))-r)/48)

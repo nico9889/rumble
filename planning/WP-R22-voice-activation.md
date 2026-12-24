@@ -12,8 +12,8 @@ librumble and librumble-bot: nothing. The bot has no microphone, and voice activ
 3. **The voice activity listens before the noise suppression**, after echo cancellation and high-pass: two sonora instances instead of one. The high-pass
    also runs without echo cancellation.
 4. **Two frames in a row open the gate, and what was said meanwhile is sent too** (D-2).
-5. **RNNoise as a choice of noise suppression** (D-5), for clicks during speech. Not for now.
-6. **A setting rebuilds only its own stage**, so the gain and the echo canceller keep what they learnt.
+5. **RNNoise as a choice of noise suppression** (D-5), for clicks during speech. Done.
+6. **A setting rebuilds only its own stage**, so the gain and the echo canceller keep what they learnt. Done.
 
 The statements that the review found wrong are corrected with the step that touches them.
 
@@ -50,7 +50,7 @@ code; a live check with the official server; echo with speakers by the owner.
 1. **(recommended)** Yes, as a choice in the settings after steps 1 to 4; whether it becomes the default is decided after listening to it.
 2. No: clicks during speech stay.
 
-**Answer (2026-12-24): not for now**, more analysis first. D-2 to D-4 are open.
+**Answer (2026-12-24): 1**, after a first "not for now"; also for a clean sound without the automatic gain. D-2 to D-4 are open.
 
 **Also looked at: `reuse-rs` 0.4.0** (NVIDIA RE-USE, asked by the owner on 2026-12-24): no. It only suppresses noise, so sonora would stay for echo,
 gain and voice activity. Its README gives 8.4 to 14.7 ms for each 20 ms at 16 kHz on an Apple M3, 21.4 ms with 8 layers without Apple's library, and
@@ -79,3 +79,36 @@ travels through the case. Next: a real recording of taps and of dragging on a to
 transmission everything is heard as before. The first screen that shows it is "Enable loopback" on the "Voice" page; the audio wizard uses the same test.
 1052 tests pass. Live, with 12 synthetic clicks in 6 seconds: 12 are heard with continuous transmission, 2 with voice activation.
 Not done yet from step 1: the meter does not show whether something is sent, and keeps its last value when nothing feeds it.
+
+**A setting no longer restarts the rest (2026-12-24).** The owner heard the noise come back for a moment when they changed the maximum gain with the gain
+switched off. `DspStage::update` rebuilds the noise suppressor (which holds the echo canceller) only for echo cancellation and its level, and the gain
+only for its own two settings; `VoiceActivation::update` only moves the threshold.
+
+**RNNoise (2026-12-24).** "Noise suppression" has the choice "RNNoise"; "High" stays the default. The order is echo cancellation and `sonora`'s
+suppression "Moderate", transmit decision, RNNoise, gain. One state for each channel. Ten new crates, all pure Rust: `nnnoiseless`, `easyfft`, `rustfft`,
+`realfft` and what they need.
+
+Measured with `planning/reviews/tools/audio-probe`, `scripts/chains.py`, with the recordings of the review and an artificial hiss, all with echo cancellation:
+
+| | "High" | RNNoise alone | "Moderate", then RNNoise (chosen) |
+| --- | --- | --- | --- |
+| Pink noise of -50 dBFS, after 2 and 13 s | -69, -69 | -84, -99 | -99, -100 |
+| Fan of -44 dBFS | -61, -62 | -99, -100 | -98, -100 |
+| Hiss of -60 dBFS | -79, -79 | -65, -64 | -97, -100 |
+| Hiss of -50 dBFS | -69, -69 | -54, -54 | -81, -85 |
+| Hiss of -45 dBFS | -64, -64 | -50, -49 | -61, -61 |
+| Mouse click during speech, median | 1.8 dB less | 6.2 dB less | 6.0 dB less |
+| Key during speech, median | 0.9 dB less | 3.2 dB less | 3.0 dB less |
+| Tap (synthetic) and knock during speech | 0.2 and 4.3 dB less | 0.1 and 4.3 dB less | 0.2 and 4.4 dB less |
+| Frames of a quiet voice lowered by more than 6 dB | 8.4 % | 1.8 % | 6.7 % |
+| The same with a fan 10 dB below the voice | 37 % | 22 % | 35 % |
+
+RNNoise alone spares the voice more, but leaves the hiss of an amplifier almost as it is, which is what a microphone turned up without automatic gain
+brings. "Low" in front is in between (hiss of -50 dBFS: -61). The choice does nothing for taps on the case. It adds 10 ms of delay to "High".
+
+**Why the decision comes before RNNoise.** With the threshold of 0.5, clicks of the mouse at -6, -18 and -30 dBFS open the gate in 60, 48 and 14 % of the
+cases behind RNNoise alone; before it, in 21, 3 and 3 % without `sonora`'s suppression and in 24, 13 and 5 % with "High", as today. A fan 10 dB below the
+voice kept the gate open for 28 % of the pauses behind RNNoise, 1.6 % before it. This is also a further argument for step 3.
+
+**Version in the Settings window (2026-12-24).** The list of the pages ran under the version in a low window, because the sidebar throws away the padding
+that was to keep the space free. It is a border now.

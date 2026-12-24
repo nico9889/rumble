@@ -7,6 +7,10 @@ mod audio {
     pub const FRAME_MS: u64 = 20;
     pub const FRAME_SAMPLES: usize = 960;
     pub const SAMPLES_PER_10MS: usize = 480;
+    #[path = "../../../../../../crates/rumble/src/audio/convert.rs"]
+    pub mod convert;
+    #[path = "../../../../../../crates/rumble/src/audio/meter.rs"]
+    pub mod meter;
     #[path = "../../../../../../crates/rumble/src/audio/dsp.rs"]
     pub mod dsp;
     #[path = "../../../../../../crates/rumble/src/audio/vad.rs"]
@@ -95,11 +99,52 @@ fn trace(input: &str, out: &str) -> Res<()> {
     fs::write(out, rows.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
     Ok(())
 }
+/// The candidates for RNNoise in the product: which signal it gets, and which one the voice activity gets.
+/// Writes the audio of the chains to `OUT.<chain>.raw` and one row of f32 for each 10 ms to `OUT.f32`: rms, peak and voice
+/// activity of the input and of each chain, then RNNoise's own probability.
+fn chains(input: &str, out: &str) -> Res<()> {
+    let pcm = read(input)?;
+    let stage = |level| DspStage::new(48_000, true, level, false, 0.0);
+    let (mut aec, mut high) = (stage(NsLevel::Off), stage(NsLevel::High));
+    let mut product = stage(NsLevel::RnNoise); // "both"
+    let mut low = stage(NsLevel::Low);
+    let (mut own_state, mut after_low) = (nnnoiseless::DenoiseState::new(), nnnoiseless::DenoiseState::new());
+    let names = ["in", "aec", "high", "rnn", "low+rnn", "both", "low"];
+    let mut audio: Vec<Vec<i16>> = vec![Vec::new(); names.len()];
+    let mut vads: Vec<_> = names.iter().map(|_| vad()).collect();
+    let mut rows: Vec<f32> = Vec::new();
+    for f in pcm.as_chunks::<960>().0 {
+        let (a, h) = (denoise(&mut aec, f), denoise(&mut high, f));
+        let mut n = denoise(&mut product, f);
+        product.remove_noise(&mut n);
+        let l = denoise(&mut low, f);
+        for i in 0..2 {
+            let r = i * H..(i + 1) * H;
+            let (rnn, own) = nnn(&mut own_state, &a[r.clone()]);
+            let (behind_low, _) = nnn(&mut after_low, &l[r.clone()]);
+            for (k, x) in [&f[r.clone()], &a[r.clone()], &h[r.clone()], &rnn[..], &behind_low[..], &n[r.clone()], &l[r.clone()]].into_iter().enumerate() {
+                rows.extend([rms_db(x), peak_db(x), p10(&mut vads[k], x)]);
+                audio[k].extend_from_slice(x);
+            }
+            rows.push(own);
+        }
+    }
+    for (name, x) in names.iter().zip(&audio) {
+        fs::write(format!("{out}.{name}.raw"), x.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>())?;
+    }
+    fs::write(format!("{out}.f32"), rows.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    Ok(())
+}
 /// The denoised audio alone, and the time each stage takes for 10 ms.
 fn dump(stage: &str, input: &str, out: &str) -> Res<()> {
     let pcm = read(input)?;
     let mut st = nnnoiseless::DenoiseState::new();
-    let mut d = DspStage::new(48_000, stage == "webrtc" || stage == "aec", if stage == "aec" { NsLevel::Off } else { NsLevel::High }, false, 0.0);
+    let level = match stage {
+        "aec" => NsLevel::Off,
+        "rnnoise" | "rnnoise-no-aec" => NsLevel::RnNoise,
+        _ => NsLevel::High,
+    };
+    let mut d = DspStage::new(48_000, matches!(stage, "webrtc" | "aec" | "rnnoise"), level, false, 0.0);
     let (mut v, mut ear) = (vad(), Ear::default());
     let mut o: Vec<i16> = Vec::with_capacity(pcm.len());
     let start = std::time::Instant::now();
@@ -107,6 +152,11 @@ fn dump(stage: &str, input: &str, out: &str) -> Res<()> {
         match stage {
             "nnn" => for h in f.as_chunks::<H>().0 { o.extend(nnn(&mut st, h).0) },
             "webrtc" | "aec" | "ns" => o.extend(denoise(&mut d, f)),
+            "rnnoise" | "rnnoise-no-aec" => {
+                let mut v = denoise(&mut d, f);
+                d.remove_noise(&mut v);
+                o.extend(v);
+            }
             "vad" => for h in f.as_chunks::<H>().0 { o.push((p10(&mut v, h) * 100.0) as i16) },
             "ear" => for h in f.as_chunks::<H>().0 { o.push((ear.feed(h) * 100.0) as i16) },
             _ => return Err("stage?".into()),
@@ -164,9 +214,10 @@ fn main() -> Res<()> {
     let a: Vec<String> = env::args().skip(1).collect();
     match a.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["trace", i, o] => trace(i, o),
+        ["chains", i, o] => chains(i, o),
         ["agc-start", g, i, m, o] => agc_start(g.parse()?, i, m, o),
         ["dump", s, i, o] => dump(s, i, o),
         ["gain", db, den, i, m, o] => gain(db.parse()?, den, i, m, o),
-        _ => Err("usage: trace IN OUT | dump (nnn|webrtc|aec|ns|vad|ear) IN OUT | agc-start DB IN OPEN OUT | gain MAX_DB (webrtc|nnn) IN OPEN OUT".into()),
+        _ => Err("usage: trace IN OUT | chains IN OUT | dump (nnn|webrtc|aec|ns|rnnoise|rnnoise-no-aec|vad|ear) IN OUT | agc-start DB IN OPEN OUT | gain MAX_DB (webrtc|nnn) IN OPEN OUT".into()),
     }
 }
