@@ -12,11 +12,11 @@ use crate::net::reconnect::DisconnectCause;
 use crate::net::server_trust::TrustDecision;
 use crate::net::server_watch;
 use crate::net::start::{AudioHandles, Carried, ConnectParams, StartChoices};
-use crate::net::voice::{TransmitMode, TransportStart, VoiceOptions};
+use crate::net::voice::{TransportStart, VoiceOptions};
 
 /// Translates the live `VoiceOptions` into the `audio::`-only primitives `audio::loopback::
 /// LoopbackController` needs (STEP 7.6, Bug 4 fix) — the one place that's allowed to know about both
-/// `net::voice::TransmitMode` and `audio::loopback::LoopbackDspOptions`, since `audio::loopback` itself
+/// `net::voice::VoiceOptions` and `audio::loopback::LoopbackDspOptions`, since `audio::loopback` itself
 /// stays deliberately free of any `net::` dependency (see that module's own doc).
 fn loopback_dsp_options(voice_options: &VoiceOptions) -> LoopbackDspOptions {
     LoopbackDspOptions {
@@ -24,7 +24,7 @@ fn loopback_dsp_options(voice_options: &VoiceOptions) -> LoopbackDspOptions {
         ns_level: voice_options.ns_level,
         agc_enabled: voice_options.agc_enabled,
         agc_max_gain_db: voice_options.agc_max_gain_db,
-        voice_activation_enabled: matches!(voice_options.transmit_mode, TransmitMode::Voice),
+        voice_activation_threshold: voice_options.voice_activation_threshold(),
     }
 }
 

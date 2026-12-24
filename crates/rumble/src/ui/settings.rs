@@ -1515,7 +1515,7 @@ fn loopback_test_group(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingGroup 
                     },
                 ),
             )
-            .description("Hear your own microphone through this device's speakers instead of sending it anywhere. While on, it replaces sending to a server."),
+            .description("Hear your own microphone through this device's speakers instead of sending it anywhere. While on, it replaces sending to a server. With voice activation, you hear only what it lets through."),
         )
         .item(
             SettingItem::new(
