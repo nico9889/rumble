@@ -2,6 +2,8 @@
 //! `ui::chat`'s inline thumbnail and `ui::image_viewer`'s fullscreen view, via
 //! [`context_menu_items`], so right-clicking an image behaves identically in either spot.
 
+use std::path::{Path, PathBuf};
+
 use gpui::{AnyWindowHandle, App};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::{Icon, IconName};
@@ -29,17 +31,26 @@ pub(crate) fn context_menu_items(menu: PopupMenu, image: &ChatImage, report_in: 
 /// Pictures directory (`data:` images arrive with no filename of their own). A problem is shown in a dialog of
 /// `report_in`, which must be a window that has dialogs: the image viewer has none.
 pub(crate) fn save_image(image: ChatImage, report_in: AnyWindowHandle, cx: &mut App) {
-    let start_dir = directories::UserDirs::new()
-        .and_then(|dirs| dirs.picture_dir().map(|p| p.to_path_buf()))
-        .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
-        .unwrap_or_default();
-    let suggested_name = format!("image.{}", image.mime.extension());
+    let pictures = directories::UserDirs::new().and_then(|dirs| dirs.picture_dir().map(Path::to_path_buf));
+    save_file(image.bytes().to_vec(), format!("image.{}", image.mime.extension()), pictures, "Unable to save the image", report_in, cx);
+}
 
+/// Lets the user choose where to write `contents`, starting in `folder` or in their home folder. A problem is shown under
+/// `problem_title` in a dialog of `report_in`, which must be a window that has dialogs.
+pub(crate) fn save_file(
+    contents: Vec<u8>,
+    suggested_name: String,
+    folder: Option<PathBuf>,
+    problem_title: &'static str,
+    report_in: AnyWindowHandle,
+    cx: &mut App,
+) {
+    let start_dir = folder.or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf())).unwrap_or_default();
     let rx = cx.prompt_for_new_path(&start_dir, Some(&suggested_name));
     cx.spawn(async move |cx| {
         let problem = match rx.await {
             Ok(Ok(Some(path))) => {
-                let written = cx.background_executor().spawn(async move { std::fs::write(&path, image.bytes()) }).await;
+                let written = cx.background_executor().spawn(async move { std::fs::write(&path, contents) }).await;
                 written.err().map(|e| format!("Unable to write the file: {e}."))
             }
             Ok(Err(e)) => Some(format!("Unable to open the file chooser: {e}.")),
@@ -47,12 +58,12 @@ pub(crate) fn save_image(image: ChatImage, report_in: AnyWindowHandle, cx: &mut 
             Ok(Ok(None)) | Err(_) => None,
         };
         let Some(problem) = problem else { return };
-        tracing::warn!("failed to save an image: {problem}");
+        tracing::warn!("{problem_title}: {problem}");
         // The window may be gone by now.
         let _ = report_in.update(cx, |_, window, cx| {
             // The image viewer may be in front of it.
             window.activate_window();
-            report(window, cx, "Unable to save the image", problem);
+            report(window, cx, problem_title, problem);
         });
     })
     .detach();

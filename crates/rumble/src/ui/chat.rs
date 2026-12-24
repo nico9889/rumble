@@ -21,8 +21,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     accesskit, actions, canvas, div, img, list, point, prelude::*, px, quad, relative, App, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Edges,
@@ -34,6 +35,7 @@ use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, WindowExt};
 
 use mumble_client::mumble_proto::tcp::TextMessage;
@@ -42,7 +44,7 @@ use crate::chat::rich_text::HtmlLength;
 use crate::chat::{sanitize, Block, Document, Image as ChatImage, Inline, List, TextRun as ChatTextRun};
 use crate::net::NetworkBridge;
 use crate::sound::SoundEvent;
-use crate::state::{format_timestamp, ChatLayout, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, Roster, RowKind, SettingsStore, TooLong};
+use crate::state::{format_date_and_time, format_timestamp, ChatLayout, ChatLog, ChatMessage, LinkWarningPreference, MessageScope, Roster, RowKind, SettingsStore, TooLong};
 use crate::ui::colors;
 use crate::ui::decoded_images::DecodedImages;
 use crate::ui::image_actions;
@@ -981,6 +983,12 @@ impl ChatView {
         Some(format_message_line(message, self.roster.read(cx).roster(), &message.document.to_plain_text()))
     }
 
+    /// The whole log as text, for a file: a line per message or notice, with the date.
+    fn transcript(&self, cx: &App) -> String {
+        let roster = self.roster.read(cx).roster();
+        self.log.messages.iter().map(|message| transcript_line(message, roster) + "\n").collect()
+    }
+
     /// The nodes of all messages for screen readers, as children of the log's node: one per message, named "Alice, 12:03:
     /// text". They cannot come from the drawn rows: a message would be missing while it is out of view, and be announced
     /// as new when it comes back. A new message is announced by its name, because the log is a live region; the user's own
@@ -1153,11 +1161,13 @@ impl Render for ChatView {
                             .context_menu({
                                 let view = view.clone();
                                 move |menu, _window, cx| {
+                                    let nothing_to_export = view.read(cx).log.messages.is_empty();
                                     let clicked_message = view.update(cx, |view, cx| {
                                         view.take_right_clicked_message().and_then(|id| view.format_message_for_clipboard(id, cx))
                                     });
                                     let view_for_copy = view.clone();
                                     let view_for_select_all = view.clone();
+                                    let view_for_export = view.clone();
                                     let view_for_clear = view.clone();
                                     let menu = if let Some(message_text) = clicked_message {
                                         menu.item(PopupMenuItem::new("Copy message").icon(IconName::Copy).on_click(move |_, _window, cx| {
@@ -1177,6 +1187,18 @@ impl Render for ChatView {
                                         });
                                     }))
                                     .separator()
+                                    .item(
+                                        PopupMenuItem::new("Export chat…")
+                                            .icon(Icon::empty().path("icons/rumble/download.svg"))
+                                            .disabled(nothing_to_export)
+                                            .on_click(move |_, window, cx| {
+                                                let text = view_for_export.read(cx).transcript(cx);
+                                                let name = format!("chat {}.txt", format_date_and_time(SystemTime::now()).replace(':', "-"));
+                                                let documents = directories::UserDirs::new().and_then(|dirs| dirs.document_dir().map(Path::to_path_buf));
+                                                let problem = "Unable to export the chat";
+                                                image_actions::save_file(text.into_bytes(), name, documents, problem, window.window_handle(), cx);
+                                            }),
+                                    )
                                     .item(PopupMenuItem::new("Clear").icon(IconName::Delete).on_click(move |_, _window, cx| {
                                         view_for_clear.update(cx, |view, cx| view.clear_log(cx));
                                     }))
@@ -1273,10 +1295,23 @@ fn message_channel_suffix(message: &ChatMessage, roster: &Roster) -> Option<Stri
 /// `ChatView::format_message_for_clipboard` (the per-message "Copy message" item), so the two copy
 /// paths can't drift on how a message's header is assembled.
 fn format_message_line(message: &ChatMessage, roster: &Roster, body: &str) -> String {
-    let header = message_sender_header(message, roster);
-    let channel_suffix = message_channel_suffix(message, roster).unwrap_or_default();
-    let timestamp = format_timestamp(message.timestamp);
-    format!("[{timestamp}] {header}{channel_suffix}: {body}")
+    format!("[{}] {}: {body}", format_timestamp(message.timestamp), sender_and_channel(message, roster))
+}
+
+/// A message or a notice in the exported chat: "[2026-12-24 01:29:03] Alice (to #Lobby): text".
+fn transcript_line(message: &ChatMessage, roster: &Roster) -> String {
+    let (time, body) = (format_date_and_time(message.timestamp), message.document.to_plain_text());
+    let body = body.trim();
+    if message.is_system {
+        format!("[{time}] {body}")
+    } else {
+        format!("[{time}] {}: {body}", sender_and_channel(message, roster))
+    }
+}
+
+/// "Alice (to #Lobby)".
+fn sender_and_channel(message: &ChatMessage, roster: &Roster) -> String {
+    message_sender_header(message, roster) + &message_channel_suffix(message, roster).unwrap_or_default()
 }
 
 /// F07 (STEP 9.8): what a screen reader says for one message: "Alice, 12:03: text", "To Bob, 12:03: text",
@@ -1289,9 +1324,7 @@ fn message_accessible_name(message: &ChatMessage, roster: &Roster) -> String {
     if message.is_system {
         return format!("{time}: {body}");
     }
-    let header = message_sender_header(message, roster);
-    let channel_suffix = message_channel_suffix(message, roster).unwrap_or_default();
-    format!("{header}{channel_suffix}, {time}: {body}")
+    format!("{}, {time}: {body}", sender_and_channel(message, roster))
 }
 
 /// What both layouts show of a message beside its text and time.
@@ -1324,7 +1357,7 @@ fn message_head(
     // STEP 5.5: clicking the header name selects `click_target` in the roster tree, mirroring the
     // original's `clientid:` log links (`Log::formatClientUser`) — only wired when a session is
     // actually known, which system/server messages never have.
-    let sender_name_el = div().font_weight(FontWeight::BOLD).text_color(sender_color).child(header_text);
+    let sender_name_el = div().min_w_0().truncate().font_weight(FontWeight::BOLD).text_color(sender_color).child(header_text);
     let sender_name_el = match click_target {
         Some(target) => {
             let roster_entity = roster_entity.clone();
@@ -1357,6 +1390,10 @@ fn message_head(
         Some(
             div()
                 .id(("chat-channel-badge", id))
+                .min_w_0()
+                // In a narrow chat the channel gives way before the name.
+                .flex_shrink(1000.)
+                .truncate()
                 .cursor_pointer()
                 .text_xs()
                 .text_color(muted_fg)
@@ -1457,6 +1494,8 @@ fn render_message(
 
     let MessageHead { sender: sender_name_el, channel: channel_badge } = message_head(message, id, sender_color, look.muted_fg, roster_entity, roster);
 
+    let whole_header = SharedString::from(format!("{}, {}", sender_and_channel(message, roster), format_date_and_time(message.timestamp)));
+
     // Bugfix: per-message "Copy message" — always copies this message's own text regardless of any
     // active drag-selection, unlike the log's own container-level "Copy" (still there for Select
     // All/Clear, see `ChatView::render`'s doc), which only ever worked when text was already
@@ -1488,11 +1527,15 @@ fn render_message(
                 .gap_1()
                 .child(
                     h_flex()
+                        .id(("chat-header", id))
+                        .debug_selector(move || format!("chat-header-{id}"))
                         .w_full()
                         .justify_between()
                         .gap_2()
-                        .child(h_flex().gap_1().items_center().child(sender_name_el).children(channel_badge))
-                        .child(div().text_xs().text_color(look.muted_fg).child(format_timestamp(message.timestamp))),
+                        // What a narrow bubble cuts off, and the day.
+                        .tooltip(move |window, cx| Tooltip::new(whole_header.clone()).build(window, cx))
+                        .child(h_flex().min_w_0().gap_1().items_center().child(sender_name_el).children(channel_badge))
+                        .child(div().debug_selector(move || format!("chat-time-{id}")).flex_none().text_xs().text_color(look.muted_fg).child(format_timestamp(message.timestamp))),
                 )
                 .child(render_document(rows, &message.document, base_style, look)),
         );
@@ -2558,6 +2601,45 @@ mod tests {
             roster.apply_user_state(&UserState { session: Some(session), name: Some(name.into()), ..Default::default() });
         }
         roster
+    }
+
+    #[test]
+    fn the_transcript_has_the_date_and_the_notices() {
+        let instant = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let time = format_date_and_time(instant);
+        let mut message = test_message(MessageScope::Channel, false, Some("Alice"), Some(1), None, Some(3));
+        message.timestamp = instant;
+        message.document = sanitize("hello<br>you");
+        assert_eq!(transcript_line(&message, &known(None, Some((3, "Lobby")))), format!("[{time}] Alice (to #Lobby): hello\nyou"));
+        message.is_system = true;
+        assert_eq!(transcript_line(&message, &Roster::default()), format!("[{time}] hello\nyou"));
+    }
+
+    /// The header used to go past the edge of the bubble.
+    #[gpui::test]
+    async fn the_header_stays_in_a_narrow_bubble(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let net = Rc::new(NetworkBridge::spawn(None, VoiceOptions { aec_enabled: false, ..Default::default() }, None).0);
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let roster = cx.new(|cx| {
+                let mut view = RosterView::new(net.clone(), Rc::new(None), false, false, cx);
+                *view.roster_mut() = known(None, Some((3, "A channel with a long name")));
+                view
+            });
+            let chat = cx.new(|cx| {
+                let mut chat = ChatView::new(window, cx, net.clone(), roster);
+                chat.log.push(test_message(MessageScope::Channel, false, Some("Alice"), Some(1), None, Some(3)));
+                chat
+            });
+            Root::new(chat, window, cx)
+        });
+        for width in [1200., 400., 240.] {
+            cx.simulate_resize(gpui::size(px(width), px(400.)));
+            cx.run_until_parked();
+            let bubble = cx.debug_bounds("chat-bubble-0").expect("the message is shown");
+            let time = cx.debug_bounds("chat-time-0").expect("its time is shown");
+            assert!(time.right() <= bubble.right() && time.left() > bubble.left(), "{time:?} in {bubble:?} at {width}");
+        }
     }
 
     // -- message_accessible_name (F07, STEP 9.8) ---------------------------------------------------------

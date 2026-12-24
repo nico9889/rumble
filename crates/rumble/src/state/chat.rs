@@ -250,6 +250,12 @@ pub fn format_timestamp(instant: SystemTime) -> String {
     datetime.format("%H:%M").to_string()
 }
 
+/// The date and the time of day, for texts that are read on another day.
+pub fn format_date_and_time(instant: SystemTime) -> String {
+    let datetime: chrono::DateTime<chrono::Local> = instant.into();
+    datetime.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
 /// What a missing permission would have allowed, to continue "You may not".
 fn permission_action(permission: u32) -> Option<&'static str> {
     const ACTIONS: [(Permissions, &str); 17] = [
