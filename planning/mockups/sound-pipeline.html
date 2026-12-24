@@ -15,30 +15,29 @@ svg{display:block}.v{fill:var(--voice)}.n{fill:var(--muted)}.out{fill:none;strok
 .name{font-weight:500}.what{color:var(--muted);display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .tag{font-size:12px;line-height:18px;padding:0 7px;border-radius:5px;background:var(--soft);color:var(--fg)}
 .ms{color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}.ms.on{color:var(--fg)}
-/* A: rows */
-.rows .st{display:grid;grid-template-columns:132px minmax(0,1fr) auto;gap:14px;align-items:center;padding-bottom:16px;position:relative}
-.rows .st:not(:last-child)::after{content:"";position:absolute;left:66px;bottom:0;height:16px;width:1px;background:var(--muted);opacity:.6}
-.pic{border:1px solid var(--border);border-radius:8px;padding:5px;background:var(--side)}
-.rows .st:last-child{padding-bottom:0}
-/* B: strip */
-.strip{display:flex;align-items:flex-start}.strip .st{flex:1 1 0;min-width:0;display:grid;gap:6px;position:relative;padding-right:18px}
-.strip .st:last-child{padding-right:0}.strip .st:not(:last-child)::after{content:"";position:absolute;right:0;top:29px;width:18px;height:1px;background:var(--muted);opacity:.6}
-.strip .pic svg{width:100%;height:auto}
-.sum{margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
-.leg{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px;align-items:center}.leg span{display:flex;gap:5px;align-items:center}
-.scroll{overflow-x:auto}
+.strip{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));column-gap:10px}
+.st{appearance:none;border:0;background:none;padding:0;font:inherit;color:inherit;text-align:center;cursor:pointer;min-width:0;position:relative}
+.st:not(:last-child)::after{content:"";position:absolute;left:100%;top:var(--mid);width:10px;height:1px;background:var(--muted);opacity:.6}
+.pic{border:1px solid var(--border);border-radius:8px;padding:4px;background:var(--side)}.pic svg{width:100%;height:auto;max-height:52px}
+.st.sel .pic{border-color:var(--fg)}.st.live .pic{border-color:var(--voice);box-shadow:0 0 0 1px var(--voice)}
+.st:focus-visible{outline:2px solid var(--voice);outline-offset:3px;border-radius:8px}
+.lab{font-size:12px;margin-top:3px;white-space:nowrap}.ms{font-size:12px;line-height:16px;color:var(--muted);min-height:16px}.off .lab{color:var(--muted)}
+.det{margin-top:10px;display:flex;gap:4px 8px;flex-wrap:wrap;align-items:center;min-height:48px;align-content:start}.det .d{color:var(--muted);flex-basis:100%}
+.sum{margin-top:6px;display:flex;justify-content:space-between;gap:4px 16px;flex-wrap:wrap;font-size:12px}
+.leg{display:flex;gap:12px;color:var(--muted)}.leg span{display:flex;gap:4px;align-items:center}
+.next{margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:space-between;color:var(--muted)}
 </style></head><body>
 <div class="mock" id="ctl"></div>
 <main>
-<section style="--w:720px"><h2>A. Righe (consigliata): funziona anche nella finestra stretta</h2><div class="win"><h3>Audio processing</h3><div class="rows" data-p></div><div class="sum" data-s></div></div></section>
-<section style="--w:1040px"><h2>B. Striscia: più simile a un percorso, ma richiede una finestra larga</h2><div class="win scroll"><div style="min-width:780px"><h3>Audio processing</h3><div class="strip" data-p></div><div class="sum" data-s></div></div></div></section>
+<section style="--w:470px;--mid:22px"><h2>Finestra predefinita</h2><div class="win"><h3>Audio processing</h3><div class="strip" data-p></div><div class="det" data-d></div><div class="sum" data-s></div><div class="next"><span>Echo cancellation</span><span>(le impostazioni di oggi)</span></div></div></section>
+<section style="--w:900px;--mid:31px"><h2>Finestra larga</h2><div class="win"><h3>Audio processing</h3><div class="strip" data-p></div><div class="det" data-d></div><div class="sum" data-s></div><div class="next"><span>Echo cancellation</span><span>(le impostazioni di oggi)</span></div></div></section>
 </main>
 <script>
 const C={aec:['Echo cancellation',{on:'On',off:'Off'}],filter:['Noise suppression',{RNNoise:'RNNoise',Standard:'Standard',Off:'Off'}],level:['Suppression strength',{Moderate:'Moderate',Low:'Low',High:'High','Very high':'Very high'}],
-mode:['Mode',{'Voice activation':'Voice activation','Push-to-talk':'Push-to-talk',Continuous:'Continuous'}],agc:['Automatic gain control',{on:'On',off:'Off'}],theme:['Tema del mock',{light:'Chiaro',dark:'Scuro'}],w:['Larghezza di A',{720:'Larga',470:'Finestra predefinita'}]};
-const s={};const ctl=document.getElementById('ctl');
-for(const [k,[l,o]] of Object.entries(C)){s[k]=Object.keys(o).includes('on')?'on':Object.keys(o)[0];if(k=='w')s[k]='720';if(k=='filter')s[k]='RNNoise';if(k=='level')s[k]='Moderate';
-const e=document.createElement('label');e.textContent=l;const x=document.createElement('select');for(const[v,t]of Object.entries(o))x.add(new Option(t,v));x.value=s[k];x.onchange=()=>{s[k]=x.value;draw()};e.append(x);ctl.append(e)}
+mode:['Mode',{'Voice activation':'Voice activation','Push-to-talk':'Push-to-talk',Continuous:'Continuous'}],agc:['Automatic gain control',{on:'On',off:'Off'}],theme:['Tema del mock',{light:'Chiaro',dark:'Scuro'}],live:['Prova: che cosa succede',{no:'Niente',voice:'Stai parlando'}]};
+const OF={aec:1,filter:2,level:2,mode:3,agc:4};let sel=2;const s={};const ctl=document.getElementById('ctl');
+for(const [k,[l,o]] of Object.entries(C)){s[k]=Object.keys(o).includes('on')?'on':Object.keys(o)[0];if(k=='filter')s[k]='RNNoise';if(k=='level')s[k]='Moderate';
+const e=document.createElement('label');e.textContent=l;const x=document.createElement('select');for(const[v,t]of Object.entries(o))x.add(new Option(t,v));x.value=s[k];x.onchange=()=>{s[k]=x.value;if(k in OF)sel=OF[k];draw()};e.append(x);ctl.append(e)}
 // 24 slots: what the microphone hears
 const voice={4:.3,5:.6,6:.85,7:.7,8:.45,9:.22,14:.35,15:.7,16:.55,18:.62,19:.4,20:.2},echo={10:.42,11:.5,12:.3},click={17:.95};
 const floor=i=>.13+.05*((i*7)%3);
@@ -47,22 +46,23 @@ const bar=(i,h,c)=>h>0.01?`<rect class="${c}" x="${i*5+1}" y="${(24-h*21).toFixe
 const svg=(b,label)=>`<svg viewBox="0 0 120 48" width="120" height="48" role="img" aria-label="${label}">${b}</svg>`;
 function change(from,f){let out='';const to=from.map((b,i)=>{const h=f(b,i);if(h<b.h-.02)out+=bar(i,b.h,'out');return{...b,h}});return[to,out+to.map((b,i)=>bar(i,b.h,b.k)).join('')]}
 function stages(){let x=base(),d,r=[];
- r.push({name:'Microphone',what:'What the microphone hears',svg:svg(x.map((b,i)=>bar(i,b.h,b.k)).join(''),'Voice with noise'),ms:null});
+ r.push({name:'Microphone',lab:'Microphone',desc:'What your microphone hears',tags:[],svg:svg(x.map((b,i)=>bar(i,b.h,b.k)).join(''),'Voice with noise'),ms:null});
  const aec=s.aec=='on';[x,d]=change(x,b=>aec&&b.t=='echo'?floor(1)*.9:b.h);if(aec)x=x.map(b=>b.t=='echo'?{...b,t:'floor'}:b);
- r.push({name:'Echo cancellation',what:aec?'Removes what your speakers play':'Off',off:!aec,ms:aec?9:0,svg:svg(d,'Echo cancellation')});
+ r.push({name:'Echo cancellation',lab:'Echo',desc:'Removes what your speakers play',tags:[aec?'On':'Off'],off:!aec,ms:aec?9:0,svg:svg(d,'Echo cancellation')});
  const f=s.filter,k={Low:.6,Moderate:.38,High:.2,'Very high':.08}[s.level],rn=f=='RNNoise';
  [x,d]=change(x,b=>f=='Off'||b.k=='v'?b.h:b.t=='floor'?(rn?0:b.h*k):b.t=='click'?(rn?.45:.8):b.h*(rn?.4:.75));
- r.push({name:'Noise suppression',what:f,tag:f=='Off'?null:s.level,off:f=='Off',ms:f=='Off'?0:rn?15:aec?6:7,svg:svg(d,'Noise suppression')});
+ r.push({name:'Noise suppression',lab:'Noise',desc:f=='RNNoise'?'Removes steady noise and lowers clicks':'Removes steady noise',tags:f=='Off'?['Off']:[f,s.level],off:f=='Off',ms:f=='Off'?0:rn?15:aec?6:7,svg:svg(d,'Noise suppression')});
  const m=s.mode,pass=i=>m=='Continuous'||(i>=4&&i<=(m=='Voice activation'?22:20));
  let ex=m=='Voice activation'?'<line class="line" x1="0" x2="120" y1="12" y2="12"/>':m=='Push-to-talk'?'<rect class="key" x="20" y="45" width="85" height="2.4" rx="1.2"/>':'';
- [x,d]=change(x,(b,i)=>pass(i)?b.h:0);r.push({name:'Transmission',what:m,ms:0,svg:svg(d+ex,'Transmission')});
+ [x,d]=change(x,(b,i)=>pass(i)?b.h:0);r.push({name:'Transmission',lab:'Transmission',desc:{'Voice activation':'Sends only while you speak','Push-to-talk':'Sends only while you hold the key',Continuous:'Sends everything'}[m],tags:[m],ms:0,svg:svg(d+ex,'Transmission')});
  const a=s.agc=='on',old=x;d=(a?x.map((b,i)=>bar(i,Math.min(1,b.h*1.45),b.k=='v'?'g':'n')).join(''):'')+old.map((b,i)=>bar(i,b.h,b.k)).join('');
- r.push({name:'Automatic gain control',what:a?'Evens out your volume':'Off',tag:a?'Up to 50 dB':null,off:!a,ms:0,svg:svg(d,'Gain')});return r}
-function draw(){document.body.className=s.theme=='dark'?'dark':'';document.querySelector('section').style.setProperty('--w',s.w+'px');const r=stages(),sum=r.reduce((t,x)=>t+(x.ms||0),0);
- const ms=x=>x.ms===null||x.off?'':x.ms?`<div class="ms on">Adds ${x.ms} ms</div>`:'<div class="ms">No delay</div>';
- const h=r.map(x=>`<div class="st${x.off?' off':''}"><div class="pic">${x.svg}</div><div><div class="name">${x.name}</div><div class="what">${x.what}${x.tag?`<span class="tag">${x.tag}</span>`:''}</div></div>${ms(x)||'<div></div>'}</div>`).join('');
- document.querySelectorAll('[data-p]').forEach(e=>e.innerHTML=h);
- const q=(c,extra='')=>`<svg width="10" height="12" viewBox="0 0 5 12"><rect class="${c}" x="1" y="1" width="3" height="10" rx="1.5"/></svg>`;
- document.querySelectorAll('[data-s]').forEach(e=>e.innerHTML=`<div class="leg"><span>${q('v')}Your voice</span><span>${q('n')}Noise</span><span>${q('out')}Removed here</span></div><div>${sum?`The filters delay your voice by <b>${sum} ms</b>`:'The filters do not delay your voice'}</div>`)}
+ r.push({name:'Automatic gain control',lab:'Gain',desc:'Evens out your volume',tags:a?['On','Up to 50 dB']:['Off'],off:!a,ms:0,svg:svg(d,'Gain')});return r}
+function draw(){document.body.className=s.theme=='dark'?'dark':'';const r=stages(),sum=r.reduce((t,x)=>t+(x.ms||0),0),d=r[sel];
+ const h=r.map((x,i)=>`<button class="st${x.off?' off':''}${i==sel?' sel':''}${i==3&&s.live=='voice'?' live':''}" data-i="${i}" title="${x.name}"><div class="pic">${x.svg}</div><div class="lab">${x.lab}</div><div class="ms">${x.off?'Off':x.ms?x.ms+' ms':''}</div></button>`).join('');
+ document.querySelectorAll('[data-p]').forEach(e=>{e.innerHTML=h;e.onclick=v=>{const b=v.target.closest('[data-i]');if(b){sel=+b.dataset.i;draw()}}});
+ const tags=[...d.tags,...(sel==3&&s.live=='voice'?['Sending']:[])];
+ document.querySelectorAll('[data-d]').forEach(e=>e.innerHTML=`<span class="name">${d.name}</span>${tags.map(t=>`<span class="tag">${t}</span>`).join('')}<span class="d">${d.desc}</span>`);
+ const q=c=>`<svg width="10" height="12" viewBox="0 0 5 12"><rect class="${c}" x="1" y="1" width="3" height="10" rx="1.5"/></svg>`;
+ document.querySelectorAll('[data-s]').forEach(e=>e.innerHTML=`<div class="leg"><span>${q('v')}Voice</span><span>${q('n')}Noise</span><span>${q('out')}Removed</span></div><div>${sum?`Total delay <b>${sum} ms</b>`:'No delay'}</div>`)}
 draw()
 </script></body></html>
