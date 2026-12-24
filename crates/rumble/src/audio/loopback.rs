@@ -125,10 +125,6 @@ pub struct LoopbackDspOptions {
     pub voice_activation_threshold: Option<f32>,
 }
 
-fn build_voice_activation(options: &LoopbackDspOptions) -> Option<VoiceActivation> {
-    options.voice_activation_threshold.map(|threshold| VoiceActivation::new(SAMPLE_RATE, threshold))
-}
-
 /// Owns everything the loopback path needs beyond the shared `VoiceEndpoints` rings — one instance,
 /// built lazily by `net::command_loop` the first time loopback is enabled and dropped when
 /// it's disabled again (cheap: no device I/O, only buffers — same "rebuild is cheap" precedent
@@ -180,7 +176,7 @@ impl LoopbackController {
     /// `net::voice::VoiceOptions` a real connection would use (see module doc) — kept current afterward
     /// via [`Self::update_dsp`].
     pub fn new(capture_channels: usize, playback_channels: usize, dsp_options: LoopbackDspOptions, level_stats: Arc<LevelStats>) -> Self {
-        let voice_activation = build_voice_activation(&dsp_options);
+        let voice_activation = dsp_options.voice_activation_threshold.map(|threshold| VoiceActivation::new(SAMPLE_RATE, threshold));
         if voice_activation.is_none() {
             level_stats.set_vad(None);
         }
@@ -209,21 +205,13 @@ impl LoopbackController {
         }
     }
 
-    /// Rebuilds the DSP stage(s)/VAD from a changed `net::voice::VoiceOptions` — mirrors `VoicePath::
-    /// update_options`'s own "cheap, no device I/O" rebuild. Leaves `jitter`/`pending` untouched (same
+    /// Takes a changed `net::voice::VoiceOptions` over, as `VoicePath::update_options`. Leaves `jitter`/`pending` untouched (same
     /// "long-lived per-speaker state, no cheap rebuild" reasoning `VoicePath::update_options` already
     /// documents for its own `jitter`), and `capture_channels` too (same "stream-level fact, fixed for
     /// the controller's lifetime" reasoning as `VoicePath::channels`).
     pub fn update_dsp(&mut self, dsp_options: LoopbackDspOptions) {
-        self.dsp = MultiChannelDsp::new(
-            self.capture_channels,
-            SAMPLE_RATE,
-            dsp_options.aec_enabled,
-            dsp_options.ns_level,
-            dsp_options.agc_enabled,
-            dsp_options.agc_max_gain_db,
-        );
-        self.voice_activation = build_voice_activation(&dsp_options);
+        self.dsp.update(dsp_options.aec_enabled, dsp_options.ns_level, dsp_options.agc_enabled, dsp_options.agc_max_gain_db);
+        VoiceActivation::update(&mut self.voice_activation, SAMPLE_RATE, dsp_options.voice_activation_threshold);
         if self.voice_activation.is_none() {
             self.level_stats.set_vad(None);
         }
@@ -239,17 +227,13 @@ impl LoopbackController {
     pub fn tick(&mut self, capture: &mut rtrb::Consumer<i16>, playback: &mut rtrb::Producer<f32>, options: LoopbackOptions, output: f32, now: Instant) {
         while self.capture_drain.next_frame(capture, &mut self.frame_scratch) {
             self.dsp.suppress_noise(&mut self.frame_scratch);
-            // Published post-NS, pre-AGC -- same tap point `net::voice::VoicePath::drain_capture` uses
-            // for its own mic meter (see that method's doc): the signal already in hand right here,
-            // before the loss/delay roll below decides whether this frame goes anywhere at all. Computed
-            // over the raw (possibly interleaved) buffer -- same "peak across both channels" simplification
-            // `net::voice::VoicePath::drain_capture` makes for its own meter publish.
-            self.level_stats.set_mic_peak(peak_amplitude(&self.frame_scratch));
-
             let open = match self.voice_activation.as_mut() {
                 Some(activation) => activation.passes(&self.frame_scratch, self.capture_channels, &self.level_stats, now),
                 None => true,
             };
+            self.dsp.remove_noise(&mut self.frame_scratch);
+            // The same place as in `net::voice::VoicePath::drain_capture`; the peak is that of all channels together.
+            self.level_stats.set_mic_peak(peak_amplitude(&self.frame_scratch));
             let ends = self.was_open && !open;
             self.was_open = open;
             if open {

@@ -841,13 +841,13 @@ impl VoicePath {
     /// in `packet_acc` is cut at the new length.
     pub fn update_options(&mut self, options: VoiceOptions) {
         self.transmit_mode = options.transmit_mode;
-        self.voice_activation = options.voice_activation_threshold().map(|threshold| VoiceActivation::new(SAMPLE_RATE, threshold));
+        VoiceActivation::update(&mut self.voice_activation, SAMPLE_RATE, options.voice_activation_threshold());
         // Same "publish not-meaningful immediately on a mode switch" reasoning as `Self::start` — see
         // that method's doc.
         if self.voice_activation.is_none() {
             self.level_stats.set_vad(None);
         }
-        self.dsp = MultiChannelDsp::new(self.channels, SAMPLE_RATE, options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db);
+        self.dsp.update(options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db);
 
         // See this method's own doc for why bitrate/preset can hot-apply (a `librumble` accessor now
         // exists) while packet duration still can't (never an `Encoder` limitation, a `VoicePath`
@@ -967,11 +967,6 @@ impl VoicePath {
             // means its internal gain state only ever tracks audio that's actually being sent, so it
             // never gets a chance to ramp up across a gap in the first place.
             self.dsp.suppress_noise(&mut scratch);
-            // Published post-NS, pre-AGC -- the signal already in hand right here, right before the
-            // transmit decision below reads it too (`should_transmit`'s `Voice` branch). Unconditional,
-            // regardless of `transmit_mode`/the transmit decision: a mic level meter is useful even
-            // while nothing is being sent (e.g. watching the bar react before pressing PTT).
-            self.level_stats.set_mic_peak(peak_amplitude(&scratch));
             // Bugfix: self-muted always wins, regardless of what `should_transmit` would otherwise
             // decide — mirrors the original client's own `bMute` gate (see `self_mute`'s own doc).
             // `should_transmit` itself (and its `set_vad` publish) is skipped entirely while muted, not
@@ -986,6 +981,9 @@ impl VoicePath {
                     Destination::Nobody => false,
                 }
             };
+            self.dsp.remove_noise(&mut scratch);
+            // Without the gain, and also while nothing is sent: a level meter is useful before pressing push-to-talk too.
+            self.level_stats.set_mic_peak(peak_amplitude(&scratch));
             if transmitting {
                 self.spoke = true;
                 self.dsp.apply_gain(&mut scratch);
@@ -1015,6 +1013,7 @@ impl VoicePath {
         if ((self.was_talking || self.spoke) && !transmitting) || (transmitting && leaving) {
             if self.capture_drain.flush_padded(&mut scratch) {
                 self.dsp.suppress_noise(&mut scratch);
+                self.dsp.remove_noise(&mut scratch);
                 self.dsp.apply_gain(&mut scratch);
                 self.packet_acc.append(&mut scratch);
             }

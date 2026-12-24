@@ -30,6 +30,7 @@
 //! AGC interaction, and not something this phase attempts to fix.
 
 use serde::{Deserialize, Serialize};
+use nnnoiseless::DenoiseState;
 use sonora::config::{AdaptiveDigital, EchoCanceller, GainController2, NoiseSuppression, NoiseSuppressionLevel};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
@@ -48,6 +49,9 @@ pub enum NsLevel {
     #[default]
     High,
     VeryHigh,
+    /// `Moderate`, and behind it the neural network RNNoise, see [`DspStage::remove_noise`]. Alone it leaves the hiss of an
+    /// amplifier almost as it is, which `sonora` removes (WP-R22).
+    RnNoise,
 }
 
 impl NsLevel {
@@ -55,7 +59,7 @@ impl NsLevel {
         match self {
             NsLevel::Off => None,
             NsLevel::Low => Some(NoiseSuppressionLevel::Low),
-            NsLevel::Moderate => Some(NoiseSuppressionLevel::Moderate),
+            NsLevel::Moderate | NsLevel::RnNoise => Some(NoiseSuppressionLevel::Moderate),
             NsLevel::High => Some(NoiseSuppressionLevel::High),
             NsLevel::VeryHigh => Some(NoiseSuppressionLevel::VeryHigh),
         }
@@ -68,42 +72,49 @@ impl NsLevel {
 ///
 /// STEP 7.1: `ns_level`/`agc_enabled`/`agc_max_gain_db` (previously hardcoded `NoiseSuppressionLevel::
 /// High` and an always-on default-tuned AGC) are now real settings, hot-reloadable via
-/// `VoicePath::update_options` rebuilding a `DspStage` from scratch — cheap, since this constructor
+/// `VoicePath::update_options` ([`Self::update`]) — cheap, since building a stage
 /// does no device I/O, only allocates `sonora`'s internal buffers.
 pub struct DspStage {
     noise_suppressor: AudioProcessing,
+    /// Only with [`NsLevel::RnNoise`].
+    rnnoise: Option<RnNoise>,
     /// `None` when `agc_enabled` is false — [`Self::apply_gain`] then becomes a no-op passthrough,
     /// mirroring how `echo_canceller`/`noise_suppression` already model "off" as `None` inside
     /// `sonora`'s own `Config`.
     gain_stage: Option<AudioProcessing>,
+    sample_rate_hz: u32,
+    /// What `noise_suppressor` was built with: echo cancellation and level.
+    suppression: (bool, NsLevel),
+    /// The maximum that `gain_stage` was built with.
+    gain: Option<f32>,
 }
 
 impl DspStage {
     pub fn new(sample_rate_hz: u32, aec_enabled: bool, ns_level: NsLevel, agc_enabled: bool, agc_max_gain_db: f32) -> Self {
-        let stream_config = StreamConfig::new(sample_rate_hz, 1);
-        let noise_suppressor = AudioProcessing::builder()
-            .config(Config {
-                echo_canceller: aec_enabled
-                    .then(|| EchoCanceller { enforce_high_pass_filtering: true, ..Default::default() }),
-                noise_suppression: ns_level.to_sonora().map(|level| NoiseSuppression { level, ..Default::default() }),
-                ..Default::default()
-            })
-            .capture_config(stream_config)
-            .render_config(stream_config)
-            .build();
-        let gain_stage = agc_enabled.then(|| {
-            AudioProcessing::builder()
-                .config(Config {
-                    gain_controller2: Some(GainController2 {
-                        adaptive_digital: Some(AdaptiveDigital { max_gain_db: agc_max_gain_db, ..Default::default() }),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .capture_config(stream_config)
-                .build()
-        });
-        Self { noise_suppressor, gain_stage }
+        let gain = agc_enabled.then_some(agc_max_gain_db);
+        Self {
+            noise_suppressor: build_noise_suppressor(sample_rate_hz, aec_enabled, ns_level),
+            rnnoise: RnNoise::for_level(ns_level),
+            gain_stage: gain.map(|max_gain_db| build_gain_stage(sample_rate_hz, max_gain_db)),
+            sample_rate_hz,
+            suppression: (aec_enabled, ns_level),
+            gain,
+        }
+    }
+
+    /// Changes the settings. A stage whose settings stay the same keeps what it has learnt: a new noise suppressor lets the
+    /// noise through until it knows it, a new echo canceller the echo, and a new gain starts from its initial value.
+    pub fn update(&mut self, aec_enabled: bool, ns_level: NsLevel, agc_enabled: bool, agc_max_gain_db: f32) {
+        if self.suppression != (aec_enabled, ns_level) {
+            self.suppression = (aec_enabled, ns_level);
+            self.noise_suppressor = build_noise_suppressor(self.sample_rate_hz, aec_enabled, ns_level);
+            self.rnnoise = RnNoise::for_level(ns_level);
+        }
+        let gain = agc_enabled.then_some(agc_max_gain_db);
+        if self.gain != gain {
+            self.gain = gain;
+            self.gain_stage = gain.map(|max_gain_db| build_gain_stage(self.sample_rate_hz, max_gain_db));
+        }
     }
 
     /// In-place noise suppression over one 20 ms Mumble frame (`audio::FRAME_SAMPLES` i16 mono
@@ -112,6 +123,15 @@ impl DspStage {
     /// (same constraint as `audio::vad::Vad::analyze_20ms_frame`).
     pub fn suppress_noise(&mut self, pcm: &mut [i16]) {
         Self::process_in_10ms_halves(&mut self.noise_suppressor, pcm);
+    }
+
+    /// RNNoise over one 20 ms frame, if it is the chosen suppression. Like [`Self::suppress_noise`] for *every* captured frame,
+    /// since it learns the noise too, but **after** the transmit decision: it makes what is left of a click sound more like a
+    /// voice, and behind it the voice activity opened for two to three times as many clicks (WP-R22). It delays by 10 ms.
+    pub fn remove_noise(&mut self, pcm: &mut [i16]) {
+        if let Some(rnnoise) = self.rnnoise.as_mut() {
+            rnnoise.process(pcm);
+        }
     }
 
     /// In-place gain control over one 20 ms Mumble frame — run this only on frames that already
@@ -159,6 +179,64 @@ impl DspStage {
     }
 }
 
+/// RNNoise for one channel. It takes 10 ms at a time, as samples in the range of `i16`.
+struct RnNoise {
+    state: Box<DenoiseState<'static>>,
+    input: [f32; SAMPLES_PER_10MS],
+    output: [f32; SAMPLES_PER_10MS],
+}
+
+const _: () = assert!(DenoiseState::FRAME_SIZE == SAMPLES_PER_10MS);
+
+impl RnNoise {
+    fn for_level(level: NsLevel) -> Option<Self> {
+        (level == NsLevel::RnNoise).then(|| Self {
+            state: DenoiseState::new(),
+            input: [0.0; SAMPLES_PER_10MS],
+            output: [0.0; SAMPLES_PER_10MS],
+        })
+    }
+
+    fn process(&mut self, pcm: &mut [i16]) {
+        debug_assert_eq!(pcm.len(), SAMPLES_PER_10MS * 2, "expected one 20ms Mumble frame");
+        for half in pcm.as_chunks_mut::<SAMPLES_PER_10MS>().0 {
+            for (input, &sample) in self.input.iter_mut().zip(half.iter()) {
+                *input = f32::from(sample);
+            }
+            self.state.process_frame(&mut self.output, &self.input);
+            for (sample, &output) in half.iter_mut().zip(&self.output) {
+                *sample = output.round() as i16; // `as` keeps a value that is too large at the limit
+            }
+        }
+    }
+}
+
+fn build_noise_suppressor(sample_rate_hz: u32, aec_enabled: bool, ns_level: NsLevel) -> AudioProcessing {
+    let stream_config = StreamConfig::new(sample_rate_hz, 1);
+    AudioProcessing::builder()
+        .config(Config {
+            echo_canceller: aec_enabled.then(|| EchoCanceller { enforce_high_pass_filtering: true, ..Default::default() }),
+            noise_suppression: ns_level.to_sonora().map(|level| NoiseSuppression { level, ..Default::default() }),
+            ..Default::default()
+        })
+        .capture_config(stream_config)
+        .render_config(stream_config)
+        .build()
+}
+
+fn build_gain_stage(sample_rate_hz: u32, max_gain_db: f32) -> AudioProcessing {
+    AudioProcessing::builder()
+        .config(Config {
+            gain_controller2: Some(GainController2 {
+                adaptive_digital: Some(AdaptiveDigital { max_gain_db, ..Default::default() }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .capture_config(StreamConfig::new(sample_rate_hz, 1))
+        .build()
+}
+
 /// One or two independent [`DspStage`]s (STEP 7.5: stereo capture) — always exactly `channels()`
 /// stages, each processing its own de-interleaved channel completely independently. Per the user's
 /// explicit direction: NS/AGC/AEC are never bypassed or combined into one multi-channel processor for
@@ -182,6 +260,13 @@ impl MultiChannelDsp {
         Self { stages, left: Vec::new(), right: Vec::new() }
     }
 
+    /// See [`DspStage::update`].
+    pub fn update(&mut self, aec_enabled: bool, ns_level: NsLevel, agc_enabled: bool, agc_max_gain_db: f32) {
+        for stage in &mut self.stages {
+            stage.update(aec_enabled, ns_level, agc_enabled, agc_max_gain_db);
+        }
+    }
+
     #[cfg(test)]
     pub fn channels(&self) -> usize {
         self.stages.len()
@@ -192,6 +277,11 @@ impl MultiChannelDsp {
     /// contract, which applies per-channel here exactly the same way.
     pub fn suppress_noise(&mut self, interleaved: &mut [i16]) {
         self.for_each_channel(interleaved, DspStage::suppress_noise);
+    }
+
+    /// See [`DspStage::remove_noise`]: every frame, after the transmit decision.
+    pub fn remove_noise(&mut self, interleaved: &mut [i16]) {
+        self.for_each_channel(interleaved, DspStage::remove_noise);
     }
 
     /// In-place gain control over one interleaved 20ms frame — see [`DspStage::apply_gain`]'s doc.
@@ -248,6 +338,68 @@ mod tests {
     fn rms(samples: &[i16]) -> f64 {
         let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
         (sum_sq / samples.len() as f64).sqrt()
+    }
+
+    /// Turning a knob of the gain, even one that is switched off, used to make the noise come back for a moment.
+    #[test]
+    fn a_stage_keeps_what_it_learnt_when_only_another_setting_changes() {
+        let mut seed: u32 = 7;
+        let mut noise = || -> Vec<i16> {
+            (0..crate::audio::FRAME_SAMPLES)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+                    ((seed >> 16) % 2000) as i16 - 1000
+                })
+                .collect()
+        };
+        let mut dsp = MultiChannelDsp::new(1, crate::audio::SAMPLE_RATE, false, NsLevel::High, false, 50.0);
+        let mut loudest_of = |dsp: &mut MultiChannelDsp, frames: usize| {
+            (0..frames).fold(0.0, |loudest: f64, _| {
+                let mut frame = noise();
+                dsp.suppress_noise(&mut frame);
+                loudest.max(rms(&frame))
+            })
+        };
+        let while_learning = loudest_of(&mut dsp, 150);
+        dsp.update(false, NsLevel::High, false, 20.0);
+        let after_gain = loudest_of(&mut dsp, 50);
+        assert!(after_gain * 2.0 < while_learning, "the noise came back: {after_gain}, and {while_learning} at the start");
+        dsp.update(false, NsLevel::Off, false, 20.0);
+        let without = loudest_of(&mut dsp, 50);
+        assert!(without > after_gain * 2.0, "the new level is not used: {without} after {after_gain}");
+    }
+
+    /// White noise, for which RNNoise alone needs more than ten seconds.
+    #[test]
+    fn rnnoise_silences_steady_noise() {
+        for aec in [false, true] {
+            let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, aec, NsLevel::RnNoise, false, 0.0);
+            let mut seed: u32 = 3;
+            let (mut before, mut after) = (0.0, 0.0);
+            for _ in 0..150 {
+                let mut frame: Vec<i16> = (0..crate::audio::FRAME_SAMPLES * 2)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+                        ((seed >> 16) % 600) as i16 - 300
+                    })
+                    .collect();
+                before = rms(&frame);
+                dsp.suppress_noise(&mut frame);
+                dsp.remove_noise(&mut frame);
+                after = rms(&frame);
+            }
+            assert!(after * 10.0 < before, "{before} before, {after} after, echo cancellation {aec}");
+        }
+    }
+
+    #[test]
+    fn only_rnnoise_changes_the_sound_after_the_decision() {
+        let original: Vec<i16> = (0..crate::audio::FRAME_SAMPLES as i16).map(|n| (n % 100) * 50).collect();
+        for level in [NsLevel::Off, NsLevel::High] {
+            let mut frame = original.clone();
+            DspStage::new(crate::audio::SAMPLE_RATE, false, level, false, 0.0).remove_noise(&mut frame);
+            assert_eq!(frame, original, "{level:?}");
+        }
     }
 
     /// No assertion on perceptual quality here — not measurable via a unit test (see the STEP's own
