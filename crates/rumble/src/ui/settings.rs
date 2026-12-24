@@ -60,6 +60,7 @@ use crate::identity::{self, IdentityError, IdentityStore, Migrate, MigratedIdent
 use crate::keychain::{self, Turn};
 use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::Favorite;
+use crate::ui::about::version_text;
 use crate::ui::number_field::{as_written, NumberField};
 use crate::state::{ChatLayout, ClosingWhileConnected, GlobalAction, KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
@@ -68,6 +69,9 @@ use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
 use crate::ui::vu_meter::{MeterPlace, VuMeter};
 use crate::ui::RosterView;
 use crate::tray;
+
+/// Of the line with the version, below the sidebar.
+const VERSION_HEIGHT: f32 = 32.0;
 
 type SettingsWindowState = SingleWindow<SettingsWindow, Root>;
 
@@ -111,11 +115,23 @@ impl Render for SettingsFrame {
         };
         let settings = self.pages.read(cx);
         let meter = settings.vu_meter.clone().map(|meter| settings.meter_place.fill(meter, self.pages.clone()));
+        // In the space that the sidebar leaves free, which has no footer of its own.
+        let version = div()
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .h(px(VERSION_HEIGHT))
+            .px_3()
+            .flex()
+            .items_center()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(version_text());
 
         v_flex()
             .size_full()
             .child(TitleBar::new().child(div().text_sm().child("Settings")))
-            .child(div().relative().flex_1().overflow_hidden().child(pages).children(meter))
+            .child(div().relative().flex_1().overflow_hidden().child(pages).child(version).children(meter))
     }
 }
 
@@ -477,6 +493,7 @@ impl Render for SettingsWindow {
         self.meter_place.clear();
 
         SettingsView::new("rumble-settings")
+            .sidebar_style(&StyleRefinement::default().pb(px(VERSION_HEIGHT)))
             .page(identity_page(self, entity.clone(), cx))
             .page(servers_page(self, entity.clone(), cx))
             .page(audio_devices_page(self, entity.clone()))

@@ -51,7 +51,7 @@ use crate::ui::roster::PermissionsChanged;
 use crate::ui::roster_menu::{may_administer, user_menu, ModerationEntry, UserEntry, ROOT_CHANNEL};
 use crate::ui::{audio_wizard, server_list, settings, talking_ui, RosterView};
 
-actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, EditAccessTokens, ShowServerInformation, ShowBanList, ShowRegisteredUsers, ToggleHiddenChannels, ToggleEmptyChannels, FindInTree]);
+actions!(rumble, [ShowAbout, ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, EditAccessTokens, ShowServerInformation, ShowBanList, ShowRegisteredUsers, ToggleHiddenChannels, ToggleEmptyChannels, FindInTree]);
 
 /// An entry of the "User" menu. The main window does it, because some open a dialog there.
 #[derive(Debug, Clone, PartialEq, Action)]
@@ -293,6 +293,8 @@ fn build_menus(roster: &RosterView, cx: &App) -> Vec<Menu> {
                 // automatic on purpose (STEP 7.1's own decision, not an oversight).
                 MenuItem::action("Audio Setup Wizard...", OpenAudioWizard),
                 MenuItem::action("Talking UI", ToggleTalkingUi).checked(show_talking_ui),
+                MenuItem::separator(),
+                MenuItem::action("About Rumble", ShowAbout),
             ],
             disabled: false,
         },
