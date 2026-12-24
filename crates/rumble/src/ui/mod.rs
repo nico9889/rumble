@@ -1,6 +1,7 @@
 //! `gpui`/`gpui-component` widgets. Isolated behind this module so the
 //! widget library can be swapped without touching application logic.
 
+mod about;
 mod access_groups;
 mod access_rules;
 mod access_tokens;
@@ -50,6 +51,7 @@ pub use ban_list::open_ban_list;
 pub use registered_users::open_registered_users;
 pub use chat::ChatView;
 pub use details::DetailsPanel;
+pub(crate) use about::open_about;
 pub(crate) use roster_actions::act_on_myself;
 pub(crate) use roster::{AccessRulesArrived, BansArrived, ChannelNews, RegisteredNamesArrived, RegisteredUsersArrived, StatsArrived};
 pub use roster::RosterView;

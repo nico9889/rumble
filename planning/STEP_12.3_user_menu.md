@@ -1,4 +1,4 @@
-# STEP 12.3: the "User" menu, exporting the chat, narrow bubbles
+# STEP 12.3: the "User" menu, exporting the chat, narrow bubbles, the version
 
 ## The menu
 
@@ -23,7 +23,13 @@ and the time. Images become "[image]", and links keep their text only, as when a
 Name, channel and time went past the edge of a bubble that was narrower than they are. Now the channel is cut off first, then the name, and the
 time stays. A tooltip on the header tells all of it, with the date.
 
+## The version
+
+Owner, 2026-12-24: in both places. "About Rumble" at the end of the Settings menu (`ui/about.rs`) shows the icon, the version with a button that
+copies it, and the license. The Settings window shows the version below its sidebar; `gpui-component`'s sidebar has no footer there, so
+`SettingsFrame` draws the line over space that the sidebar leaves free.
+
 ## Checks
 
-1050 tests pass, 3 of them new. Seen live under X11 with the official server: Mute and "Remove avatar" from the menu, an exported file, a narrow
-window with the tooltip. Not tried under Wayland.
+1051 tests pass, 4 of them new. Seen live under X11 with the official server: Mute and "Remove avatar" from the menu, an exported file, a narrow
+window with the tooltip, the version in both places and its copy. Not tried under Wayland.

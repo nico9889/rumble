@@ -392,6 +392,7 @@ impl Render for RumbleWindow {
 
         v_flex()
             .size_full()
+            .on_action(|_: &ui::app_menu::ShowAbout, window, cx| ui::open_about(window, cx))
             .on_action({
                 let (roster, net_bridge) = (self.roster.clone(), self.net_bridge.clone());
                 move |action: &ui::app_menu::ActOnMyself, window, cx| ui::act_on_myself(action.0, &roster, &net_bridge, window, cx)
