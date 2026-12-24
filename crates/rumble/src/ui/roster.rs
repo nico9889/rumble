@@ -1351,12 +1351,12 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                                 .text_color(foreground)
                                 .child(name.clone()),
                         )
-                        .children(locked.then(|| {
+                        .children(hidden.then(|| {
                             div()
-                                .id("locked-channel")
+                                .id("hidden-channel")
                                 .flex_none()
-                                .child(Icon::empty().path("icons/rumble/lock.svg").text_color(foreground))
-                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("You can't enter this channel").build(window, cx))
+                                .child(Icon::new(IconName::EyeOff).text_color(foreground))
+                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Hidden").build(window, cx))
                         }))
                         .children(linked.then(|| {
                             div()
@@ -1365,14 +1365,14 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                                 .child(Icon::empty().path("icons/rumble/link.svg").text_color(foreground))
                                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Linked with your channel").build(window, cx))
                         }))
-                        .children(has_description.then(|| details_icon(row_kind, "Description", foreground, view.clone())))
-                        .children(hidden.then(|| {
+                        .children(locked.then(|| {
                             div()
-                                .id("hidden-channel")
+                                .id("locked-channel")
                                 .flex_none()
-                                .child(Icon::new(IconName::EyeOff).text_color(foreground))
-                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Hidden").build(window, cx))
-                        })),
+                                .child(Icon::empty().path("icons/rumble/lock.svg").text_color(foreground))
+                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("You can't enter this channel").build(window, cx))
+                        }))
+                        .child(details_column(has_description.then(|| details_icon(row_kind, "Description", foreground, view.clone())))),
                 );
             // STEP 8.1: right-click context menu — see `ui::roster_actions::channel_menu`'s doc for its content.
             wrap_with_context_menu(("roster-channel-menu", channel_id as u64), list_item, row_focus, {
@@ -1450,13 +1450,6 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                                 .child(Icon::empty().path(icon.path).text_color(cx.theme().sidebar_foreground))
                                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.label).build(window, cx))
                         }))
-                        .children(
-                            user.is_some_and(|user| user.comment.exists())
-                                .then(|| details_icon(row_kind, "Comment", cx.theme().muted_foreground, view.clone())),
-                        )
-                        // Mute/deafen status as an icon (STEP 5.2) instead of a text label — reuses the
-                        // same vendored mic/volume icons as the self mute/deafen toolbar buttons.
-                        .children(status_icon.map(|path| Icon::empty().path(path).flex_none().text_color(cx.theme().muted_foreground)))
                         // What the local user set on this user (STEP 9.17); nobody else sees it.
                         .children(super::local_pref_icons(&prefs).map(|icon| {
                             div()
@@ -1467,7 +1460,7 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                         }))
                         .children(super::local_volume_tag(&prefs, cx))
                         // WP-R02 part 2 (R-D1, R-D2 as amended in STEP 9.8): voice through TCP, on the own
-                        // row only, after the name and the mute/deafen icon; the tooltip says why. Nothing
+                        // row only, before the mute/deafen icon; the tooltip says why. Nothing
                         // over UDP.
                         .when_some(transport, |row, icon| {
                             row.child(
@@ -1477,7 +1470,19 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                                     .child(Icon::empty().path(icon.path).text_color(crate::ui::colors::transport_icon(icon.tone, cx)))
                                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.tooltip).build(window, cx)),
                             )
-                        }),
+                        })
+                        // Mute/deafen status as an icon (STEP 5.2) instead of a text label — reuses the
+                        // same vendored mic/volume icons as the self mute/deafen toolbar buttons.
+                        .children(status_icon.map(|path| {
+                            div()
+                                .debug_selector(move || format!("status-{session}"))
+                                .flex_none()
+                                .child(Icon::empty().path(path).text_color(cx.theme().muted_foreground))
+                        }))
+                        .child(details_column(
+                            user.is_some_and(|user| user.comment.exists())
+                                .then(|| details_icon(row_kind, "Comment", cx.theme().muted_foreground, view.clone())),
+                        )),
                 );
             // STEP 8.1: right-click context menu — see `ui::roster_actions::user_menu`'s doc for its content.
             let row = wrap_with_context_menu(("roster-user-menu", session as u64), list_item, row_focus, {
@@ -1553,7 +1558,8 @@ fn render_listener(
                         .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Listens to this channel").build(window, cx)),
                 )
                 .child(div().flex_1().min_w_0().truncate().italic().child(name))
-                .children(volume.map(|volume| super::volume_tag(volume, "Volume of this channel for me", cx))),
+                .children(volume.map(|volume| super::volume_tag(volume, "Volume of this channel for me", cx)))
+                .child(details_column(None::<gpui::Empty>)),
         );
     let row_focus = is_selected.then(|| this.row_focus.clone());
     wrap_with_context_menu((id, "menu"), list_item, row_focus, move |menu, window, cx| {
@@ -1589,6 +1595,12 @@ fn wrap_with_context_menu(
         .context_menu(menu_fn)
         .child(list_item)
         .into_any_element()
+}
+
+/// The last column of a row, for its [`details_icon`]. It is there without one too, so that the icons before it stand in
+/// columns of their own.
+fn details_column(icon: Option<impl IntoElement>) -> impl IntoElement {
+    div().flex_none().size_4().children(icon)
 }
 
 /// The icon of a row with a text to read; a click opens the details.
@@ -2045,14 +2057,21 @@ mod tests {
             for (session, name) in [(1, "me".to_string()), (2, "A long name ".repeat(40))] {
                 view.roster.apply_user_state(&UserState { session: Some(session), name: Some(name), comment: Some("Text".into()), ..Default::default() });
             }
+            // One row with a comment and one without.
+            for (session, comment) in [(1, None), (2, Some(String::new()))] {
+                view.roster.apply_user_state(&UserState { session: Some(session), self_mute: Some(true), comment, ..Default::default() });
+            }
             cx.notify();
         });
         cx.run_until_parked();
         let width = cx.update(|window, _| window.viewport_size().width);
-        let ends = ["details-icon-Channel(0)", "details-icon-Channel(1)", "details-icon-User(1)", "details-icon-User(2)"].map(|icon| {
+        let ends = ["details-icon-Channel(0)", "details-icon-Channel(1)", "details-icon-User(1)"].map(|icon| {
             cx.debug_bounds(icon).expect("the row has a description or a comment").right()
         });
         assert!(ends.iter().all(|end| *end == ends[0]), "{ends:?}");
+        assert!(cx.debug_bounds("details-icon-User(2)").is_none());
+        let muted = ["status-1", "status-2"].map(|icon| cx.debug_bounds(icon).expect("the user is muted").right());
+        assert!(muted[0] == muted[1] && muted[0] < ends[0], "{muted:?} before {ends:?}, with a comment and without");
         assert!(ends[0] <= width && ends[0] > width - gpui::px(40.), "{ends:?} in {width:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
