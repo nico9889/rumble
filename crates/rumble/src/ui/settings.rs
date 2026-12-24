@@ -51,7 +51,7 @@ use gpui_component::{
 use zeroize::Zeroizing;
 
 use crate::audio::capture::CaptureChannels;
-use crate::audio::dsp::NsLevel;
+use crate::audio::dsp::{NsFilter, NsLevel};
 use crate::audio::levels::MAX_VOLUME;
 use crate::audio::loopback::LoopbackOptions;
 use crate::audio::{self, AudioController};
@@ -1168,7 +1168,7 @@ fn audio_devices_page(this: &SettingsWindow, entity: Entity<SettingsWindow>) -> 
     );
 
     // STEP 7.5: Mono/Stereo capture — a fixed 2-option list, not device-derived, so this mirrors the
-    // plain-enum dropdown idiom used by `voice_page`'s `ns_level_field`/`quality_preset_field` rather
+    // plain-enum dropdown idiom used by `voice_page`'s `ns_filter_field`/`quality_preset_field` rather
     // than the `dropdown_options_with_default_label`/`device_setting_value` sentinel-empty-string
     // convention the device/backend fields above use (there is no "system default" case here).
     let capture_channels_options =
@@ -1441,7 +1441,8 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
                 },
             ),
         ))
-        .item(ns_level_field(net_bridge.clone()))
+        .item(ns_filter_field(net_bridge.clone()))
+        .item(ns_level_field(net_bridge.clone(), cx))
         .item(SettingItem::new(
             "Automatic gain control",
             SettingField::switch(
@@ -2281,41 +2282,68 @@ fn low_delay_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
     .description("Trades some quality for lower algorithmic delay. Only changes anything at 64kbps or above.")
 }
 
-const NS_LEVEL_OPTIONS: &[(&str, &str)] =
-    &[("off", "Off"), ("low", "Low"), ("moderate", "Moderate"), ("high", "High"), ("very_high", "Very high"), ("rnnoise", "RNNoise")];
+const NS_FILTER_OPTIONS: &[(&str, &str)] = &[("off", "Off"), ("standard", "Standard"), ("rnnoise", "RNNoise")];
 
-fn ns_level_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
-    let options = NS_LEVEL_OPTIONS.iter().map(|(v, l)| (SharedString::from(*v), SharedString::from(*l))).collect();
+fn ns_filter_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+    let options = NS_FILTER_OPTIONS.iter().map(|(v, l)| (SharedString::from(*v), SharedString::from(*l))).collect();
     SettingItem::new(
         "Noise suppression",
         SettingField::dropdown(
             options,
             |cx: &App| {
-                let key = match cx.global::<SettingsStore>().settings().voice_options.ns_level {
-                    NsLevel::Off => "off",
-                    NsLevel::Low => "low",
-                    NsLevel::Moderate => "moderate",
-                    NsLevel::High => "high",
-                    NsLevel::VeryHigh => "very_high",
-                    NsLevel::RnNoise => "rnnoise",
+                let key = match cx.global::<SettingsStore>().settings().voice_options.noise.filter {
+                    NsFilter::Off => "off",
+                    NsFilter::Standard => "standard",
+                    NsFilter::RnNoise => "rnnoise",
                 };
                 SharedString::from(key)
             },
             move |value: SharedString, cx: &mut App| {
                 update_voice_options(&net_bridge, cx, |o| {
-                    o.ns_level = match value.as_ref() {
-                        "off" => NsLevel::Off,
+                    o.noise.filter = match value.as_ref() {
+                        "off" => NsFilter::Off,
+                        "rnnoise" => NsFilter::RnNoise,
+                        _ => NsFilter::Standard,
+                    };
+                });
+            },
+        ),
+    )
+    .description("RNNoise adds a neural network that also lowers mouse and keyboard clicks while you speak, with a little more delay.")
+}
+
+const NS_LEVEL_OPTIONS: &[(&str, &str)] =
+    &[("low", "Low"), ("moderate", "Moderate"), ("high", "High"), ("very_high", "Very high")];
+
+fn ns_level_field(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingItem {
+    let options = NS_LEVEL_OPTIONS.iter().map(|(v, l)| (SharedString::from(*v), SharedString::from(*l))).collect();
+    SettingItem::new(
+        "Suppression strength",
+        SettingField::dropdown(
+            options,
+            |cx: &App| {
+                let key = match cx.global::<SettingsStore>().settings().voice_options.noise.level {
+                    NsLevel::Low => "low",
+                    NsLevel::Moderate => "moderate",
+                    NsLevel::High => "high",
+                    NsLevel::VeryHigh => "very_high",
+                };
+                SharedString::from(key)
+            },
+            move |value: SharedString, cx: &mut App| {
+                update_voice_options(&net_bridge, cx, |o| {
+                    o.noise.level = match value.as_ref() {
                         "low" => NsLevel::Low,
                         "moderate" => NsLevel::Moderate,
                         "very_high" => NsLevel::VeryHigh,
-                        "rnnoise" => NsLevel::RnNoise,
                         _ => NsLevel::High,
                     };
                 });
             },
         ),
     )
-    .description("RNNoise is a neural network. It removes more of a steady noise, and also lowers mouse and keyboard clicks while you speak.")
+    .disabled(cx.global::<SettingsStore>().settings().voice_options.noise.filter == NsFilter::Off)
+    .description("A stronger suppression removes more noise, but also more of a quiet voice.")
 }
 
 #[cfg(test)]

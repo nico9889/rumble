@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::capture::CaptureDrain;
 use crate::audio::convert;
-use crate::audio::dsp::{MultiChannelDsp, NsLevel};
+use crate::audio::dsp::{MultiChannelDsp, NoiseOptions};
 use crate::audio::jitter::{JitterBuffer, JitterConfig};
 use crate::audio::levels::VoiceLevels;
 use crate::audio::meter::{peak_amplitude, LevelStats};
@@ -118,7 +118,7 @@ struct Pending {
 #[derive(Debug, Clone, Copy)]
 pub struct LoopbackDspOptions {
     pub aec_enabled: bool,
-    pub ns_level: NsLevel,
+    pub noise: NoiseOptions,
     pub agc_enabled: bool,
     pub agc_max_gain_db: f32,
     /// What the voice activation compares with, `None` in the other transmit modes.
@@ -186,7 +186,7 @@ impl LoopbackController {
                 capture_channels,
                 SAMPLE_RATE,
                 dsp_options.aec_enabled,
-                dsp_options.ns_level,
+                dsp_options.noise,
                 dsp_options.agc_enabled,
                 dsp_options.agc_max_gain_db,
             ),
@@ -210,7 +210,7 @@ impl LoopbackController {
     /// documents for its own `jitter`), and `capture_channels` too (same "stream-level fact, fixed for
     /// the controller's lifetime" reasoning as `VoicePath::channels`).
     pub fn update_dsp(&mut self, dsp_options: LoopbackDspOptions) {
-        self.dsp.update(dsp_options.aec_enabled, dsp_options.ns_level, dsp_options.agc_enabled, dsp_options.agc_max_gain_db);
+        self.dsp.update(dsp_options.aec_enabled, dsp_options.noise, dsp_options.agc_enabled, dsp_options.agc_max_gain_db);
         VoiceActivation::update(&mut self.voice_activation, SAMPLE_RATE, dsp_options.voice_activation_threshold);
         if self.voice_activation.is_none() {
             self.level_stats.set_vad(None);
@@ -289,6 +289,7 @@ impl LoopbackController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::dsp::{NsFilter, NsLevel};
 
     /// This project's established pattern for deterministic pseudo-randomness in a test (see
     /// `audio::dsp`'s `suppress_noise_reduces_stationary_noise_level_over_time`) — a tiny LCG, not the
@@ -359,7 +360,7 @@ mod tests {
     /// AEC/NS/AGC all off, voice activation as requested — the shape every pre-STEP-7.6 test below
     /// already used, now expressed through [`LoopbackDspOptions`].
     fn dsp_options(voice_activation_threshold: Option<f32>) -> LoopbackDspOptions {
-        LoopbackDspOptions { aec_enabled: false, ns_level: NsLevel::Off, agc_enabled: false, agc_max_gain_db: 0.0, voice_activation_threshold }
+        LoopbackDspOptions { aec_enabled: false, noise: NoiseOptions { filter: NsFilter::Off, level: NsLevel::High }, agc_enabled: false, agc_max_gain_db: 0.0, voice_activation_threshold }
     }
 
     #[test]

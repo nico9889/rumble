@@ -36,33 +36,82 @@ use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::audio::SAMPLES_PER_10MS;
 
-/// Noise-suppression aggressiveness, exposed to the user (STEP 7.1's "Voice" settings page) instead of
-/// the previous hardcoded [`NoiseSuppressionLevel::High`]. A thin wrapper around `sonora`'s own enum
-/// (`Off` has no `sonora` equivalent — it means "don't enable noise suppression at all", see
-/// [`Self::to_sonora`]) so `sonora` stays an implementation detail of this module, not something
-/// `state::settings`/`net::voice` need to depend on directly.
+/// What removes the noise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NsFilter {
+    Off,
+    /// The suppression of `sonora`.
+    #[default]
+    Standard,
+    /// The same, and behind it the neural network RNNoise, see [`DspStage::remove_noise`]. Alone RNNoise leaves the hiss of an
+    /// amplifier almost as it is, which `sonora` removes (WP-R22).
+    RnNoise,
+}
+
+/// How strongly `sonora` suppresses, whichever filter follows. A stronger one also takes more of a quiet voice away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum NsLevel {
-    Off,
     Low,
     Moderate,
     #[default]
     High,
     VeryHigh,
-    /// `Moderate`, and behind it the neural network RNNoise, see [`DspStage::remove_noise`]. Alone it leaves the hiss of an
-    /// amplifier almost as it is, which `sonora` removes (WP-R22).
+}
+
+/// The noise suppression as the user sets it. The level is kept while the filter is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "SavedNoiseOptions")]
+pub struct NoiseOptions {
+    #[serde(rename = "ns_filter")]
+    pub filter: NsFilter,
+    #[serde(rename = "ns_level")]
+    pub level: NsLevel,
+}
+
+impl NoiseOptions {
+    fn to_sonora(self) -> Option<NoiseSuppression> {
+        let level = match self.level {
+            NsLevel::Low => NoiseSuppressionLevel::Low,
+            NsLevel::Moderate => NoiseSuppressionLevel::Moderate,
+            NsLevel::High => NoiseSuppressionLevel::High,
+            NsLevel::VeryHigh => NoiseSuppressionLevel::VeryHigh,
+        };
+        (self.filter != NsFilter::Off).then(|| NoiseSuppression { level, ..Default::default() })
+    }
+
+    fn rnnoise(self) -> Option<RnNoise> {
+        (self.filter == NsFilter::RnNoise).then(RnNoise::new)
+    }
+}
+
+/// [`NoiseOptions`] in the settings file. Before the filter had its own key, the level said "Off" and "RnNoise" too.
+#[derive(Deserialize)]
+struct SavedNoiseOptions {
+    ns_filter: Option<NsFilter>,
+    ns_level: SavedNsLevel,
+}
+
+#[derive(Deserialize)]
+enum SavedNsLevel {
+    Off,
+    Low,
+    Moderate,
+    High,
+    VeryHigh,
     RnNoise,
 }
 
-impl NsLevel {
-    fn to_sonora(self) -> Option<NoiseSuppressionLevel> {
-        match self {
-            NsLevel::Off => None,
-            NsLevel::Low => Some(NoiseSuppressionLevel::Low),
-            NsLevel::Moderate | NsLevel::RnNoise => Some(NoiseSuppressionLevel::Moderate),
-            NsLevel::High => Some(NoiseSuppressionLevel::High),
-            NsLevel::VeryHigh => Some(NoiseSuppressionLevel::VeryHigh),
-        }
+impl From<SavedNoiseOptions> for NoiseOptions {
+    fn from(saved: SavedNoiseOptions) -> Self {
+        let (filter, level) = match saved.ns_level {
+            SavedNsLevel::Off => (NsFilter::Off, NsLevel::default()),
+            SavedNsLevel::Low => (NsFilter::Standard, NsLevel::Low),
+            SavedNsLevel::Moderate => (NsFilter::Standard, NsLevel::Moderate),
+            SavedNsLevel::High => (NsFilter::Standard, NsLevel::High),
+            SavedNsLevel::VeryHigh => (NsFilter::Standard, NsLevel::VeryHigh),
+            SavedNsLevel::RnNoise => (NsFilter::RnNoise, NsLevel::Moderate),
+        };
+        Self { filter: saved.ns_filter.unwrap_or(filter), level }
     }
 }
 
@@ -70,45 +119,45 @@ impl NsLevel {
 /// mono, this app's one fixed sample rate. See the module doc for why they're separate rather than
 /// one combined NS+AGC pipeline.
 ///
-/// STEP 7.1: `ns_level`/`agc_enabled`/`agc_max_gain_db` (previously hardcoded `NoiseSuppressionLevel::
+/// STEP 7.1: the noise suppression/`agc_enabled`/`agc_max_gain_db` (previously hardcoded `NoiseSuppressionLevel::
 /// High` and an always-on default-tuned AGC) are now real settings, hot-reloadable via
 /// `VoicePath::update_options` ([`Self::update`]) — cheap, since building a stage
 /// does no device I/O, only allocates `sonora`'s internal buffers.
 pub struct DspStage {
     noise_suppressor: AudioProcessing,
-    /// Only with [`NsLevel::RnNoise`].
+    /// Only with [`NsFilter::RnNoise`].
     rnnoise: Option<RnNoise>,
     /// `None` when `agc_enabled` is false — [`Self::apply_gain`] then becomes a no-op passthrough,
     /// mirroring how `echo_canceller`/`noise_suppression` already model "off" as `None` inside
     /// `sonora`'s own `Config`.
     gain_stage: Option<AudioProcessing>,
     sample_rate_hz: u32,
-    /// What `noise_suppressor` was built with: echo cancellation and level.
-    suppression: (bool, NsLevel),
+    /// What `noise_suppressor` was built with: echo cancellation and noise suppression.
+    suppression: (bool, NoiseOptions),
     /// The maximum that `gain_stage` was built with.
     gain: Option<f32>,
 }
 
 impl DspStage {
-    pub fn new(sample_rate_hz: u32, aec_enabled: bool, ns_level: NsLevel, agc_enabled: bool, agc_max_gain_db: f32) -> Self {
+    pub fn new(sample_rate_hz: u32, aec_enabled: bool, noise: NoiseOptions, agc_enabled: bool, agc_max_gain_db: f32) -> Self {
         let gain = agc_enabled.then_some(agc_max_gain_db);
         Self {
-            noise_suppressor: build_noise_suppressor(sample_rate_hz, aec_enabled, ns_level),
-            rnnoise: RnNoise::for_level(ns_level),
+            noise_suppressor: build_noise_suppressor(sample_rate_hz, aec_enabled, noise),
+            rnnoise: noise.rnnoise(),
             gain_stage: gain.map(|max_gain_db| build_gain_stage(sample_rate_hz, max_gain_db)),
             sample_rate_hz,
-            suppression: (aec_enabled, ns_level),
+            suppression: (aec_enabled, noise),
             gain,
         }
     }
 
     /// Changes the settings. A stage whose settings stay the same keeps what it has learnt: a new noise suppressor lets the
     /// noise through until it knows it, a new echo canceller the echo, and a new gain starts from its initial value.
-    pub fn update(&mut self, aec_enabled: bool, ns_level: NsLevel, agc_enabled: bool, agc_max_gain_db: f32) {
-        if self.suppression != (aec_enabled, ns_level) {
-            self.suppression = (aec_enabled, ns_level);
-            self.noise_suppressor = build_noise_suppressor(self.sample_rate_hz, aec_enabled, ns_level);
-            self.rnnoise = RnNoise::for_level(ns_level);
+    pub fn update(&mut self, aec_enabled: bool, noise: NoiseOptions, agc_enabled: bool, agc_max_gain_db: f32) {
+        if self.suppression != (aec_enabled, noise) {
+            self.suppression = (aec_enabled, noise);
+            self.noise_suppressor = build_noise_suppressor(self.sample_rate_hz, aec_enabled, noise);
+            self.rnnoise = noise.rnnoise();
         }
         let gain = agc_enabled.then_some(agc_max_gain_db);
         if self.gain != gain {
@@ -189,12 +238,12 @@ struct RnNoise {
 const _: () = assert!(DenoiseState::FRAME_SIZE == SAMPLES_PER_10MS);
 
 impl RnNoise {
-    fn for_level(level: NsLevel) -> Option<Self> {
-        (level == NsLevel::RnNoise).then(|| Self {
+    fn new() -> Self {
+        Self {
             state: DenoiseState::new(),
             input: [0.0; SAMPLES_PER_10MS],
             output: [0.0; SAMPLES_PER_10MS],
-        })
+        }
     }
 
     fn process(&mut self, pcm: &mut [i16]) {
@@ -211,12 +260,12 @@ impl RnNoise {
     }
 }
 
-fn build_noise_suppressor(sample_rate_hz: u32, aec_enabled: bool, ns_level: NsLevel) -> AudioProcessing {
+fn build_noise_suppressor(sample_rate_hz: u32, aec_enabled: bool, noise: NoiseOptions) -> AudioProcessing {
     let stream_config = StreamConfig::new(sample_rate_hz, 1);
     AudioProcessing::builder()
         .config(Config {
             echo_canceller: aec_enabled.then(|| EchoCanceller { enforce_high_pass_filtering: true, ..Default::default() }),
-            noise_suppression: ns_level.to_sonora().map(|level| NoiseSuppression { level, ..Default::default() }),
+            noise_suppression: noise.to_sonora(),
             ..Default::default()
         })
         .capture_config(stream_config)
@@ -254,16 +303,16 @@ pub struct MultiChannelDsp {
 }
 
 impl MultiChannelDsp {
-    pub fn new(channels: usize, sample_rate_hz: u32, aec_enabled: bool, ns_level: NsLevel, agc_enabled: bool, agc_max_gain_db: f32) -> Self {
+    pub fn new(channels: usize, sample_rate_hz: u32, aec_enabled: bool, noise: NoiseOptions, agc_enabled: bool, agc_max_gain_db: f32) -> Self {
         let channels = channels.clamp(1, 2);
-        let stages = (0..channels).map(|_| DspStage::new(sample_rate_hz, aec_enabled, ns_level, agc_enabled, agc_max_gain_db)).collect();
+        let stages = (0..channels).map(|_| DspStage::new(sample_rate_hz, aec_enabled, noise, agc_enabled, agc_max_gain_db)).collect();
         Self { stages, left: Vec::new(), right: Vec::new() }
     }
 
     /// See [`DspStage::update`].
-    pub fn update(&mut self, aec_enabled: bool, ns_level: NsLevel, agc_enabled: bool, agc_max_gain_db: f32) {
+    pub fn update(&mut self, aec_enabled: bool, noise: NoiseOptions, agc_enabled: bool, agc_max_gain_db: f32) {
         for stage in &mut self.stages {
-            stage.update(aec_enabled, ns_level, agc_enabled, agc_max_gain_db);
+            stage.update(aec_enabled, noise, agc_enabled, agc_max_gain_db);
         }
     }
 
@@ -335,6 +384,24 @@ impl MultiChannelDsp {
 mod tests {
     use super::*;
 
+    const OFF: NoiseOptions = NoiseOptions { filter: NsFilter::Off, level: NsLevel::High };
+    const HIGH: NoiseOptions = NoiseOptions { filter: NsFilter::Standard, level: NsLevel::High };
+    const RNNOISE: NoiseOptions = NoiseOptions { filter: NsFilter::RnNoise, level: NsLevel::Moderate };
+
+    #[test]
+    fn the_noise_suppression_is_read_as_it_was_saved_before_and_now() {
+        let read = |text: &str| toml::from_str::<NoiseOptions>(text).expect(text);
+        assert_eq!(read("ns_level = \"Off\""), OFF);
+        assert_eq!(read("ns_level = \"High\""), HIGH);
+        assert_eq!(read("ns_level = \"RnNoise\""), RNNOISE);
+        for filter in [NsFilter::Off, NsFilter::Standard, NsFilter::RnNoise] {
+            for level in [NsLevel::Low, NsLevel::Moderate, NsLevel::High, NsLevel::VeryHigh] {
+                let options = NoiseOptions { filter, level };
+                assert_eq!(read(&toml::to_string(&options).expect("plain values")), options);
+            }
+        }
+    }
+
     fn rms(samples: &[i16]) -> f64 {
         let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
         (sum_sq / samples.len() as f64).sqrt()
@@ -352,7 +419,7 @@ mod tests {
                 })
                 .collect()
         };
-        let mut dsp = MultiChannelDsp::new(1, crate::audio::SAMPLE_RATE, false, NsLevel::High, false, 50.0);
+        let mut dsp = MultiChannelDsp::new(1, crate::audio::SAMPLE_RATE, false, HIGH, false, 50.0);
         let mut loudest_of = |dsp: &mut MultiChannelDsp, frames: usize| {
             (0..frames).fold(0.0, |loudest: f64, _| {
                 let mut frame = noise();
@@ -361,10 +428,10 @@ mod tests {
             })
         };
         let while_learning = loudest_of(&mut dsp, 150);
-        dsp.update(false, NsLevel::High, false, 20.0);
+        dsp.update(false, HIGH, false, 20.0);
         let after_gain = loudest_of(&mut dsp, 50);
         assert!(after_gain * 2.0 < while_learning, "the noise came back: {after_gain}, and {while_learning} at the start");
-        dsp.update(false, NsLevel::Off, false, 20.0);
+        dsp.update(false, OFF, false, 20.0);
         let without = loudest_of(&mut dsp, 50);
         assert!(without > after_gain * 2.0, "the new level is not used: {without} after {after_gain}");
     }
@@ -373,7 +440,7 @@ mod tests {
     #[test]
     fn rnnoise_silences_steady_noise() {
         for aec in [false, true] {
-            let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, aec, NsLevel::RnNoise, false, 0.0);
+            let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, aec, RNNOISE, false, 0.0);
             let mut seed: u32 = 3;
             let (mut before, mut after) = (0.0, 0.0);
             for _ in 0..150 {
@@ -395,7 +462,7 @@ mod tests {
     #[test]
     fn only_rnnoise_changes_the_sound_after_the_decision() {
         let original: Vec<i16> = (0..crate::audio::FRAME_SAMPLES as i16).map(|n| (n % 100) * 50).collect();
-        for level in [NsLevel::Off, NsLevel::High] {
+        for level in [OFF, HIGH] {
             let mut frame = original.clone();
             DspStage::new(crate::audio::SAMPLE_RATE, false, level, false, 0.0).remove_noise(&mut frame);
             assert_eq!(frame, original, "{level:?}");
@@ -407,7 +474,7 @@ mod tests {
     /// coming back a different length than it went in.
     #[test]
     fn suppress_noise_preserves_frame_length_on_silence() {
-        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
+        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, false, HIGH, true, 50.0);
         let mut frame = vec![0i16; crate::audio::FRAME_SAMPLES];
         dsp.suppress_noise(&mut frame);
         assert_eq!(frame.len(), crate::audio::FRAME_SAMPLES);
@@ -415,7 +482,7 @@ mod tests {
 
     #[test]
     fn apply_gain_preserves_frame_length_on_silence() {
-        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
+        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, false, HIGH, true, 50.0);
         let mut frame = vec![0i16; crate::audio::FRAME_SAMPLES];
         dsp.apply_gain(&mut frame);
         assert_eq!(frame.len(), crate::audio::FRAME_SAMPLES);
@@ -423,7 +490,7 @@ mod tests {
 
     #[test]
     fn process_render_does_not_panic_on_silence_or_full_scale_input() {
-        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, true, NsLevel::High, true, 50.0);
+        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, true, HIGH, true, 50.0);
         dsp.process_render(&vec![0i16; crate::audio::FRAME_SAMPLES]);
         dsp.process_render(&vec![i16::MAX; crate::audio::FRAME_SAMPLES]);
     }
@@ -433,7 +500,7 @@ mod tests {
     /// must not require a prior `process_render` call even with the echo canceller on.
     #[test]
     fn suppress_noise_with_aec_enabled_does_not_require_a_prior_process_render_call() {
-        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, true, NsLevel::High, true, 50.0);
+        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, true, HIGH, true, 50.0);
         let mut frame = vec![500i16; crate::audio::FRAME_SAMPLES];
         dsp.suppress_noise(&mut frame);
         assert_eq!(frame.len(), crate::audio::FRAME_SAMPLES);
@@ -441,7 +508,7 @@ mod tests {
 
     #[test]
     fn set_delay_ms_does_not_panic_within_or_outside_the_valid_range() {
-        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, true, NsLevel::High, true, 50.0);
+        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, true, HIGH, true, 50.0);
         dsp.set_delay_ms(0);
         dsp.set_delay_ms(250);
         dsp.set_delay_ms(500);
@@ -451,7 +518,7 @@ mod tests {
 
     #[test]
     fn interleaved_render_and_capture_calls_do_not_panic() {
-        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
+        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, false, HIGH, true, 50.0);
         for i in 0..20 {
             let mut capture_frame = vec![(i * 41) as i16; crate::audio::FRAME_SAMPLES];
             let render_frame = vec![(i * 53) as i16; crate::audio::FRAME_SAMPLES];
@@ -466,7 +533,7 @@ mod tests {
     /// silence of a microphone without input, or the noise of its converter, into something audible.
     #[test]
     fn apply_gain_keeps_silence_silent_and_converter_noise_faint() {
-        let mut on_true_silence = DspStage::new(crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
+        let mut on_true_silence = DspStage::new(crate::audio::SAMPLE_RATE, false, HIGH, true, 50.0);
         let mut max_abs_on_silence: i16 = 0;
         for _ in 0..300 {
             let mut frame = vec![0i16; crate::audio::FRAME_SAMPLES];
@@ -475,7 +542,7 @@ mod tests {
         }
         assert_eq!(max_abs_on_silence, 0);
 
-        let mut on_quantization_noise = DspStage::new(crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
+        let mut on_quantization_noise = DspStage::new(crate::audio::SAMPLE_RATE, false, HIGH, true, 50.0);
         let mut seed: u32 = 55;
         let mut max_abs_on_noise: i16 = 0;
         let mut max_rms_on_noise: f64 = 0.0;
@@ -497,7 +564,7 @@ mod tests {
 
     #[test]
     fn both_stages_do_not_panic_on_full_scale_input() {
-        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
+        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, false, HIGH, true, 50.0);
         let mut frame = vec![i16::MAX; crate::audio::FRAME_SAMPLES];
         dsp.suppress_noise(&mut frame);
         dsp.apply_gain(&mut frame);
@@ -506,7 +573,7 @@ mod tests {
 
     #[test]
     fn repeated_frames_through_both_stages_do_not_panic_as_internal_state_accumulates() {
-        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, true, NsLevel::High, true, 50.0);
+        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, true, HIGH, true, 50.0);
         for i in 0..50 {
             let mut frame = vec![((i * 37) % 2000) as i16; crate::audio::FRAME_SAMPLES];
             dsp.suppress_noise(&mut frame);
@@ -520,7 +587,7 @@ mod tests {
     /// property the pre-split single-pipeline version had).
     #[test]
     fn suppress_noise_reduces_stationary_noise_level_over_time() {
-        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
+        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, false, HIGH, true, 50.0);
         let mut seed: u32 = 999;
         let mut next = || {
             seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
@@ -555,7 +622,7 @@ mod tests {
 
         use crate::audio::vad::{Vad, VadGate};
 
-        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, true, NsLevel::High, true, 50.0);
+        let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, true, HIGH, true, 50.0);
         let mut vad = Vad::new(crate::audio::SAMPLE_RATE);
         let mut gate = VadGate::new(0.5);
         let mut seed: u32 = 2024;
@@ -600,7 +667,7 @@ mod tests {
 
     #[test]
     fn multi_channel_dsp_mono_preserves_frame_length_on_silence() {
-        let mut dsp = MultiChannelDsp::new(1, crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
+        let mut dsp = MultiChannelDsp::new(1, crate::audio::SAMPLE_RATE, false, HIGH, true, 50.0);
         assert_eq!(dsp.channels(), 1);
         let mut frame = vec![0i16; crate::audio::FRAME_SAMPLES];
         dsp.suppress_noise(&mut frame);
@@ -610,7 +677,7 @@ mod tests {
 
     #[test]
     fn multi_channel_dsp_stereo_preserves_interleaved_frame_length() {
-        let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, false, NsLevel::High, true, 50.0);
+        let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, false, HIGH, true, 50.0);
         assert_eq!(dsp.channels(), 2);
         let mut frame = vec![0i16; crate::audio::FRAME_SAMPLES * 2];
         dsp.suppress_noise(&mut frame);
@@ -620,7 +687,7 @@ mod tests {
 
     #[test]
     fn multi_channel_dsp_stereo_does_not_panic_on_full_scale_input() {
-        let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, true, NsLevel::High, true, 50.0);
+        let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, true, HIGH, true, 50.0);
         let mut frame = vec![i16::MAX; crate::audio::FRAME_SAMPLES * 2];
         dsp.suppress_noise(&mut frame);
         dsp.apply_gain(&mut frame);
@@ -629,7 +696,7 @@ mod tests {
 
     #[test]
     fn multi_channel_dsp_stereo_process_render_and_set_delay_do_not_panic() {
-        let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, true, NsLevel::High, true, 50.0);
+        let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, true, HIGH, true, 50.0);
         dsp.set_delay_ms(40);
         dsp.process_render(&vec![0i16; crate::audio::FRAME_SAMPLES]);
         dsp.process_render(&vec![i16::MAX; crate::audio::FRAME_SAMPLES]);
@@ -643,7 +710,7 @@ mod tests {
     /// silence -- stays exactly silent throughout (no cross-talk from the left channel's adaptation).
     #[test]
     fn multi_channel_dsp_processes_each_channel_independently() {
-        let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, false, NsLevel::High, false, 50.0);
+        let mut dsp = MultiChannelDsp::new(2, crate::audio::SAMPLE_RATE, false, HIGH, false, 50.0);
         let mut seed: u32 = 4242;
         let mut next_noise = || {
             seed = seed.wrapping_mul(1103515245).wrapping_add(12345);

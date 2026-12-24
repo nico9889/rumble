@@ -112,3 +112,17 @@ voice kept the gate open for 28 % of the pauses behind RNNoise, 1.6 % before it.
 
 **Version in the Settings window (2026-12-24).** The list of the pages ran under the version in a low window, because the sidebar throws away the padding
 that was to keep the space free. It is a border now.
+
+**Filter and strength apart (2026-12-24, owner).** One list mixed the strength of `sonora` with another kind of filter. "Noise suppression" now chooses the
+filter ("Off", "Standard", "RNNoise") and "Suppression strength" how much `sonora` suppresses, with either filter. In the settings file they are `ns_filter`
+and `ns_level`; a file from before says "Off" or "RnNoise" in `ns_level`, and is read as "Off", or as RNNoise with "Moderate", which it was. A clear hiss
+needs more strength, a quiet voice less; the clicks during speech do not depend on it:
+
+| RNNoise behind | "Low" | "Moderate" | "High" |
+| --- | --- | --- | --- |
+| Hiss of -50 dBFS, after 2 and 13 s | -66, -61 | -81, -85 | -90, -100 |
+| Hiss of -45 dBFS | -60, -56 | -61, -61 | -84, -96 |
+| Mouse click and key during speech, median | 6.5 and 3.3 dB less | 6.0 and 3.0 dB less | 5.8 and 3.0 dB less |
+| Frames of a quiet voice lowered by more than 6 dB | 5.9 % | 6.7 % | 8.6 % |
+
+The owner's impression of RNNoise with "Moderate": clicks practically inaudible, the sound perhaps slightly worse, the delay noticeable in the echo test.
