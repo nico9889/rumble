@@ -493,7 +493,8 @@ impl Render for SettingsWindow {
         self.meter_place.clear();
 
         SettingsView::new("rumble-settings")
-            .sidebar_style(&StyleRefinement::default().pb(px(VERSION_HEIGHT)))
+            // A border keeps the list above the version: the sidebar throws a padding away.
+            .sidebar_style(&StyleRefinement::default().border_b(px(VERSION_HEIGHT)).border_color(gpui::transparent_black()))
             .page(identity_page(self, entity.clone(), cx))
             .page(servers_page(self, entity.clone(), cx))
             .page(audio_devices_page(self, entity.clone()))
