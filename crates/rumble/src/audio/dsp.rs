@@ -79,9 +79,25 @@ impl NoiseOptions {
         (self.filter != NsFilter::Off).then(|| NoiseSuppression { level, ..Default::default() })
     }
 
+    /// By how much the filter delays the voice. The strength does not matter, but the echo canceller does: both split the sound
+    /// into bands, and only the first to do so costs that time. RNNoise keeps 10 ms back, behind the standard filter.
+    pub fn delay_ms(self, aec_enabled: bool) -> u32 {
+        let standard = if aec_enabled { 6 } else { 7 };
+        match self.filter {
+            NsFilter::Off => 0,
+            NsFilter::Standard => standard,
+            NsFilter::RnNoise => standard + 10,
+        }
+    }
+
     fn rnnoise(self) -> Option<RnNoise> {
         (self.filter == NsFilter::RnNoise).then(RnNoise::new)
     }
+}
+
+/// By how much the echo canceller delays the voice.
+pub fn echo_canceller_delay_ms(aec_enabled: bool) -> u32 {
+    if aec_enabled { 9 } else { 0 }
 }
 
 /// [`NoiseOptions`] in the settings file. Before the filter had its own key, the level said "Off" and "RnNoise" too.
@@ -387,6 +403,60 @@ mod tests {
     const OFF: NoiseOptions = NoiseOptions { filter: NsFilter::Off, level: NsLevel::High };
     const HIGH: NoiseOptions = NoiseOptions { filter: NsFilter::Standard, level: NsLevel::High };
     const RNNOISE: NoiseOptions = NoiseOptions { filter: NsFilter::RnNoise, level: NsLevel::Moderate };
+
+    /// The settings show these delays. Short rising tones go through the filters; the delay is where the output is most like
+    /// the input. (Not where it is loudest: RNNoise changes how a sound
+    /// rises and falls.)
+    #[test]
+    fn the_filters_delay_as_much_as_they_say() {
+        const TONE: usize = 1920;
+        const EVERY: usize = 24_000;
+        const LEAD: usize = 48_000;
+        const LONGEST_DELAY: usize = 48 * 40;
+        let length = LEAD + 5 * EVERY;
+        let input: Vec<i16> = (0..length)
+            .map(|at| {
+                let hiss = ((at * 7919) % 7) as f32 - 3.0;
+                let in_tone = at.checked_sub(LEAD).map(|at| at % EVERY).filter(|&at| at < TONE);
+                let tone = in_tone.map_or(0.0, |at| {
+                    let part = at as f32 / TONE as f32;
+                    let seconds = at as f32 / 48_000.0;
+                    let window = (std::f32::consts::PI * part).sin().powi(2);
+                    window * 9000.0 * (std::f32::consts::TAU * (400.0 + 800.0 * part) * seconds).sin()
+                });
+                (hiss + tone) as i16
+            })
+            .collect();
+        let delay_ms = |output: &[i16]| -> f64 {
+            let mut delays: Vec<usize> = (LEAD..length)
+                .step_by(EVERY)
+                .map(|from| {
+                    let likeness = |delay: usize| -> i64 {
+                        input[from..from + TONE].iter().zip(&output[from + delay..]).map(|(&sent, &heard)| i64::from(sent) * i64::from(heard)).sum()
+                    };
+                    (0..LONGEST_DELAY).step_by(4).max_by_key(|&delay| likeness(delay)).expect("there are delays to try")
+                })
+                .collect();
+            delays.sort_unstable();
+            delays[delays.len() / 2] as f64 / 48.0
+        };
+        for aec in [false, true] {
+            for filter in [NsFilter::Off, NsFilter::Standard, NsFilter::RnNoise] {
+                let noise = NoiseOptions { filter, level: NsLevel::Moderate };
+                let mut dsp = DspStage::new(crate::audio::SAMPLE_RATE, aec, noise, false, 0.0);
+                let mut output = input.clone();
+                for frame in output.as_chunks_mut::<{ crate::audio::FRAME_SAMPLES }>().0 {
+                    // As in a call, where the speakers are heard also while they are silent: the echo canceller waits for them.
+                    dsp.process_render(&[0; crate::audio::FRAME_SAMPLES]);
+                    dsp.suppress_noise(frame);
+                    dsp.remove_noise(frame);
+                }
+                let measured = delay_ms(&output);
+                let said = f64::from(noise.delay_ms(aec) + echo_canceller_delay_ms(aec));
+                assert!((measured - said).abs() < 1.0, "{filter:?}, echo cancellation {aec}: {measured} ms, not {said}");
+            }
+        }
+    }
 
     #[test]
     fn the_noise_suppression_is_read_as_it_was_saved_before_and_now() {

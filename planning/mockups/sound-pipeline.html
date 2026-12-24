@@ -51,7 +51,7 @@ function stages(){let x=base(),d,r=[];
  r.push({name:'Echo cancellation',lab:'Echo',desc:'Removes what your speakers play',tags:[aec?'On':'Off'],off:!aec,ms:aec?9:0,svg:svg(d,'Echo cancellation')});
  const f=s.filter,k={Low:.6,Moderate:.38,High:.2,'Very high':.08}[s.level],rn=f=='RNNoise';
  [x,d]=change(x,b=>f=='Off'||b.k=='v'?b.h:b.t=='floor'?(rn?0:b.h*k):b.t=='click'?(rn?.45:.8):b.h*(rn?.4:.75));
- r.push({name:'Noise suppression',lab:'Noise',desc:f=='RNNoise'?'Removes steady noise and lowers clicks':'Removes steady noise',tags:f=='Off'?['Off']:[f,s.level],off:f=='Off',ms:f=='Off'?0:rn?15:aec?6:7,svg:svg(d,'Noise suppression')});
+ r.push({name:'Noise suppression',lab:'Noise',desc:f=='RNNoise'?'Removes steady noise and lowers clicks':'Removes steady noise',tags:f=='Off'?['Off']:[f,s.level],off:f=='Off',ms:f=='Off'?0:(rn?10:0)+(aec?6:7),svg:svg(d,'Noise suppression')});
  const m=s.mode,pass=i=>m=='Continuous'||(i>=4&&i<=(m=='Voice activation'?22:20));
  let ex=m=='Voice activation'?'<line class="line" x1="0" x2="120" y1="12" y2="12"/>':m=='Push-to-talk'?'<rect class="key" x="20" y="45" width="85" height="2.4" rx="1.2"/>':'';
  [x,d]=change(x,(b,i)=>pass(i)?b.h:0);r.push({name:'Transmission',lab:'Transmission',desc:{'Voice activation':'Sends only while you speak','Push-to-talk':'Sends only while you hold the key',Continuous:'Sends everything'}[m],tags:[m],ms:0,svg:svg(d+ex,'Transmission')});
