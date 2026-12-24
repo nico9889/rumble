@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use sonora_agc2::vad_wrapper::VoiceActivityDetectorWrapper;
 
-use crate::audio::SAMPLES_PER_10MS;
+use crate::audio::meter::LevelStats;
+use crate::audio::{convert, SAMPLES_PER_10MS};
 
 /// How long transmission stays open after speech probability drops below the gate's threshold —
 /// long enough to cover a natural mid-sentence pause without noticeably clipping the tail of a talk
@@ -85,6 +86,42 @@ impl VadGate {
             }
         }
         self.active
+    }
+}
+
+/// The decision of the transmit mode "voice activation", for a call and for the echo test alike.
+pub struct VoiceActivation {
+    vad: Vad,
+    gate: VadGate,
+    /// The mix of a stereo frame, which the model does not take.
+    mono: Vec<i16>,
+}
+
+impl VoiceActivation {
+    pub fn new(sample_rate_hz: u32, threshold: f32) -> Self {
+        Self { vad: Vad::new(sample_rate_hz), gate: VadGate::new(threshold), mono: Vec::new() }
+    }
+
+    /// Whether a frame of 20 ms with `channels` interleaved channels is sent. Shows its probability in `levels`.
+    pub fn passes(&mut self, pcm: &[i16], channels: usize, levels: &LevelStats, now: Instant) -> bool {
+        let mono_pcm = if channels == 1 {
+            pcm
+        } else {
+            convert::downmix_interleaved_to_mono(pcm, channels, &mut self.mono);
+            &self.mono
+        };
+        let probability = self.vad.analyze_20ms_frame(mono_pcm);
+        levels.set_vad(Some(probability));
+        let active = self.gate.update(probability, now);
+        // For trying thresholds with real microphones (`RUST_LOG=rumble=debug`). A gate that stays open in a silent room
+        // was once a microphone turned up so far in the system that its noise clipped.
+        tracing::debug!(probability, threshold = self.gate.threshold, active, "vad frame");
+        active
+    }
+
+    #[cfg(test)]
+    pub fn threshold(&self) -> f32 {
+        self.gate.threshold
     }
 }
 

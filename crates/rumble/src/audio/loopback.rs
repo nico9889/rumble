@@ -9,12 +9,11 @@
 //! dedicated thread of its own (piggybacking the network thread's existing Tokio runtime, since that
 //! thread already owns the same `VoiceEndpoints` handle every real connection uses).
 //!
-//! **What gets looped**: the *already* NS/AGC-processed 20ms mic frame ([`crate::audio::dsp::
-//! DspStage`]), the same thing upstream loops (`AudioInput::flushCheck` calls `LoopUser::addFrame`
-//! with the same already-encoded `AudioData` it would otherwise send) — never a separate raw tap.
-//! [`LoopbackController::update_dsp`] keeps that DSP stage in sync with the live `net::voice::
-//! VoiceOptions` AEC/NS/AGC settings, so loopback sounds like whatever a real call would actually
-//! send.
+//! **What gets looped**: what a call would send. The frames go through the same noise suppression and gain
+//! ([`crate::audio::dsp::DspStage`]) and, if the transmit mode is voice activation, through the same decision
+//! ([`crate::audio::vad::VoiceActivation`]); upstream loops after its decision too. With push-to-talk everything is heard, because
+//! no key is asked for here. [`LoopbackController::update_dsp`] keeps this in step with the live `net::voice::VoiceOptions`.
+//! Unlike in a call, the echo canceller does not get to know what is played.
 //!
 //! **Impairment reuses the existing jitter buffer, not a bespoke reordering queue**: each DSP'd frame
 //! is held in a small pending-delivery list until its randomly jittered "virtual arrival time"
@@ -45,7 +44,7 @@ use crate::audio::jitter::{JitterBuffer, JitterConfig};
 use crate::audio::levels::VoiceLevels;
 use crate::audio::meter::{peak_amplitude, LevelStats};
 use crate::audio::mixer::Mixer;
-use crate::audio::vad::Vad;
+use crate::audio::vad::VoiceActivation;
 use crate::audio::{FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE};
 
 /// The one synthetic `sender_session` loopback frames are pushed under in this controller's own
@@ -107,6 +106,8 @@ struct Pending {
     deliver_at: Instant,
     frame_number: u64,
     pcm: Vec<i16>,
+    /// The last frame of a speech.
+    ends: bool,
 }
 
 /// DSP/VAD configuration [`LoopbackController::new`]/[`LoopbackController::update_dsp`] need from the
@@ -120,22 +121,12 @@ pub struct LoopbackDspOptions {
     pub ns_level: NsLevel,
     pub agc_enabled: bool,
     pub agc_max_gain_db: f32,
-    /// STEP 7.6 (Bug 4 fix): whether the live `VoiceOptions::transmit_mode` is currently
-    /// `TransmitMode::Voice` — the only thing [`LoopbackController`] needs to know to decide whether to
-    /// run the VAD model at all, mirroring `net::voice::VoicePath`'s own "only meaningful under `Voice`
-    /// mode, explicitly `None`/off otherwise" rule (`LevelStats::vad`'s doc). Deliberately not the VAD
-    /// *threshold* itself — this controller never gates a transmit decision on it (loopback has no
-    /// transmit decision to make at all, see the module doc), it only publishes the raw probability for
-    /// `ui::vu_meter` to compare against the threshold on its own, exactly like a live connection's own
-    /// `LevelStats::vad` reading already does.
-    pub voice_activation_enabled: bool,
+    /// What the voice activation compares with, `None` in the other transmit modes.
+    pub voice_activation_threshold: Option<f32>,
 }
 
-/// STEP 7.6 (Bug 4 fix): builds a fresh RNN-VAD model exactly when voice activation is the live transmit
-/// mode, `None` otherwise — shared by [`LoopbackController::new`] and [`LoopbackController::update_dsp`]
-/// so both go through the identical decision.
-fn build_vad(voice_activation_enabled: bool) -> Option<Vad> {
-    voice_activation_enabled.then(|| Vad::new(SAMPLE_RATE))
+fn build_voice_activation(options: &LoopbackDspOptions) -> Option<VoiceActivation> {
+    options.voice_activation_threshold.map(|threshold| VoiceActivation::new(SAMPLE_RATE, threshold))
 }
 
 /// Owns everything the loopback path needs beyond the shared `VoiceEndpoints` rings — one instance,
@@ -159,18 +150,10 @@ pub struct LoopbackController {
     playback_channels: usize,
     /// Reused downmix scratch for `capture_channels == 2` — see `capture_channels`'s own doc.
     downmix_scratch: Vec<i16>,
-    /// STEP 7.6 (Bug 4 fix): reused downmix scratch for [`Self::tick`]'s VAD analysis, kept separate
-    /// from `downmix_scratch` above since the two run at different points in the pipeline (VAD analyzes
-    /// the post-NS, pre-AGC signal — same tap point `net::voice::VoicePath::should_transmit` uses — while
-    /// `downmix_scratch` feeds `jitter`/`mixer` from the post-AGC signal). Only ever populated when
-    /// `capture_channels == 2` and `vad.is_some()`; stays empty (and unread) otherwise, same "reused
-    /// scratch, only touched under the one condition that needs it" precedent as `net::voice::
-    /// VoicePath::vad_mono_scratch`.
-    vad_mono_scratch: Vec<i16>,
     /// Reused per-tick capture scratch — `/simplify` hotfix: [`Self::tick`] used to allocate a fresh
     /// `Vec::new()` here on every call (every [`FRAME_MS`] while loopback is enabled), which starts at
     /// zero capacity and so re-allocates on its first push each time; same "reused scratch" precedent as
-    /// `downmix_scratch`/`vad_mono_scratch` above, just for the earliest stage of the pipeline instead.
+    /// `downmix_scratch` above, just for the earliest stage of the pipeline instead.
     frame_scratch: Vec<i16>,
     pending: Vec<Pending>,
     /// `Audio.frame_number` units (10ms each, see `audio::jitter`'s module doc) — advances by
@@ -181,15 +164,11 @@ pub struct LoopbackController {
     /// Live mic level readout (`audio::meter`'s module doc) — updated every tick regardless of `vad`
     /// below (a mic level is meaningful whether or not voice activation is the active transmit mode).
     level_stats: Arc<LevelStats>,
-    /// STEP 7.6 (Bug 4 fix): `Some` only while the live transmit mode is `TransmitMode::Voice`
-    /// (`LoopbackDspOptions::voice_activation_enabled`) — mirrors `net::voice::VoicePath`'s own `vad`
-    /// field exactly (see that field's doc): no reason to build/run the RNN-VAD model when the wizard/
-    /// settings page isn't even in a mode where the probability means anything. `None` publishes
-    /// `LevelStats::set_vad(None)` once, on construction and on every `update_dsp`, so a UI that was
-    /// mid-way through showing a live `Voice`-mode reading doesn't keep showing it once this controller
-    /// takes over the same `LevelStats` in a different mode (same reasoning `net::voice::VoicePath::
-    /// start`'s doc already gives for its own equivalent publish).
-    vad: Option<Vad>,
+    /// `Some` only while the transmit mode is `TransmitMode::Voice`. `None` is published at once as "no probability", so that the
+    /// meter does not keep an old one.
+    voice_activation: Option<VoiceActivation>,
+    /// Whether the last frame was let through, so that the first one held back ends the speech.
+    was_open: bool,
 }
 
 impl LoopbackController {
@@ -201,9 +180,8 @@ impl LoopbackController {
     /// `net::voice::VoiceOptions` a real connection would use (see module doc) — kept current afterward
     /// via [`Self::update_dsp`].
     pub fn new(capture_channels: usize, playback_channels: usize, dsp_options: LoopbackDspOptions, level_stats: Arc<LevelStats>) -> Self {
-        let vad = build_vad(dsp_options.voice_activation_enabled);
-        // See `vad` field doc for why this publishes eagerly rather than only reactively.
-        if vad.is_none() {
+        let voice_activation = build_voice_activation(&dsp_options);
+        if voice_activation.is_none() {
             level_stats.set_vad(None);
         }
         Self {
@@ -221,13 +199,13 @@ impl LoopbackController {
             capture_channels,
             playback_channels,
             downmix_scratch: Vec::new(),
-            vad_mono_scratch: Vec::new(),
             frame_scratch: Vec::new(),
             pending: Vec::new(),
             frame_number: 0,
             playback_block: Vec::new(),
             level_stats,
-            vad,
+            voice_activation,
+            was_open: false,
         }
     }
 
@@ -245,8 +223,8 @@ impl LoopbackController {
             dsp_options.agc_enabled,
             dsp_options.agc_max_gain_db,
         );
-        self.vad = build_vad(dsp_options.voice_activation_enabled);
-        if self.vad.is_none() {
+        self.voice_activation = build_voice_activation(&dsp_options);
+        if self.voice_activation.is_none() {
             self.level_stats.set_vad(None);
         }
     }
@@ -268,24 +246,21 @@ impl LoopbackController {
             // `net::voice::VoicePath::drain_capture` makes for its own meter publish.
             self.level_stats.set_mic_peak(peak_amplitude(&self.frame_scratch));
 
-            // STEP 7.6 (Bug 4 fix): same tap point (post-NS, pre-AGC) and downmix-before-analysis
-            // pattern `net::voice::VoicePath::should_transmit`'s `Voice` branch uses -- `audio::vad::Vad`
-            // wraps a mono-only RNN model, so a stereo capture's interleaved frame is downmixed first.
-            // `self.vad` is `Some` only under `LoopbackDspOptions::voice_activation_enabled` (see `vad`
-            // field doc) -- unlike a live connection, this controller never gates a transmit decision on
-            // the result, it only publishes the raw probability for `ui::vu_meter` to read.
-            if let Some(vad) = self.vad.as_mut() {
-                let mono_pcm: &[i16] = if self.capture_channels == 1 {
-                    &self.frame_scratch
-                } else {
-                    convert::downmix_interleaved_to_mono(&self.frame_scratch, self.capture_channels, &mut self.vad_mono_scratch);
-                    &self.vad_mono_scratch
-                };
-                let probability = vad.analyze_20ms_frame(mono_pcm);
-                self.level_stats.set_vad(Some(probability));
+            let open = match self.voice_activation.as_mut() {
+                Some(activation) => activation.passes(&self.frame_scratch, self.capture_channels, &self.level_stats, now),
+                None => true,
+            };
+            let ends = self.was_open && !open;
+            self.was_open = open;
+            if open {
+                // As in a call, the gain only gets to know what is sent.
+                self.dsp.apply_gain(&mut self.frame_scratch);
+            } else if ends {
+                self.frame_scratch.fill(0);
+            } else {
+                self.frame_number += FRAME_MS / 10;
+                continue;
             }
-
-            self.dsp.apply_gain(&mut self.frame_scratch);
 
             // STEP 7.5: `jitter`/`mixer` below stay mono-only by design (receive/playback is out of
             // scope for this STEP) -- downmix here, once, right before the frame enters that machinery.
@@ -297,6 +272,7 @@ impl LoopbackController {
                     deliver_at: now + Duration::from_millis(delay_ms as u64),
                     frame_number: self.frame_number,
                     pcm: self.downmix_scratch.clone(),
+                    ends,
                 });
             }
             self.frame_number += FRAME_MS / 10;
@@ -314,12 +290,7 @@ impl LoopbackController {
                 continue;
             }
             let p = self.pending.swap_remove(i);
-            // Never a terminator: with no PTT/VAD-*gated* transmit decision here (STEP 7.6 added a VAD
-            // *reading*, for the meter only — see `vad` field doc — never a gate), loopback behaves like
-            // continuous transmission for as long as it's enabled (see module doc) — a stalled/disabled
-            // speaker stream is instead cleaned up by `JitterBuffer`'s own spurt timeout, or simply
-            // dropped along with this whole controller once loopback is turned off.
-            self.jitter.push(LOOPBACK_SESSION, p.frame_number, p.pcm, false, now);
+            self.jitter.push(LOOPBACK_SESSION, p.frame_number, p.pcm, p.ends, now);
         }
 
         let block_len = self.playback_channels * FRAME_SAMPLES;
@@ -403,8 +374,8 @@ mod tests {
 
     /// AEC/NS/AGC all off, voice activation as requested — the shape every pre-STEP-7.6 test below
     /// already used, now expressed through [`LoopbackDspOptions`].
-    fn dsp_options(voice_activation_enabled: bool) -> LoopbackDspOptions {
-        LoopbackDspOptions { aec_enabled: false, ns_level: NsLevel::Off, agc_enabled: false, agc_max_gain_db: 0.0, voice_activation_enabled }
+    fn dsp_options(voice_activation_threshold: Option<f32>) -> LoopbackDspOptions {
+        LoopbackDspOptions { aec_enabled: false, ns_level: NsLevel::Off, agc_enabled: false, agc_max_gain_db: 0.0, voice_activation_threshold }
     }
 
     #[test]
@@ -415,7 +386,7 @@ mod tests {
             cap_producer.push(12_345).unwrap();
         }
 
-        let mut ctrl = LoopbackController::new(1, 1, dsp_options(false), Arc::new(LevelStats::default()));
+        let mut ctrl = LoopbackController::new(1, 1, dsp_options(None), Arc::new(LevelStats::default()));
         let options = LoopbackOptions { enabled: true, packet_loss: 1.0, max_delay_ms: 0 };
         ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
 
@@ -437,7 +408,7 @@ mod tests {
             cap_producer.push(9_000).unwrap();
         }
 
-        let mut ctrl = LoopbackController::new(1, 1, dsp_options(false), Arc::new(LevelStats::default()));
+        let mut ctrl = LoopbackController::new(1, 1, dsp_options(None), Arc::new(LevelStats::default()));
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
         let now = Instant::now();
         // A single tick drains both buffered frames (`CaptureDrain::next_frame`'s own `while` loop),
@@ -465,11 +436,36 @@ mod tests {
         }
 
         let level_stats = Arc::new(LevelStats::default());
-        let mut ctrl = LoopbackController::new(1, 1, dsp_options(true), level_stats.clone());
+        let mut ctrl = LoopbackController::new(1, 1, dsp_options(Some(0.5)), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
         ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
 
         assert!(level_stats.vad().is_some(), "a VAD probability must be published once voice activation is enabled");
+    }
+
+    /// The loudest sample that is heard of a loud tone, one per tick.
+    fn loudest_heard(ctrl: &mut LoopbackController) -> f32 {
+        let (mut cap_producer, mut cap_consumer) = rtrb::RingBuffer::<i16>::new(FRAME_SAMPLES * 8);
+        let (mut pb_producer, mut pb_consumer) = rtrb::RingBuffer::<f32>::new(FRAME_SAMPLES * 16);
+        let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
+        let start = Instant::now();
+        for tick in 0..6 {
+            for sample in 0..FRAME_SAMPLES {
+                cap_producer.push(if sample % 100 < 50 { 9_000 } else { -9_000 }).unwrap();
+            }
+            ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, start + Duration::from_millis(tick * FRAME_MS));
+        }
+        std::iter::from_fn(|| pb_consumer.pop().ok()).fold(0.0, |loudest, sample| loudest.max(sample.abs()))
+    }
+
+    /// The test used to play everything, also what a call holds back.
+    #[test]
+    fn one_hears_only_what_the_voice_activation_lets_through() {
+        // No probability reaches the first threshold, and each one the second.
+        let new = |threshold| LoopbackController::new(1, 1, dsp_options(threshold), Arc::new(LevelStats::default()));
+        assert_eq!(loudest_heard(&mut new(Some(1.1))), 0.0);
+        assert!(loudest_heard(&mut new(Some(0.0))) > 0.1);
+        assert!(loudest_heard(&mut new(None)) > 0.1);
     }
 
     /// The other half of the same fix: outside voice activation, the meter must keep reading "not
@@ -484,7 +480,7 @@ mod tests {
         }
 
         let level_stats = Arc::new(LevelStats::default());
-        let mut ctrl = LoopbackController::new(1, 1, dsp_options(false), level_stats.clone());
+        let mut ctrl = LoopbackController::new(1, 1, dsp_options(None), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
         ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
 
@@ -500,7 +496,7 @@ mod tests {
         let (mut pb_producer, _pb_consumer) = rtrb::RingBuffer::<f32>::new(FRAME_SAMPLES * 8);
 
         let level_stats = Arc::new(LevelStats::default());
-        let mut ctrl = LoopbackController::new(1, 1, dsp_options(false), level_stats.clone());
+        let mut ctrl = LoopbackController::new(1, 1, dsp_options(None), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
 
         for _ in 0..FRAME_SAMPLES {
@@ -509,7 +505,7 @@ mod tests {
         ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
         assert!(level_stats.vad().is_none());
 
-        ctrl.update_dsp(dsp_options(true));
+        ctrl.update_dsp(dsp_options(Some(0.5)));
         // A fresh frame -- the previous one was already fully drained by the tick above, `update_dsp`
         // doesn't retroactively re-analyze anything.
         for _ in 0..FRAME_SAMPLES {
@@ -521,8 +517,7 @@ mod tests {
 
     /// STEP 7.5's stereo capture support must still feed the mono-only VAD model correctly (downmixed,
     /// not half of every interleaved L/R pair misread as a whole frame) — mirrors `net::voice::
-    /// VoicePath::should_transmit`'s own stereo downmix, applied here to the same `vad_mono_scratch`
-    /// pattern.
+    /// VoicePath::should_transmit`'s own stereo downmix, in [`VoiceActivation::passes`].
     #[test]
     fn tick_publishes_a_vad_probability_from_a_stereo_capture_too() {
         let (mut cap_producer, mut cap_consumer) = rtrb::RingBuffer::<i16>::new(FRAME_SAMPLES * 8);
@@ -532,7 +527,7 @@ mod tests {
         }
 
         let level_stats = Arc::new(LevelStats::default());
-        let mut ctrl = LoopbackController::new(2, 1, dsp_options(true), level_stats.clone());
+        let mut ctrl = LoopbackController::new(2, 1, dsp_options(Some(0.5)), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
         ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
 
@@ -553,7 +548,7 @@ mod tests {
             cap_producer.push(9_000).unwrap();
         }
 
-        let mut ctrl = LoopbackController::new(2, 1, dsp_options(false), Arc::new(LevelStats::default()));
+        let mut ctrl = LoopbackController::new(2, 1, dsp_options(None), Arc::new(LevelStats::default()));
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
         ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
 

@@ -33,12 +33,11 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant as ClockInstant;
 
 use crate::audio::capture::CaptureDrain;
-use crate::audio::convert;
 use crate::audio::dsp::{MultiChannelDsp, NsLevel};
 use crate::audio::jitter::{JitterBuffer, JitterConfig};
 use crate::audio::levels::{HeardAs, PacketLevel};
 use crate::audio::meter::{peak_amplitude, LevelStats};
-use crate::audio::vad::{Vad, VadGate};
+use crate::audio::vad::VoiceActivation;
 use crate::audio::{SAMPLE_RATE, SAMPLES_PER_10MS};
 
 /// Re-exported so `net::connection` can write `voice::build_resync_request()` against this module (which it
@@ -103,7 +102,7 @@ pub(super) fn udp_bind_addr_for(peer: std::net::SocketAddr) -> std::net::SocketA
 
 /// How a connection decides whether a captured frame is actually sent. `Ptt`/`Continuous` are
 /// content-independent (the key edge, or always); `Voice` gates on [`crate::audio::vad::Vad`]'s
-/// per-frame speech probability (against [`VoiceOptions::vad_threshold`]) through a [`VadGate`],
+/// per-frame speech probability (against [`VoiceOptions::vad_threshold`]) through a [`crate::audio::vad::VadGate`],
 /// ignored by the other two variants. STEP 7.1: settable from the "Voice" settings page
 /// (`state::settings::Settings`, `Serialize`/`Deserialize` for persistence) instead of the retired
 /// `RUMBLE_TRANSMIT_MODE`/`RUMBLE_VAD_THRESHOLD` env vars; `#[default]` matches those env vars' own
@@ -278,6 +277,11 @@ pub struct VoiceOptions {
 }
 
 impl VoiceOptions {
+    /// What the voice activation compares with, if it decides what is sent.
+    pub fn voice_activation_threshold(&self) -> Option<f32> {
+        (self.transmit_mode == TransmitMode::Voice).then_some(self.vad_threshold)
+    }
+
     /// Resolves `quality_preset`/`custom_*` into the (bitrate bps, frame duration ms) pair
     /// [`VoicePath::start`] builds the encoder and packetizer from — the one seam the preset table and
     /// the custom fields both go through, so nothing downstream needs to know about that split.
@@ -617,7 +621,7 @@ pub struct VoicePath {
     /// stays a *per-channel* (time-based) sample count regardless — this is what turns it into the actual
     /// interleaved buffer length wherever `packet_acc`/`capture_drain` need one.
     channels: usize,
-    /// NS/AGC on every captured frame (STEP 6c phase 2) — unconditional, unlike `vad`/`vad_gate`:
+    /// NS/AGC on every captured frame (STEP 6c phase 2) — unconditional, unlike `voice_activation`:
     /// noise suppression and gain control benefit whatever ends up transmitted regardless of which
     /// `TransmitMode` decided to send it. STEP 7.5: `MultiChannelDsp` runs one independent `DspStage`
     /// per capture channel (see that type's own doc) — a plain `DspStage` for the pre-STEP-7.5 mono case.
@@ -632,15 +636,8 @@ pub struct VoicePath {
     /// first called) — see [`CAPTURE_STALL_TIMEOUT`].
     last_capture_at: Option<Instant>,
     transmit_mode: TransmitMode,
-    /// STEP 7.6: `VoiceOptions::vad_threshold` at the last `start`/`update_options` call — kept as a
-    /// plain field (not read back out of `vad_gate`, which has no accessor) so `should_transmit`'s
-    /// diagnostic trace can still report the threshold a frame was actually evaluated against. Always
-    /// present, same "independent of the current mode" treatment as `VoiceOptions::vad_threshold` itself
-    /// — only actually consulted under `TransmitMode::Voice`.
-    vad_threshold: f32,
     /// `Some` only under `TransmitMode::Voice` — no reason to build the RNN-VAD model otherwise.
-    vad: Option<Vad>,
-    vad_gate: Option<VadGate>,
+    voice_activation: Option<VoiceActivation>,
     /// Live mic/VAD level readout (`audio::meter`'s module doc), published from [`Self::drain_capture`]/
     /// [`Self::should_transmit`] — `ui::vu_meter` polls the same `Arc` from the gpui thread.
     level_stats: Arc<LevelStats>,
@@ -661,11 +658,6 @@ pub struct VoicePath {
     next_destination: Destination,
     /// The target number of the packets of the last [`Self::drain_capture`].
     packet_target: u32,
-    /// STEP 7.5: reused downmix scratch for [`Self::should_transmit`]'s `Voice` branch — the VAD model
-    /// is mono-only (`audio::vad::Vad`, not re-architected by this STEP), so a stereo capture's
-    /// interleaved frame is downmixed to mono here before analysis. Only ever populated when
-    /// `channels == 2`; stays empty (and unread) for mono capture.
-    vad_mono_scratch: Vec<i16>,
     /// Reused output buffer of [`Self::encode_frame`], [`Self::encode_tunnel_frame`] and
     /// [`Self::encode_udp_ping`] (librumble's `_into` encoders, WP-L04), so outgoing voice (up to 100
     /// packets/s) and pings allocate nothing per packet. Each returns a slice of it that the next call
@@ -727,14 +719,11 @@ impl VoicePath {
 
         let (packet_samples, frame_number_step) = packetization(frame_duration_ms);
         let transmit_mode = options.transmit_mode;
-        let (vad, vad_gate) = match transmit_mode {
-            TransmitMode::Voice => (Some(Vad::new(SAMPLE_RATE)), Some(VadGate::new(options.vad_threshold))),
-            TransmitMode::Ptt | TransmitMode::Continuous => (None, None),
-        };
+        let voice_activation = options.voice_activation_threshold().map(|threshold| VoiceActivation::new(SAMPLE_RATE, threshold));
         // `Ptt`/`Continuous` never construct a `Vad` at all -- publish "not meaningful" right away so a
         // stale probability from a previous `Voice`-mode connection (or loopback, see `audio::
         // loopback`'s doc) can't linger and read as current. See `LevelStats::vad`'s doc.
-        if vad.is_none() {
+        if voice_activation.is_none() {
             level_stats.set_vad(None);
         }
 
@@ -767,11 +756,8 @@ impl VoicePath {
                 spoke: false,
                 last_capture_at: None,
                 transmit_mode,
-                vad_threshold: options.vad_threshold,
-                vad,
-                vad_gate,
+                voice_activation,
                 level_stats,
-                vad_mono_scratch: Vec::new(),
                 packet_scratch: BytesMut::with_capacity(MAX_UDP_PACKET_SIZE),
                 capture_scratch: Vec::new(),
                 self_mute: false,
@@ -855,14 +841,10 @@ impl VoicePath {
     /// in `packet_acc` is cut at the new length.
     pub fn update_options(&mut self, options: VoiceOptions) {
         self.transmit_mode = options.transmit_mode;
-        self.vad_threshold = options.vad_threshold;
-        (self.vad, self.vad_gate) = match options.transmit_mode {
-            TransmitMode::Voice => (Some(Vad::new(SAMPLE_RATE)), Some(VadGate::new(options.vad_threshold))),
-            TransmitMode::Ptt | TransmitMode::Continuous => (None, None),
-        };
+        self.voice_activation = options.voice_activation_threshold().map(|threshold| VoiceActivation::new(SAMPLE_RATE, threshold));
         // Same "publish not-meaningful immediately on a mode switch" reasoning as `Self::start` — see
         // that method's doc.
-        if self.vad.is_none() {
+        if self.voice_activation.is_none() {
             self.level_stats.set_vad(None);
         }
         self.dsp = MultiChannelDsp::new(self.channels, SAMPLE_RATE, options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db);
@@ -1101,31 +1083,14 @@ impl VoicePath {
 
     /// One frame's transmit decision, dispatched on [`TransmitMode`]. `pcm` is only actually read
     /// under `Voice` (the VAD needs the audio content); `Ptt`/`Continuous` ignore it. `pcm` is
-    /// `self.channels`-interleaved (STEP 7.5) — `Voice` downmixes to mono first when `self.channels ==
-    /// 2`, since `audio::vad::Vad` wraps a mono-only RNN model (see `vad_mono_scratch`'s own doc).
+    /// `self.channels`-interleaved (STEP 7.5).
     fn should_transmit(&mut self, pcm: &[i16], ptt_down: bool) -> bool {
         match self.transmit_mode {
             TransmitMode::Ptt => ptt_down,
             TransmitMode::Continuous => true,
             TransmitMode::Voice => {
-                let mono_pcm: &[i16] = if self.channels == 1 {
-                    pcm
-                } else {
-                    convert::downmix_interleaved_to_mono(pcm, self.channels, &mut self.vad_mono_scratch);
-                    &self.vad_mono_scratch
-                };
-                let probability = self.vad.as_mut().expect("Voice mode always builds a Vad").analyze_20ms_frame(mono_pcm);
-                self.level_stats.set_vad(Some(probability));
-                let active = self.vad_gate.as_mut().expect("Voice mode always builds a VadGate").update(probability, Instant::now());
-                // Diagnostic trace for calibrating the VAD threshold (`ui::settings`'s "Voice" page
-                // since STEP 7.1) against real hardware/room noise (`RUST_LOG=rumble=debug`) — a
-                // stuck-open gate against real background noise
-                // was traced to an over-cranked OS-level mic input gain clipping the captured signal
-                // (clipped/full-scale noise reads as speech to the RNN even in a silent room; this
-                // isn't fixable in `rumble` itself, only by lowering the OS input volume).
-                let threshold = self.vad_threshold;
-                tracing::debug!(probability, threshold, active, "vad frame");
-                active
+                let activation = self.voice_activation.as_mut().expect("Voice mode always builds its VoiceActivation");
+                activation.passes(pcm, self.channels, &self.level_stats, Instant::now())
             }
         }
     }
@@ -2012,16 +1977,13 @@ mod tests {
     #[test]
     fn update_options_builds_a_vad_gate_only_under_voice_mode() {
         let mut path = test_voice_path();
-        assert!(path.vad.is_none());
-        assert!(path.vad_gate.is_none());
+        assert!(path.voice_activation.is_none());
 
         path.update_options(VoiceOptions { transmit_mode: TransmitMode::Voice, vad_threshold: 0.5, ..Default::default() });
-        assert!(path.vad.is_some());
-        assert!(path.vad_gate.is_some());
+        assert!(path.voice_activation.is_some());
 
         path.update_options(VoiceOptions { transmit_mode: TransmitMode::Ptt, ..Default::default() });
-        assert!(path.vad.is_none());
-        assert!(path.vad_gate.is_none());
+        assert!(path.voice_activation.is_none());
     }
 
     /// STEP 7.6 (Bug 1 fix): `vad_threshold` must persist through `update_options` regardless of the
@@ -2033,13 +1995,11 @@ mod tests {
         assert_eq!(path.transmit_mode, TransmitMode::Ptt);
 
         path.update_options(VoiceOptions { transmit_mode: TransmitMode::Ptt, vad_threshold: 0.8, ..Default::default() });
-        assert_eq!(path.vad_threshold, 0.8);
 
         // Switching into Voice mode afterward picks up the threshold set while still on Ptt, not a
         // reset-to-default one.
         path.update_options(VoiceOptions { transmit_mode: TransmitMode::Voice, vad_threshold: 0.8, ..Default::default() });
-        assert!(path.vad_gate.is_some());
-        assert_eq!(path.vad_threshold, 0.8);
+        assert_eq!(path.voice_activation.as_ref().map(VoiceActivation::threshold), Some(0.8));
     }
 
     /// STEP 7.6 hotfix: a `settings.toml` written by any pre-STEP-7.6 build serializes `TransmitMode::
@@ -2963,11 +2923,8 @@ mod tests {
             spoke: false,
             last_capture_at: None,
             transmit_mode: TransmitMode::Ptt,
-            vad_threshold: 0.5,
-            vad: None,
-            vad_gate: None,
+            voice_activation: None,
             level_stats: Arc::new(LevelStats::default()),
-            vad_mono_scratch: Vec::new(),
             packet_scratch: BytesMut::with_capacity(MAX_UDP_PACKET_SIZE),
             capture_scratch: Vec::new(),
             self_mute: false,
