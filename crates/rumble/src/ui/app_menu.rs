@@ -38,7 +38,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{actions, App, Entity, Global, Menu, MenuItem};
+use gpui::{actions, Action, App, Entity, Global, Menu, MenuItem};
 use gpui_component::{menu::AppMenuBar, GlobalState};
 use mumble_client::permissions::Permissions;
 
@@ -48,10 +48,59 @@ use crate::state::SettingsStore;
 use crate::ui::connecting;
 use crate::ui::connection_status::{self, ConnectionStatus};
 use crate::ui::roster::PermissionsChanged;
-use crate::ui::roster_menu::{may_administer, ROOT_CHANNEL};
+use crate::ui::roster_menu::{may_administer, user_menu, ModerationEntry, UserEntry, ROOT_CHANNEL};
 use crate::ui::{audio_wizard, server_list, settings, talking_ui, RosterView};
 
 actions!(rumble, [ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, EditAccessTokens, ShowServerInformation, ShowBanList, ShowRegisteredUsers, ToggleHiddenChannels, ToggleEmptyChannels, FindInTree]);
+
+/// An entry of the "User" menu. The main window does it, because some open a dialog there.
+#[derive(Debug, Clone, PartialEq, Action)]
+#[action(namespace = rumble, no_json)]
+pub(crate) struct ActOnMyself(pub(crate) UserEntry);
+
+/// What the "User" menu depends on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Myself {
+    /// The entries that can be used now.
+    offered: Vec<UserEntry>,
+    mute: bool,
+    deaf: bool,
+    priority_speaker: bool,
+}
+
+impl Myself {
+    fn new(view: &RosterView) -> Self {
+        let (mute, deaf, roster) = (view.self_mute(), view.self_deaf(), view.roster());
+        // These two are kept for the next server.
+        let mut offered = vec![UserEntry::MuteMyself, UserEntry::DeafenMyself];
+        let me = roster.my_session.filter(|session| roster.users.contains_key(session));
+        offered.extend(me.into_iter().flat_map(|session| user_menu(roster, session).groups).flatten());
+        let priority_speaker = me.is_some_and(|session| roster.users[&session].priority_speaker);
+        Self { offered, mute, deaf, priority_speaker }
+    }
+
+    /// Entries that can't be used now stay in the menu, as in the "Server" menu.
+    fn menu(&self) -> Menu {
+        const PRIORITY_SPEAKER: UserEntry = UserEntry::Moderate(ModerationEntry::PrioritySpeaker);
+        let item = |label: &'static str, entry| MenuItem::action(label, ActOnMyself(entry)).disabled(!self.offered.contains(&entry));
+        Menu {
+            name: "User".into(),
+            items: vec![
+                item("Mute", UserEntry::MuteMyself).checked(self.mute),
+                item("Deafen", UserEntry::DeafenMyself).checked(self.deaf),
+                item("Priority speaker", PRIORITY_SPEAKER).checked(self.priority_speaker),
+                MenuItem::separator(),
+                item("Comment…", UserEntry::Comment),
+                item("Choose avatar…", UserEntry::ChooseAvatar),
+                item("Remove avatar", UserEntry::RemoveAvatar),
+                MenuItem::separator(),
+                item("Register…", UserEntry::Register),
+                item("Information", UserEntry::Information),
+            ],
+            disabled: false,
+        }
+    }
+}
 
 /// Builds the menu bar and wires the actions it dispatches. Returns the `Entity` to place in
 /// `RumbleWindow`'s `TitleBar`. Deliberately does **not** apply the persisted Talking UI visibility —
@@ -78,6 +127,20 @@ pub fn init(
     cx.subscribe(&roster, {
         let app_menu_bar = app_menu_bar.clone();
         move |roster, _: &PermissionsChanged, cx| update_menu(&app_menu_bar, &roster, cx)
+    })
+    .detach();
+
+    cx.observe(&roster, {
+        let app_menu_bar = app_menu_bar.clone();
+        let mut shown = Myself::default();
+        // The roster changes many times a second while people talk, and a new menu closes the open one.
+        move |roster, cx| {
+            let myself = Myself::new(roster.read(cx));
+            if shown != myself {
+                shown = myself;
+                update_menu(&app_menu_bar, &roster, cx);
+            }
+        }
     })
     .detach();
 
@@ -216,6 +279,8 @@ fn build_menus(roster: &RosterView, cx: &App) -> Vec<Menu> {
             ],
             disabled: false,
         },
+        // As upstream's "Self" menu.
+        Myself::new(roster).menu(),
         Menu {
             name: "Settings".into(),
             items: vec![
@@ -232,4 +297,51 @@ fn build_menus(roster: &RosterView, cx: &App) -> Vec<Menu> {
             disabled: false,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::AppContext;
+    use mumble_client::mumble_proto::tcp::UserState;
+
+    use super::*;
+    use crate::net::VoiceOptions;
+
+    /// The labels of the entries of the "User" menu that can be used, and of those with a check mark.
+    fn usable_and_checked(view: &RosterView) -> (Vec<String>, Vec<String>) {
+        let (mut usable, mut checked) = (Vec::new(), Vec::new());
+        for item in Myself::new(view).menu().items {
+            if let MenuItem::Action { name, checked: is_checked, disabled, .. } = item {
+                if is_checked {
+                    checked.push(name.to_string());
+                }
+                if !disabled {
+                    usable.push(name.to_string());
+                }
+            }
+        }
+        (usable, checked)
+    }
+
+    #[gpui::test]
+    async fn the_user_menu_offers_what_the_server_lets_me_do(cx: &mut gpui::TestAppContext) {
+        let options = VoiceOptions { aec_enabled: false, ..Default::default() };
+        let net = Rc::new(NetworkBridge::spawn(None, options, None).0);
+        let view = cx.new(|cx| RosterView::new(net, Rc::new(None), true, false, cx));
+        view.update(cx, |view, cx| {
+            assert_eq!(usable_and_checked(view), (vec!["Mute".to_string(), "Deafen".into()], vec!["Mute".into()]), "not connected");
+
+            view.roster_mut().my_session = Some(1);
+            let me = UserState { session: Some(1), channel_id: Some(0), name: Some("me".into()), hash: Some("aa".into()), ..Default::default() };
+            view.roster_mut().apply_user_state(&me);
+            let (usable, _) = usable_and_checked(view);
+            assert_eq!(usable, ["Mute", "Deafen", "Comment…", "Choose avatar…", "Information"]);
+
+            view.apply_permissions(0, Permissions::WRITE, cx);
+            view.roster_mut().apply_user_state(&UserState { session: Some(1), priority_speaker: Some(true), ..Default::default() });
+            let (usable, checked) = usable_and_checked(view);
+            assert!(usable.contains(&"Priority speaker".to_string()) && usable.contains(&"Register…".to_string()), "{usable:?}");
+            assert_eq!(checked, ["Mute", "Priority speaker"]);
+        });
+    }
 }

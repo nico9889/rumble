@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, App, Context, Entity, Window};
+use gpui::{div, prelude::*, px, App, ClickEvent, Context, Entity, Window};
 use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputState};
@@ -96,30 +96,12 @@ fn user_item(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge
     let (name, channel_id, cert_hash) = (user.name.clone(), user.channel_id, user.cert_hash.clone());
     let prefs = roster_view.effective_local_prefs(cx, session, cert_hash.as_deref());
     match entry {
-        UserEntry::MuteMyself => PopupMenuItem::new("Mute")
-            .checked(roster_view.self_mute())
-            .on_click(move |_, _window, cx| {
-            view.update(cx, |view, cx| {
-                view.toggle_self_mute(cx);
-                cx.notify();
-            });
-        }),
-        UserEntry::DeafenMyself => PopupMenuItem::new("Deafen")
-            .checked(roster_view.self_deaf())
-            .on_click(move |_, _window, cx| {
-            view.update(cx, |view, cx| {
-                view.toggle_self_deaf(cx);
-                cx.notify();
-            });
-        }),
-        UserEntry::Comment => PopupMenuItem::new("Comment…").on_click(move |_, window, cx| open_comment_dialog(window, cx, view.clone(), net.clone())),
-        UserEntry::ChooseAvatar => PopupMenuItem::new("Choose avatar…").on_click(move |_, window, cx| choose_avatar(window, cx, view.clone(), net.clone())),
-        UserEntry::RemoveAvatar => PopupMenuItem::new("Remove avatar").on_click(move |_, _window, _cx| net.set_my_avatar(Vec::new())),
-        UserEntry::Register => PopupMenuItem::new("Register…").on_click(move |_, window, cx| {
-            // Both are sent again after registering (see `main`), so they have to be here by then.
-            view.update(cx, |view, _| view.request_user_content(session));
-            open_register_dialog(window, cx, &name, net.clone());
-        }),
+        UserEntry::MuteMyself => PopupMenuItem::new("Mute").checked(roster_view.self_mute()).on_click(own(entry, view, net)),
+        UserEntry::DeafenMyself => PopupMenuItem::new("Deafen").checked(roster_view.self_deaf()).on_click(own(entry, view, net)),
+        UserEntry::Comment => PopupMenuItem::new("Comment…").on_click(own(entry, view, net)),
+        UserEntry::ChooseAvatar => PopupMenuItem::new("Choose avatar…").on_click(own(entry, view, net)),
+        UserEntry::RemoveAvatar => PopupMenuItem::new("Remove avatar").on_click(own(entry, view, net)),
+        UserEntry::Register => PopupMenuItem::new("Register…").on_click(own(entry, view, net)),
         UserEntry::SendMessage => PopupMenuItem::new("Send message…").on_click(move |_, window, cx| {
             open_message_dialog(window, cx, Recipient::User(session), view.clone(), net.clone());
         }),
@@ -163,6 +145,43 @@ fn user_item(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge
             view.update(cx, |view, cx| view.show_details(RowKind::User(session), cx));
         }),
         UserEntry::Moderate(entry) => moderation_item(entry, &view, &net, session, cx),
+    }
+}
+
+/// The click on an entry about the local user.
+fn own(entry: UserEntry, view: Entity<RosterView>, net: Rc<NetworkBridge>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |_, window, cx| act_on_myself(entry, &view, &net, window, cx)
+}
+
+/// Does what an entry about the local user says, for the menu of their row and for the "User" menu.
+pub(crate) fn act_on_myself(entry: UserEntry, view: &Entity<RosterView>, net: &Rc<NetworkBridge>, window: &mut Window, cx: &mut App) {
+    match entry {
+        UserEntry::MuteMyself => view.update(cx, |view, cx| {
+            view.toggle_self_mute(cx);
+            cx.notify();
+        }),
+        UserEntry::DeafenMyself => view.update(cx, |view, cx| {
+            view.toggle_self_deaf(cx);
+            cx.notify();
+        }),
+        _ => {}
+    }
+    // The rest is about the user on the server.
+    let roster = view.read(cx).roster();
+    let Some((session, user)) = roster.my_session.and_then(|session| Some((session, roster.users.get(&session)?))) else { return };
+    match entry {
+        UserEntry::Comment => open_comment_dialog(window, cx, view.clone(), net.clone()),
+        UserEntry::ChooseAvatar => choose_avatar(window, cx, view.clone(), net.clone()),
+        UserEntry::RemoveAvatar => net.set_my_avatar(Vec::new()),
+        UserEntry::Register => {
+            let name = user.name.clone();
+            // Both are sent again after registering (see `main`), so they have to be here by then.
+            view.update(cx, |view, _| view.request_user_content(session));
+            open_register_dialog(window, cx, &name, net.clone());
+        }
+        UserEntry::Moderate(ModerationEntry::PrioritySpeaker) => net.set_priority_speaker(session, !user.priority_speaker),
+        UserEntry::Information => view.update(cx, |view, cx| view.show_details(RowKind::User(session), cx)),
+        _ => {}
     }
 }
 
