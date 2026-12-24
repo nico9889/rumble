@@ -393,6 +393,10 @@ impl Render for RumbleWindow {
         v_flex()
             .size_full()
             .on_action({
+                let (roster, net_bridge) = (self.roster.clone(), self.net_bridge.clone());
+                move |action: &ui::app_menu::ActOnMyself, window, cx| ui::act_on_myself(action.0, &roster, &net_bridge, window, cx)
+            })
+            .on_action({
                 let net_bridge = self.net_bridge.clone();
                 move |_: &ui::app_menu::EditAccessTokens, window, cx| ui::open_access_tokens(net_bridge.clone(), window, cx)
             })

@@ -24,7 +24,7 @@ pub use avatar::Avatar;
 pub use blob::Blob;
 #[cfg(test)]
 pub(crate) use chat::MAX_MESSAGES;
-pub use chat::{format_permission_denied, format_timestamp, ChatLog, ChatMessage, MessageScope};
+pub use chat::{format_date_and_time, format_permission_denied, format_timestamp, ChatLog, ChatMessage, MessageScope};
 pub use find::{find, Matches};
 pub use global_shortcuts::{offers, readable_key, GlobalAction, Offer, Presses};
 pub use key_combo::KeyCombo;
