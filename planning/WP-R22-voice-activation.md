@@ -126,3 +126,13 @@ needs more strength, a quiet voice less; the clicks during speech do not depend 
 | Frames of a quiet voice lowered by more than 6 dB | 5.9 % | 6.7 % | 8.6 % |
 
 The owner's impression of RNNoise with "Moderate": clicks practically inaudible, the sound perhaps slightly worse, the delay noticeable in the echo test.
+
+**The sound path in the settings (2026-12-24, owner).** "Audio processing" starts with the way of the voice: five small drawings of the same phrase
+(microphone, echo, noise, transmission, gain), each with its delay or "Off", and below them the name, the active choices and a short description of one
+stage: the one that was clicked, or that the last changed setting is about. Mock: `mockups/sound-pipeline.html`; code: `ui/sound_path.rs`. The drawings are
+SVGs built from the settings, a layer for each colour of the theme, because gpui draws an SVG in one colour. They are only an illustration, and RNNoise is
+shown with the noise suppression although it runs after the transmit decision.
+
+The delays: 9 ms for echo cancellation, 6 ms for "Standard" (7 without echo cancellation), 10 more for RNNoise, nothing for the rest. A test measures them
+(`the_filters_delay_as_much_as_they_say`). Rejected by the owner: a light for "transmitting" (the level meter shows it), listening to a single stage
+in the echo test (too much complexity), a page of its own for the audio processing.

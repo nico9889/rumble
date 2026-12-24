@@ -65,6 +65,7 @@ use crate::ui::number_field::{as_written, NumberField};
 use crate::state::{ChatLayout, ClosingWhileConnected, GlobalAction, KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
+use crate::ui::sound_path::{sound_path, Stage};
 use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
 use crate::ui::vu_meter::{MeterPlace, VuMeter};
 use crate::ui::RosterView;
@@ -168,6 +169,9 @@ struct SettingsWindow {
     vu_meter: Option<Entity<VuMeter>>,
     /// Where the "Voice" page leaves the space for the meter.
     meter_place: MeterPlace,
+    /// The stage of the sound path on the "Voice" page whose details are shown, and the options it was last drawn with.
+    sound_stage: Stage,
+    voice_options: VoiceOptions,
     /// Surfaced from the last failed identity/device action (a device that disappeared, a corrupt
     /// backup file, …) — shown at the top of the affected page rather than only logged, since this
     /// window is the one place a user actively troubleshooting audio/identity issues is looking.
@@ -231,6 +235,11 @@ impl SettingsWindow {
             for action in ShortcutAction::ALL {
                 this.sync_shortcut_capture(action, cx);
             }
+            let options = cx.global::<SettingsStore>().settings().voice_options;
+            if let Some(stage) = Stage::changed(&this.voice_options, &options) {
+                this.sound_stage = stage;
+            }
+            this.voice_options = options;
             cx.notify();
         });
 
@@ -245,6 +254,8 @@ impl SettingsWindow {
             shortcut_captures,
             vu_meter,
             meter_place: MeterPlace::default(),
+            sound_stage: Stage::default(),
+            voice_options: cx.global::<SettingsStore>().settings().voice_options,
             last_error: None,
             theme_bundled,
             theme_user,
@@ -1366,7 +1377,7 @@ fn device_icon() -> Icon {
 /// `NetworkBridge`. The push-to-talk key binding itself lives on the dedicated "Shortcuts" page
 /// (`shortcuts_page`), mirroring the original Mumble client's own split between an "Audio" page (mode
 /// dropdown only) and a separate "Shortcuts" page for key bindings.
-fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
+fn voice_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
     let net_bridge = this.net_bridge.clone();
 
     let mut transmit_group = SettingGroup::new()
@@ -1429,6 +1440,7 @@ fn voice_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) 
 
     let processing_group = SettingGroup::new()
         .title("Audio processing")
+        .item(sound_path_item(this.voice_options, this.sound_stage, entity))
         .item(SettingItem::new(
             "Echo cancellation",
             SettingField::switch(
@@ -2282,6 +2294,20 @@ fn low_delay_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
     .description("Trades some quality for lower algorithmic delay. Only changes anything at 64kbps or above.")
 }
 
+fn sound_path_item(options: VoiceOptions, stage: Stage, entity: Entity<SettingsWindow>) -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let entity = entity.clone();
+        let select = move |stage, _: &mut Window, cx: &mut App| {
+            entity.update(cx, |this, cx| {
+                this.sound_stage = stage;
+                cx.notify();
+            });
+        };
+        sound_path(&options, stage, select, cx)
+    })
+    .keywords(["delay", "latency", "filter", "noise suppression", "echo cancellation"])
+}
+
 const NS_FILTER_OPTIONS: &[(&str, &str)] = &[("off", "Off"), ("standard", "Standard"), ("rnnoise", "RNNoise")];
 
 fn ns_filter_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
@@ -2790,6 +2816,35 @@ mod tests {
         assert!(tree.contains("Mic level"), "{tree}");
         assert!(tree.contains("Lower the others while I talk"), "{tree}");
         assert!(cx.debug_bounds("vu-meter").is_some() && cx.debug_bounds("vu-meter-place").is_none(), "the meter is in its page");
+    }
+
+    /// The details below the sound path are those of the stage that the last change is about, or that was clicked.
+    #[gpui::test]
+    fn the_sound_path_shows_what_was_changed_or_clicked(cx: &mut gpui::TestAppContext) {
+        use super::Stage;
+        use gpui::{point, px, ScrollDelta, ScrollEvent};
+        let (settings, _dir, cx) = drawn_voice_page(cx);
+        assert_eq!(settings.read_with(cx, |settings, _| settings.sound_stage), Stage::Noise);
+        cx.update(|_, cx| {
+            let store = cx.global_mut::<SettingsStore>();
+            let options = store.settings().voice_options;
+            store.set_voice_options(VoiceOptions { agc_enabled: !options.agc_enabled, ..options });
+        });
+        cx.run_until_parked();
+        assert_eq!(settings.read_with(cx, |settings, _| settings.sound_stage), Stage::Gain);
+
+        let over_the_page = point(px(450.), px(300.));
+        for _ in 0..40 {
+            if let Some(echo) = cx.debug_bounds("sound-path-Echo").filter(|echo| echo.top() > px(60.) && echo.bottom() < px(540.)) {
+                cx.simulate_click(echo.center(), Default::default());
+                cx.run_until_parked();
+                assert_eq!(settings.read_with(cx, |settings, _| settings.sound_stage), Stage::Echo);
+                return;
+            }
+            cx.simulate_event(ScrollEvent { position: over_the_page, delta: ScrollDelta::Pixels(point(px(0.), px(-40.))), ..Default::default() });
+            cx.run_until_parked();
+        }
+        panic!("the sound path is not on the page");
     }
 
     #[gpui::test]

@@ -42,6 +42,7 @@ mod server_information;
 pub mod server_list;
 pub mod settings;
 mod single_window;
+mod sound_path;
 pub mod talking_ui;
 mod target_key_dialog;
 pub mod vu_meter;
