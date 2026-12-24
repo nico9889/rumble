@@ -1423,6 +1423,7 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                             // a 1px border (`avatar.rs`'s own `.border_1().border_color(background)`)
                             // that this override simply replaces when talking, no layout hack needed.
                             Avatar::new()
+                                .flex_none()
                                 .placeholder(Icon::new(IconName::CircleUser).text_color(cx.theme().muted_foreground))
                                 .when_some(avatar, |avatar, image| avatar.src(image))
                                 .with_size(Size::Small)
@@ -1430,25 +1431,37 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                         )
                         // STEP 9.5 (F08): a talking user's name is also bold, so the state isn't carried by
                         // the ring's colour alone (the row's accessible name says "talking" too).
-                        .child(div().when(talking, |el| el.font_weight(FontWeight::BOLD)).child(name.clone()))
+                        // The names take the room, so that the icons after them are at the right edge, as in the
+                        // rows of the channels.
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .child(div().min_w_0().truncate().when(talking, |el| el.font_weight(FontWeight::BOLD)).child(name.clone()))
+                                .children(prefs.other_name(&name).map(|other| {
+                                    div().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(other.text().to_string())
+                                })),
+                        )
                         .children(voice_icon.map(|icon| {
                             div()
                                 .id(icon.path)
+                                .flex_none()
                                 .child(Icon::empty().path(icon.path).text_color(cx.theme().sidebar_foreground))
                                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.label).build(window, cx))
                         }))
-                        .children(prefs.other_name(&name).map(|other| div().text_color(cx.theme().muted_foreground).child(other.text().to_string())))
                         .children(
                             user.is_some_and(|user| user.comment.exists())
                                 .then(|| details_icon(row_kind, "Comment", cx.theme().muted_foreground, view.clone())),
                         )
                         // Mute/deafen status as an icon (STEP 5.2) instead of a text label — reuses the
                         // same vendored mic/volume icons as the self mute/deafen toolbar buttons.
-                        .children(status_icon.map(|path| Icon::empty().path(path).text_color(cx.theme().muted_foreground)))
+                        .children(status_icon.map(|path| Icon::empty().path(path).flex_none().text_color(cx.theme().muted_foreground)))
                         // What the local user set on this user (STEP 9.17); nobody else sees it.
                         .children(super::local_pref_icons(&prefs).map(|icon| {
                             div()
                                 .id(icon.path)
+                                .flex_none()
                                 .child(Icon::empty().path(icon.path).text_color(cx.theme().muted_foreground))
                                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.label).build(window, cx))
                         }))
@@ -1460,6 +1473,7 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                             row.child(
                                 div()
                                     .id("roster-voice-transport")
+                                    .flex_none()
                                     .child(Icon::empty().path(icon.path).text_color(crate::ui::colors::transport_icon(icon.tone, cx)))
                                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.tooltip).build(window, cx)),
                             )
@@ -1538,7 +1552,7 @@ fn render_listener(
                         .child(Icon::empty().path("icons/rumble/headphones.svg").text_color(foreground))
                         .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Listens to this channel").build(window, cx)),
                 )
-                .child(div().italic().child(name))
+                .child(div().flex_1().min_w_0().truncate().italic().child(name))
                 .children(volume.map(|volume| super::volume_tag(volume, "Volume of this channel for me", cx))),
         );
     let row_focus = is_selected.then(|| this.row_focus.clone());
@@ -2020,20 +2034,25 @@ mod tests {
         cx.simulate_click(chevron.center(), gpui::Modifiers::default());
         view.update(cx, |view, _| assert!(view.is_collapsed(1), "clicking the chevron collapses the channel"));
 
-        // The icons of a channel are at the right edge, whatever the depth of the channel and the length of its name.
+        cx.simulate_click(chevron.center(), gpui::Modifiers::default());
+
+        // The icons of a row are at the right edge, whatever its depth and the length of its name.
         view.update(cx, |view, cx| {
             for (channel_id, name) in [(0, "Root".to_string()), (1, "A long name ".repeat(40))] {
                 let description = Some("Text".into());
                 view.roster.apply_channel_state(&ChannelState { channel_id: Some(channel_id), name: Some(name), description, ..Default::default() });
             }
+            for (session, name) in [(1, "me".to_string()), (2, "A long name ".repeat(40))] {
+                view.roster.apply_user_state(&UserState { session: Some(session), name: Some(name), comment: Some("Text".into()), ..Default::default() });
+            }
             cx.notify();
         });
         cx.run_until_parked();
         let width = cx.update(|window, _| window.viewport_size().width);
-        let ends = ["details-icon-Channel(0)", "details-icon-Channel(1)"].map(|icon| {
-            cx.debug_bounds(icon).expect("the channel has a description").right()
+        let ends = ["details-icon-Channel(0)", "details-icon-Channel(1)", "details-icon-User(1)", "details-icon-User(2)"].map(|icon| {
+            cx.debug_bounds(icon).expect("the row has a description or a comment").right()
         });
-        assert_eq!(ends[0], ends[1]);
+        assert!(ends.iter().all(|end| *end == ends[0]), "{ends:?}");
         assert!(ends[0] <= width && ends[0] > width - gpui::px(40.), "{ends:?} in {width:?}");
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -32,3 +32,8 @@ Planned in `WP-R20-avatar-crop.md` and `WP-R21-text-chat.md`.
 The version counts only the first new feature after a release, so two builds with nothing but features between them had the same one, and
 GNOME Software did not see the second as an update. `scripts/build-flatpak.sh` now adds the number of commits to a build that is not a
 release, as in `1.1.10-dev.302`. `appstreamcli vercmp` orders these as they were built, and after the earlier builds without a number.
+
+## Icons of the users
+
+The icons in the rows of the users and of the listeners are at the right edge too, as those of the channels since STEP 12.1. The name that the
+user gave to somebody stays beside the name. Long names are cut off instead of pushing the icons out.
