@@ -22,7 +22,7 @@ def generate():
             e=ev[n%len(ev)][:len(y)-a]; y[a:a+len(e)]+=e*10**(-12/20)
         g['save'](f'during_{k}',y,{**l,'at':at})
 STR=[f'{f}_{v}' for f in('mouse','key','tap','thud','knock') for v in(6,18,30)]+['hiss_60','hiss_50','hiss_45','typing_real','typing_loud','room_50','fan_45','speech_26','speech_40','speech_26_fan10','speech_26_mouse','speech_26_key']+[f'during_{k}' for k in('none','mouse','key','tap','knock')]
-CH=['in','aec','high','rnn','low+rnn','both','low']
+CH=['in','aec','high','rnn','low+rnn','both','low','high+rnn']
 NC=3*len(CH)+1
 if sys.argv[3:]!=['analyse']:
     generate()

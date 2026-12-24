@@ -1357,7 +1357,7 @@ mod tests {
         assert_eq!(reopened.settings().active_identity_path, Some(PathBuf::from("/tmp/identity-123.p12")));
         assert!(!reopened.settings().voice_options.aec_enabled);
         // STEP 7.2: `jitter_buffer_margin_ms` persists through `voice_options` like every other DSP
-        // knob on this page — no dedicated setter, same as `aec_enabled`/`ns_level`/`agc_max_gain_db`.
+        // knob on this page — no dedicated setter, same as `aec_enabled`/`noise`/`agc_max_gain_db`.
         assert_eq!(reopened.settings().voice_options.jitter_buffer_margin_ms, 20);
         // STEP 7.3: same "no dedicated setter" pattern for the quality/latency fields.
         assert_eq!(reopened.settings().voice_options.quality_preset, crate::net::QualityPreset::Custom);

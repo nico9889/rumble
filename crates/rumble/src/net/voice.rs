@@ -33,7 +33,7 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant as ClockInstant;
 
 use crate::audio::capture::CaptureDrain;
-use crate::audio::dsp::{MultiChannelDsp, NsLevel};
+use crate::audio::dsp::{MultiChannelDsp, NoiseOptions};
 use crate::audio::jitter::{JitterBuffer, JitterConfig};
 use crate::audio::levels::{HeardAs, PacketLevel};
 use crate::audio::meter::{peak_amplitude, LevelStats};
@@ -236,7 +236,8 @@ pub struct VoiceOptions {
     #[serde(default = "default_vad_threshold")]
     pub vad_threshold: f32,
     pub aec_enabled: bool,
-    pub ns_level: NsLevel,
+    #[serde(flatten)]
+    pub noise: NoiseOptions,
     pub agc_enabled: bool,
     pub agc_max_gain_db: f32,
     /// STEP 7.2: the rumble equivalent of the original client's `Settings::iJitterBufferSize`
@@ -359,7 +360,7 @@ impl Default for VoiceOptions {
             // `#[serde(default = ...)]` so the two can never drift apart.
             vad_threshold: default_vad_threshold(),
             aec_enabled: true,
-            ns_level: NsLevel::High,
+            noise: NoiseOptions::default(),
             agc_enabled: true,
             agc_max_gain_db: 50.0,
             jitter_buffer_margin_ms: 40,
@@ -751,7 +752,7 @@ impl VoicePath {
                 packet_acc: Vec::new(),
                 packet_samples,
                 channels,
-                dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db),
+                dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, options.aec_enabled, options.noise, options.agc_enabled, options.agc_max_gain_db),
                 was_talking: false,
                 spoke: false,
                 last_capture_at: None,
@@ -847,7 +848,7 @@ impl VoicePath {
         if self.voice_activation.is_none() {
             self.level_stats.set_vad(None);
         }
-        self.dsp.update(options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db);
+        self.dsp.update(options.aec_enabled, options.noise, options.agc_enabled, options.agc_max_gain_db);
 
         // See this method's own doc for why bitrate/preset can hot-apply (a `librumble` accessor now
         // exists) while packet duration still can't (never an `Encoder` limitation, a `VoicePath`
@@ -1274,6 +1275,7 @@ impl VoicePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::dsp::{NsFilter, NsLevel};
     // Only used by tests since STEP 7.3 (see the constant's own now-`#[cfg(test)]` doc in
     // `audio::mod`) — a live connection reads `VoicePath::frame_number_step` instead.
     use crate::audio::FRAME_NUMBER_STEP;
@@ -2052,6 +2054,7 @@ mod tests {
         assert_eq!(options.transmit_mode, TransmitMode::Voice);
         assert_eq!(options.vad_threshold, VoiceOptions::default().vad_threshold, "the legacy threshold payload itself is an accepted loss");
         assert!(!options.aec_enabled, "every other field must survive untouched, not silently reset to Default");
+        assert_eq!(options.noise, NoiseOptions { filter: NsFilter::Standard, level: NsLevel::Low });
         assert_eq!(options.agc_max_gain_db, 12.0);
         assert_eq!(options.jitter_buffer_margin_ms, 25);
     }
@@ -2347,7 +2350,7 @@ mod tests {
         }
         let mut path = test_voice_path_with_packetization(packet_samples, 2, 2);
 
-        path.update_options(VoiceOptions { ns_level: NsLevel::Off, ..Default::default() });
+        path.update_options(VoiceOptions { noise: NoiseOptions { filter: NsFilter::Off, ..Default::default() }, ..Default::default() });
 
         let frames = drain(&mut path, &mut consumer, true, Instant::now());
         assert_eq!(frames.len(), 1);
@@ -2917,7 +2920,7 @@ mod tests {
             packet_acc: Vec::new(),
             packet_samples,
             channels,
-            dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, false, NsLevel::High, true, 50.0),
+            dsp: MultiChannelDsp::new(channels, SAMPLE_RATE, false, NoiseOptions::default(), true, 50.0),
             was_talking: false,
             spoke: false,
             last_capture_at: None,

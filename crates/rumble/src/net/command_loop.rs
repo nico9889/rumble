@@ -21,7 +21,7 @@ use crate::net::voice::{TransportStart, VoiceOptions};
 fn loopback_dsp_options(voice_options: &VoiceOptions) -> LoopbackDspOptions {
     LoopbackDspOptions {
         aec_enabled: voice_options.aec_enabled,
-        ns_level: voice_options.ns_level,
+        noise: voice_options.noise,
         agc_enabled: voice_options.agc_enabled,
         agc_max_gain_db: voice_options.agc_max_gain_db,
         voice_activation_threshold: voice_options.voice_activation_threshold(),

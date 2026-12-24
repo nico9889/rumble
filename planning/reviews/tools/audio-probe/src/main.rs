@@ -16,12 +16,19 @@ mod audio {
     #[path = "../../../../../../crates/rumble/src/audio/vad.rs"]
     pub mod vad;
 }
-use audio::dsp::{DspStage, NsLevel};
+use audio::dsp::{DspStage, NoiseOptions, NsFilter, NsLevel};
 use audio::vad::Vad;
 use sonora_agc2::vad_wrapper::VoiceActivityDetectorWrapper;
 use std::{env, fs, io};
 
 const H: usize = 480;
+const OFF: NoiseOptions = NoiseOptions { filter: NsFilter::Off, level: NsLevel::High };
+const fn standard(level: NsLevel) -> NoiseOptions {
+    NoiseOptions { filter: NsFilter::Standard, level }
+}
+const fn rnnoise(level: NsLevel) -> NoiseOptions {
+    NoiseOptions { filter: NsFilter::RnNoise, level }
+}
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn read(path: &str) -> io::Result<Vec<i16>> {
@@ -69,9 +76,9 @@ fn denoise(d: &mut DspStage, f: &[i16]) -> Vec<i16> {
 
 fn trace(input: &str, out: &str) -> Res<()> {
     let pcm = read(input)?;
-    let levels = [NsLevel::Off, NsLevel::Low, NsLevel::Moderate, NsLevel::High, NsLevel::VeryHigh];
+    let levels = [OFF, standard(NsLevel::Low), standard(NsLevel::Moderate), standard(NsLevel::High), standard(NsLevel::VeryHigh)];
     let mut ns: Vec<_> = levels.iter().map(|&l| DspStage::new(48_000, true, l, false, 0.0)).collect();
-    let mut ns_no_aec = DspStage::new(48_000, false, NsLevel::High, false, 0.0);
+    let mut ns_no_aec = DspStage::new(48_000, false, standard(NsLevel::High), false, 0.0);
     let mut vads: Vec<_> = (0..levels.len()).map(|_| vad()).collect();
     let (mut v_raw, mut v_noaec, mut v_nnn, mut product) = (vad(), vad(), vad(), Vad::new(48_000));
     let mut st = nnnoiseless::DenoiseState::new();
@@ -105,11 +112,17 @@ fn trace(input: &str, out: &str) -> Res<()> {
 fn chains(input: &str, out: &str) -> Res<()> {
     let pcm = read(input)?;
     let stage = |level| DspStage::new(48_000, true, level, false, 0.0);
-    let (mut aec, mut high) = (stage(NsLevel::Off), stage(NsLevel::High));
-    let mut product = stage(NsLevel::RnNoise); // "both"
-    let mut low = stage(NsLevel::Low);
-    let (mut own_state, mut after_low) = (nnnoiseless::DenoiseState::new(), nnnoiseless::DenoiseState::new());
-    let names = ["in", "aec", "high", "rnn", "low+rnn", "both", "low"];
+    let (mut aec, mut high) = (stage(OFF), stage(standard(NsLevel::High)));
+    let mut product = stage(rnnoise(NsLevel::Moderate)); // "both"
+    let mut low = stage(standard(NsLevel::Low));
+    let (mut product_low, mut product_high) = (stage(rnnoise(NsLevel::Low)), stage(rnnoise(NsLevel::High)));
+    let both = |d: &mut DspStage, f: &[i16]| {
+        let mut v = denoise(d, f);
+        d.remove_noise(&mut v);
+        v
+    };
+    let mut own_state = nnnoiseless::DenoiseState::new();
+    let names = ["in", "aec", "high", "rnn", "low+rnn", "both", "low", "high+rnn"];
     let mut audio: Vec<Vec<i16>> = vec![Vec::new(); names.len()];
     let mut vads: Vec<_> = names.iter().map(|_| vad()).collect();
     let mut rows: Vec<f32> = Vec::new();
@@ -118,11 +131,11 @@ fn chains(input: &str, out: &str) -> Res<()> {
         let mut n = denoise(&mut product, f);
         product.remove_noise(&mut n);
         let l = denoise(&mut low, f);
+        let (nl, nh) = (both(&mut product_low, f), both(&mut product_high, f));
         for i in 0..2 {
             let r = i * H..(i + 1) * H;
             let (rnn, own) = nnn(&mut own_state, &a[r.clone()]);
-            let (behind_low, _) = nnn(&mut after_low, &l[r.clone()]);
-            for (k, x) in [&f[r.clone()], &a[r.clone()], &h[r.clone()], &rnn[..], &behind_low[..], &n[r.clone()], &l[r.clone()]].into_iter().enumerate() {
+            for (k, x) in [&f[r.clone()], &a[r.clone()], &h[r.clone()], &rnn[..], &nl[r.clone()], &n[r.clone()], &l[r.clone()], &nh[r.clone()]].into_iter().enumerate() {
                 rows.extend([rms_db(x), peak_db(x), p10(&mut vads[k], x)]);
                 audio[k].extend_from_slice(x);
             }
@@ -140,9 +153,9 @@ fn dump(stage: &str, input: &str, out: &str) -> Res<()> {
     let pcm = read(input)?;
     let mut st = nnnoiseless::DenoiseState::new();
     let level = match stage {
-        "aec" => NsLevel::Off,
-        "rnnoise" | "rnnoise-no-aec" => NsLevel::RnNoise,
-        _ => NsLevel::High,
+        "aec" => OFF,
+        "rnnoise" | "rnnoise-no-aec" => rnnoise(NsLevel::Moderate),
+        _ => standard(NsLevel::High),
     };
     let mut d = DspStage::new(48_000, matches!(stage, "webrtc" | "aec" | "rnnoise"), level, false, 0.0);
     let (mut v, mut ear) = (vad(), Ear::default());
@@ -168,7 +181,7 @@ fn dump(stage: &str, input: &str, out: &str) -> Res<()> {
 }
 fn gain(max_db: f32, denoiser: &str, input: &str, open: &str, out: &str) -> Res<()> {
     let (pcm, open) = (read(input)?, fs::read(open)?);
-    let mut d = DspStage::new(48_000, true, NsLevel::High, true, max_db);
+    let mut d = DspStage::new(48_000, true, standard(NsLevel::High), true, max_db);
     let mut st = nnnoiseless::DenoiseState::new();
     let mut o = Vec::new();
     for (f, &open) in pcm.as_chunks::<960>().0.iter().zip(&open) {
@@ -197,7 +210,7 @@ fn agc_start(initial: f32, input: &str, open: &str, out: &str) -> Res<()> {
         })
         .capture_config(sc)
         .build();
-    let mut d = DspStage::new(48_000, true, NsLevel::High, false, 0.0);
+    let mut d = DspStage::new(48_000, true, standard(NsLevel::High), false, 0.0);
     let mut rows: Vec<f32> = Vec::new();
     for (f, &open) in pcm.as_chunks::<960>().0.iter().zip(&open) {
         let v = denoise(&mut d, f);
