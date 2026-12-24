@@ -12,7 +12,7 @@ librumble and librumble-bot: nothing. The bot has no microphone, and voice activ
 3. **The voice activity listens before the noise suppression**, after echo cancellation and high-pass: two sonora instances instead of one. The high-pass
    also runs without echo cancellation.
 4. **Two frames in a row open the gate, and what was said meanwhile is sent too** (D-2).
-5. **RNNoise as a choice of noise suppression** (D-5), for clicks during speech.
+5. **RNNoise as a choice of noise suppression** (D-5), for clicks during speech. Not for now.
 6. **A setting rebuilds only its own stage**, so the gain and the echo canceller keep what they learnt.
 
 The statements that the review found wrong are corrected with the step that touches them.
@@ -47,3 +47,12 @@ code; a live check with the official server; echo with speakers by the owner.
 **D-5. RNNoise (crate `nnnoiseless` 0.5.2, BSD-3-Clause, pure Rust, 133 KB, brings `easyfft`).**
 1. **(recommended)** Yes, as a choice in the settings after steps 1 to 4; whether it becomes the default is decided after listening to it.
 2. No: clicks during speech stay.
+
+**Answer (2026-12-24): not for now**, more analysis first. D-1 to D-4 are open.
+
+## 4. To analyse: devices with more than one microphone
+
+In mono, `audio/capture.rs` (`ring_samples_for_frame`) averages all channels of the device. If one of them is a microphone near the keyboard, its noises
+are mixed with the voice before any filter. "Stereo" keeps two channels apart but sends both. Neither lets the user choose one microphone. To check with a
+recording of the separate channels: how much louder clicks and taps are in one than in the other, compared with speech. A choice of the channel would be
+a new step, before the thresholds are set.
