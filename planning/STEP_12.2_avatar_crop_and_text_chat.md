@@ -37,3 +37,6 @@ release, as in `1.1.10-dev.302`. `appstreamcli vercmp` orders these as they were
 
 The icons in the rows of the users and of the listeners are at the right edge too, as those of the channels since STEP 12.1. The name that the
 user gave to somebody stays beside the name. Long names are cut off instead of pushing the icons out.
+
+The last column belongs to the comment or the description, in every row, and stays empty without one. The lock of a channel and the
+muted or deafened state of a user come right before it, so that the same icons are below each other.
