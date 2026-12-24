@@ -119,6 +119,14 @@ impl VoiceActivation {
         active
     }
 
+    /// Changes `current` to what `threshold` asks for; `None` is "no voice activation". One that goes on keeps what it has heard.
+    pub fn update(current: &mut Option<Self>, sample_rate_hz: u32, threshold: Option<f32>) {
+        match (current.as_mut(), threshold) {
+            (Some(activation), Some(threshold)) => activation.gate.threshold = threshold,
+            _ => *current = threshold.map(|threshold| Self::new(sample_rate_hz, threshold)),
+        }
+    }
+
     #[cfg(test)]
     pub fn threshold(&self) -> f32 {
         self.gate.threshold

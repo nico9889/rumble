@@ -841,13 +841,13 @@ impl VoicePath {
     /// in `packet_acc` is cut at the new length.
     pub fn update_options(&mut self, options: VoiceOptions) {
         self.transmit_mode = options.transmit_mode;
-        self.voice_activation = options.voice_activation_threshold().map(|threshold| VoiceActivation::new(SAMPLE_RATE, threshold));
+        VoiceActivation::update(&mut self.voice_activation, SAMPLE_RATE, options.voice_activation_threshold());
         // Same "publish not-meaningful immediately on a mode switch" reasoning as `Self::start` — see
         // that method's doc.
         if self.voice_activation.is_none() {
             self.level_stats.set_vad(None);
         }
-        self.dsp = MultiChannelDsp::new(self.channels, SAMPLE_RATE, options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db);
+        self.dsp.update(options.aec_enabled, options.ns_level, options.agc_enabled, options.agc_max_gain_db);
 
         // See this method's own doc for why bitrate/preset can hot-apply (a `librumble` accessor now
         // exists) while packet duration still can't (never an `Encoder` limitation, a `VoicePath`

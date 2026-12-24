@@ -68,7 +68,7 @@ impl NsLevel {
 ///
 /// STEP 7.1: `ns_level`/`agc_enabled`/`agc_max_gain_db` (previously hardcoded `NoiseSuppressionLevel::
 /// High` and an always-on default-tuned AGC) are now real settings, hot-reloadable via
-/// `VoicePath::update_options` rebuilding a `DspStage` from scratch — cheap, since this constructor
+/// `VoicePath::update_options` ([`Self::update`]) — cheap, since building a stage
 /// does no device I/O, only allocates `sonora`'s internal buffers.
 pub struct DspStage {
     noise_suppressor: AudioProcessing,
@@ -76,34 +76,37 @@ pub struct DspStage {
     /// mirroring how `echo_canceller`/`noise_suppression` already model "off" as `None` inside
     /// `sonora`'s own `Config`.
     gain_stage: Option<AudioProcessing>,
+    sample_rate_hz: u32,
+    /// What `noise_suppressor` was built with: echo cancellation and level.
+    suppression: (bool, NsLevel),
+    /// The maximum that `gain_stage` was built with.
+    gain: Option<f32>,
 }
 
 impl DspStage {
     pub fn new(sample_rate_hz: u32, aec_enabled: bool, ns_level: NsLevel, agc_enabled: bool, agc_max_gain_db: f32) -> Self {
-        let stream_config = StreamConfig::new(sample_rate_hz, 1);
-        let noise_suppressor = AudioProcessing::builder()
-            .config(Config {
-                echo_canceller: aec_enabled
-                    .then(|| EchoCanceller { enforce_high_pass_filtering: true, ..Default::default() }),
-                noise_suppression: ns_level.to_sonora().map(|level| NoiseSuppression { level, ..Default::default() }),
-                ..Default::default()
-            })
-            .capture_config(stream_config)
-            .render_config(stream_config)
-            .build();
-        let gain_stage = agc_enabled.then(|| {
-            AudioProcessing::builder()
-                .config(Config {
-                    gain_controller2: Some(GainController2 {
-                        adaptive_digital: Some(AdaptiveDigital { max_gain_db: agc_max_gain_db, ..Default::default() }),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .capture_config(stream_config)
-                .build()
-        });
-        Self { noise_suppressor, gain_stage }
+        let gain = agc_enabled.then_some(agc_max_gain_db);
+        Self {
+            noise_suppressor: build_noise_suppressor(sample_rate_hz, aec_enabled, ns_level),
+            gain_stage: gain.map(|max_gain_db| build_gain_stage(sample_rate_hz, max_gain_db)),
+            sample_rate_hz,
+            suppression: (aec_enabled, ns_level),
+            gain,
+        }
+    }
+
+    /// Changes the settings. A stage whose settings stay the same keeps what it has learnt: a new noise suppressor lets the
+    /// noise through until it knows it, a new echo canceller the echo, and a new gain starts from its initial value.
+    pub fn update(&mut self, aec_enabled: bool, ns_level: NsLevel, agc_enabled: bool, agc_max_gain_db: f32) {
+        if self.suppression != (aec_enabled, ns_level) {
+            self.suppression = (aec_enabled, ns_level);
+            self.noise_suppressor = build_noise_suppressor(self.sample_rate_hz, aec_enabled, ns_level);
+        }
+        let gain = agc_enabled.then_some(agc_max_gain_db);
+        if self.gain != gain {
+            self.gain = gain;
+            self.gain_stage = gain.map(|max_gain_db| build_gain_stage(self.sample_rate_hz, max_gain_db));
+        }
     }
 
     /// In-place noise suppression over one 20 ms Mumble frame (`audio::FRAME_SAMPLES` i16 mono
@@ -159,6 +162,32 @@ impl DspStage {
     }
 }
 
+fn build_noise_suppressor(sample_rate_hz: u32, aec_enabled: bool, ns_level: NsLevel) -> AudioProcessing {
+    let stream_config = StreamConfig::new(sample_rate_hz, 1);
+    AudioProcessing::builder()
+        .config(Config {
+            echo_canceller: aec_enabled.then(|| EchoCanceller { enforce_high_pass_filtering: true, ..Default::default() }),
+            noise_suppression: ns_level.to_sonora().map(|level| NoiseSuppression { level, ..Default::default() }),
+            ..Default::default()
+        })
+        .capture_config(stream_config)
+        .render_config(stream_config)
+        .build()
+}
+
+fn build_gain_stage(sample_rate_hz: u32, max_gain_db: f32) -> AudioProcessing {
+    AudioProcessing::builder()
+        .config(Config {
+            gain_controller2: Some(GainController2 {
+                adaptive_digital: Some(AdaptiveDigital { max_gain_db, ..Default::default() }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .capture_config(StreamConfig::new(sample_rate_hz, 1))
+        .build()
+}
+
 /// One or two independent [`DspStage`]s (STEP 7.5: stereo capture) — always exactly `channels()`
 /// stages, each processing its own de-interleaved channel completely independently. Per the user's
 /// explicit direction: NS/AGC/AEC are never bypassed or combined into one multi-channel processor for
@@ -180,6 +209,13 @@ impl MultiChannelDsp {
         let channels = channels.clamp(1, 2);
         let stages = (0..channels).map(|_| DspStage::new(sample_rate_hz, aec_enabled, ns_level, agc_enabled, agc_max_gain_db)).collect();
         Self { stages, left: Vec::new(), right: Vec::new() }
+    }
+
+    /// See [`DspStage::update`].
+    pub fn update(&mut self, aec_enabled: bool, ns_level: NsLevel, agc_enabled: bool, agc_max_gain_db: f32) {
+        for stage in &mut self.stages {
+            stage.update(aec_enabled, ns_level, agc_enabled, agc_max_gain_db);
+        }
     }
 
     #[cfg(test)]
@@ -248,6 +284,35 @@ mod tests {
     fn rms(samples: &[i16]) -> f64 {
         let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
         (sum_sq / samples.len() as f64).sqrt()
+    }
+
+    /// Turning a knob of the gain, even one that is switched off, used to make the noise come back for a moment.
+    #[test]
+    fn a_stage_keeps_what_it_learnt_when_only_another_setting_changes() {
+        let mut seed: u32 = 7;
+        let mut noise = || -> Vec<i16> {
+            (0..crate::audio::FRAME_SAMPLES)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+                    ((seed >> 16) % 2000) as i16 - 1000
+                })
+                .collect()
+        };
+        let mut dsp = MultiChannelDsp::new(1, crate::audio::SAMPLE_RATE, false, NsLevel::High, false, 50.0);
+        let mut loudest_of = |dsp: &mut MultiChannelDsp, frames: usize| {
+            (0..frames).fold(0.0, |loudest: f64, _| {
+                let mut frame = noise();
+                dsp.suppress_noise(&mut frame);
+                loudest.max(rms(&frame))
+            })
+        };
+        let while_learning = loudest_of(&mut dsp, 150);
+        dsp.update(false, NsLevel::High, false, 20.0);
+        let after_gain = loudest_of(&mut dsp, 50);
+        assert!(after_gain * 2.0 < while_learning, "the noise came back: {after_gain}, and {while_learning} at the start");
+        dsp.update(false, NsLevel::Off, false, 20.0);
+        let without = loudest_of(&mut dsp, 50);
+        assert!(without > after_gain * 2.0, "the new level is not used: {without} after {after_gain}");
     }
 
     /// No assertion on perceptual quality here — not measurable via a unit test (see the STEP's own
