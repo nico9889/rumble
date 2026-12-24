@@ -145,3 +145,9 @@ release) stops shaping COLRv1-only glyphs as colour emoji on Linux and draws the
 expands an emoji outline fallback to black instead of overrunning the colour atlas (gpui#388). It adds no COLRv1
 renderer. Noto Color Emoji's COLRv1 build has empty outlines (the probe above got empty bounds from the outline
 fallback), so on Fedora emoji are expected to stay invisible after it; the fix to wait for remains COLRv1 rendering.
+
+### In the Flatpak (checked 2026-12-24)
+
+The Flatpak does show emoji on Fedora. Its runtime (`org.freedesktop.Platform` 26.08) has a Noto Color Emoji of its own, with bitmaps (CBDT),
+in a folder that comes before the fonts of the system. What remains there: emoji that a text font such as DejaVu also has (❤, 😍) are drawn
+in black and white. Outside the Flatpak nothing has changed.
