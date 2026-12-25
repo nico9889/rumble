@@ -882,7 +882,7 @@ impl Render for RosterView {
             .child(transmit_indicator_row(self, cx))
             // F34 (STEP 9.8): no channel yet (not connected, connecting, or joining) shows what is going on
             // instead of a blank sidebar.
-            .when(self.roster.channels.is_empty(), |el| el.child(empty_state_element(&crate::ui::connection_status::current(cx), cx)))
+            .when(self.roster.channels.is_empty(), |el| el.child(empty_state_element(&crate::ui::connection_status::current(cx), &self.net, cx)))
             .children(finder)
             .when(!self.roster.channels.is_empty(), |el| el.child({
                 let net = self.net.clone();
@@ -949,33 +949,64 @@ impl Render for RosterView {
 pub(crate) struct RosterEmptyState {
     pub title: String,
     pub detail: &'static str,
-    /// Whether to offer "Connect…" (opens the Server List, like Server › Connect...).
-    pub offer_connect: bool,
+    pub offer: EmptyOffer,
+}
+
+/// The buttons below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmptyOffer {
+    Nothing,
+    /// Opens the server list.
+    Connect,
+    /// Gives up the first attempt.
+    Cancel,
+    /// Try at once, or give up. Trying is greyed while an attempt runs: without its button, "Cancel" would come below the pointer.
+    Reconnect { is_waiting: bool },
 }
 
 pub(crate) fn roster_empty_state(status: &crate::ui::connection_status::ConnectionStatus) -> RosterEmptyState {
     use crate::ui::connection_status::Phase;
-    let waiting = |title: String, detail| RosterEmptyState { title, detail, offer_connect: false };
-    match status.shown_phase() {
+    let line = || status.status_line(None).unwrap_or_default();
+    let (title, detail, offer) = match status.shown_phase() {
         // A failure keeps its reason in the title bar; here it is simply "not connected".
-        Phase::Idle | Phase::ConnectFailed { .. } | Phase::ConnectionLost { .. } => RosterEmptyState {
-            title: "Not connected".to_string(),
-            detail: "Connect to a server to see its channels and users.",
-            offer_connect: true,
-        },
-        Phase::Connecting | Phase::AwaitingTrust => {
-            waiting(status.status_line(None).unwrap_or_default(), "Channels and users appear here once you're connected.")
+        Phase::Idle | Phase::ConnectFailed { .. } | Phase::ConnectionLost { .. } => {
+            ("Not connected".to_string(), "Connect to a server to see its channels and users.", EmptyOffer::Connect)
         }
-        Phase::Reconnecting { .. } => {
-            waiting(status.status_line(None).unwrap_or_default(), "Channels and users come back once you're connected again.")
+        Phase::Connecting => (line(), "Channels and users appear here once you're connected.", EmptyOffer::Cancel),
+        // The question about the certificate can be answered with no.
+        Phase::AwaitingTrust => (line(), "Channels and users appear here once you're connected.", EmptyOffer::Nothing),
+        Phase::Reconnecting { next_attempt, .. } => {
+            (line(), "Channels and users come back once you're connected again.", EmptyOffer::Reconnect { is_waiting: next_attempt.is_some() })
         }
         // `ServerConnected` comes before the channel list.
-        Phase::Connected => waiting("Joining the server…".to_string(), "Channels and users appear here in a moment."),
-    }
+        Phase::Connected => ("Joining the server…".to_string(), "Channels and users appear here in a moment.", EmptyOffer::Nothing),
+    };
+    RosterEmptyState { title, detail, offer }
 }
 
-fn empty_state_element(status: &crate::ui::connection_status::ConnectionStatus, cx: &App) -> impl IntoElement {
+fn empty_state_element(status: &crate::ui::connection_status::ConnectionStatus, net: &Rc<NetworkBridge>, cx: &App) -> impl IntoElement {
     let state = roster_empty_state(status);
+    let muted = crate::ui::colors::status_text_on(cx.theme().muted_foreground, cx.theme().sidebar, cx);
+    let button = |id: &'static str, label| Button::new(id).debug_selector(move || id.to_string()).small().label(label);
+    let buttons = match state.offer {
+        EmptyOffer::Nothing => Vec::new(),
+        EmptyOffer::Connect => vec![button("roster-empty-connect", "Connect…").on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(crate::ui::app_menu::OpenServerList), cx);
+        })],
+        EmptyOffer::Cancel => {
+            let net = net.clone();
+            vec![button("roster-empty-cancel", "Cancel").on_click(move |_, _, cx| crate::ui::connecting::cancel(&net, cx))]
+        }
+        EmptyOffer::Reconnect { is_waiting } => {
+            let (net, net_to_leave) = (net.clone(), net.clone());
+            vec![
+                button("roster-empty-reconnect", "Reconnect now").w_full().disabled(!is_waiting).on_click(move |_, _, _| net.reconnect_now()),
+                // A reconnection ends with the event that this causes; `connecting::cancel` would make that event sound like a
+                // second disconnection.
+                button("roster-empty-cancel", "Cancel").w_full().on_click(move |_, _, _| net_to_leave.disconnect()),
+            ]
+        }
+    };
     v_flex()
         .id("roster-empty")
         .debug_selector(|| "roster-empty".to_string())
@@ -989,12 +1020,9 @@ fn empty_state_element(status: &crate::ui::connection_status::ConnectionStatus, 
         .gap_2()
         .p_4()
         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(cx.theme().foreground).text_center().child(state.title))
-        .child(div().text_sm().text_color(crate::ui::colors::status_text_on(cx.theme().muted_foreground, cx.theme().sidebar, cx)).text_center().child(state.detail))
-        .when(state.offer_connect, |el| {
-            el.child(Button::new("roster-empty-connect").small().label("Connect…").on_click(|_, window, cx| {
-                window.dispatch_action(Box::new(crate::ui::app_menu::OpenServerList), cx);
-            }))
-        })
+        .child(div().text_sm().text_color(muted).text_center().child(state.detail))
+        .children(status.reconnection_line(Instant::now()).map(|line| div().text_sm().text_color(muted).text_center().child(line)))
+        .when(!buttons.is_empty(), |el| el.child(v_flex().mt_1().gap_2().children(buttons)))
 }
 
 /// What the transmit indicator under the roster toolbar says (UX-04, STEP 9.5, review F04): push-to-talk is
@@ -1884,7 +1912,7 @@ mod tests {
         let not_connected = RosterEmptyState {
             title: "Not connected".to_string(),
             detail: "Connect to a server to see its channels and users.",
-            offer_connect: true,
+            offer: EmptyOffer::Connect,
         };
         let mut status = ConnectionStatus::default();
         assert_eq!(roster_empty_state(&status), not_connected);
@@ -1895,16 +1923,22 @@ mod tests {
             RosterEmptyState {
                 title: "Connecting to Home…".to_string(),
                 detail: "Channels and users appear here once you're connected.",
-                offer_connect: false,
+                offer: EmptyOffer::Cancel,
             }
         );
         status.phase = Phase::AwaitingTrust;
         assert_eq!(roster_empty_state(&status).title, "Waiting for you to trust the certificate of Home");
-        assert!(!roster_empty_state(&status).offer_connect);
+        assert_eq!(roster_empty_state(&status).offer, EmptyOffer::Nothing);
 
         status.phase = Phase::Connected;
         assert_eq!(roster_empty_state(&status).title, "Joining the server…");
-        assert!(!roster_empty_state(&status).offer_connect);
+        assert_eq!(roster_empty_state(&status).offer, EmptyOffer::Nothing);
+
+        for (next_attempt, is_waiting) in [(Some(Instant::now()), true), (None, false)] {
+            status.phase = Phase::Reconnecting { reason: "Timeout.".to_string(), next_attempt };
+            let state = roster_empty_state(&status);
+            assert_eq!((state.title.as_str(), state.offer), ("Connection lost", EmptyOffer::Reconnect { is_waiting }));
+        }
 
         status.phase = Phase::ConnectFailed { reason: "Wrong password.".to_string() };
         assert_eq!(roster_empty_state(&status), not_connected);

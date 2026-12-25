@@ -517,7 +517,7 @@ impl Render for RumbleWindow {
     }
 }
 
-/// The title bar's connection status (UX-03): "Connecting to X…" with Cancel, "Lobby on X", or "Couldn't
+/// The title bar's connection status (UX-03): "Connecting to X…", "Lobby on X", "Connection lost", or "Couldn't
 /// connect to X" plus the reason after an alert icon. `None` while idle.
 fn connection_status_element(
     status: &ui::connection_status::ConnectionStatus,
@@ -530,9 +530,6 @@ fn connection_status_element(
 
     let line = status.status_line(channel)?;
     let connecting = *status.shown_phase() == ui::connection_status::Phase::Connecting;
-    let reconnection = status.reconnection_line(std::time::Instant::now());
-    let waiting = matches!(status.shown_phase(), ui::connection_status::Phase::Reconnecting { next_attempt: Some(_), .. });
-    let bridge_for_reconnect = net_bridge.clone();
     let error = status.error().map(str::to_string);
     Some(
         h_flex()
@@ -549,7 +546,7 @@ fn connection_status_element(
                 this.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(error.clone()).build(window, cx))
             })
             .child(crate::ui::toolbar_divider(cx))
-            .when(error.is_some() || reconnection.is_some(), |this| this.child(Icon::new(IconName::TriangleAlert).flex_none().text_color(cx.theme().danger)))
+            .when(error.is_some() || status.is_reconnecting(), |this| this.child(Icon::new(IconName::TriangleAlert).flex_none().text_color(cx.theme().danger)))
             .child(
                 div()
                     .debug_selector(|| "connection-line".to_string())
@@ -569,28 +566,16 @@ fn connection_status_element(
                         .child(error),
                 )
             })
-            .when_some(reconnection.clone(), |this, text| {
-                this.child(div().flex_none().whitespace_nowrap().text_color(cx.theme().muted_foreground).child(text))
-            })
-            .when(waiting, |this| {
+            // Otherwise the sidebar has the button, in the place of the channels.
+            .when(connecting && channel.is_some(), |this| {
                 this.child(
-                    Button::new("reconnect-now")
+                    Button::new("cancel-connect")
                         .flex_none()
+                        .debug_selector(|| "cancel-connect".to_string())
                         .small()
-                        .label("Reconnect now")
-                        .on_click(move |_, _, _| bridge_for_reconnect.reconnect_now()),
+                        .label("Cancel")
+                        .on_click(move |_, _, cx| ui::connecting::cancel(&net_bridge, cx)),
                 )
-            })
-            .when(connecting || reconnection.is_some(), |this| {
-                this.child(Button::new("cancel-connect").flex_none().debug_selector(|| "cancel-connect".to_string()).small().label("Cancel").on_click(move |_, _, cx| {
-                    // A reconnection ends with the event that `disconnect` causes; without it, that event would sound
-                    // like a second disconnection.
-                    if connecting {
-                        ui::connecting::cancel(&net_bridge, cx);
-                    } else {
-                        net_bridge.disconnect();
-                    }
-                }))
             })
             .into_any_element(),
     )
@@ -1167,7 +1152,19 @@ mod tests {
         };
         cx.update(|_, cx| ui::connection_status::begin_connecting(ui::connection_status::ConnectTarget::test(&long), cx));
         fits("connecting", cx);
-        let cancel = cx.debug_bounds("cancel-connect").expect("Cancel is drawn").right();
+        assert!(cx.debug_bounds("cancel-connect").is_none() && cx.debug_bounds("roster-empty-cancel").is_some(), "Cancel is in the sidebar");
+        rumble_window.update(cx, |window, cx| {
+            window.roster.update(cx, |roster, _| {
+                use mumble_client::mumble_proto::tcp::{ChannelState, UserState};
+                let roster = roster.roster_mut();
+                roster.apply_channel_state(&ChannelState { channel_id: Some(0), name: Some("Root".into()), ..Default::default() });
+                roster.apply_user_state(&UserState { session: Some(1), name: Some("me".into()), channel_id: Some(0), ..Default::default() });
+                roster.my_session = Some(1);
+            });
+            cx.notify();
+        });
+        fits("connecting to another server", cx);
+        let cancel = cx.debug_bounds("cancel-connect").expect("the sidebar shows the channels").right();
         assert!(cancel <= free, "Cancel ends at {cancel}");
         cx.update(|_, cx| {
             let cause = crate::net::DisconnectCause::Unreachable("No route to host. ".repeat(20));

@@ -70,3 +70,7 @@ librumble-bot follows it since WP-B09.
 
 - rumble does not keep its bitrate under the server's bandwidth limit, and does not tell other users its ping. Both are in
   `MISSING_FEATURES.md`.
+
+**Buttons moved (2026-12-26, owner).** "Reconnect now", "Cancel" and the seconds to the next attempt are in the sidebar, below "Connection lost", one above
+the other; the title bar only says what is going on. "Cancel" of a first attempt is there too, and stays in the title bar only while the sidebar shows
+the channels of another server.
