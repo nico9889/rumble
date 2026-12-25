@@ -989,7 +989,13 @@ fn channel_order_key(c: &Channel, pinned: &BTreeSet<u32>) -> (bool, i32, String,
     // `!pinned.contains(...)`: `false` sorts before `true`, so a pinned channel (the `!...` is `false`)
     // sorts ahead of an unpinned one (`true`) — everything after that first element is the normal
     // position/name tiebreak, unchanged for two channels with the same pinned-ness.
-    (!pinned.contains(&c.id), c.position, c.name.to_lowercase(), c.name.clone())
+    let (lowercase, name) = channel_name_key(c);
+    (!pinned.contains(&c.id), c.position, lowercase, name)
+}
+
+/// How channels with the same position are sorted.
+pub(super) fn channel_name_key(c: &Channel) -> (String, String) {
+    (c.name.to_lowercase(), c.name.clone())
 }
 
 /// The original's `User::lessThan` (`mumble/src/User.cpp:20-34`): deliberately *not* locale-aware (the

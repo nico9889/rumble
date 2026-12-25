@@ -4,6 +4,7 @@
 
 mod avatar;
 mod blob;
+mod channel_order;
 mod chat;
 mod find;
 mod global_shortcuts;
@@ -22,6 +23,7 @@ mod window_geometry;
 pub(crate) use avatar::test_support as avatar_test_support;
 pub use avatar::Avatar;
 pub use blob::Blob;
+pub use channel_order::Place;
 #[cfg(test)]
 pub(crate) use chat::MAX_MESSAGES;
 pub use chat::{format_date_and_time, format_permission_denied, format_timestamp, ChatLog, ChatMessage, MessageScope};
