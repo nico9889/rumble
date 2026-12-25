@@ -1903,6 +1903,7 @@ starting, since the design is still entirely to be defined.
 19. **The version in "About Rumble" and in the Settings window**: **done** (same log).
 20. **Voice activation that lets fewer noises through**: planned in `WP-R22-voice-activation.md`, waits for the owner's decisions; review in
     `reviews/2026-12_audio_capture_review.md`.
+21. **Dragging users and channels in the tree**: **done** (`WP-R23-dragging-in-the-tree.md`).
 
 The **in-game overlay remains permanently out of scope** (replaced by the
 Talking UI, already in v1 — STEP 7).

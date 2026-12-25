@@ -7,7 +7,7 @@
 //! `RosterView` keyed by channel id / session id, so a roster update never disturbs it.
 //!
 //! Interaction: a single click selects a row; a double-click on a channel row asks the network bridge to
-//! join it (`NetworkBridge::move_to_channel`). There is no drag-and-drop in this STEP.
+//! join it (`NetworkBridge::move_to_channel`); users and channels can be dragged (`dragging`).
 //!
 //! STEP 5.5: double-click detection doesn't trust `ClickEvent`'s platform-reported `click_count` alone
 //! anymore (real bug report: it could take several attempts to register). Investigating `gpui`'s Linux
@@ -22,6 +22,7 @@
 //! `click_count` says — `RosterView::render`'s doc has more on why this is app-level state, not
 //! per-row state that would reset on every re-render.
 
+mod dragging;
 mod finder;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -211,6 +212,12 @@ pub struct RosterView {
     row_focus: FocusHandle,
     /// F06: keeps the keyboard-selected row scrolled into view.
     scroll_handle: UniformListScrollHandle,
+    /// Where what is being dragged goes. May be out of date when nothing is.
+    drop_target: Option<dragging::DropTarget>,
+    /// Scrolls the list while something is dragged to its edge.
+    drag_scroll: Option<dragging::DragScroll>,
+    /// Sends the rest of the changes that move a channel.
+    later_edits: Option<gpui::Task<()>>,
     /// The users whose rows were last drawn.
     visible_users: BTreeSet<u32>,
     /// Every avatar gpui may hold in decoded form, by address, so that it is told when one is no longer used.
@@ -310,6 +317,9 @@ impl RosterView {
             list_focus: cx.focus_handle(),
             row_focus: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
+            drop_target: None,
+            drag_scroll: None,
+            later_edits: None,
             visible_users: BTreeSet::new(),
             drawn_avatars: BTreeMap::new(),
             _status_subscription: crate::ui::connection_status::observe(cx),
@@ -748,6 +758,7 @@ impl RosterView {
             finder.forget_selection();
         }
         self.last_channel_click = None;
+        self.later_edits = None;
         self.session_only_prefs.clear();
     }
 
@@ -887,6 +898,7 @@ impl Render for RosterView {
                     .aria_label("Channels and users")
                     .flex_1()
                     .size_full()
+                    .on_drag_move(cx.listener(|this, event, _window, cx| this.scroll_while_dragging(event, cx)))
                     .on_action(cx.listener(|this, _: &SelectPrevRow, window, cx| this.navigate(RosterKey::Up, window, cx)))
                     .on_action(cx.listener(|this, _: &SelectNextRow, window, cx| this.navigate(RosterKey::Down, window, cx)))
                     .on_action(cx.listener(|this, _: &SelectFirstRow, window, cx| this.navigate(RosterKey::Home, window, cx)))
@@ -903,7 +915,14 @@ impl Render for RosterView {
                     });
                     let users = users.collect();
                     view.update(cx, |view, _| view.show_users(users));
-                    range.map(|ix| render_row(rows[ix], &tree, view.clone(), net.clone(), cx)).collect::<Vec<_>>()
+                    range
+                        .map(|ix| {
+                            let row = rows[ix];
+                            let is_open = rows.get(ix + 1).is_some_and(|next| next.depth > row.depth);
+                            let element = render_row(row, &tree, view.clone(), net.clone(), cx);
+                            dragging::drop_place(row.kind, is_open, px(16.0 * row.depth as f32), element, view.clone(), cx)
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .track_scroll(&self.scroll_handle)
                 .flex_1()
@@ -1374,6 +1393,12 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                         }))
                         .child(details_column(has_description.then(|| details_icon(row_kind, "Description", foreground, view.clone())))),
                 );
+            // The root stays where it is.
+            let list_item = if channel_id == ROOT_CHANNEL {
+                list_item
+            } else {
+                dragging::draggable(list_item, dragging::Dragged { kind: row_kind, name: name.into() }, view.clone())
+            };
             // STEP 8.1: right-click context menu — see `ui::roster_actions::channel_menu`'s doc for its content.
             wrap_with_context_menu(("roster-channel-menu", channel_id as u64), list_item, row_focus, {
                 let view = view.clone();
@@ -1484,6 +1509,7 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                                 .then(|| details_icon(row_kind, "Comment", cx.theme().muted_foreground, view.clone())),
                         )),
                 );
+            let list_item = dragging::draggable(list_item, dragging::Dragged { kind: row_kind, name: name.into() }, view.clone());
             // STEP 8.1: right-click context menu — see `ui::roster_actions::user_menu`'s doc for its content.
             let row = wrap_with_context_menu(("roster-user-menu", session as u64), list_item, row_focus, {
                 let view = view.clone();

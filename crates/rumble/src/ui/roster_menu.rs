@@ -82,7 +82,7 @@ pub(crate) struct UserMenu {
 }
 
 /// An everyday action: offered unless the server said no.
-fn may(permissions: Option<Permissions>, needed: Permissions) -> bool {
+pub(crate) fn may(permissions: Option<Permissions>, needed: Permissions) -> bool {
     permissions.is_none_or(|granted| allows(granted, needed))
 }
 
