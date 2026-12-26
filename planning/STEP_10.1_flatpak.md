@@ -42,3 +42,10 @@ The owner tried it on Fedora and released it as 1.0.0 the same day.
   GNOME Keyring; an identity exported and an image chosen through the system's dialogs; an image copied and
   pasted; a notification and its click.
 - On Fedora, by the owner: approved for the release. GNOME Software shows the licence and the site once it is installed.
+
+## Licenses in the package (2026-12-26)
+
+`/app/share/licenses/me.nico9889.rumble` has the license of rumble, that of Mumble (parts of the code are ported from it) and
+`THIRD-PARTY-LICENSES.txt`: the 725 libraries in the program, each with the address of its source, and their license texts, C libraries such as Opus
+included. `scripts/third_party_licenses.py` writes it during the build and stops the build when a library has no license text. For crates that name
+a license without its text, the standard text is in `packaging/licenses/`. The Windows and macOS packages can use the same script.
