@@ -189,8 +189,8 @@ dependencies `gpui = "=0.2.2"` / `gpui-component = "=0.5.1"` /
 `gpui-component-assets = "=0.5.1"` pinned on crates.io, first working
 window (empty, `Application::new().with_assets(Assets).run(...)`),
 base module layout (`net`, `audio`, `ui`, `state`, `sound`, stubs for now).
-`.ogg` assets copied into `crates/rumble/assets/sounds/` (34 files, from the
-standard Mumble sound pack; `PluginMessage.ogg` temporarily remains
+`.ogg` assets copied into `crates/rumble/assets/sounds/` (34 files, from a
+sound pack generated for Mumble with its standard sounds as the reference, softer on purpose; `PluginMessage.ogg` temporarily remains
 unused, no plugin event to port).
 
 ### STEP 2 — Network bridge
