@@ -28,13 +28,14 @@ modules:
     build-commands:
       # mumble-proto reads these from two folders above its own, and only the folders of the crates are copied to `cargo/vendor`.
       - cp -r flatpak-cargo/git/librumble-*/proto cargo/proto
+      - python3 scripts/third_party_licenses.py "$(rustc -vV | sed -n 's/^host. //p')" THIRD-PARTY-LICENSES.txt
       - RUMBLE_VERSION="$(cat version)" cargo build --offline --locked --release -p rumble
       - install -Dm755 target/release/rumble -t /app/bin
       - install -Dm644 packaging/linux/me.nico9889.rumble.desktop -t /app/share/applications
       - python3 scripts/add_release.py packaging/linux/me.nico9889.rumble.metainfo.xml "$(cat version)" "$(cat timestamp)"
       - install -Dm644 packaging/linux/me.nico9889.rumble.metainfo.xml -t /app/share/metainfo
       - install -Dm644 packaging/linux/me.nico9889.rumble.svg -t /app/share/icons/hicolor/scalable/apps
-      - install -Dm644 LICENSE -t /app/share/licenses/me.nico9889.rumble
+      - install -Dm644 LICENSE LICENSE-BSD-Mumble THIRD-PARTY-LICENSES.txt -t /app/share/licenses/me.nico9889.rumble
     sources:
       # Both are prepared by the script: the committed files with the version, and the crates.
       - type: archive

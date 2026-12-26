@@ -105,4 +105,4 @@ The other libraries are listed in [`Cargo.toml`](crates/rumble/Cargo.toml).
 
 Rumble is distributed under the [GNU General Public License](LICENSE), version 3 or later. The parts ported from Mumble
 are Copyright (C) 2005-2022 The Mumble Developers, under the BSD 3-clause license; its full text, which must be kept, is
-in [LICENSE-BSD-Mumble](LICENSE-BSD-Mumble).
+in [LICENSE-BSD-Mumble](LICENSE-BSD-Mumble). The Flatpak contains these texts and the licenses of all the libraries.
