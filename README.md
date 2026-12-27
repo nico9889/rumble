@@ -66,6 +66,7 @@ Compared with Mumble 1.5.857.
 | **Application** | | |
 | Talking UI | Yes | Yes, without its appearance settings |
 | Tray icon | Yes | Yes |
+| Global shortcuts on Windows | Yes | Yes, without mouse buttons and modifier keys alone |
 | Interface in several languages | Yes | No, English only |
 | In-game overlay | Yes | No, on purpose |
 | Plugins | Yes | No, on purpose |
@@ -106,4 +107,5 @@ The other libraries are listed in [`Cargo.toml`](crates/rumble/Cargo.toml).
 
 Rumble is distributed under the [GNU General Public License](LICENSE), version 3 or later. The parts ported from Mumble
 are Copyright (C) 2005-2022 The Mumble Developers, under the BSD 3-clause license; its full text, which must be kept, is
-in [LICENSE-BSD-Mumble](LICENSE-BSD-Mumble). The Flatpak contains these texts and the licenses of all the libraries.
+in [LICENSE-BSD-Mumble](LICENSE-BSD-Mumble). The Flatpak and the zip for Windows contain these texts and the licenses of
+all the libraries.
