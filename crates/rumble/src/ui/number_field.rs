@@ -51,6 +51,10 @@ impl NumberField {
     }
 
     fn on_input(&mut self, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            // It may still lose the focus it had, and shows a value that is not the user's to change.
+            return;
+        }
         let typed = self.input.read(cx).value().trim().parse::<f64>().ok().filter(|typed| typed.is_finite());
         match event {
             InputEvent::Change => {
@@ -86,8 +90,8 @@ impl NumberField {
 impl Render for NumberField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current = (self.read)(cx);
-        if current != self.value {
-            // Changed elsewhere.
+        if current != self.value || self.disabled {
+            // Changed elsewhere, or locked, perhaps with an unfinished number in it.
             self.value = current;
             self.show_value(window, cx);
         }
@@ -219,5 +223,24 @@ mod tests {
         field.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert_eq!(text(&field, cx), "30");
+        assert_eq!(setting.given(), [30.0], "showing it does not write it");
+    }
+
+    #[gpui::test]
+    fn a_locked_field_shows_the_setting_and_does_not_write(cx: &mut TestAppContext) {
+        let (setting, field, cx) = open(cx, 10.0..=100.0, 20.0, |v| v);
+        retype(&field, "7", cx);
+        field.update(cx, |field, cx| {
+            field.set_disabled(true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(text(&field, cx), "20", "the unfinished number is gone");
+
+        cx.simulate_input("5");
+        cx.simulate_keystrokes("up enter");
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        assert_eq!((text(&field, cx).as_str(), setting.given()), ("20", vec![]));
     }
 }
