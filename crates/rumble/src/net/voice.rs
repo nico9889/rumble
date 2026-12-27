@@ -175,8 +175,8 @@ pub enum QualityPreset {
 
 impl QualityPreset {
     /// `Some((bitrate_bps, frame_duration_ms))` for the three fixed presets, `None` for `Custom` (the
-    /// caller falls back to the custom fields).
-    fn fixed_values(self) -> Option<(i32, u64)> {
+    /// caller falls back to the custom fields). The Settings window shows them in the locked custom fields.
+    pub(crate) fn fixed_values(self) -> Option<(i32, u64)> {
         match self {
             QualityPreset::Low => Some((16_000, 60)),
             QualityPreset::Balanced => Some((40_000, 20)),

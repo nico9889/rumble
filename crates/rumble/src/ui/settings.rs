@@ -1434,8 +1434,8 @@ fn voice_page(this: &SettingsWindow, entity: Entity<SettingsWindow>, cx: &App) -
     let quality_group = SettingGroup::new()
         .title("Quality & latency")
         .item(quality_preset_field(net_bridge.clone()))
-        .item(custom_bitrate_field(net_bridge.clone()))
-        .item(custom_frame_duration_field(net_bridge.clone()))
+        .item(custom_bitrate_field(net_bridge.clone(), cx))
+        .item(custom_frame_duration_field(net_bridge.clone(), cx))
         .item(low_delay_mode_field(net_bridge.clone()));
 
     let processing_group = SettingGroup::new()
@@ -2085,7 +2085,7 @@ fn number_field(
 
         // The row gives this column no width of its own (`gpui_component::setting::SettingItem::render_item`), and a wide window
         // would shrink it to almost nothing: a flex item does not go below its `min_w`.
-        div().min_w(px(140.)).child(field)
+        div().debug_selector(|| format!("number-field-{key}")).min_w(px(140.)).child(field)
     })
 }
 
@@ -2231,11 +2231,13 @@ fn quality_preset_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
     .description("Low: 16kbps, 60ms/packet. Balanced: 40kbps, 20ms/packet. Ultra: 72kbps, 10ms/packet. Custom: set below.")
 }
 
-/// Always shown, only actually consulted under `QualityPreset::Custom` — same "always show, doesn't
-/// hurt" precedent as `vad_threshold_field` (that one guards its *setter* against the wrong mode
-/// instead; this one doesn't need to, since an edit made while a fixed preset is active is simply
-/// inert until the user switches to `Custom`, not lost).
-fn custom_bitrate_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+/// Whether a fixed preset decides the bitrate and the frame duration. Their fields then show its values and are locked. The
+/// user's own values stay in the settings for `QualityPreset::Custom`.
+fn quality_is_fixed(cx: &App) -> bool {
+    cx.global::<SettingsStore>().settings().voice_options.quality_preset.fixed_values().is_some()
+}
+
+fn custom_bitrate_field(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingItem {
     SettingItem::new(
         "Custom bitrate (bps)",
         number_field(
@@ -2243,22 +2245,21 @@ fn custom_bitrate_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
             8_000.0,
             192_000.0,
             1_000.0,
-            |cx: &App| cx.global::<SettingsStore>().settings().voice_options.custom_bitrate_bps as f64,
-            {
-                let net_bridge = net_bridge.clone();
-                move |value: f64, cx: &mut App| {
-                    update_voice_options(&net_bridge, cx, |o| o.custom_bitrate_bps = value as i32);
-                }
+            |cx: &App| {
+                let options = cx.global::<SettingsStore>().settings().voice_options;
+                options.quality_preset.fixed_values().map_or(options.custom_bitrate_bps, |(bitrate_bps, _)| bitrate_bps) as f64
             },
+            move |value: f64, cx: &mut App| update_voice_options(&net_bridge, cx, |o| o.custom_bitrate_bps = value as i32),
         ),
     )
-    .description("Only used when Preset is \"Custom\".")
+    .disabled(quality_is_fixed(cx))
+    .description("Can only be changed when Preset is \"Custom\".")
 }
 
 /// Only 10/20/40/60ms are real single-frame Opus sizes at this app's 10ms base unit — a value in
 /// between (e.g. 30 or 50, reachable with this field's own step) is silently normalized to the nearest
 /// one at connect time (`net::voice::VoiceOptions::effective_bitrate_and_frame_ms`), not rejected here.
-fn custom_frame_duration_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
+fn custom_frame_duration_field(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingItem {
     SettingItem::new(
         "Custom frame duration (ms)",
         number_field(
@@ -2266,16 +2267,15 @@ fn custom_frame_duration_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
             10.0,
             60.0,
             10.0,
-            |cx: &App| cx.global::<SettingsStore>().settings().voice_options.custom_frame_duration_ms as f64,
-            {
-                let net_bridge = net_bridge.clone();
-                move |value: f64, cx: &mut App| {
-                    update_voice_options(&net_bridge, cx, |o| o.custom_frame_duration_ms = value as u64);
-                }
+            |cx: &App| {
+                let options = cx.global::<SettingsStore>().settings().voice_options;
+                options.quality_preset.fixed_values().map_or(options.custom_frame_duration_ms, |(_, frame_ms)| frame_ms) as f64
             },
+            move |value: f64, cx: &mut App| update_voice_options(&net_bridge, cx, |o| o.custom_frame_duration_ms = value as u64),
         ),
     )
-    .description("Only used when Preset is \"Custom\". Snapped to the nearest of 10/20/40/60ms.")
+    .disabled(quality_is_fixed(cx))
+    .description("Can only be changed when Preset is \"Custom\". Snapped to the nearest of 10/20/40/60ms.")
 }
 
 fn low_delay_mode_field(net_bridge: Rc<NetworkBridge>) -> SettingItem {
@@ -2381,7 +2381,7 @@ mod tests {
     use super::{BundledThemeNames, Move, Moving, SettingsWindow};
     use crate::identity::{self, IdentityError, IdentityStore};
     use crate::keychain::{self, HeldCalls};
-    use crate::net::{NetworkBridge, TransmitMode, VoiceOptions};
+    use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
     use crate::secret_store::MockSecretStore;
     use crate::servers::SavedSecret;
     use crate::state::{Settings, SettingsStore};
@@ -2845,6 +2845,81 @@ mod tests {
             cx.run_until_parked();
         }
         panic!("the sound path is not on the page");
+    }
+
+    /// The user's own values wait in the settings while a fixed preset shows its values in the locked fields.
+    #[gpui::test]
+    fn a_fixed_preset_shows_its_values_in_the_locked_custom_fields(cx: &mut gpui::TestAppContext) {
+        use gpui::{point, px, Modifiers, ScrollDelta, ScrollEvent};
+        const FIELDS: [&str; 2] = ["number-field-custom-bitrate", "number-field-custom-frame-duration"];
+
+        fn choose(preset: QualityPreset, cx: &mut gpui::VisualTestContext) {
+            cx.update(|_, cx| {
+                let store = cx.global_mut::<SettingsStore>();
+                let options = store.settings().voice_options;
+                store.set_voice_options(VoiceOptions { quality_preset: preset, ..options });
+            });
+            cx.run_until_parked();
+        }
+        fn own_values(cx: &mut gpui::VisualTestContext) -> (i32, u64) {
+            cx.update(|_, cx| {
+                let options = cx.global::<SettingsStore>().settings().voice_options;
+                (options.custom_bitrate_bps, options.custom_frame_duration_ms)
+            })
+        }
+        /// What a screen reader gets from the page.
+        fn assert_shown(bitrate: i32, frame_ms: i32, cx: &mut gpui::VisualTestContext) {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let tree = cx.update(|window, _| window.debug_a11y_tree_json()).expect("there is an accessibility tree");
+            for value in [bitrate, frame_ms] {
+                assert!(tree.contains(&format!("\"numeric_value\": {value}.0")), "{value} is not in {tree}");
+            }
+        }
+        /// Presses the plus button of both fields.
+        fn press_plus(cx: &mut gpui::VisualTestContext) {
+            for field in FIELDS {
+                let field = cx.debug_bounds(field).expect("on the page");
+                cx.simulate_click(point(field.right() - px(8.), field.center().y), Modifiers::default());
+                cx.run_until_parked();
+            }
+        }
+
+        let (_settings, _dir, cx) = drawn_voice_page(cx);
+        cx.update(|_, cx| {
+            let store = cx.global_mut::<SettingsStore>();
+            let options = store.settings().voice_options;
+            store.set_voice_options(VoiceOptions { custom_bitrate_bps: 97_000, custom_frame_duration_ms: 40, ..options });
+        });
+        cx.simulate_accessibility_activation();
+        // The page opens with a fixed preset, the default one.
+        let visible = |cx: &mut gpui::VisualTestContext| {
+            FIELDS.iter().all(|field| cx.debug_bounds(field).is_some_and(|field| field.top() > px(60.) && field.bottom() < px(540.)))
+        };
+        for _ in 0..40 {
+            if visible(cx) {
+                break;
+            }
+            let delta = ScrollDelta::Pixels(point(px(0.), px(-40.)));
+            cx.simulate_event(ScrollEvent { position: point(px(450.), px(300.)), delta, ..Default::default() });
+            cx.run_until_parked();
+        }
+        assert!(visible(cx), "the fields are not on the page");
+
+        for (preset, bitrate, frame_ms) in
+            [(QualityPreset::Balanced, 40_000, 20), (QualityPreset::Low, 16_000, 60), (QualityPreset::Ultra, 72_000, 10)]
+        {
+            choose(preset, cx);
+            assert_shown(bitrate, frame_ms, cx);
+            press_plus(cx);
+            assert_shown(bitrate, frame_ms, cx);
+            assert_eq!(own_values(cx), (97_000, 40), "{preset:?}");
+        }
+
+        choose(QualityPreset::Custom, cx);
+        assert_shown(97_000, 40, cx);
+        press_plus(cx);
+        assert_shown(98_000, 50, cx);
+        assert_eq!(own_values(cx), (98_000, 50));
     }
 
     #[gpui::test]
