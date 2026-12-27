@@ -192,7 +192,9 @@ impl<'a> VoiceLink<'a> {
         self.levels.set_lowered_by_me(i_talk_first);
         self.levels.set_lower_listened(options.lower_listened_channels);
         self.levels.set_whispers_only_from_friends(options.whispers_only_from_friends);
-        mixer.render(self.path.jitter_mut(), ClockInstant::now().into_std(), &mut self.playback_block, playback_channels, &self.levels, self.audio.output.value());
+        let now = ClockInstant::now().into_std();
+        self.path.conceal_starved(crate::audio::FRAME_SAMPLES, now);
+        mixer.render(self.path.jitter_mut(), now, &mut self.playback_block, playback_channels, &self.levels, self.audio.output.value());
         // Deafened: still rendered (so the jitter buffer keeps draining normally and remote speakers still correctly
         // report talking/not-talking), but the mixed audio is discarded instead of played.
         if self.self_deaf {

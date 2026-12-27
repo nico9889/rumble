@@ -20,12 +20,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use mumble_client::codec::{Bitrate, Channels, Encoder, OpusError, Preset};
+use mumble_client::codec::{Bitrate, Channels, Encoder, InbandFec, OpusError, Preset, Vbr};
 use mumble_client::message::SecretCryptSetup;
 use mumble_client::mumble_proto::tcp::{CryptSetup, Version};
 use mumble_client::mumble_proto::tcp::Ping as TcpPing;
 use mumble_client::transport::{FallbackCause, PingPlan, TransportChange, TransportMode, TransportPolicy, TransportState, VoiceRoute};
-use mumble_client::voice::{self, CryptSetupUpdate, DecodedVoice, ResyncRule, VoiceSession, VoiceSessionError, WireFormat};
+use mumble_client::voice::{self, CryptSetupUpdate, DecodedVoice, LossConcealment, ResyncRule, VoiceSession, VoiceSessionError, WireFormat};
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 // The clock of the transport policy and the resync rule: tokio's, so the bridge tests run them on the
@@ -55,9 +55,23 @@ const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 /// How received voice is decoded. Opus gives mono speech on both sides alike.
 const DECODE_CHANNELS: Channels = Channels::Stereo;
 
-/// Capacity of [`VoicePath::decode_scratch`]: the largest Opus frame (120 ms). With it, `decode_packet_into` never grows the
-/// buffer.
-const DECODED_PCM_CAPACITY: usize = voice::MAX_FRAME_SAMPLES_PER_CHANNEL * DECODE_CHANNELS.count();
+/// Capacity of [`VoicePath::decode_scratch`]: the largest Opus frame (120 ms), and as much for lost ones before it. With it,
+/// `decode_packet_into` never grows the buffer.
+const DECODED_PCM_CAPACITY: usize = 2 * voice::MAX_FRAME_SAMPLES_PER_CHANNEL * DECODE_CHANNELS.count();
+
+/// How many percent of the packets Opus is told to expect to get lost. The server counts what gets lost on the way to it, but
+/// nobody the losses from there to each listener, so this is an assumption. With 0 there would be no copies; in measurements
+/// (`planning/WP-R25-lost-packets.md`) 10 made hardly a difference for speech, and it harms music.
+const EXPECTED_LOSS_PERCENT: u8 = 5;
+
+/// How voice encoded with `preset` is protected against lost packets. Opus has no copies for low delay, where expecting losses
+/// only costs quality.
+fn loss_protection(preset: Preset) -> (InbandFec, u8) {
+    match preset {
+        Preset::LowDelay => (InbandFec::Off, 0),
+        Preset::Voip | Preset::Audio => (InbandFec::On, EXPECTED_LOSS_PERCENT),
+    }
+}
 
 /// The Opus layout of a capture ring with `count` interleaved channels: stereo for 2, mono otherwise
 /// (the ring carries only 1 or 2, `audio::capture::CaptureChannels::count`). STEP 9.12: librumble's
@@ -713,9 +727,15 @@ impl VoicePath {
         encoder
             .set_bitrate(Bitrate::Bits(bitrate_bps))
             .map_err(VoiceStartError::Opus)?;
+        // As upstream. Packets whose size follows what is said would tell something about it in spite of the encryption.
+        encoder.set_vbr(Vbr::Off).map_err(VoiceStartError::Opus)?;
+        let (fec, expected_loss) = loss_protection(options.resolved_preset());
+        encoder.set_expected_packet_loss(expected_loss).map_err(VoiceStartError::Opus)?;
+        encoder.set_inband_fec(fec).map_err(VoiceStartError::Opus)?;
         let mut session = VoiceSession::new(crypt_setup, server_version, encoder)
             .map_err(VoiceStartError::Session)?;
         session.set_decode_channels(DECODE_CHANNELS);
+        session.set_loss_concealment(LossConcealment::On);
         // STEP 9.9 (WP-R03 D-4): rumble's own decoder cap, set once per connection (it reserves room).
         session.set_max_decoders(VOICE_MAX_DECODERS);
 
@@ -871,6 +891,10 @@ impl VoicePath {
         if let Err(e) = self.session.set_encoder_preset(options.resolved_preset()) {
             tracing::warn!("failed to hot-apply voice preset: {e}");
         }
+        let (fec, expected_loss) = loss_protection(options.resolved_preset());
+        if let Err(e) = self.session.set_encoder_loss_protection(fec, expected_loss) {
+            tracing::warn!("failed to hot-apply the protection against lost packets: {e}");
+        }
     }
 
     /// The jitter buffer every remote speaker's incoming audio feeds — rendered by `net::connection`'s pump
@@ -878,6 +902,20 @@ impl VoicePath {
     /// departed user's stream immediately instead of waiting for the spurt timeout.
     pub fn jitter_mut(&mut self) -> &mut JitterBuffer {
         &mut self.jitter
+    }
+
+    /// Lets Opus continue the voices whose next packet is late or lost, for the next `samples` that are played. Call it right
+    /// before the mixer renders them.
+    pub fn conceal_starved(&mut self, samples: usize, now: Instant) {
+        let Self { jitter, session, decode_scratch, .. } = self;
+        jitter.conceal_starved(samples, now, |sender, missing, pcm| {
+            decode_scratch.clear();
+            match session.conceal_into(sender, missing, decode_scratch) {
+                Ok(_) => append_as_stereo(decode_scratch, session.decode_channels().count(), pcm),
+                // Not a whole number of 2.5 ms: silence for this block.
+                Err(e) => tracing::debug!(sender, missing, "voice not continued: {e}"),
+            }
+        });
     }
 
     /// The server announced `session` (a `UserState` carrying it, in the handshake or later): its voice
@@ -1230,10 +1268,22 @@ impl VoicePath {
             {
                 IncomingOutcome::UnknownSender { sender_session }
             }
-            Ok(DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, is_terminator, .. }) => {
+            Ok(DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, concealed_len, is_terminator, .. }) => {
                 let mut pcm = self.jitter.take_pcm_buffer(voice::MAX_FRAME_SAMPLES_PER_CHANNEL);
-                append_as_stereo(&self.decode_scratch, self.session.decode_channels().count(), &mut pcm);
+                let channels = self.session.decode_channels().count();
+                let (concealed, received) = self.decode_scratch.split_at(concealed_len);
+                append_as_stereo(received, channels, &mut pcm);
                 let samples = pcm.len();
+                // One piece for each missing packet, taken to be as long as this one, so that a late one can still take its place.
+                let missing_frames = concealed_len / channels / SAMPLES_PER_10MS;
+                let mut number = frame_number - missing_frames as u64;
+                for piece in concealed.rchunks((samples * channels).max(1)).rev() {
+                    let mut pcm = self.jitter.take_pcm_buffer(voice::MAX_FRAME_SAMPLES_PER_CHANNEL);
+                    append_as_stereo(piece, channels, &mut pcm);
+                    let frames = pcm.len() / SAMPLES_PER_10MS;
+                    self.jitter.push_concealed(sender_session, number, pcm);
+                    number += frames as u64;
+                }
                 self.jitter.push(sender_session, frame_number, pcm, is_terminator, now.into_std());
                 self.jitter.set_level(sender_session, PacketLevel { heard_as: HeardAs::from_context(context), volume: volume_adjustment });
                 IncomingOutcome::Audio { sender_session, frame_number, samples, is_terminator }
@@ -2454,6 +2504,7 @@ mod tests {
         )
         .unwrap();
         path.session.set_decode_channels(DECODE_CHANNELS);
+        path.session.set_loss_concealment(LossConcealment::On);
         let server = mumble_client::voice_crypto::VoiceCryptState::new(
             &ALLOC_KEY,
             alloc_nonce(2),
@@ -2742,6 +2793,75 @@ mod tests {
         assert!(left > 1.0 && (left - right).abs() < left / 100.0, "{left} {right}");
     }
 
+    /// A second of something like a sung vowel: harmonics of a voice that goes up and down around 150 Hz.
+    fn sung() -> Vec<i16> {
+        let mut phase = 0.0;
+        let sample = |i| {
+            let vibrato = 1.0 + 0.12 * (std::f32::consts::TAU * 4.0 * i as f32 / SAMPLE_RATE as f32).sin();
+            phase += std::f32::consts::TAU * 150.0 * vibrato / SAMPLE_RATE as f32;
+            ((1..=12).map(|k| (phase * k as f32).sin() / k as f32).sum::<f32>() * 5000.0) as i16
+        };
+        (0..SAMPLE_RATE as usize).map(sample).collect()
+    }
+
+    /// How loud each block of 20 ms is of a voice whose packets are `lost` in part, and whose end marker never comes.
+    fn loudness_with(fec: InbandFec, lost: &[u64]) -> Vec<f32> {
+        let (mut path, _server) = relay_rig();
+        path.add_known_session(11);
+        let mut encoder = Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Audio).unwrap();
+        encoder.set_bitrate(Bitrate::Bits(40_000)).unwrap();
+        encoder.set_expected_packet_loss(EXPECTED_LOSS_PERCENT).unwrap();
+        encoder.set_inband_fec(fec).unwrap();
+        let sung = sung();
+        let mut frames = sung.as_chunks::<{ crate::audio::FRAME_SAMPLES }>().0.iter();
+        let t0 = Instant::now();
+        let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES);
+        let mut block = Vec::new();
+        let render = |frame: u64| {
+            let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * frame);
+            if let Some(pcm) = frames.next() {
+                let mut opus_data = vec![0; 960];
+                let len = encoder.encode_i16(pcm, &mut opus_data).unwrap();
+                opus_data.truncate(len);
+                let packet = relayed_audio(11, frame * FRAME_NUMBER_STEP, &opus_data);
+                if !lost.contains(&frame) {
+                    path.handle_incoming(&packet, Transport::Tunnel, ClockInstant::from_std(now));
+                }
+            }
+            path.conceal_starved(crate::audio::FRAME_SAMPLES, now);
+            mixer.render(path.jitter_mut(), now, &mut block, 2, &crate::audio::levels::VoiceLevels::default(), 1.0);
+            block.iter().map(|sample| sample * sample).sum()
+        };
+        (0..60).map(render).collect()
+    }
+
+    /// Lost one at a time, packets come back from the copies. Without copies, and of two in a row, Opus makes something up.
+    /// Nothing is silent before the voice is over, and nothing comes later than it would have.
+    #[test]
+    fn lost_packets_leave_no_holes_and_no_delay() {
+        for fec in [InbandFec::Off, InbandFec::On] {
+            let complete = loudness_with(fec, &[]);
+            assert!(complete[1..=50].iter().all(|&l| l > 5.0), "{fec:?}: {complete:?}");
+            assert_eq!(complete[59], 0.0, "{fec:?}: {complete:?}");
+
+            let holes = loudness_with(fec, &[10, 20, 21, 30, 40]);
+            assert!(holes[1..=50].iter().all(|&l| l > 0.01), "{fec:?}: {holes:?}");
+            assert_eq!(holes[59], 0.0, "{fec:?}: {holes:?}");
+        }
+        let complete = loudness_with(InbandFec::On, &[]);
+        let recovered = loudness_with(InbandFec::On, &[10, 30, 40]);
+        let close = recovered[1..=50].iter().zip(&complete[1..]).all(|(l, whole)| *l > whole / 4.0 && *l < whole * 2.0 + 1.0);
+        assert!(close, "{recovered:?} {complete:?}");
+    }
+
+    /// The protection follows the preset, also during a connection.
+    #[test]
+    fn packets_are_protected_where_opus_can() {
+        assert_eq!(loss_protection(Preset::Audio), (InbandFec::On, EXPECTED_LOSS_PERCENT));
+        assert_eq!(loss_protection(Preset::Voip), (InbandFec::On, EXPECTED_LOSS_PERCENT));
+        assert_eq!(loss_protection(Preset::LowDelay), (InbandFec::Off, 0));
+    }
+
     /// Network to jitter buffer to mixer, the way `drive_connection` runs it: every received packet
     /// goes through `handle_incoming` (UDP decrypts, the tunnel does not), and every 20 ms pump tick
     /// renders one block from the jitter buffer and collects the talking changes. Three continuous
@@ -2795,7 +2915,10 @@ mod tests {
                     }
                 }
                 let (n, contributors) =
-                    crate::alloc_count::count(|| mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0));
+                    crate::alloc_count::count(|| {
+                        path.conceal_starved(crate::audio::FRAME_SAMPLES, now);
+                        mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0)
+                    });
                 if measured {
                     render.add(n);
                     assert_eq!(contributors, 3, "tick {tick}: all three speakers must be playing");

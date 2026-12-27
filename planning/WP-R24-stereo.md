@@ -32,10 +32,9 @@ Twice, and either alone was enough:
 Checked live with a real server and PulseAudio, 440 Hz on the left and 1000 Hz on the right at the same level: before, one channel with both at half the
 level on each loudspeaker; after, two channels, each tone at its level on its own side and nothing on the other.
 
-## Not done: missing packets
+## Missing packets
 
 The same measurements showed that a missing or late packet leaves a hole of silence, and that raising `target_samples` after an underrun has no effect
 until the next speech. The official client lets Opus fill the hole and also waits longer on a bad network.
 
-**The owner does not want rumble to wait longer: low latency comes first.** Filling the hole needs no waiting and stays possible, with an addition to
-librumble that decodes a lost packet of a sender.
+**The owner does not want rumble to wait longer: low latency comes first.** Filling the hole needs no waiting: done in `WP-R25-lost-packets.md`.

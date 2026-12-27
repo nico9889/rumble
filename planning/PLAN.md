@@ -1905,6 +1905,7 @@ starting, since the design is still entirely to be defined.
     `reviews/2026-12_audio_capture_review.md`.
 21. **Dragging users and channels in the tree**: **done** (`WP-R23-dragging-in-the-tree.md`).
 22. **Received voice in stereo**: **done** (`WP-R24-stereo.md`).
+23. **Lost voice packets are filled in, sent packets are protected and have a constant size**: **done** (`WP-R25-lost-packets.md`).
 
 The **in-game overlay remains permanently out of scope** (replaced by the
 Talking UI, already in v1 — STEP 7).
