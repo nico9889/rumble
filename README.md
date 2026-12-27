@@ -11,7 +11,8 @@
 Rumble is a desktop client for [Mumble](https://www.mumble.info) voice chat servers, written in Rust. It exists to test
 [librumble](https://github.com/Mello-Bot/librumble), a Rust implementation of the Mumble protocol, in a real application.
 
-It is developed and tried on Linux. The code is also meant for Windows and macOS, but has not been tried there.
+It is developed and tried on Linux. On Windows it starts, but its functions have not been tried there. The code is also
+meant for macOS, where nothing has been tried.
 
 ## Rumble does not replace Mumble
 

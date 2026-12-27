@@ -289,7 +289,7 @@ impl RumbleWindow {
         self.release(|holder| !holder.is_key(), cx);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn holds(&self, action: ShortcutAction) -> bool {
         self.held.iter().any(|(_, held)| *held == action)
     }

@@ -29,7 +29,6 @@ pub(crate) enum Instances {
 
 /// What rumble asks of the desktop about the shortcuts that work in every program.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "no other system takes them yet"))]
 pub(crate) enum ShortcutOrder {
     /// These, in place of the ones before. The desktop asks the user about those that it does not know yet.
     Offer(Vec<Offer>),

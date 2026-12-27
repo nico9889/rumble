@@ -39,6 +39,6 @@ were at less than half their level; after, no silence and the full level.
 ## Not done
 
 - Music: the copies make it worse, since Opus leaves its music mode for them. Rumble sends voice; a mode for music is to be discussed with the owner.
-- The expected loss is fixed. The server reports how much is lost on the way to it (in its answer to the TCP ping), but not the losses on the way to
+- The expected loss stays fixed at 5 % (owner, 2026-12-27): with 10 % lost, expecting 10 % gives 4.11 instead of 4.07. The server reports how much is lost on the way to it (in its answer to the TCP ping), but not the losses on the way to
   each listener.
 - Concealment with a neural network, and DRED: see WP-L14.
