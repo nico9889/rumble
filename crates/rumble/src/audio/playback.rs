@@ -28,7 +28,7 @@ pub const PLAYBACK_RING_MS: usize = 250;
 /// `health` (upstream Mumble PR #7134 port, see `audio::recovery`) is fed from both callbacks so
 /// `AudioController` can tell when this stream died and needs reopening.
 pub fn build_output_stream_on(device: cpal::Device, health: Arc<StreamHealth>) -> Result<(cpal::Stream, Producer<f32>, usize), AudioError> {
-    let config = device::f32_config_at_sample_rate(&device, "output", true)?;
+    let config = device::f32_config_at_sample_rate(&device, "output", true, 2)?;
     let channels = config.channels() as usize;
     let stream_config = config.config();
 

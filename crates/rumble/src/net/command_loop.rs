@@ -131,10 +131,10 @@ pub(super) async fn command_loop(
                 let playback_channels = guard.playback_channels;
                 let capture_channels = guard.capture_channels;
                 let controller = loopback.get_or_insert_with(|| {
-                    LoopbackController::new(capture_channels, playback_channels, loopback_dsp_options(&voice_options), audio.level_stats.clone())
+                    LoopbackController::new(capture_channels, loopback_dsp_options(&voice_options), audio.level_stats.clone())
                 });
                 let crate::audio::VoiceEndpoints { capture, playback, .. } = &mut *guard;
-                controller.tick(capture, playback, loopback_options, audio.output.value(), Instant::now());
+                controller.tick(capture, playback, playback_channels, loopback_options, audio.output.value(), Instant::now());
             }
         }
     }

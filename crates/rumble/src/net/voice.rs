@@ -33,6 +33,7 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant as ClockInstant;
 
 use crate::audio::capture::CaptureDrain;
+use crate::audio::convert::append_as_stereo;
 use crate::audio::dsp::{MultiChannelDsp, NoiseOptions};
 use crate::audio::jitter::{JitterBuffer, JitterConfig};
 use crate::audio::levels::{HeardAs, PacketLevel};
@@ -51,11 +52,12 @@ pub use mumble_client::voice::{build_resync_request, MAX_UDP_PACKET_SIZE};
 /// stands in for it (normal capture delivers a frame every 20 ms).
 const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Capacity of a received frame's PCM buffer: the largest Opus frame (120 ms) at rumble's decode
-/// layout, mono (librumble's `VoiceSession::decode_channels` default, `codec::Channels::Mono`, which
-/// rumble never changes: the jitter buffer and the mixer are mono). With it, `decode_packet_into` never
-/// grows the buffer.
-const DECODED_PCM_CAPACITY: usize = voice::MAX_FRAME_SAMPLES_PER_CHANNEL;
+/// How received voice is decoded. Opus gives mono speech on both sides alike.
+const DECODE_CHANNELS: Channels = Channels::Stereo;
+
+/// Capacity of [`VoicePath::decode_scratch`]: the largest Opus frame (120 ms). With it, `decode_packet_into` never grows the
+/// buffer.
+const DECODED_PCM_CAPACITY: usize = voice::MAX_FRAME_SAMPLES_PER_CHANNEL * DECODE_CHANNELS.count();
 
 /// The Opus layout of a capture ring with `count` interleaved channels: stereo for 2, mono otherwise
 /// (the ring carries only 1 or 2, `audio::capture::CaptureChannels::count`). STEP 9.12: librumble's
@@ -503,6 +505,7 @@ fn transport_mode(force_tcp: bool) -> TransportMode {
 /// `handle_incoming` already fed it to the jitter buffer, so this is just enough to log.
 #[derive(Debug)]
 pub enum IncomingOutcome {
+    /// `samples` for each side.
     Audio { sender_session: u32, frame_number: u64, samples: usize, is_terminator: bool },
     Ping { timestamp: u64 },
     UnsupportedLegacyCodec { sender_session: u32, codec: mumble_client::udp::legacy::LegacyVoiceCodec },
@@ -600,6 +603,8 @@ pub struct VoicePath {
     /// everything else here, rather than persisted across reconnects. STEP 9.9: its streams are capped
     /// at the session's decoder cap ([`VoiceSession::max_decoders`]).
     jitter: JitterBuffer,
+    /// The interleaved PCM of the latest packet, on its way into [`Self::jitter`].
+    decode_scratch: Vec<i16>,
     /// STEP 9.9 (WP-R03 D-5): the sessions the server has announced and not removed — filled from the
     /// handshake's user states and every later `UserState`, shrunk by [`Self::forget_sender`]. Only
     /// their voice reaches [`Self::jitter`] (see [`IncomingOutcome::UnknownSender`]), so a server that
@@ -710,6 +715,7 @@ impl VoicePath {
             .map_err(VoiceStartError::Opus)?;
         let mut session = VoiceSession::new(crypt_setup, server_version, encoder)
             .map_err(VoiceStartError::Session)?;
+        session.set_decode_channels(DECODE_CHANNELS);
         // STEP 9.9 (WP-R03 D-4): rumble's own decoder cap, set once per connection (it reserves room).
         session.set_max_decoders(VOICE_MAX_DECODERS);
 
@@ -747,6 +753,7 @@ impl VoicePath {
                 frame_number: 0,
                 frame_number_step,
                 jitter,
+                decode_scratch: Vec::with_capacity(DECODED_PCM_CAPACITY),
                 known_sessions: HashSet::new(),
                 capture_drain: CaptureDrain::new(channels),
                 packet_acc: Vec::new(),
@@ -1200,13 +1207,13 @@ impl VoicePath {
     /// one can ask for a resync. `now` is the tokio clock (the resync rule's); the jitter buffer gets its
     /// `std` equivalent.
     ///
-    /// STEP 9.6: decodes with librumble's `_into` decoders into a PCM buffer the jitter buffer hands out
-    /// and takes back once the frame is rendered, so a steady stream allocates nothing per packet.
+    /// STEP 9.6: decodes with librumble's `_into` decoders into a reused buffer, and queues the frame in one that the jitter
+    /// buffer hands out and takes back once it is rendered, so a steady stream allocates nothing per packet.
     pub fn handle_incoming(&mut self, packet: &[u8], transport: Transport, now: ClockInstant) -> IncomingOutcome {
-        let mut pcm = self.jitter.take_pcm_buffer(DECODED_PCM_CAPACITY);
+        self.decode_scratch.clear();
         let decoded = match transport {
-            Transport::Udp => self.session.decode_packet_into(packet, &mut pcm),
-            Transport::Tunnel => self.session.decode_tunnel_packet_into(packet, &mut pcm),
+            Transport::Udp => self.session.decode_packet_into(packet, &mut self.decode_scratch),
+            Transport::Tunnel => self.session.decode_tunnel_packet_into(packet, &mut self.decode_scratch),
         };
         // STEP 9.12: librumble's `ResyncRule::observe_datagram` (WP-L07) classifies a UDP result the way
         // this code did by hand before: decrypted (decoded or not) is good, `Decrypt(Rejected)` is a
@@ -1216,17 +1223,20 @@ impl VoicePath {
             Transport::Udp => self.resync.observe_datagram(&decoded, now),
             Transport::Tunnel => false,
         };
-        let outcome = match decoded {
+        match decoded {
             // STEP 9.9 (WP-R03 D-5): decoded (librumble's decoder table is capped), but not queued.
             Ok(DecodedVoice::Audio { sender_session, .. })
                 if !self.known_sessions.contains(&sender_session) =>
             {
                 IncomingOutcome::UnknownSender { sender_session }
             }
-            Ok(DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, pcm_len, is_terminator }) => {
+            Ok(DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, is_terminator, .. }) => {
+                let mut pcm = self.jitter.take_pcm_buffer(voice::MAX_FRAME_SAMPLES_PER_CHANNEL);
+                append_as_stereo(&self.decode_scratch, self.session.decode_channels().count(), &mut pcm);
+                let samples = pcm.len();
                 self.jitter.push(sender_session, frame_number, pcm, is_terminator, now.into_std());
                 self.jitter.set_level(sender_session, PacketLevel { heard_as: HeardAs::from_context(context), volume: volume_adjustment });
-                return IncomingOutcome::Audio { sender_session, frame_number, samples: pcm_len, is_terminator };
+                IncomingOutcome::Audio { sender_session, frame_number, samples, is_terminator }
             }
             Ok(DecodedVoice::Ping { timestamp }) => IncomingOutcome::Ping { timestamp },
             Ok(DecodedVoice::UnsupportedLegacyCodec { sender_session, codec, .. }) => {
@@ -1239,10 +1249,7 @@ impl VoicePath {
                 resend_resync_request,
             },
             Err(_) => IncomingOutcome::MalformedUdpPacket,
-        };
-        // Nothing was decoded into the buffer: it goes straight back.
-        self.jitter.recycle_pcm_buffer(pcm);
-        outcome
+        }
     }
 
     /// Routes a `Message::CryptSetup` arriving over the *ongoing* connection (§6.1 point 4 shapes
@@ -2376,18 +2383,6 @@ mod tests {
     /// PCM (`FRAME_SAMPLES * 2` raw `i16`s) must succeed without error — proves the whole capture-drain ->
     /// DSP -> encode -> encrypt -> send pipeline actually handles a stereo-sized buffer end to end, not
     /// just that construction doesn't panic.
-    ///
-    /// **Honest limitation, found empirically while writing this test — not merely assumed**: an earlier
-    /// version of this test also tried to prove the `Encoder` was genuinely 2-channel by asserting that
-    /// `librumble`'s hardcoded-mono per-sender receive decoder (`voice.rs`'s `Decoder::new(1, ..)`)
-    /// rejects the resulting Opus payload with a clean error, based on this STEP's brief citing
-    /// `audiopus` (`audiopus-0.2.0`)'s decoder source. `librumble` actually depends on the different
-    /// `opus` crate (`codec.rs`'s own module doc explains the switch, STEP_7.md), and empirically, this
-    /// build's underlying `libopus` does *not* reject the channel mismatch — decoding a real 2-channel
-    /// payload through a 1-channel `opus::Decoder` returns `Ok` with plausible-looking but silently wrong
-    /// samples, not an error. So the accepted receive-side limitation (PLAN.md's STEP 7.5 entry) is
-    /// **silent misdecoding, not a clean rejection** — corrected here from the brief's assumption after
-    /// running this exact scenario, not left unverified.
     #[tokio::test]
     async fn a_stereo_encode_frame_then_manual_send_round_trips_over_a_real_udp_socket() {
         use mumble_client::mumble_proto::tcp::Version;
@@ -2458,6 +2453,7 @@ mod tests {
             Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap(),
         )
         .unwrap();
+        path.session.set_decode_channels(DECODE_CHANNELS);
         let server = mumble_client::voice_crypto::VoiceCryptState::new(
             &ALLOC_KEY,
             alloc_nonce(2),
@@ -2694,18 +2690,56 @@ mod tests {
                 }
             }
             // The last of these blocks: the first ones still change the gain.
-            let mut block = vec![0.0; crate::audio::FRAME_SAMPLES];
+            let mut block = vec![[0.0; 2]; crate::audio::FRAME_SAMPLES];
             for _ in 0..4 {
-                block.fill(0.0);
+                block.fill([0.0; 2]);
                 path.jitter_mut().render_into(&mut block, now, &levels);
             }
-            block.iter().fold(0.0_f32, |loudest, sample| loudest.max(sample.abs()))
+            block.as_flattened().iter().fold(0.0_f32, |loudest, sample| loudest.max(sample.abs()))
         };
         let full = peak(3, 0.0, false);
         assert!(full > 0.05, "{full}");
         assert!((peak(3, 0.5, false) / full - 0.5).abs() < 0.01);
         assert!((peak(0, 0.0, true) / full - 1.0).abs() < 0.01, "speech is not lowered");
         assert!((peak(3, 0.0, true) / full - 0.126).abs() < 0.05, "a listened channel is");
+    }
+
+    /// Music panned to the left is heard on the left, mono speech on both sides.
+    #[test]
+    fn received_voice_keeps_its_sides() {
+        let energies = |channels: Channels| {
+            let (mut path, _server) = relay_rig();
+            path.add_known_session(11);
+            let mut encoder = Encoder::new(channels, SAMPLE_RATE, Preset::Audio).unwrap();
+            encoder.set_bitrate(Bitrate::Bits(96_000)).unwrap();
+            let sine = alloc_sine(0.05);
+            let pcm: Vec<i16> = match channels {
+                Channels::Mono => sine,
+                Channels::Stereo => sine.iter().flat_map(|&sample| [sample, 0]).collect(),
+            };
+            let now = Instant::now();
+            let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES);
+            let mut block = Vec::new();
+            for frame in 0..5 {
+                let mut opus_data = vec![0; 1000];
+                let len = encoder.encode_i16(&pcm, &mut opus_data).unwrap();
+                opus_data.truncate(len);
+                let packet = mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Audio(mumble_client::mumble_proto::udp::Audio {
+                    header: Some(mumble_client::mumble_proto::udp::audio::Header::Context(0)),
+                    sender_session: 11,
+                    frame_number: frame * FRAME_NUMBER_STEP,
+                    opus_data,
+                    ..Default::default()
+                }));
+                path.handle_incoming(&packet, Transport::Tunnel, ClockInstant::from_std(now));
+                mixer.render(path.jitter_mut(), now, &mut block, 2, &crate::audio::levels::VoiceLevels::default(), 1.0);
+            }
+            [0, 1].map(|side| block.iter().skip(side).step_by(2).map(|sample| sample * sample).sum::<f32>())
+        };
+        let [left, right] = energies(Channels::Stereo);
+        assert!(left > 1.0 && right < left / 100.0, "{left} {right}");
+        let [left, right] = energies(Channels::Mono);
+        assert!(left > 1.0 && (left - right).abs() < left / 100.0, "{left} {right}");
     }
 
     /// Network to jitter buffer to mixer, the way `drive_connection` runs it: every received packet
@@ -2733,7 +2767,7 @@ mod tests {
                     })
                     .collect();
             let mut held = None;
-            let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
+            let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES);
             let mut block = Vec::new();
             let levels = crate::audio::levels::VoiceLevels::default();
             let (mut incoming, mut render, mut changes) = (AllocTally::default(), AllocTally::default(), AllocTally::default());
@@ -2761,7 +2795,7 @@ mod tests {
                     }
                 }
                 let (n, contributors) =
-                    crate::alloc_count::count(|| mixer.render(path.jitter_mut(), now, &mut block, &levels, 1.0));
+                    crate::alloc_count::count(|| mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0));
                 if measured {
                     render.add(n);
                     assert_eq!(contributors, 3, "tick {tick}: all three speakers must be playing");
@@ -2791,7 +2825,7 @@ mod tests {
         path.add_known_session(11);
         let mut encoder = Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap();
         let pcm = alloc_sine(0.05);
-        let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES, 2);
+        let mut mixer = crate::audio::mixer::Mixer::new(crate::audio::FRAME_SAMPLES);
         let mut block = Vec::new();
         let levels = crate::audio::levels::VoiceLevels::default();
         let t0 = Instant::now();
@@ -2819,7 +2853,7 @@ mod tests {
                 tick += 1;
                 let (n, changes) = crate::alloc_count::count(|| {
                     path.handle_incoming(&packet, Transport::Udp, ClockInstant::from_std(now));
-                    mixer.render(path.jitter_mut(), now, &mut block, &levels, 1.0);
+                    mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0);
                     path.jitter_mut().take_talking_changes()
                 });
                 talking.extend(changes);
@@ -2835,7 +2869,7 @@ mod tests {
                 let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * tick);
                 tick += 1;
                 let (n, changes) = crate::alloc_count::count(|| {
-                    mixer.render(path.jitter_mut(), now, &mut block, &levels, 1.0);
+                    mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0);
                     path.jitter_mut().take_talking_changes()
                 });
                 edges += n;
@@ -2915,6 +2949,7 @@ mod tests {
             frame_number: 0,
             frame_number_step,
             jitter: JitterBuffer::new(JitterConfig::default()),
+            decode_scratch: Vec::with_capacity(DECODED_PCM_CAPACITY),
             known_sessions: HashSet::new(),
             capture_drain: CaptureDrain::new(channels),
             packet_acc: Vec::new(),

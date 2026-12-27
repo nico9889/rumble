@@ -109,7 +109,7 @@ impl<'a> VoiceLink<'a> {
             let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let dropped = crate::audio::capture::discard_buffered(&mut guard.capture, capture_channels);
             tracing::debug!(dropped, "stale capture samples dropped at voice start");
-            Mixer::new(crate::audio::FRAME_SAMPLES, guard.playback_channels)
+            Mixer::new(crate::audio::FRAME_SAMPLES)
         });
 
         let mut link = Self {
@@ -183,7 +183,8 @@ impl<'a> VoiceLink<'a> {
         self.path.drain_capture(&mut guard.capture, self.ptt_down, ClockInstant::now().into_std(), &mut self.outgoing);
 
         let Some(mixer) = self.mixer.as_mut() else { return };
-        let block_len = guard.playback_channels * crate::audio::FRAME_SAMPLES;
+        let playback_channels = guard.playback_channels;
+        let block_len = playback_channels * crate::audio::FRAME_SAMPLES;
         if guard.playback.slots() < block_len {
             return;
         }
@@ -191,7 +192,7 @@ impl<'a> VoiceLink<'a> {
         self.levels.set_lowered_by_me(i_talk_first);
         self.levels.set_lower_listened(options.lower_listened_channels);
         self.levels.set_whispers_only_from_friends(options.whispers_only_from_friends);
-        mixer.render(self.path.jitter_mut(), ClockInstant::now().into_std(), &mut self.playback_block, &self.levels, self.audio.output.value());
+        mixer.render(self.path.jitter_mut(), ClockInstant::now().into_std(), &mut self.playback_block, playback_channels, &self.levels, self.audio.output.value());
         // Deafened: still rendered (so the jitter buffer keeps draining normally and remote speakers still correctly
         // report talking/not-talking), but the mixed audio is discarded instead of played.
         if self.self_deaf {

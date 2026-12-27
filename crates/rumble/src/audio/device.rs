@@ -65,9 +65,21 @@ impl std::fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
-/// Finds an `f32` configuration for `device` that supports [`SAMPLE_RATE`] natively, preferring the
-/// device's own default channel count. `direction` is only used to label the error.
-pub fn f32_config_at_sample_rate(device: &Device, direction: &'static str, is_output: bool) -> Result<SupportedStreamConfig, AudioError> {
+/// Which of several channel counts a stream should have, the smallest key first: `wanted`, else the next larger one, which
+/// has room for all `wanted` channels, else the largest. The sound servers of Linux offer every count from one on, whatever
+/// the device has, and convert.
+fn channel_preference(channels: u16, wanted: u16) -> (bool, u16) {
+    (channels < wanted, channels.abs_diff(wanted))
+}
+
+/// Finds an `f32` configuration for `device` that supports [`SAMPLE_RATE`] natively, with `wanted_channels` if there is one
+/// ([`channel_preference`]). `direction` is only used to label the error.
+pub fn f32_config_at_sample_rate(
+    device: &Device,
+    direction: &'static str,
+    is_output: bool,
+    wanted_channels: u16,
+) -> Result<SupportedStreamConfig, AudioError> {
     let device_name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "<unknown device>".to_string());
 
     let configs: Vec<_> = if is_output {
@@ -79,7 +91,8 @@ pub fn f32_config_at_sample_rate(device: &Device, direction: &'static str, is_ou
     let matching = configs
         .iter()
         .filter(|c| c.sample_format() == SampleFormat::F32)
-        .find(|c| c.min_sample_rate() <= SAMPLE_RATE && SAMPLE_RATE <= c.max_sample_rate());
+        .filter(|c| c.min_sample_rate() <= SAMPLE_RATE && SAMPLE_RATE <= c.max_sample_rate())
+        .min_by_key(|c| channel_preference(c.channels(), wanted_channels));
 
     match matching {
         Some(range) => Ok((*range).with_sample_rate(SAMPLE_RATE)),
@@ -231,5 +244,15 @@ mod tests {
             assert_eq!(canonical_host_name(&legacy), name);
         }
         assert_eq!(canonical_host_name("definitely-not-a-real-cpal-host"), "definitely-not-a-real-cpal-host");
+    }
+
+    #[test]
+    fn a_stream_has_the_wanted_channels_or_room_for_them() {
+        let chosen = |offered: &[u16], wanted| offered.iter().copied().min_by_key(|&channels| channel_preference(channels, wanted));
+        assert_eq!(chosen(&[1, 2, 3, 6], 2), Some(2), "a sound server on Linux");
+        assert_eq!(chosen(&[1, 2, 3, 6], 1), Some(1));
+        assert_eq!(chosen(&[1, 8, 6], 2), Some(6));
+        assert_eq!(chosen(&[1], 2), Some(1));
+        assert_eq!(chosen(&[], 2), None);
     }
 }

@@ -597,7 +597,7 @@ of STEP 9 (audio device selection) — that part must not be repeated when STEP 
   Input/Output dropdowns populated from `cpal`, with "System default", persisted as device-name strings.
   **Accepted and stated limit**: if the new output device has a different channel count from the
   previous one, the active connection's `Mixer` stays sized for the old one until it
-  reconnects (no hot recalculation of the channel count) — silent audio degradation, not a
+  reconnects (gone since `WP-R24-stereo.md`; no hot recalculation of the channel count) — silent audio degradation, not a
   crash, the same category of accepted limit as STEP 6b's "no resampler".
 - **DSP knobs**: "Voice" page — transmission (PTT/Voice-activation/Continuous radio + PTT key field
   + VAD threshold slider, replacing the env vars), echo cancellation on/off, noise
@@ -950,7 +950,7 @@ the count is implicit in the Opus bitstream (`MumbleUDP.proto`'s `Audio`, `docs/
 voice_data.md`). At the user's explicit request: Mono/Stereo selection in capture, with channel
 duplication if the device has a single channel (plus a UI warning, never a silent refusal), NS/AGC/AEC
 run **independently per channel** in Stereo (never bypassed, even with the CPU cost doubled on
-that path). **Scope**: only capture -> DSP -> encode -> send; receive/decode/mix remain mono
+that path). **Scope**: only capture -> DSP -> encode -> send; receive/decode/mix remained mono until `WP-R24-stereo.md`
 (known and accepted limit of `librumble`, `voice.rs`'s `Decoder::new(1, ..)` hardcoded for every sender —
 read-only, not touched).
 
@@ -1904,6 +1904,7 @@ starting, since the design is still entirely to be defined.
 20. **Voice activation that lets fewer noises through**: planned in `WP-R22-voice-activation.md`, waits for the owner's decisions; review in
     `reviews/2026-12_audio_capture_review.md`.
 21. **Dragging users and channels in the tree**: **done** (`WP-R23-dragging-in-the-tree.md`).
+22. **Received voice in stereo**: **done** (`WP-R24-stereo.md`).
 
 The **in-game overlay remains permanently out of scope** (replaced by the
 Talking UI, already in v1 — STEP 7).

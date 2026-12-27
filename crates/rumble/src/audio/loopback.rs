@@ -105,7 +105,7 @@ pub mod decide {
 struct Pending {
     deliver_at: Instant,
     frame_number: u64,
-    pcm: Vec<i16>,
+    pcm: Vec<convert::StereoSample<i16>>,
     /// The last frame of a speech.
     ends: bool,
 }
@@ -136,20 +136,10 @@ pub struct LoopbackController {
     mixer: Mixer,
     /// STEP 7.5: this controller's capture channel count (`audio::VoiceEndpoints::capture_channels`) —
     /// like a connection's own `net::voice::VoicePath::channels`, fixed for the controller's lifetime.
-    /// Every DSP'd frame is downmixed to mono (via [`Self::downmix_scratch`]) before it ever reaches
-    /// `jitter`/`mixer`, which stay mono-only by design (the receive/playback path is explicitly out of
-    /// scope for this STEP — see PLAN.md's STEP 7.5 entry).
     capture_channels: usize,
-    /// The playback device's channel count — unrelated to `capture_channels` above, see `Self::new`'s
-    /// doc for why a device channel-count change degrades the same way `AudioController::
-    /// set_output_device` already documents.
-    playback_channels: usize,
-    /// Reused downmix scratch for `capture_channels == 2` — see `capture_channels`'s own doc.
-    downmix_scratch: Vec<i16>,
     /// Reused per-tick capture scratch — `/simplify` hotfix: [`Self::tick`] used to allocate a fresh
     /// `Vec::new()` here on every call (every [`FRAME_MS`] while loopback is enabled), which starts at
-    /// zero capacity and so re-allocates on its first push each time; same "reused scratch" precedent as
-    /// `downmix_scratch` above, just for the earliest stage of the pipeline instead.
+    /// zero capacity and so re-allocates on its first push each time.
     frame_scratch: Vec<i16>,
     pending: Vec<Pending>,
     /// `Audio.frame_number` units (10ms each, see `audio::jitter`'s module doc) — advances by
@@ -168,14 +158,11 @@ pub struct LoopbackController {
 }
 
 impl LoopbackController {
-    /// `capture_channels`/`playback_channels` come from the shared `VoiceEndpoints` (`capture_channels`/
-    /// `playback_channels` fields respectively) — like a connection's own `Mixer`/`VoicePath`, both are
-    /// fixed for this controller's lifetime; a device channel-count change while loopback is active
-    /// degrades until the controller is rebuilt, the same accepted limitation already documented for
-    /// `AudioController::set_output_device`. `dsp_options` seeds the stage(s)/VAD from the live
+    /// `capture_channels` comes from the shared `VoiceEndpoints` — like a connection's own `VoicePath`, it is
+    /// fixed for this controller's lifetime. `dsp_options` seeds the stage(s)/VAD from the live
     /// `net::voice::VoiceOptions` a real connection would use (see module doc) — kept current afterward
     /// via [`Self::update_dsp`].
-    pub fn new(capture_channels: usize, playback_channels: usize, dsp_options: LoopbackDspOptions, level_stats: Arc<LevelStats>) -> Self {
+    pub fn new(capture_channels: usize, dsp_options: LoopbackDspOptions, level_stats: Arc<LevelStats>) -> Self {
         let voice_activation = dsp_options.voice_activation_threshold.map(|threshold| VoiceActivation::new(SAMPLE_RATE, threshold));
         if voice_activation.is_none() {
             level_stats.set_vad(None);
@@ -191,10 +178,8 @@ impl LoopbackController {
                 dsp_options.agc_max_gain_db,
             ),
             jitter: JitterBuffer::new(JitterConfig::default()),
-            mixer: Mixer::new(FRAME_SAMPLES, playback_channels),
+            mixer: Mixer::new(FRAME_SAMPLES),
             capture_channels,
-            playback_channels,
-            downmix_scratch: Vec::new(),
             frame_scratch: Vec::new(),
             pending: Vec::new(),
             frame_number: 0,
@@ -223,8 +208,8 @@ impl LoopbackController {
     /// reached their virtual arrival time into the jitter buffer, then renders one block back out to
     /// `playback` — mirroring `net::connection::drive_connection`'s own "skip the render if there's not
     /// room for a whole block" pacing (`audio::playback`'s module doc: the ring's own fill level is
-    /// the playback device's consumption clock). `output` is the output volume.
-    pub fn tick(&mut self, capture: &mut rtrb::Consumer<i16>, playback: &mut rtrb::Producer<f32>, options: LoopbackOptions, output: f32, now: Instant) {
+    /// the playback device's consumption clock). `playback_channels` is how many channels that device has now, `output` the output volume.
+    pub fn tick(&mut self, capture: &mut rtrb::Consumer<i16>, playback: &mut rtrb::Producer<f32>, playback_channels: usize, options: LoopbackOptions, output: f32, now: Instant) {
         while self.capture_drain.next_frame(capture, &mut self.frame_scratch) {
             self.dsp.suppress_noise(&mut self.frame_scratch);
             let open = match self.voice_activation.as_mut() {
@@ -246,16 +231,14 @@ impl LoopbackController {
                 continue;
             }
 
-            // STEP 7.5: `jitter`/`mixer` below stay mono-only by design (receive/playback is out of
-            // scope for this STEP) -- downmix here, once, right before the frame enters that machinery.
-            convert::downmix_interleaved_to_mono(&self.frame_scratch, self.capture_channels, &mut self.downmix_scratch);
-
             if !decide::is_dropped(options.packet_loss, rand::random::<f64>()) {
                 let delay_ms = decide::jittered_delay_ms(options.max_delay_ms, rand::random::<f64>());
+                let mut pcm = self.jitter.take_pcm_buffer(FRAME_SAMPLES);
+                convert::append_as_stereo(&self.frame_scratch, self.capture_channels, &mut pcm);
                 self.pending.push(Pending {
                     deliver_at: now + Duration::from_millis(delay_ms as u64),
                     frame_number: self.frame_number,
-                    pcm: self.downmix_scratch.clone(),
+                    pcm,
                     ends,
                 });
             }
@@ -277,10 +260,10 @@ impl LoopbackController {
             self.jitter.push(LOOPBACK_SESSION, p.frame_number, p.pcm, p.ends, now);
         }
 
-        let block_len = self.playback_channels * FRAME_SAMPLES;
+        let block_len = playback_channels * FRAME_SAMPLES;
         if playback.slots() >= block_len {
             // No user's volume applies to one's own voice; the volume of everything does.
-            self.mixer.render(&mut self.jitter, now, &mut self.playback_block, &VoiceLevels::default(), output);
+            self.mixer.render(&mut self.jitter, now, &mut self.playback_block, playback_channels, &VoiceLevels::default(), output);
             let _ = playback.push_partial_slice(&self.playback_block);
         }
     }
@@ -371,9 +354,9 @@ mod tests {
             cap_producer.push(12_345).unwrap();
         }
 
-        let mut ctrl = LoopbackController::new(1, 1, dsp_options(None), Arc::new(LevelStats::default()));
+        let mut ctrl = LoopbackController::new(1, dsp_options(None), Arc::new(LevelStats::default()));
         let options = LoopbackOptions { enabled: true, packet_loss: 1.0, max_delay_ms: 0 };
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, 1, options, 1.0, Instant::now());
 
         let mut popped = 0;
         while let Ok(sample) = pb_consumer.pop() {
@@ -393,13 +376,13 @@ mod tests {
             cap_producer.push(9_000).unwrap();
         }
 
-        let mut ctrl = LoopbackController::new(1, 1, dsp_options(None), Arc::new(LevelStats::default()));
+        let mut ctrl = LoopbackController::new(1, dsp_options(None), Arc::new(LevelStats::default()));
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
         let now = Instant::now();
         // A single tick drains both buffered frames (`CaptureDrain::next_frame`'s own `while` loop),
         // pushes both (zero delay -> already "arrived"), and only then renders -- so one call is
         // enough to cross the buffering target.
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, now);
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, 1, options, 1.0, now);
 
         let mut popped = 0;
         while pb_consumer.pop().is_ok() {
@@ -421,9 +404,9 @@ mod tests {
         }
 
         let level_stats = Arc::new(LevelStats::default());
-        let mut ctrl = LoopbackController::new(1, 1, dsp_options(Some(0.5)), level_stats.clone());
+        let mut ctrl = LoopbackController::new(1, dsp_options(Some(0.5)), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, 1, options, 1.0, Instant::now());
 
         assert!(level_stats.vad().is_some(), "a VAD probability must be published once voice activation is enabled");
     }
@@ -438,7 +421,7 @@ mod tests {
             for sample in 0..FRAME_SAMPLES {
                 cap_producer.push(if sample % 100 < 50 { 9_000 } else { -9_000 }).unwrap();
             }
-            ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, start + Duration::from_millis(tick * FRAME_MS));
+            ctrl.tick(&mut cap_consumer, &mut pb_producer, 1, options, 1.0, start + Duration::from_millis(tick * FRAME_MS));
         }
         std::iter::from_fn(|| pb_consumer.pop().ok()).fold(0.0, |loudest, sample| loudest.max(sample.abs()))
     }
@@ -447,7 +430,7 @@ mod tests {
     #[test]
     fn one_hears_only_what_the_voice_activation_lets_through() {
         // No probability reaches the first threshold, and each one the second.
-        let new = |threshold| LoopbackController::new(1, 1, dsp_options(threshold), Arc::new(LevelStats::default()));
+        let new = |threshold| LoopbackController::new(1, dsp_options(threshold), Arc::new(LevelStats::default()));
         assert_eq!(loudest_heard(&mut new(Some(1.1))), 0.0);
         assert!(loudest_heard(&mut new(Some(0.0))) > 0.1);
         assert!(loudest_heard(&mut new(None)) > 0.1);
@@ -465,9 +448,9 @@ mod tests {
         }
 
         let level_stats = Arc::new(LevelStats::default());
-        let mut ctrl = LoopbackController::new(1, 1, dsp_options(None), level_stats.clone());
+        let mut ctrl = LoopbackController::new(1, dsp_options(None), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, 1, options, 1.0, Instant::now());
 
         assert!(level_stats.vad().is_none(), "VAD must stay explicitly not-applicable outside voice activation mode");
     }
@@ -481,13 +464,13 @@ mod tests {
         let (mut pb_producer, _pb_consumer) = rtrb::RingBuffer::<f32>::new(FRAME_SAMPLES * 8);
 
         let level_stats = Arc::new(LevelStats::default());
-        let mut ctrl = LoopbackController::new(1, 1, dsp_options(None), level_stats.clone());
+        let mut ctrl = LoopbackController::new(1, dsp_options(None), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
 
         for _ in 0..FRAME_SAMPLES {
             cap_producer.push(12_345).unwrap();
         }
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, 1, options, 1.0, Instant::now());
         assert!(level_stats.vad().is_none());
 
         ctrl.update_dsp(dsp_options(Some(0.5)));
@@ -496,7 +479,7 @@ mod tests {
         for _ in 0..FRAME_SAMPLES {
             cap_producer.push(12_345).unwrap();
         }
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, 1, options, 1.0, Instant::now());
         assert!(level_stats.vad().is_some(), "update_dsp must hot-apply a newly enabled voice activation mode");
     }
 
@@ -512,35 +495,29 @@ mod tests {
         }
 
         let level_stats = Arc::new(LevelStats::default());
-        let mut ctrl = LoopbackController::new(2, 1, dsp_options(Some(0.5)), level_stats.clone());
+        let mut ctrl = LoopbackController::new(2, dsp_options(Some(0.5)), level_stats.clone());
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, 1, options, 1.0, Instant::now());
 
         assert!(level_stats.vad().is_some(), "a stereo capture must still reach the mono VAD model via the downmix");
     }
 
-    /// STEP 7.5: a stereo (`capture_channels == 2`) loopback controller must correctly consume
-    /// *interleaved* frames from the capture ring (twice as many raw items per 20ms chunk) and still
-    /// deliver a full mono playback block -- proving the downmix-before-jitter/mixer step actually runs
-    /// rather than the mono machinery silently misreading half of every interleaved pair as a whole frame.
+    /// Both sides of the microphone are heard where they are.
     #[test]
-    fn tick_with_stereo_capture_downmixes_before_the_mono_jitter_buffer_and_still_renders_a_full_block() {
+    fn a_stereo_microphone_is_heard_in_stereo() {
         let (mut cap_producer, mut cap_consumer) = rtrb::RingBuffer::<i16>::new(FRAME_SAMPLES * 8);
         let (mut pb_producer, mut pb_consumer) = rtrb::RingBuffer::<f32>::new(FRAME_SAMPLES * 8);
-        // Two interleaved 20ms stereo frames (`JitterConfig::default`'s 40ms starting target, same
-        // reasoning as the mono test above) -- `FRAME_SAMPLES * 2` raw items each.
-        for _ in 0..(FRAME_SAMPLES * 2 * 2) {
-            cap_producer.push(9_000).unwrap();
+        // Two frames, for the 40 ms that the buffer waits for.
+        for _ in 0..FRAME_SAMPLES * 2 {
+            cap_producer.push_entire_slice(&[9_000, 0]).unwrap();
         }
 
-        let mut ctrl = LoopbackController::new(2, 1, dsp_options(None), Arc::new(LevelStats::default()));
+        let mut ctrl = LoopbackController::new(2, dsp_options(None), Arc::new(LevelStats::default()));
         let options = LoopbackOptions { enabled: true, packet_loss: 0.0, max_delay_ms: 0 };
-        ctrl.tick(&mut cap_consumer, &mut pb_producer, options, 1.0, Instant::now());
+        ctrl.tick(&mut cap_consumer, &mut pb_producer, 2, options, 1.0, Instant::now());
 
-        let mut popped = 0;
-        while pb_consumer.pop().is_ok() {
-            popped += 1;
-        }
-        assert_eq!(popped, FRAME_SAMPLES, "one full mono block should have been rendered and pushed from stereo capture too");
+        let heard: Vec<f32> = std::iter::from_fn(|| pb_consumer.pop().ok()).collect();
+        assert_eq!(heard.len(), FRAME_SAMPLES * 2);
+        assert!(heard.chunks(2).all(|sides| sides[0] > 0.1 && sides[1] == 0.0));
     }
 }

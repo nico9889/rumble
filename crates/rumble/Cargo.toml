@@ -12,7 +12,7 @@ name = "rumble"
 path = "src/main.rs"
 
 [dependencies]
-mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "d6d1ad35930403550c8489a389f321de6f1ca645" }
+mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "a22742981a81a1aeaa1d6b13cca128ba904d9637" }
 # GPUI stack. STEP 5.9 had moved it off crates.io onto bare, un-pinned `git` dependencies (zed's `gpui`/
 # `gpui_platform`, longbridge's `gpui-component`/`gpui-component-assets`), pinned only through the
 # committed `Cargo.lock`: `gpui-component` named `gpui` as a bare git dependency and `gpui-component-
