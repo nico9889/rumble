@@ -13,7 +13,7 @@ use zbus::{Connection, MatchRule};
 
 use super::PATIENCE;
 use crate::app_identity;
-use crate::desktop::{ShortcutOrder, ShortcutReport};
+use crate::desktop::{KeyOwner, ShortcutOrder, ShortcutReport};
 use crate::state::Offer;
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -63,7 +63,7 @@ async fn try_serve(orders: Receiver<ShortcutOrder>, reports: &Sender<ShortcutRep
     }
     let version = connection.call_method(Some(PORTAL), PATH, Some("org.freedesktop.DBus.Properties"), "Get", &(SHORTCUTS, "version")).await?;
     let version = u32::try_from(version.body().deserialize::<OwnedValue>()?)?;
-    let _ = reports.try_send(ShortcutReport::Available { can_configure: version >= WITH_CONFIGURE });
+    let _ = reports.try_send(ShortcutReport::Available(KeyOwner::Desktop { can_configure: version >= WITH_CONFIGURE }));
 
     let inputs = listen(&connection, orders).await?;
     let mut portal = Portal { connection, reports: reports.clone(), offers: Vec::new(), session: None, asked: None, requests: 0 };
@@ -142,6 +142,8 @@ impl Portal {
                 self.offers.clear();
                 self.leave().await;
             }
+            // The keys are the desktop's, which rumble does not record.
+            ShortcutOrder::Pause | ShortcutOrder::Resume => {}
             ShortcutOrder::Configure => {
                 let Some(session) = &self.session else { return };
                 let options: HashMap<&str, Value<'_>> = HashMap::new();

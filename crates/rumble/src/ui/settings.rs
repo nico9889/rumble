@@ -1606,11 +1606,13 @@ fn voice_icon() -> Icon {
 fn shortcuts_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
     // UX-04 (STEP 9.5, review F04d/F27): the instructions are said once for the group instead of on every
     // row, together with the window-focus limit (no global shortcuts yet, PLAN.md STEP 12).
-    let mut group = SettingGroup::new().title("Key bindings").description(
-        "Select Record, then press the key combination. Esc cancels and keeps the previous binding; Clear removes it. Keys recorded here work only while the rumble window is in front. Function keys (such as F8) also work while you type a message; other shortcuts don't.",
-    );
+    let follow_rumble = global_shortcuts::follow_rumble(cx);
+    let reach = if follow_rumble && global_shortcuts::status(cx) == Status::On { "" } else { "Keys recorded here work only while the rumble window is in front. " };
+    let mut group = SettingGroup::new().title("Key bindings").description(format!(
+        "Select Record, then press the key combination. Esc cancels and keeps the previous binding; Clear removes it. {reach}Function keys (such as F8) also work while you type a message; other shortcuts don't.",
+    ));
     for action in ShortcutAction::ALL {
-        if let Some(key) = global_shortcuts::key_of(&GlobalAction::Shortcut(action), cx) {
+        if let Some(key) = global_shortcuts::key_of(&GlobalAction::Shortcut(action), cx).filter(|_| !follow_rumble) {
             group = group.item(SettingItem::new(action.label(), desktop_key_field(key)));
             continue;
         }
@@ -1629,16 +1631,18 @@ fn everywhere_group(cx: &App) -> SettingGroup {
         |wanted: bool, cx: &mut App| cx.global_mut::<SettingsStore>().set_global_shortcuts(wanted),
     );
     let can_configure = global_shortcuts::can_configure(cx);
-    let description = match status {
-        Status::Unavailable => "This desktop does not offer shortcuts that work in other programs.",
-        Status::Off => "Push-to-talk and the others work without the rumble window too. Your desktop asks you to confirm the keys.",
-        Status::Asking => "Confirm the keys in the dialog of your desktop.",
-        Status::On if can_configure => "Your desktop holds these keys. For push-to-talk choose one without Ctrl, Alt or Shift.",
-        Status::On => {
-            "Your desktop holds these keys. To change them, open its settings and look for rumble among the apps. For push-to-talk choose one without Ctrl, Alt or Shift."
+    let description: SharedString = match status {
+        Status::Off if global_shortcuts::follow_rumble(cx) => {
+            "Push-to-talk and the others work without the rumble window too. Other programs then no longer get these keys.".into()
         }
-        Status::Refused => "The keys were not confirmed. Turn this on to be asked again.",
-        Status::Failed => "Your desktop could not set the keys. Turn this off and on to try again.",
+        Status::Asking | Status::On if global_shortcuts::follow_rumble(cx) => {
+            let missed = match global_shortcuts::missed(cx)[..] {
+                [] => String::new(),
+                ref actions => format!(" Another program already has the key for: {}.", actions.join(", ")),
+            };
+            format!("The keys below work in every program, and other programs no longer get them. Keys that type text work only in the rumble window.{missed}").into()
+        }
+        status => desktop_description(status, can_configure).into(),
     };
     let item = SettingItem::new("Use shortcuts in other programs", switch).description(description).disabled(status == Status::Unavailable);
     let group = SettingGroup::new().title("Other programs").item(item);
@@ -1648,6 +1652,21 @@ fn everywhere_group(cx: &App) -> SettingGroup {
     group.item(SettingItem::render(|_, _, _| {
         h_flex().child(Button::new("configure-global-shortcuts").small().label("Change the keys…").on_click(|_, _, cx| global_shortcuts::configure(cx)))
     }))
+}
+
+/// Where the shortcuts stand on a desktop that has the keys.
+fn desktop_description(status: Status, can_configure: bool) -> &'static str {
+    match status {
+        Status::Unavailable => "This desktop does not offer shortcuts that work in other programs.",
+        Status::Off => "Push-to-talk and the others work without the rumble window too. Your desktop asks you to confirm the keys.",
+        Status::Asking => "Confirm the keys in the dialog of your desktop.",
+        Status::On if can_configure => "Your desktop holds these keys. For push-to-talk choose one without Ctrl, Alt or Shift.",
+        Status::On => {
+            "Your desktop holds these keys. To change them, open its settings and look for rumble among the apps. For push-to-talk choose one without Ctrl, Alt or Shift."
+        }
+        Status::Refused => "The keys were not confirmed. Turn this on to be asked again.",
+        Status::Failed => "Your desktop could not set the keys. Turn this off and on to try again.",
+    }
 }
 
 /// The desktop's key for an action, which only the desktop can change.

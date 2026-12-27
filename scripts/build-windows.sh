@@ -9,7 +9,7 @@
 # comes as a DLL from Microsoft's .NET package on nuget.org (40 MB, downloaded once) and runs under Wine. It is only a tool
 # of the build and not part of the zip.
 #
-# The program is not signed, has no icon of its own and opens a console, which shows the log.
+# The program is not signed. It writes its log to the terminal it was started from, if any.
 set -euo pipefail
 
 out=$(realpath "${1:-.}")
@@ -27,6 +27,7 @@ compiler() {
 }
 cc=$(compiler gcc)
 cxx=$(compiler g++)
+command -v x86_64-w64-mingw32-windres >/dev/null || { echo "MinGW-w64 is missing: windres" >&2; exit 1; }
 # The script "wine" of Debian and Ubuntu asks for the 32-bit part, which is not needed.
 wine=$(PATH=/usr/lib/wine:$PATH command -v wine64 || command -v wine) || { echo "Wine is missing" >&2; exit 1; }
 
@@ -59,9 +60,12 @@ rm -f "$build"/shaders/*.cso
 (cd "$build" && env -i HOME="$build" PATH="$PATH" WINEPREFIX="$build/wine" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=" \
     "$wine" compile_shaders.exe "$dll" shaders.hlsl shaders)
 
+# Windows and gpui take the resource with the number 1 as the icon.
+echo '1 ICON "packaging/windows/rumble.ico"' | x86_64-w64-mingw32-windres --output-format=coff --output="$build/icon.o"
+
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$cc CC_x86_64_pc_windows_gnu=$cc CXX_x86_64_pc_windows_gnu=$cxx
 GPUI_SHADERS_DIR=$build/shaders RUMBLE_VERSION=$version CARGO_PROFILE_RELEASE_STRIP=symbols \
-    cargo build --locked --release --target "$target" --target-dir "$PWD/target" -p rumble
+    cargo rustc --locked --release --target "$target" --target-dir "$PWD/target" -p rumble --bin rumble -- -C "link-arg=$build/icon.o"
 
 name=rumble-$version-windows-x64
 rm -rf "${build:?}/$name" "$out/$name.zip"

@@ -1,3 +1,6 @@
+// Without this Windows opens a console beside the window. The tests keep theirs.
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -197,6 +200,8 @@ impl Invocation {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "windows")]
+    desktop::use_console();
     let instances = match Invocation::read(std::env::args().skip(1)) {
         Invocation::Run(instances) => instances,
         Invocation::Help => {
