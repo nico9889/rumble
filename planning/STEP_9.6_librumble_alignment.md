@@ -99,7 +99,7 @@ after rendering (`fill_residual`), for a late frame, an overflow drop, a stream 
 `remove_speaker`. A non-audio packet (ping, legacy codec, error) returns the buffer at once
 (`recycle_pcm_buffer`). At most 64 spare buffers are kept (`MAX_SPARE_PCM_BUFFERS`); each is created with
 `voice::MAX_FRAME_SAMPLES_PER_CHANNEL` (5 760 samples, 120 ms mono, about 11 KB), so a decode never grows it.
-rumble decodes mono (librumble's `DecodeChannels` default), as the jitter buffer and mixer expect.
+rumble decodes mono (librumble's `DecodeChannels` default), as the jitter buffer and mixer expect (stereo since `WP-R24-stereo.md`).
 `IncomingOutcome::Audio { samples }` comes from `DecodedVoice::Audio { pcm_len }`. The jitter buffer still does
 not depend on `mumble-client` types (the capacity is a parameter).
 

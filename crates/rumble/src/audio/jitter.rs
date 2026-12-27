@@ -11,6 +11,8 @@
 //! `[frame_number, frame_number + k)`. That's what lets speakers using different frame durations
 //! (10/20/40/60ms are all legal) mix into one fixed-size render block, and is also why a gap of `k`
 //! missing frame numbers is exactly `k * SAMPLES_PER_10MS` samples of silence, not `k` packets.
+//!
+//! Everything here is stereo, and a sample is a pair ([`StereoSample`]): every count of samples is a length of time.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -19,6 +21,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crate::audio::SAMPLES_PER_10MS;
+use crate::audio::convert::{self, StereoSample};
 use crate::audio::levels::{HeardAs, PacketLevel, VoiceLevels};
 
 /// A gap this large between the next expected `frame_number` and one just received is treated as
@@ -40,17 +43,21 @@ fn max_gap_frames(config: &JitterConfig) -> u64 {
 /// `AudioOutputSpeech.cpp`).
 const MAX_BUFFERING: Duration = Duration::from_millis(200);
 
+/// The longest that a voice is continued while its next packet does not arrive. Opus has faded it out by then. The original
+/// client gives up after 10 missing frames as well.
+const MAX_STRETCH_SAMPLES: usize = 10 * SAMPLES_PER_10MS;
+
 /// How many changes wait for [`JitterBuffer::take_talking_changes`] before only the last one of each speaker is kept.
 const MAX_TALKING_CHANGES: usize = 256;
 
 /// How many emptied PCM buffers [`JitterBuffer`] keeps for reuse (STEP 9.6). A steady stream needs
 /// about one per queued frame plus one being decoded; a buffer returned while this many are already
 /// kept is freed. Bounds the memory held after a burst (each buffer holds up to 120 ms of PCM, about
-/// 11 KB, when sized as `net::voice` sizes them).
+/// 23 KB, when sized as `net::voice` sizes them).
 const MAX_SPARE_PCM_BUFFERS: usize = 64;
 
 /// Returns an emptied PCM buffer to `spare` for the next decode (see [`JitterBuffer::take_pcm_buffer`]).
-fn recycle(spare: &mut Vec<Vec<i16>>, mut pcm: Vec<i16>) {
+fn recycle(spare: &mut Vec<Vec<StereoSample<i16>>>, mut pcm: Vec<StereoSample<i16>>) {
     if spare.len() < MAX_SPARE_PCM_BUFFERS && pcm.capacity() > 0 {
         pcm.clear();
         spare.push(pcm);
@@ -98,10 +105,10 @@ enum SpeakerState {
 
 struct SpeakerStream {
     /// Not-yet-contiguous arrivals, keyed by each packet's starting `frame_number`.
-    queue: BTreeMap<u64, Vec<i16>>,
+    queue: BTreeMap<u64, Vec<StereoSample<i16>>>,
     queued_samples: usize,
     /// Contiguous, ready-to-render samples already pulled out of `queue`.
-    residual: VecDeque<i16>,
+    residual: VecDeque<StereoSample<i16>>,
     state: SpeakerState,
     /// [`JitterBuffer::heard`] at this speaker's latest packet: the smallest is the speaker heard least
     /// recently, the one evicted at the stream cap (a counter, not `last_arrival`, so packets that
@@ -123,6 +130,8 @@ struct SpeakerStream {
     /// A terminator was seen (real `is_terminator`, or a timed-out spurt) — finish once queue and
     /// residual both drain, instead of treating "nothing queued" as an underrun.
     terminated: bool,
+    /// How much was played in the place of packets that had not arrived, since the latest one that was played.
+    stretched_samples: usize,
     late: u32,
     dropped: u32,
     underruns: u32,
@@ -143,6 +152,7 @@ impl SpeakerStream {
             first_arrival: now,
             last_arrival: now,
             terminated: false,
+            stretched_samples: 0,
             late: 0,
             dropped: 0,
             underruns: 0,
@@ -160,11 +170,11 @@ impl SpeakerStream {
     fn push(
         &mut self,
         frame_number: u64,
-        pcm: Vec<i16>,
+        pcm: Vec<StereoSample<i16>>,
         is_terminator: bool,
         now: Instant,
         config: &JitterConfig,
-        spare: &mut Vec<Vec<i16>>,
+        spare: &mut Vec<Vec<StereoSample<i16>>>,
     ) {
         self.last_arrival = now;
 
@@ -210,10 +220,29 @@ impl SpeakerStream {
         }
     }
 
+    /// Queues what was made up for a packet that is missing before the one about to be pushed, unless that has a place already
+    /// or is over.
+    fn push_concealed(&mut self, frame_number: u64, pcm: Vec<StereoSample<i16>>, spare: &mut Vec<Vec<StereoSample<i16>>>) {
+        let is_over = self.next_frame_number.is_some_and(|next| frame_number < next);
+        if is_over || self.queue.contains_key(&frame_number) {
+            recycle(spare, pcm);
+        } else {
+            self.queued_samples += pcm.len();
+            self.queue.insert(frame_number, pcm);
+        }
+    }
+
+    /// How many samples are missing for a block of `n`, when nothing else is there and the speech goes on.
+    fn starved_of(&self, n: usize, now: Instant) -> Option<usize> {
+        let goes_on = self.state == SpeakerState::Playing && !self.terminated && !self.is_waiting(now);
+        (goes_on && self.queue.is_empty() && self.residual.len() < n && self.stretched_samples < MAX_STRETCH_SAMPLES)
+            .then(|| n - self.residual.len())
+    }
+
     /// Fills exactly `out.len()` samples into `residual` (pulling from `queue`, inserting silence for
     /// gaps and — only when nothing at all is available and this speaker isn't finishing — padding as
     /// an underrun) so the caller can always drain a full block.
-    fn fill_residual(&mut self, n: usize, config: &mut JitterConfig, spare: &mut Vec<Vec<i16>>) {
+    fn fill_residual(&mut self, n: usize, config: &mut JitterConfig, spare: &mut Vec<Vec<StereoSample<i16>>>) {
         while self.residual.len() < n {
             // Seed the cursor from whichever `frame_number` is smallest once there's actually
             // something to consume — see this cursor's own doc for why this can't happen at push time.
@@ -225,6 +254,7 @@ impl SpeakerStream {
                 (Some((&key, _)), Some(next)) if key == next => {
                     let (_, pcm) = self.queue.pop_first().unwrap();
                     self.queued_samples -= pcm.len();
+                    self.stretched_samples = 0;
                     let frames_10ms = (pcm.len() / SAMPLES_PER_10MS).max(1) as u64;
                     // `frame_number` is chosen by the remote client and relayed unchanged, so it can sit
                     // right at `u64::MAX`: on overflow, drop the cursor and let the next packet reseed it
@@ -235,14 +265,17 @@ impl SpeakerStream {
                 }
                 (Some((&key, _)), Some(next)) => {
                     // A gap before the next queued packet: normally exactly `(key - next) * 10ms` of
-                    // silence. A gap wider than the buffer could ever hold (`max_gap_frames`) isn't
+                    // silence, less what was played in its place already, which would only add delay. A gap
+                    // wider than the buffer could ever hold (`max_gap_frames`) isn't
                     // packet loss but a stream restart or a hostile `frame_number` jump — e.g. one
                     // packet at +200,000 frames used to allocate ~190 MB and queue 33 minutes of
                     // silence in one go. Jump the cursor without inserting any silence instead.
                     let gap_frames = key - next;
                     self.next_frame_number = Some(key);
+                    let stretched = std::mem::take(&mut self.stretched_samples);
                     if gap_frames <= max_gap_frames(config) {
-                        self.residual.extend(std::iter::repeat_n(0i16, gap_frames as usize * SAMPLES_PER_10MS));
+                        let silent = (gap_frames as usize * SAMPLES_PER_10MS).saturating_sub(stretched);
+                        self.residual.extend(std::iter::repeat_n([0i16; 2], silent));
                     }
                 }
                 _ => {
@@ -251,7 +284,7 @@ impl SpeakerStream {
                     }
                     self.underruns += 1;
                     self.target_samples = (self.target_samples + SAMPLES_PER_10MS).min(config.max_target_samples);
-                    self.residual.extend(std::iter::repeat_n(0i16, n - self.residual.len()));
+                    self.residual.extend(std::iter::repeat_n([0i16; 2], n - self.residual.len()));
                 }
             }
         }
@@ -299,7 +332,7 @@ pub struct JitterBuffer {
     /// Emptied PCM buffers of frames already rendered, dropped or replaced, handed out again by
     /// [`Self::take_pcm_buffer`] so the receive path decodes into a reused buffer instead of a fresh
     /// `Vec` per packet (STEP 9.6, CLAUDE.md hot-path rule). At most [`MAX_SPARE_PCM_BUFFERS`].
-    spare_pcm: Vec<Vec<i16>>,
+    spare_pcm: Vec<Vec<StereoSample<i16>>>,
     /// The most speaker streams kept at once ([`Self::set_max_speakers`]); `None` until set, then no
     /// cap. STEP 9.9 (WP-R03 D-5): the voice path sets it to its session's decoder cap, as a second
     /// line of defence behind its rule that only announced sessions are pushed here.
@@ -352,9 +385,8 @@ impl JitterBuffer {
     }
 
     /// An empty PCM buffer with room for at least `capacity` samples: one this buffer has finished
-    /// with, or a new one while none is spare. The caller decodes into it and hands it to
-    /// [`Self::push`], or back to [`Self::recycle_pcm_buffer`] when there was nothing to push.
-    pub fn take_pcm_buffer(&mut self, capacity: usize) -> Vec<i16> {
+    /// with, or a new one while none is spare. The caller fills it and hands it to [`Self::push`].
+    pub fn take_pcm_buffer(&mut self, capacity: usize) -> Vec<StereoSample<i16>> {
         match self.spare_pcm.pop() {
             Some(mut pcm) => {
                 pcm.clear();
@@ -365,18 +397,13 @@ impl JitterBuffer {
         }
     }
 
-    /// Takes back a buffer from [`Self::take_pcm_buffer`] that was not pushed.
-    pub fn recycle_pcm_buffer(&mut self, pcm: Vec<i16>) {
-        recycle(&mut self.spare_pcm, pcm);
-    }
-
     /// Feeds one decoded `VoiceEvent::Audio` (already split into its scalar fields, so this module
     /// never needs to depend on `mumble-client`'s types — see the crate's `audio::` module doc). The
     /// buffer is kept for reuse once its samples have been rendered (see [`Self::take_pcm_buffer`]).
     ///
     /// A new speaker while [`Self::set_max_speakers`]' cap is reached first evicts the speaker heard
     /// least recently (see there).
-    pub fn push(&mut self, sender_session: u32, frame_number: u64, pcm: Vec<i16>, is_terminator: bool, now: Instant) {
+    pub fn push(&mut self, sender_session: u32, frame_number: u64, pcm: Vec<StereoSample<i16>>, is_terminator: bool, now: Instant) {
         let is_new = !self.speakers.contains_key(&sender_session);
         if is_new
             && self
@@ -393,6 +420,34 @@ impl JitterBuffer {
             note_talking(&mut self.talking_changes, sender_session, Some(HeardAs::default()));
         }
         speaker.push(frame_number, pcm, is_terminator, now, &config, &mut self.spare_pcm);
+    }
+
+    /// Feeds what was made up for one packet that is missing before the next one to be pushed. Without a stream there was
+    /// nothing before it that it could continue.
+    pub fn push_concealed(&mut self, sender_session: u32, frame_number: u64, pcm: Vec<StereoSample<i16>>) {
+        match self.speakers.get_mut(&sender_session) {
+            Some(speaker) => speaker.push_concealed(frame_number, pcm, &mut self.spare_pcm),
+            None => recycle(&mut self.spare_pcm, pcm),
+        }
+    }
+
+    /// Lets `conceal` continue every voice that has nothing more to play in the next block of `n` samples although it goes
+    /// on. It gets the session, how many samples are missing, and where to add them; what it does not add is silence.
+    /// Call it right before [`Self::render_into`]. It delays nothing: these samples have to be played now.
+    pub fn conceal_starved(&mut self, n: usize, now: Instant, mut conceal: impl FnMut(u32, usize, &mut Vec<StereoSample<i16>>)) {
+        for (&session, speaker) in &mut self.speakers {
+            let Some(missing) = speaker.starved_of(n, now) else { continue };
+            let mut pcm = self.spare_pcm.pop().unwrap_or_default();
+            pcm.clear();
+            conceal(session, missing, &mut pcm);
+            let added = pcm.len().min(missing);
+            if added > 0 {
+                speaker.stretched_samples += added;
+                speaker.underruns += 1;
+                speaker.residual.extend(&pcm[..added]);
+            }
+            recycle(&mut self.spare_pcm, pcm);
+        }
     }
 
     /// How to play `sender_session` from the next block on. A change comes a few blocks early, because older packets still
@@ -420,7 +475,7 @@ impl JitterBuffer {
     /// keep firing correctly; the same "still render, just discard" shape `drive_connection`'s own
     /// `self_deaf` handling already uses for the local user's own deafen. A speaker's gain that changes gets to
     /// its new value across the block, because a jump is heard as a click.
-    pub fn render_into(&mut self, out: &mut [f32], now: Instant, levels: &VoiceLevels) -> usize {
+    pub fn render_into(&mut self, out: &mut [StereoSample<f32>], now: Instant, levels: &VoiceLevels) -> usize {
         let mut contributors = 0;
         let mut finished = Vec::new();
         let playing = self.speakers.iter().filter(|(_, speaker)| speaker.state == SpeakerState::Playing);
@@ -441,7 +496,10 @@ impl JitterBuffer {
                 let gain = levels.gain(session, speaker.level, lowered);
                 let mut ramp = Ramp::new(speaker.gain.replace(gain), gain, took);
                 for (slot, sample) in out.iter_mut().zip(speaker.residual.drain(..took)) {
-                    *slot += crate::audio::convert::i16_to_f32(sample) * ramp.next_gain();
+                    let gain = ramp.next_gain();
+                    for (side, sample) in slot.iter_mut().zip(sample) {
+                        *side += convert::i16_to_f32(sample) * gain;
+                    }
                 }
                 if took > 0 && !levels.is_silent(session, speaker.level.heard_as) {
                     contributors += 1;
@@ -516,8 +574,8 @@ mod tests {
         }
     }
 
-    fn frame(len_10ms_units: usize, fill: i16) -> Vec<i16> {
-        vec![fill; len_10ms_units * SAMPLES_PER_10MS]
+    fn frame(len_10ms_units: usize, fill: i16) -> Vec<StereoSample<i16>> {
+        vec![[fill; 2]; len_10ms_units * SAMPLES_PER_10MS]
     }
 
     /// `render_into` normalizes samples (`convert::i16_to_f32`, `1.0 == i16::MAX`) rather than passing
@@ -527,9 +585,39 @@ mod tests {
     }
 
     fn render(buffer: &mut JitterBuffer, n: usize, now: Instant) -> Vec<f32> {
-        let mut out = vec![0.0f32; n];
-        buffer.render_into(&mut out, now, &VoiceLevels::default());
-        out
+        render_with(buffer, n, now, &VoiceLevels::default()).0
+    }
+
+    /// What the next block sounds like on either side, which must be the same, and who contributed.
+    fn render_with(buffer: &mut JitterBuffer, n: usize, now: Instant, levels: &VoiceLevels) -> (Vec<f32>, usize) {
+        let mut out = vec![[0.0f32; 2]; n];
+        let contributors = buffer.render_into(&mut out, now, levels);
+        assert!(out.iter().all(|[left, right]| left == right), "the frames of these tests are alike on both sides");
+        (out.into_iter().map(|[left, _]| left).collect(), contributors)
+    }
+
+    /// Volume changes, a gap and a new packet leave the two sides apart, and both get the same gain.
+    #[test]
+    fn left_and_right_stay_apart() {
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        let sides = |left, right| vec![[left, right]; 2 * SAMPLES_PER_10MS];
+        buffer.push(1, 0, sides(20_000, 0), false, t0);
+        buffer.push(1, 3, sides(0, -20_000), false, t0); // 10 ms are missing
+        let mut out = vec![[0.0; 2]; 5 * SAMPLES_PER_10MS];
+        buffer.render_into(&mut out, t0, &VoiceLevels::default());
+        assert!(out[..2 * SAMPLES_PER_10MS].iter().all(|&s| s == [norm(20_000), 0.0]));
+        assert!(out[2 * SAMPLES_PER_10MS..3 * SAMPLES_PER_10MS].iter().all(|&s| s == [0.0; 2]));
+        assert!(out[3 * SAMPLES_PER_10MS..].iter().all(|&s| s == [0.0, norm(-20_000)]));
+
+        buffer.push(1, 5, sides(10_000, 20_000), false, t0);
+        let mut levels = VoiceLevels::default();
+        levels.set_volume(1, 0.5);
+        let mut out = vec![[0.0; 2]; 2 * SAMPLES_PER_10MS];
+        buffer.render_into(&mut out, t0, &levels);
+        assert!(out.iter().all(|[left, right]| (left * 2.0 - right).abs() < 1e-6 && *left > 0.0));
+        let [_, right] = out[SAMPLES_PER_10MS];
+        assert!((right - norm(20_000) * 0.75).abs() < 1e-3, "half of the way in half of the time: {right}");
     }
 
     /// Speech shorter than the target plays: at once when its end is known, a little later when the end marker got lost.
@@ -576,7 +664,7 @@ mod tests {
         let t0 = Instant::now();
         let mut pcm = buffer.take_pcm_buffer(4 * SAMPLES_PER_10MS);
         let address = pcm.as_ptr();
-        pcm.extend(std::iter::repeat_n(7i16, 2 * SAMPLES_PER_10MS)); // reaches the 20 ms target
+        pcm.extend(std::iter::repeat_n([7i16; 2], 2 * SAMPLES_PER_10MS)); // reaches the 20 ms target
         buffer.push(1, 0, pcm, false, t0);
         render(&mut buffer, SAMPLES_PER_10MS, t0);
         let reused = buffer.take_pcm_buffer(4 * SAMPLES_PER_10MS);
@@ -599,7 +687,7 @@ mod tests {
         buffer.remove_speaker(1); // still queued
         assert_eq!(buffer.spare_pcm.len(), before + 2);
         for _ in 0..MAX_SPARE_PCM_BUFFERS + 10 {
-            buffer.recycle_pcm_buffer(frame(1, 0));
+            recycle(&mut buffer.spare_pcm, frame(1, 0));
         }
         assert_eq!(buffer.spare_pcm.len(), MAX_SPARE_PCM_BUFFERS);
     }
@@ -894,8 +982,7 @@ mod tests {
         buffer.push(1, 0, frame(1, 100), false, t0);
         buffer.push(2, 0, frame(1, 1), false, t0);
 
-        let mut out = vec![0.0f32; SAMPLES_PER_10MS];
-        let contributors = buffer.render_into(&mut out, t0, &VoiceLevels::default());
+        let (_, contributors) = render_with(&mut buffer, SAMPLES_PER_10MS, t0, &VoiceLevels::default());
         assert_eq!(contributors, 2);
     }
 
@@ -913,8 +1000,7 @@ mod tests {
 
         let mut levels = VoiceLevels::default();
         levels.set_mute(1, true);
-        let mut out = vec![0.0f32; SAMPLES_PER_10MS];
-        let contributors = buffer.render_into(&mut out, t0, &levels);
+        let (out, contributors) = render_with(&mut buffer, SAMPLES_PER_10MS, t0, &levels);
 
         assert!(out.iter().all(|&s| s == norm(50)), "only the unmuted speaker's samples should be in the mix");
         assert_eq!(contributors, 1, "a muted speaker must not count as a contributor");
@@ -934,8 +1020,7 @@ mod tests {
 
         let mut levels = VoiceLevels::default();
         levels.set_volume(1, 0.5);
-        let mut out = vec![0.0f32; SAMPLES_PER_10MS];
-        buffer.render_into(&mut out, t0, &levels);
+        let (out, _) = render_with(&mut buffer, SAMPLES_PER_10MS, t0, &levels);
 
         assert!(out.iter().all(|&s| s == norm(100) * 0.5 + norm(100)), "session 1 must be halved, session 2 unchanged");
     }
@@ -953,8 +1038,7 @@ mod tests {
         let mut levels = VoiceLevels::default();
         levels.set_mute(1, true);
         levels.set_volume(1, 2.0);
-        let mut out = vec![0.0f32; SAMPLES_PER_10MS];
-        buffer.render_into(&mut out, t0, &levels);
+        let (out, _) = render_with(&mut buffer, SAMPLES_PER_10MS, t0, &levels);
 
         assert!(out.iter().all(|&s| s == 0.0), "muted must silence the speaker even with a volume entry present");
     }
@@ -967,11 +1051,7 @@ mod tests {
             buffer.push(1, i, frame(1, i16::MAX), false, t0);
         }
         let mut levels = VoiceLevels::default();
-        let mut block = |levels: &VoiceLevels| {
-            let mut out = vec![0.0f32; SAMPLES_PER_10MS];
-            buffer.render_into(&mut out, t0, levels);
-            out
-        };
+        let mut block = |levels: &VoiceLevels| render_with(&mut buffer, SAMPLES_PER_10MS, t0, levels).0;
         assert!(block(&levels).iter().all(|&s| s == 1.0));
 
         levels.set_mute(1, true);
@@ -990,11 +1070,7 @@ mod tests {
         }
         let mut levels = VoiceLevels::default();
         levels.set_priority(2, true);
-        let block = |buffer: &mut JitterBuffer| {
-            let mut out = vec![0.0f32; SAMPLES_PER_10MS];
-            buffer.render_into(&mut out, t0, &levels);
-            out
-        };
+        let block = |buffer: &mut JitterBuffer| render_with(buffer, SAMPLES_PER_10MS, t0, &levels).0;
         assert_eq!(block(&mut buffer)[0], norm(10_000), "nobody with priority talks");
         // Silent but talking, so that the block holds only the other voice.
         buffer.push(2, 0, frame(3, 0), false, t0);
@@ -1056,5 +1132,81 @@ mod tests {
             buffer.speakers.capacity() >= 2 * 2 + 2,
             "room for 2 x cap + 2 streams is reserved"
         );
+    }
+
+    #[test]
+    fn what_was_made_up_gives_way_to_a_late_packet() {
+        let t0 = Instant::now();
+        let play = |late_packet: bool| {
+            let mut buffer = JitterBuffer::new(test_config());
+            buffer.push_concealed(1, 0, frame(2, 5)); // nobody is speaking yet
+            buffer.push(1, 0, frame(2, 100), false, t0);
+            buffer.push_concealed(1, 2, frame(2, 1));
+            buffer.push(1, 4, frame(2, 300), false, t0);
+            if late_packet {
+                buffer.push(1, 2, frame(2, 200), false, t0);
+            }
+            buffer.push_concealed(1, 2, frame(2, 7)); // has its place already, or is still the first one's
+            let mut out = vec![[0.0; 2]; 6 * SAMPLES_PER_10MS];
+            buffer.render_into(&mut out, t0, &VoiceLevels::default());
+            buffer.push_concealed(1, 2, frame(2, 7)); // over
+            assert_eq!(buffer.speakers[&1].queued_samples, 0);
+            [0, 2, 4].map(|start| out[start * SAMPLES_PER_10MS][0])
+        };
+        assert_eq!(play(false), [norm(100), norm(1), norm(300)]);
+        assert_eq!(play(true), [norm(100), norm(200), norm(300)]);
+    }
+
+    /// A voice goes on while its next packet does not come. If the packet was lost, that took its place; if it was late, it
+    /// is played. After 100 ms there is silence.
+    #[test]
+    fn a_starved_voice_is_continued_without_adding_delay() {
+        let t0 = Instant::now();
+        let block = 2 * SAMPLES_PER_10MS;
+        let starved = || {
+            let mut buffer = JitterBuffer::new(JitterConfig { target_samples: SAMPLES_PER_10MS, ..test_config() });
+            let mut out = vec![[0.0; 2]; block];
+            buffer.push(1, 0, frame(3, 100), false, t0);
+            buffer.conceal_starved(block, t0, |_, _, _| panic!("there is a whole block"));
+            buffer.render_into(&mut out, t0, &VoiceLevels::default());
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                buffer.conceal_starved(block, t0, |session, missing, pcm| {
+                    asked.push((session, missing));
+                    pcm.resize(missing, [9, 9]);
+                });
+                out.fill([0.0; 2]);
+                buffer.render_into(&mut out, t0, &VoiceLevels::default());
+                assert_eq!(out[block - 1][0], norm(9));
+            }
+            assert_eq!(asked, [(1, SAMPLES_PER_10MS), (1, block)], "only what is missing");
+            buffer
+        };
+        let next_block = |buffer: &mut JitterBuffer| {
+            let mut out = vec![[0.0; 2]; block];
+            buffer.render_into(&mut out, t0, &VoiceLevels::default());
+            out[0][0]
+        };
+
+        let mut lost = starved();
+        // The 30 ms that were played stand for one lost packet and half of another.
+        lost.push_concealed(1, 6, frame(1, 1));
+        lost.push(1, 7, frame(2, 300), false, t0);
+        assert_eq!(next_block(&mut lost), norm(1));
+
+        let mut late = starved();
+        late.push(1, 3, frame(2, 200), false, t0);
+        assert_eq!(next_block(&mut late), norm(200));
+
+        let mut gone = starved();
+        let mut blocks = 0;
+        for _ in 0..20 {
+            gone.conceal_starved(block, t0, |_, missing, pcm| {
+                blocks += 1;
+                pcm.resize(missing, [9, 9]);
+            });
+            next_block(&mut gone);
+        }
+        assert_eq!(blocks, 4, "100 ms in all");
     }
 }

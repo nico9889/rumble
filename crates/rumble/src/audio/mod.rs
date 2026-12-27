@@ -75,8 +75,7 @@ pub struct VoiceEndpoints {
     pub playback_channels: usize,
     pub capture: rtrb::Consumer<i16>,
     /// STEP 7.5: how many raw `i16` items the `capture` ring carries per audio sample -- `1` (mono) or
-    /// `2` (stereo, real or duplicated-from-mono, see `capture::ring_samples_for_frame`'s doc). Mirrors
-    /// `playback_channels`'s role for the output side: read once at connection start
+    /// `2` (stereo, real or duplicated-from-mono, see `capture::ring_samples_for_frame`'s doc). Read once at connection start
     /// (`net::voice::VoicePath::start`) and by `audio::loopback::LoopbackController::new`, never
     /// hot-applied mid-connection (changing it requires reopening the capture stream itself, same
     /// "device/stream-level, not `VoiceOptions`" category as a device or backend change).
@@ -340,11 +339,7 @@ impl AudioController {
 
     /// Reopens only the output stream on `device_name` (`None` = system default) *on the currently
     /// selected backend*, same host-resolution as `set_input_device` above, and splices its ring
-    /// producer (and channel count) into the shared `VoiceEndpoints`. **Known limitation, accepted and
-    /// documented in PLAN.md's STEP 7.1**: if the new device's channel count differs from the previous
-    /// one, an already-active connection's `Mixer` (sized once at connection start, see
-    /// `net::connection::drive_connection`) keeps mixing for the old count until the next reconnect —
-    /// degraded audio, not a crash, same category as STEP 6b's "no resampler" limitation.
+    /// producer (and channel count, which every block is laid out for) into the shared `VoiceEndpoints`.
     pub fn set_output_device(&mut self, device_name: Option<String>) -> Result<(), device::AudioError> {
         let host = device::resolve_host(self.host_name.as_deref())?;
         let device = resolve_output(&host, device_name.as_deref())?;
@@ -386,9 +381,6 @@ impl AudioController {
     /// every [`recovery::RECOVERY_POLL_INTERVAL`] and shows the returned events in the chat log.
     ///
     /// Device names in `Settings` are never changed by this: the user's choice stays the target.
-    /// Same known limitation as [`Self::set_output_device`] when a replacement output device has a
-    /// different channel count than the lost one (the live connection's mixer keeps the old count
-    /// until the next reconnect).
     pub fn poll_recovery(&mut self, now: std::time::Instant) -> Vec<recovery::RecoveryEvent> {
         let mut events = Vec::new();
         let host = match device::resolve_host(self.host_name.as_deref()) {

@@ -122,12 +122,14 @@ pub fn build_input_stream_on(
     mode: CaptureChannels,
     health: Arc<StreamHealth>,
 ) -> Result<(cpal::Stream, Consumer<i16>, CaptureStreamInfo), AudioError> {
-    let config = device::f32_config_at_sample_rate(&device, "input", false)?;
+    let emit_channels = mode.count();
+    let config = device::f32_config_at_sample_rate(&device, "input", false, emit_channels as u16)?;
     let device_channels = config.channels() as usize;
     let stream_config = config.config();
 
-    let emit_channels = mode.count();
-    let duplicated_from_mono = mode == CaptureChannels::Stereo && device_channels < 2;
+    // A sound server gives a mono microphone two channels if asked; its default configuration tells how many it has.
+    let is_mono = device_channels < 2 || device.default_input_config().is_ok_and(|default| default.channels() < 2);
+    let duplicated_from_mono = mode == CaptureChannels::Stereo && is_mono;
 
     let capacity = crate::audio::SAMPLE_RATE as usize / 1000 * CAPTURE_RING_MS * emit_channels;
     let (mut producer, consumer) = RingBuffer::<i16>::new(capacity);
