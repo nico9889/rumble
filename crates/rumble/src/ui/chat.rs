@@ -786,7 +786,7 @@ impl ChatView {
         self.auto_scroll = None;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn written(&self, cx: &App) -> String {
         self.message_box.read(cx).text(cx)
     }
