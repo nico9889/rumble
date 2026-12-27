@@ -24,6 +24,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{h_flex, ActiveTheme, Sizable};
 
+use crate::global_shortcuts;
 use crate::state::KeyCombo;
 
 /// Callback fired once, with the newly captured combo, the instant a non-Escape key lands, or with an empty
@@ -46,6 +47,8 @@ pub struct KeystrokeCapture {
     /// `Some` only while actively recording — its mere presence *is* the recording flag, dropping it
     /// both stops listening and marks "idle" for `render`.
     intercept_subscription: Option<Subscription>,
+    /// Keys that work in every program would not reach this widget.
+    pause: Option<global_shortcuts::Pause>,
     /// Registered once at construction (not per recording session): fires whenever focus leaves this
     /// widget for any reason, and safely no-ops via `cancel_recording`'s own recording check when not
     /// currently recording. Without this, clicking away from the widget mid-recording (rather than
@@ -66,6 +69,7 @@ impl KeystrokeCapture {
             value: initial,
             before_recording: None,
             intercept_subscription: None,
+            pause: None,
             _blur_subscription: blur_subscription,
             on_change: Rc::new(on_change),
         }
@@ -85,6 +89,7 @@ impl KeystrokeCapture {
             this.handle_keystroke(&event.keystroke, window, cx);
         });
         self.intercept_subscription = Some(cx.intercept_keystrokes(listener));
+        self.pause = global_shortcuts::pause(cx);
         cx.notify();
     }
 
@@ -98,6 +103,7 @@ impl KeystrokeCapture {
             self.value = previous;
         }
         self.intercept_subscription = None;
+        self.pause = None;
         cx.notify();
     }
 
@@ -117,6 +123,7 @@ impl KeystrokeCapture {
         self.before_recording = None;
         self.intercept_subscription = None;
         (self.on_change)(combo, window, cx);
+        self.pause = None;
         cx.notify();
     }
 

@@ -173,3 +173,12 @@ gpui = { version = "=0.3.0", features = ["test-support"] }
 # gpui. `async-io` as everybody else there: the feature `tokio` would change zbus for the whole program, and break the
 # users of it that do not run in tokio.
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# STEP 10.3: the one running rumble and the terminal it writes to (`desktop::windows`). The version that gpui has.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+# STEP 10.3: shortcuts that work in every program (WP-R19 D-5).
+global-hotkey = "0.11"
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse"] }

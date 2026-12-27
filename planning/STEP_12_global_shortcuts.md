@@ -37,4 +37,4 @@ the desktop, in and outside of the Flatpak; not yet tried on a real GNOME or KDE
 - GNOME's text for a key is a sentence in the language of the desktop ("Press F8"), and rumble shows it as it is.
 - GNOME before 48, and desktops with only the GTK or wlroots portal, have no such shortcuts. The switch is disabled there.
 - While rumble is in the background, nothing shows the new volume, or that a server does not have the channel of a key.
-- Windows, macOS and X11 without the portal: not yet (decision D-5).
+- Windows: see `STEP_10.3_windows.md`. macOS and X11 without the portal: not yet (decision D-5).

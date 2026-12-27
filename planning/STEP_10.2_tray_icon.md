@@ -21,4 +21,5 @@ Built and tried here on 2026-12-22; not yet tried on a real GNOME or KDE.
 - On Wayland gpui cannot take the token that a click hands over, so the desktop may only mark a window that is open already, instead of
   bringing it in front. A window that opens again is new and not affected.
 - Push to talk works in the background only with a key from the desktop (STEP 12). Otherwise the question before closing says so.
-- Windows and macOS: the icon is written for them too, but not tried. There rumble can be started several times.
+- Windows and macOS: the icon is written for them too, but not tried. On macOS rumble can be started several times; for Windows see
+  `STEP_10.3_windows.md`.

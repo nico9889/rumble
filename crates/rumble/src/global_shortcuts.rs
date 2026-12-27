@@ -1,13 +1,14 @@
 //! Shortcuts that work while another program has the keyboard, and without a window of rumble (STEP 12).
 //!
-//! The desktop owns the keys: rumble offers it actions, the user accepts them or changes the keys in the desktop's dialog, and
-//! the desktop reports the presses. An action that has a key there ignores rumble's own key, so that nothing happens twice.
+//! On Linux the desktop owns the keys: rumble offers it actions, the user accepts them or changes the keys in the desktop's
+//! dialog, and the desktop reports the presses. On Windows the keys are those of rumble's settings ([`KeyOwner`]). An action that
+//! has a key there ignores rumble's own key, so that nothing happens twice.
 
 use std::collections::BTreeMap;
 
 use gpui::{App, Entity, Global};
 
-use crate::desktop::{self, ShortcutOrder, ShortcutReport};
+use crate::desktop::{self, KeyOwner, ShortcutOrder, ShortcutReport};
 use crate::state::{GlobalAction, KeyCombo, Offer, SettingsStore, ShortcutAction, offers, readable_key};
 use crate::ui::background;
 use crate::ui::main_window::RumbleWindow;
@@ -32,9 +33,8 @@ struct GlobalShortcuts {
     root: Entity<RumbleWindow>,
     orders: async_channel::Sender<ShortcutOrder>,
     status: Status,
-    can_configure: bool,
-    /// The names in the last offer.
-    offered: Vec<String>,
+    owner: KeyOwner,
+    offered: Vec<Offer>,
     /// The names that the desktop has taken.
     taken: Vec<String>,
     /// The desktop's text for each key.
@@ -62,7 +62,7 @@ fn install(root: Entity<RumbleWindow>, cx: &mut App) -> async_channel::Receiver<
         root,
         orders,
         status: Status::default(),
-        can_configure: false,
+        owner: KeyOwner::Desktop { can_configure: false },
         offered: Vec::new(),
         taken: Vec::new(),
         keys: BTreeMap::new(),
@@ -102,7 +102,39 @@ pub(crate) fn talk_key(cx: &App) -> TalkKey<'_> {
 
 /// Whether [`configure`] can work.
 pub(crate) fn can_configure(cx: &App) -> bool {
-    cx.try_global::<GlobalShortcuts>().is_some_and(|shortcuts| shortcuts.can_configure && shortcuts.status == Status::On)
+    cx.try_global::<GlobalShortcuts>().is_some_and(|shortcuts| shortcuts.owner == KeyOwner::Desktop { can_configure: true } && shortcuts.status == Status::On)
+}
+
+/// Whether the keys are those of rumble's settings, and no dialog of the desktop asks about them.
+pub(crate) fn follow_rumble(cx: &App) -> bool {
+    cx.try_global::<GlobalShortcuts>().is_some_and(|shortcuts| shortcuts.owner == KeyOwner::Rumble)
+}
+
+/// The actions whose key in rumble's settings another program has already, as the user knows them.
+pub(crate) fn missed(cx: &App) -> Vec<&str> {
+    let Some(shortcuts) = cx.try_global::<GlobalShortcuts>() else { return Vec::new() };
+    if shortcuts.owner != KeyOwner::Rumble || shortcuts.status != Status::On {
+        return Vec::new();
+    }
+    let has_none = |offer: &&Offer| GlobalAction::from_name(&offer.name).is_some_and(|action| !shortcuts.keys.contains_key(&action));
+    shortcuts.offered.iter().filter(|offer| offer.wish.is_some()).filter(has_none).map(|offer| offer.description.as_str()).collect()
+}
+
+/// While this is there, the window gets all keys, so that it can record them.
+pub(crate) struct Pause(async_channel::Sender<ShortcutOrder>);
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        // It fails only while rumble ends.
+        let _ = self.0.try_send(ShortcutOrder::Resume);
+    }
+}
+
+/// `None` where the window gets them anyway, or never.
+pub(crate) fn pause(cx: &App) -> Option<Pause> {
+    let shortcuts = cx.try_global::<GlobalShortcuts>().filter(|shortcuts| shortcuts.owner == KeyOwner::Rumble)?;
+    shortcuts.order(ShortcutOrder::Pause);
+    Some(Pause(shortcuts.orders.clone()))
 }
 
 /// Shows the desktop's page for the keys.
@@ -119,11 +151,19 @@ impl GlobalShortcuts {
     }
 
     fn offer(&mut self, offers: Vec<Offer>) {
-        self.offered = offers.iter().map(|offer| offer.name.clone()).collect();
+        self.offered.clone_from(&offers);
         self.status = Status::Asking;
         // The keys of the last offer end with it. Meanwhile rumble's own work in the window.
         self.keys.clear();
         self.order(ShortcutOrder::Offer(offers));
+    }
+
+    /// Whether `offers` says the same as the last one, for who has the keys.
+    fn has_offered(&self, offers: &[Offer]) -> bool {
+        match self.owner {
+            KeyOwner::Desktop { .. } => self.offered.iter().map(|offer| &offer.name).eq(offers.iter().map(|offer| &offer.name)),
+            KeyOwner::Rumble => self.offered == offers,
+        }
     }
 
     /// The desktop has none of them any more.
@@ -158,8 +198,7 @@ fn follow_settings(cx: &mut App) {
             shortcuts.order(ShortcutOrder::Withdraw);
             let_go(cx);
         }
-        // Not when only a key is another one: the desktop keeps its own.
-        (true, _) if shortcuts.offered.iter().eq(offers.iter().map(|offer| &offer.name)) => {}
+        (true, _) if shortcuts.has_offered(&offers) => {}
         (true, _) => {
             shortcuts.offer(offers);
             let_go(cx);
@@ -174,9 +213,9 @@ fn hear(report: ShortcutReport, cx: &mut App) {
     match report {
         ShortcutReport::Down(name) => press(&name, true, cx),
         ShortcutReport::Up(name) => press(&name, false, cx),
-        ShortcutReport::Available { can_configure } => {
+        ShortcutReport::Available(owner) => {
             shortcuts.status = Status::Off;
-            shortcuts.can_configure = can_configure;
+            shortcuts.owner = owner;
             follow_settings(cx);
         }
         ShortcutReport::Gone => {
@@ -213,7 +252,7 @@ fn hear(report: ShortcutReport, cx: &mut App) {
             shortcuts.keys.clear();
             let_go(cx);
         }
-        ShortcutReport::CannotConfigure => shortcuts.can_configure = false,
+        ShortcutReport::CannotConfigure => shortcuts.owner = KeyOwner::Desktop { can_configure: false },
     }
     cx.refresh_windows();
 }
@@ -222,7 +261,7 @@ fn hear(report: ShortcutReport, cx: &mut App) {
 fn refused(cx: &mut App) {
     let shortcuts = cx.global_mut::<GlobalShortcuts>();
     let taken = std::mem::take(&mut shortcuts.taken);
-    let new: Vec<String> = shortcuts.offered.iter().filter(|name| !taken.contains(name)).cloned().collect();
+    let new: Vec<String> = shortcuts.offered.iter().map(|offer| &offer.name).filter(|name| !taken.contains(name)).cloned().collect();
     shortcuts.forget(Status::Refused);
     let_go(cx);
     let store = cx.global_mut::<SettingsStore>();
@@ -267,7 +306,7 @@ mod tests {
     fn started(cx: &mut TestAppContext) -> (Entity<RumbleWindow>, Receiver<ShortcutOrder>, TestSettingsDir) {
         let (root, dir) = opened(cx);
         let orders = cx.update(|cx| install(root.clone(), cx));
-        says(ShortcutReport::Available { can_configure: false }, cx);
+        says(ShortcutReport::Available(KeyOwner::Desktop { can_configure: false }), cx);
         assert_eq!(cx.update(|cx| status(cx)), Status::Off);
         (root, orders, dir)
     }
@@ -332,6 +371,31 @@ mod tests {
         assert_eq!(cx.update(|cx| (status(cx), key_of(&TALK, cx).is_none())), (Status::Off, true));
         change(|store| store.set_global_shortcuts(true), cx);
         assert_eq!(offered(&orders), names, "turning them on asks about everything again");
+    }
+
+    #[gpui::test]
+    async fn keys_of_the_settings_are_offered_again_when_they_change(cx: &mut TestAppContext) {
+        let (_root, orders, _dir) = started(cx);
+        assert!(cx.update(|cx| pause(cx)).is_none(), "the desktop has the keys");
+        says(ShortcutReport::Available(KeyOwner::Rumble), cx);
+        change(|store| store.set_global_shortcuts(true), cx);
+        let names = offered(&orders);
+        change(|store| store.set_show_tray_icon(false), cx);
+        assert!(orders.is_empty());
+        change(|store| store.bind_shortcut(ShortcutAction::PushToTalk, KeyCombo::bare("f5")), cx);
+        let Ok(ShortcutOrder::Offer(offers)) = orders.try_recv() else { panic!("another key is another offer") };
+        assert_eq!((offers[0].wish.as_deref(), orders.is_empty()), (Some("F5"), true));
+
+        says(ShortcutReport::Keys(names.iter().map(|name| (name.clone(), String::new())).collect()), cx);
+        assert_eq!(cx.update(|cx| missed(cx).first().map(ToString::to_string)).as_deref(), Some("Push-to-talk"));
+        assert!(cx.update(|cx| follow_rumble(cx) && !can_configure(cx)));
+        says(ShortcutReport::Keys(names.iter().map(|name| (name.clone(), "F5".into())).collect()), cx);
+        assert!(cx.update(|cx| missed(cx).is_empty()));
+
+        let pause = cx.update(|cx| pause(cx)).expect("else the window would not see the keys");
+        assert_eq!((orders.try_recv(), orders.is_empty()), (Ok(ShortcutOrder::Pause), true));
+        drop(pause);
+        assert_eq!(orders.try_recv(), Ok(ShortcutOrder::Resume));
     }
 
     #[gpui::test]
