@@ -50,7 +50,7 @@ use crate::state::{
     forget_channels, forget_session, Channel, EmptyChannels, LocalUserPrefs, NoticeKind, OtherName, Roster, RowFilters, RowKind, SettingsStore, User,
 };
 use crate::ui::colors::TransportIconTone;
-use crate::ui::{connection_status, ChatView};
+use crate::ui::{connection_status, positional_audio, ChatView};
 use crate::ui::message_dialog::{open_message_dialog, Recipient};
 use crate::ui::roster_actions;
 use crate::ui::roster_menu::ROOT_CHANNEL;
@@ -225,6 +225,7 @@ pub struct RosterView {
     /// F34 (STEP 9.8): re-renders the empty state when the connection status changes.
     _status_subscription: Subscription,
     _audience_subscription: Subscription,
+    _game_subscription: Subscription,
 }
 
 /// What the server lets the local user do has changed: an open context menu checks its entries again.
@@ -324,6 +325,7 @@ impl RosterView {
             drawn_avatars: BTreeMap::new(),
             _status_subscription: crate::ui::connection_status::observe(cx),
             _audience_subscription: cx.observe_self(Self::follow_audience),
+            _game_subscription: positional_audio::observe(cx, |_, cx| cx.notify()),
         }
     }
 
@@ -1445,6 +1447,8 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
             let status_icon = user.and_then(super::user_status_icon_path);
             let prefs = this.effective_local_prefs(cx, session, user.and_then(|u| u.cert_hash.as_deref()));
             let row_label = user.map(|u| user_row_label(u, roster.my_session == Some(session), &prefs, roster.voice_transport)).unwrap_or_default();
+            let position = positional_audio::mark(cx).filter(|_| roster.my_session == Some(session));
+            let row_label = position.iter().fold(row_label, |label, mark| format!("{label}, {}", mark.spoken));
             let avatar = user.and_then(|u| u.avatar.value()).map(|avatar| avatar.image().clone());
             let is_self = roster.my_session == Some(session);
             let transport = roster.voice_transport.filter(|_| is_self).and_then(transport_icon);
@@ -1528,6 +1532,13 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(icon.tooltip).build(window, cx)),
                             )
                         })
+                        .children(position.map(|mark| {
+                            div()
+                                .id("roster-position")
+                                .flex_none()
+                                .child(Icon::empty().path(mark.icon).text_color(cx.theme().muted_foreground))
+                                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(mark.tooltip.clone()).build(window, cx))
+                        }))
                         // Mute/deafen status as an icon (STEP 5.2) instead of a text label — reuses the
                         // same vendored mic/volume icons as the self mute/deafen toolbar buttons.
                         .children(status_icon.map(|path| {

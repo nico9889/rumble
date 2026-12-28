@@ -1,6 +1,8 @@
 //! The voice of a running connection: what is recorded goes to the server, over UDP or the tunnel, and what comes from it
 //! to the speakers.
 
+use std::sync::Arc;
+
 use mumble_client::connection::{Connection, SendError};
 use mumble_client::handshake::HandshakeOutcome;
 use mumble_client::message::SecretCryptSetup;
@@ -14,6 +16,7 @@ use tokio::time::Instant as ClockInstant;
 
 use crate::audio::levels::{HeardAs, VoiceLevels};
 use crate::audio::mixer::Mixer;
+use crate::audio::position::{Game, Latest};
 use crate::audio::tap::Tap;
 use crate::net::connection_report::Latency;
 use crate::net::event::NetEvent;
@@ -24,6 +27,9 @@ use crate::net::voice_targets::{Audience, VoiceTargets};
 
 /// Added to the audio that waits in the two rings, for the latency of the devices, which no ring shows.
 const DEVICE_IO_MARGIN_MS: f64 = 20.0;
+
+/// How often the server hears about another game, in ticks: half a second, as in the official client.
+const GAME_TICKS: u32 = 500 / crate::audio::FRAME_MS as u32;
 
 /// The voice path of a connection with its socket and the sound card, and what was last told about it.
 pub(super) struct VoiceLink<'a> {
@@ -45,6 +51,11 @@ pub(super) struct VoiceLink<'a> {
     /// It forgets a session when the user leaves, since the server recycles session ids.
     pub(super) levels: VoiceLevels,
     targets: VoiceTargets,
+    /// What the settings and the game say about positions.
+    positions: Latest,
+    /// The game that the server knows about.
+    told_game: Option<Arc<Game>>,
+    ticks_to_game: u32,
     /// The server needs the legacy voice format, which librumble does not send by design. The first refusal shows one
     /// notice and stops outgoing voice for this connection; receiving voice, chat and the roster keep working.
     outgoing_refused: bool,
@@ -116,6 +127,7 @@ impl<'a> VoiceLink<'a> {
             Mixer::new(crate::audio::FRAME_SAMPLES)
         });
 
+        let positions = Latest::new(audio.positional.clone());
         let mut link = Self {
             socket,
             path,
@@ -130,6 +142,9 @@ impl<'a> VoiceLink<'a> {
             self_deaf: carried.self_audio.deaf,
             levels: VoiceLevels::default(),
             targets: VoiceTargets::default(),
+            positions,
+            told_game: None,
+            ticks_to_game: 0,
             outgoing_refused: false,
             server: carried.transport.server.clone(),
             reported_transport: None,
@@ -151,6 +166,7 @@ impl<'a> VoiceLink<'a> {
         recorder: &mut Recorder,
         interface_is_behind: bool,
     ) -> Result<(), SendError> {
+        self.tell_game(connection).await?;
         self.exchange_with_sound_card(options, recorder.tap());
         self.record_outgoing(recorder);
         self.send_outgoing(connection).await?;
@@ -169,6 +185,21 @@ impl<'a> VoiceLink<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Takes over what the game says now. The server passes a position on to the users whose game says the same context.
+    async fn tell_game<S: AsyncRead + AsyncWrite + Unpin>(&mut self, connection: &mut Connection<S>) -> Result<(), SendError> {
+        self.positions.update();
+        self.path.set_position(self.positions.figure());
+        if self.ticks_to_game > 0 {
+            self.ticks_to_game -= 1;
+            return Ok(());
+        }
+        self.ticks_to_game = GAME_TICKS - 1;
+        let game = self.positions.game();
+        let Some(message) = message_about(self.told_game.as_deref(), game.as_deref()) else { return Ok(()) };
+        self.told_game = game;
+        connection.send_raw(MessageType::UserState, &message).await
     }
 
     /// Drains the capture ring into `outgoing` and refills the playback ring. Not `async`: the lock on the rings must not
@@ -202,6 +233,7 @@ impl<'a> VoiceLink<'a> {
         self.levels.set_whispers_only_from_friends(options.whispers_only_from_friends);
         let now = ClockInstant::now().into_std();
         self.path.conceal_starved(crate::audio::FRAME_SAMPLES, now);
+        self.path.jitter_mut().set_hearing(self.positions.hearing(playback_channels));
         let tap = tap.filter(|_| !self.self_deaf);
         mixer.render(self.path.jitter_mut(), now, &mut self.playback_block, playback_channels, &self.levels, self.audio.output.value(), tap);
         // Deafened: still rendered (so the jitter buffer keeps draining normally and remote speakers still correctly
@@ -554,9 +586,23 @@ async fn refuse_outgoing_voice(
     true
 }
 
+/// What the server has to hear when the game was `before` and is `now`: only what changed, empty without a game. Other users
+/// never see it.
+fn message_about(before: Option<&Game>, now: Option<&Game>) -> Option<UserState> {
+    let context = |game: Option<&Game>| game.map(|game| game.context.clone()).unwrap_or_default();
+    let identity = |game: Option<&Game>| game.map(|game| game.identity.clone()).unwrap_or_default();
+    let message = UserState {
+        plugin_context: Some(context(now)).filter(|now| *now != context(before)),
+        plugin_identity: Some(identity(now)).filter(|now| *now != identity(before)),
+        ..Default::default()
+    };
+    (message != UserState::default()).then_some(message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::position::{OwnPlace, PositionalAudio, PositionalOptions};
     use crate::audio::levels::{HeardAs, OutputVolume};
     use crate::net::command::ConnectionCommand;
     use crate::net::connection::tests::{drive_connection, no_audio, test_carried, test_client_info, test_connection_commands, test_credentials};
@@ -832,6 +878,47 @@ mod tests {
     }
 
     #[test]
+    fn the_server_hears_what_changed_about_the_game() {
+        let game = |context: &str, identity: &str| Game { name: "Game".into(), context: context.into(), identity: identity.into() };
+        let told = |before: Option<&Game>, now: Option<&Game>| {
+            message_about(before, now).map(|message| (message.plugin_context.map(|context| String::from_utf8(context).unwrap()), message.plugin_identity))
+        };
+        let (one, other_map, no_context) = (game("a", "Zoe"), game("b", "Zoe"), game("", ""));
+        assert_eq!(told(None, None), None);
+        assert_eq!(told(None, Some(&one)), Some((Some("a".into()), Some("Zoe".into()))));
+        assert_eq!(told(Some(&one), Some(&one)), None);
+        assert_eq!(told(Some(&one), Some(&other_map)), Some((Some("b".into()), None)));
+        assert_eq!(told(Some(&one), None), Some((Some(String::new()), Some(String::new()))));
+        assert_eq!(told(None, Some(&no_context)), None);
+    }
+
+    /// The position goes along with the voice while a game is linked, and the server hears about the game, and that it ended.
+    #[tokio::test(start_paused = true)]
+    async fn the_position_is_sent_while_there_is_a_game() {
+        let second = std::time::Duration::from_secs(1);
+        let positional = PositionalAudio::default();
+        positional.set_options(PositionalOptions { enabled: true, ..PositionalOptions::default() });
+        let game = Game { name: "Game".into(), context: b"Game\0map".to_vec(), identity: "Zoe".into() };
+        positional.set_link(Some((OwnPlace { figure: Some([1.0, 2.0, 3.0]), listener: None }, Arc::new(game))));
+        let ends = {
+            let positional = positional.clone();
+            async move {
+                tokio::time::sleep(3 * second).await;
+                positional.set_link(None);
+                std::future::pending::<()>().await;
+            }
+        };
+        let rig = TransportRig { end: 6 * second, speech_at: vec![second, 4 * second], positional, ..Default::default() };
+        let seen = tokio::select! {
+            seen = run_transport_rig(rig) => seen,
+            () = ends => unreachable!(),
+        };
+        assert_eq!(seen.games, [(Some(b"Game\0map".to_vec()), Some("Zoe".into())), (Some(Vec::new()), Some(String::new()))]);
+        let kinds: Vec<_> = seen.positions.chunk_by(|a, b| a == b).map(|run| run[0].clone()).collect();
+        assert_eq!(kinds, [vec![1.0, 2.0, 3.0], vec![]]);
+    }
+
+    #[test]
     fn a_held_key_that_reaches_nobody_does_not_fall_back_to_the_channel() {
         let mut targets = VoiceTargets::default();
         assert_eq!(destination_for(None, &mut targets), (Destination::Channel, None));
@@ -870,6 +957,7 @@ mod tests {
         held: HeldKeys,
         echo_test: bool,
         commands: Vec<(std::time::Duration, ConnectionCommand)>,
+        positional: PositionalAudio,
     }
 
     impl Default for TransportRig {
@@ -885,6 +973,7 @@ mod tests {
                 held: HeldKeys::default(),
                 echo_test: false,
                 commands: Vec::new(),
+                positional: PositionalAudio::default(),
             }
         }
     }
@@ -899,6 +988,10 @@ mod tests {
         tunnel_pings: Vec<u64>,
         tunnel_audio: Vec<u64>,
         transport_events: Vec<(u64, VoiceTransportState, Option<TransportTransition>)>,
+        /// The position in each packet over UDP.
+        positions: Vec<Vec<f32>>,
+        /// What the server heard about the game.
+        games: Vec<(Option<Vec<u8>>, Option<String>)>,
     }
 
     impl TransportSeen {
@@ -979,7 +1072,10 @@ mod tests {
                             let echo = crypt.encrypt(&plain).unwrap();
                             let _ = server_udp.send_to(&echo, client);
                         }
-                        Ok(UdpMessage::Audio(_)) => seen.udp_audio.push(now),
+                        Ok(UdpMessage::Audio(audio)) => {
+                            seen.udp_audio.push(now);
+                            seen.positions.push(audio.positional_data);
+                        }
                         Err(_) => {}
                     }
                 }
@@ -990,6 +1086,12 @@ mod tests {
                         if mumble_client::message::write_message(&mut server_write, MessageType::Ping, &pong).await.is_err() {
                             break;
                         }
+                    } else if frame.type_id == MessageType::UserState as u16 {
+                        let length = u32::try_from(frame.payload.len()).unwrap();
+                        let bytes = [&frame.type_id.to_be_bytes(), &length.to_be_bytes()[..], &frame.payload].concat();
+                        let message = mumble_client::message::read_message(&mut &bytes[..]).await.unwrap();
+                        let mumble_client::message::Message::UserState(state) = message else { panic!("not a user state") };
+                        seen.games.push((state.plugin_context, state.plugin_identity));
                     } else if frame.type_id == MessageType::UdpTunnel as u16 {
                         match wire::decode(&frame.payload) {
                             Ok(UdpMessage::Ping(_)) => seen.tunnel_pings.push(now),
@@ -1016,6 +1118,7 @@ mod tests {
             endpoints: Some(std::sync::Arc::new(std::sync::Mutex::new(endpoints))),
             level_stats: std::sync::Arc::default(),
             output: OutputVolume::default(),
+            positional: rig.positional,
         };
         let local = Carried {
             options: VoiceOptions { transmit_mode: rig.transmit_mode, aec_enabled: false, ..Default::default() },

@@ -79,11 +79,11 @@ impl Head {
 
     fn load(profile: HeadProfile) -> Self {
         let (delays, taps) = profile.data().split_at(DIRECTIONS * 2 * 2);
-        let mut ears = delays.chunks_exact(2).zip(taps.chunks_exact(TAPS * 2)).map(|(delay, taps)| {
+        let mut ears = delays.as_chunks().0.iter().zip(taps.as_chunks::<{ TAPS * 2 }>().0).map(|(delay, taps)| {
             let mut ear = NOTHING;
-            ear.delay = f32::from(u16::from_le_bytes([delay[0], delay[1]])) / 256.0;
-            for (slot, tap) in ear.taps.iter_mut().rev().zip(taps.chunks_exact(2)) {
-                *slot = f32::from(i16::from_le_bytes([tap[0], tap[1]])) / 8192.0;
+            ear.delay = f32::from(u16::from_le_bytes(*delay)) / 256.0;
+            for (slot, tap) in ear.taps.iter_mut().rev().zip(taps.as_chunks().0) {
+                *slot = f32::from(i16::from_le_bytes(*tap)) / 8192.0;
             }
             ear
         });
@@ -135,7 +135,7 @@ impl Filter {
         let end = PAST + index + 1 - delay;
         // Eight sums at a time, which the compiler turns into vector instructions.
         let mut sums = [0.0; 8];
-        for (samples, taps) in samples[end - TAPS..end].chunks_exact(8).zip(taps.chunks_exact(8)) {
+        for (samples, taps) in samples[end - TAPS..end].as_chunks::<8>().0.iter().zip(taps.as_chunks::<8>().0) {
             for ((sum, sample), tap) in sums.iter_mut().zip(samples).zip(taps) {
                 *sum += sample * tap;
             }

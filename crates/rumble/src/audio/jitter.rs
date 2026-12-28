@@ -124,7 +124,7 @@ struct SpeakerStream {
     /// Where the speaker is in their game, from their latest packet.
     position: Option<Vector>,
     /// Only for a speaker who is heard from a position.
-    placed: Option<Box<PlacedVoice>>,
+    placed: Option<PlacedVoice>,
     /// The `frame_number` the next contiguous sample belongs to — the render cursor. `None` until the
     /// first sample has actually been consumed: a brand-new speaker's very first packets can arrive in
     /// any order (there's nothing yet to be "late" relative to), so the cursor is seeded from whichever
@@ -351,7 +351,7 @@ pub struct JitterBuffer {
     /// Reused across blocks: one speaker's block before it gets a place.
     speaker_block: Vec<StereoSample<f32>>,
     /// Kept for the next speaker with a position.
-    spare_placed: Vec<Box<PlacedVoice>>,
+    spare_placed: Vec<PlacedVoice>,
     /// Counts pushed packets; each speaker records it at its latest packet ([`SpeakerStream::heard`]).
     heard: u64,
 }
@@ -544,7 +544,7 @@ impl JitterBuffer {
                 }
                 let filter = self.hearing.as_ref().zip(speaker.position).map(|(hearing, position)| hearing.filter(position));
                 if filter.is_some() && speaker.placed.is_none() {
-                    let mut voice = self.spare_placed.pop().unwrap_or_else(|| Box::new(PlacedVoice::new(out.len())));
+                    let mut voice = self.spare_placed.pop().unwrap_or_else(|| PlacedVoice::new(out.len()));
                     voice.reset(is_heard_already);
                     speaker.placed = Some(voice);
                 }

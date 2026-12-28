@@ -30,6 +30,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -65,6 +66,7 @@ use crate::ui::number_field::{as_written, NumberField};
 use crate::state::{ChatLayout, ClosingWhileConnected, GlobalAction, KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
+use crate::ui::positional_audio::{self, TryIt};
 use crate::ui::sound_path::{sound_path, Stage};
 use crate::ui::target_key_dialog::{open_target_key_dialog, Start};
 use crate::ui::vu_meter::{MeterPlace, VuMeter};
@@ -182,7 +184,8 @@ struct SettingsWindow {
     /// (`load_user_themes` above is itself only ever called once, at construction).
     theme_bundled: Vec<SharedString>,
     theme_user: Vec<SharedString>,
-    _subscriptions: [Subscription; 2],
+    try_positional_audio: Entity<TryIt>,
+    _subscriptions: [Subscription; 3],
 }
 
 impl SettingsWindow {
@@ -243,6 +246,7 @@ impl SettingsWindow {
             cx.notify();
         });
 
+        let try_positional_audio = cx.new(|_| TryIt::new(net_bridge.clone(), audio_controller.clone()));
         let mut this = Self {
             net_bridge,
             roster,
@@ -259,7 +263,8 @@ impl SettingsWindow {
             last_error: None,
             theme_bundled,
             theme_user,
-            _subscriptions: [settings_subscription, cx.observe_global::<Moving>(|_, cx| cx.notify())],
+            try_positional_audio,
+            _subscriptions: [settings_subscription, cx.observe_global::<Moving>(|_, cx| cx.notify()), positional_audio::observe(cx, |_, cx| cx.notify())],
         };
         this.finish_moves(cx);
         this
@@ -510,6 +515,7 @@ impl Render for SettingsWindow {
             .page(servers_page(self, entity.clone(), cx))
             .page(audio_devices_page(self, entity.clone()))
             .page(voice_page(self, entity.clone(), cx))
+            .page(positional_audio::page(&self.net_bridge, &self.try_positional_audio, cx))
             .page(shortcuts_page(self, entity.clone(), cx))
             .page(notifications_page())
             .page(network_page(self))
@@ -1279,10 +1285,10 @@ fn volume_group(net_bridge: Rc<NetworkBridge>) -> SettingGroup {
     )
 }
 
-/// The slider's state and the volume it last showed or set.
-struct VolumeSlider {
+/// The slider's state and the value it last showed or set.
+struct SliderRow {
     slider: Entity<SliderState>,
-    volume: f32,
+    value: f32,
     _subscription: Subscription,
 }
 
@@ -1305,37 +1311,52 @@ fn volume_field(
     apply: impl Fn(f32, &mut App) + Clone + 'static,
     save: impl Fn(f32, &mut App) + Clone + 'static,
 ) -> SettingField<SharedString> {
+    let text = |percent| crate::ui::percent_text(percent / 100.0);
+    let percent = move |cx: &App| saved(cx) * 100.0;
+    slider_field(name, 0.0..=max * 100.0, 5.0, text, percent, move |percent, cx| apply(percent / 100.0, cx), move |percent, cx| save(percent / 100.0, cx))
+}
+
+/// A slider with its value as `text` beside it. `apply` is called while it moves, `save` when it stops.
+pub(super) fn slider_field(
+    name: &'static str,
+    range: RangeInclusive<f32>,
+    step: f32,
+    text: fn(f32) -> String,
+    saved: impl Fn(&App) -> f32 + 'static,
+    apply: impl Fn(f32, &mut App) + Clone + 'static,
+    save: impl Fn(f32, &mut App) + Clone + 'static,
+) -> SettingField<SharedString> {
     SettingField::render(move |_, window, cx| {
         let current = saved(cx);
-        let (apply, save) = (apply.clone(), save.clone());
+        let (apply, save, range) = (apply.clone(), save.clone(), range.clone());
         let state = window.use_keyed_state(name, cx, move |_, cx| {
-            let slider = cx.new(|_| SliderState::new().min(0.0).max(max * 100.0).step(5.0).default_value(current * 100.0));
-            let subscription = cx.subscribe(&slider, move |state: &mut VolumeSlider, _, event: &SliderEvent, cx| {
+            let slider = cx.new(|_| SliderState::new().min(*range.start()).max(*range.end()).step(step).default_value(current));
+            let subscription = cx.subscribe(&slider, move |state: &mut SliderRow, _, event: &SliderEvent, cx| {
                 let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-                state.volume = value.end() / 100.0;
-                apply(state.volume, cx);
+                state.value = value.end();
+                apply(state.value, cx);
                 if matches!(event, SliderEvent::Release(_)) {
-                    save(state.volume, cx);
+                    save(state.value, cx);
                 }
                 cx.notify();
             });
-            VolumeSlider { slider, volume: current, _subscription: subscription }
+            SliderRow { slider, value: current, _subscription: subscription }
         });
-        // The volume can change elsewhere too, by a shortcut, but not while the slider moves: what it shows isn't saved yet.
+        // The value can change elsewhere too, by a shortcut, but not while the slider moves: what it shows isn't saved yet.
         let last_saved = window.use_keyed_state(SharedString::from(format!("{name} saved")), cx, |_, _| current);
         if *last_saved.read(cx) != current {
             last_saved.update(cx, |saved, _| *saved = current);
             state.update(cx, |state, cx| {
-                state.volume = current;
-                state.slider.update(cx, |slider, cx| slider.set_value(current * 100.0, window, cx));
+                state.value = current;
+                state.slider.update(cx, |slider, cx| slider.set_value(current, window, cx));
             });
         }
-        let (slider, volume) = (state.read(cx).slider.clone(), state.read(cx).volume);
+        let (slider, value) = (state.read(cx).slider.clone(), state.read(cx).value);
         h_flex()
             .gap_3()
             .w(px(260.))
             .child(Slider::new(&slider).accessibility_label(name))
-            .child(div().w(px(44.)).flex_none().text_sm().text_right().child(crate::ui::percent_text(volume)))
+            .child(div().w(px(44.)).flex_none().text_sm().text_right().child(text(value)))
     })
 }
 

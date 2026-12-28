@@ -43,6 +43,8 @@
 //!
 //! STEP 9.28 adds `bell.svg` (the "Notifications" settings page), from the same source.
 //!
+//! STEP 15 adds `gamepad-2.svg` (positional audio), from the same source.
+//!
 //! STEP 13 adds `circle-dot.svg` (somebody records) and `circle-stop.svg` (ends a recording), from the same source.
 
 use std::borrow::Cow;
@@ -66,6 +68,7 @@ const RUMBLE_ICONS: &[(&str, &[u8])] = rumble_icons![
     "speech",
     "megaphone",
     "headphones",
+    "gamepad-2",
     "volume-1",
     "volume-x",
     "users",

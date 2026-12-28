@@ -12,7 +12,7 @@ name = "rumble"
 path = "src/main.rs"
 
 [dependencies]
-mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "797e653c374a2f122cbf326a8f104602a9b51d83" }
+mumble-client = { git = "https://github.com/Mello-Bot/librumble", rev = "373d7a7315db1d0fcd9ff6281a96253745095675" }
 # GPUI stack. STEP 5.9 had moved it off crates.io onto bare, un-pinned `git` dependencies (zed's `gpui`/
 # `gpui_platform`, longbridge's `gpui-component`/`gpui-component-assets`), pinned only through the
 # committed `Cargo.lock`: `gpui-component` named `gpui` as a bare git dependency and `gpui-component-
@@ -175,8 +175,8 @@ gpui = { version = "=0.3.0", features = ["test-support"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# STEP 10.3: the one running rumble and the terminal it writes to (`desktop::windows`). The version that gpui has.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+# STEP 10.3: the one running rumble and the terminal it writes to (`desktop::windows`). STEP 15: the shared memory of games. The version that gpui has.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 # STEP 10.3: shortcuts that work in every program (WP-R19 D-5).
 global-hotkey = "0.11"
 
