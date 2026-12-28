@@ -1900,7 +1900,7 @@ starting, since the design is still entirely to be defined.
 15. **Positional audio**, through Mumble Link and without plugins: **done** (`STEP_15_positional_audio.md`, planned in
     `WP-R27-positional-audio.md`).
 16. **Choosing the visible part of an avatar** and 17. **a chat made of text, without bubbles**: **done**
-    (`STEP_12.2_avatar_crop_and_text_chat.md`, planned in `WP-R20-avatar-crop.md` and `WP-R21-text-chat.md`).
+    (`STEP_12.2_avatar_crop_and_text_chat.md`, planned in `WP-R20-avatar-crop.md` and `WP-R21-text-chat.md`). A theme for light and one for dark: `STEP_12.4_light_and_dark_themes.md`.
 18. **The "User" menu, exporting the chat and the header of narrow bubbles**: **done** (`STEP_12.3_user_menu.md`).
 19. **The version in "About Rumble" and in the Settings window**: **done** (same log).
 20. **Voice activation that lets fewer noises through**: planned in `WP-R22-voice-activation.md`, waits for the owner's decisions; review in

@@ -35,7 +35,7 @@ pub use permissions::KnownPermissions;
 pub use preferences::LinkWarningPreference;
 pub use roster::{forget_channels, forget_session, Roster, Channel, EmptyChannels, Row, RowFilters, RowKind, User};
 pub use server_limits::{ServerLimits, TooLong};
-pub use settings::{ChatLayout, ClosingWhileConnected, KeyOwner, LocalUserPrefs, NotSaved, OtherName, Settings, SettingsStore};
+pub use settings::{ChatLayout, ClosingWhileConnected, KeyOwner, LocalUserPrefs, NotSaved, OtherName, Settings, SettingsStore, ThemeModeChoice};
 pub use shortcuts::{ShortcutAction, TriggerKind};
 pub use target_keys::{in_words, ChannelChoice, Reach, SavedUser, ShoutTarget, SpeechTarget, TargetAction, TargetKey};
 pub use window_geometry::WindowGeometry;

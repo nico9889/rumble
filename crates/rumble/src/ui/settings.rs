@@ -46,7 +46,7 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings as SettingsView};
 use gpui_component::switch::Switch;
 use gpui_component::{
-    h_flex, v_flex, ActiveTheme, AxisExt, Disableable, Icon, IconName, Root, Sizable, Theme, ThemeRegistry, TitleBar, WindowExt,
+    h_flex, v_flex, ActiveTheme, AxisExt, Disableable, Icon, IconName, Root, Sizable, Theme, ThemeConfig, ThemeMode, ThemeRegistry, TitleBar, WindowExt,
 };
 
 use zeroize::Zeroizing;
@@ -63,7 +63,7 @@ use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
 use crate::servers::Favorite;
 use crate::ui::about::version_text;
 use crate::ui::number_field::{as_written, NumberField};
-use crate::state::{ChatLayout, ClosingWhileConnected, GlobalAction, KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, Ways};
+use crate::state::{ChatLayout, ClosingWhileConnected, GlobalAction, KeyCombo, KeyOwner, NoticeKind, NoticeSettings, Settings, ShortcutAction, SettingsStore, ThemeModeChoice, Ways};
 use crate::ui::keystroke_capture::{format_combo, KeystrokeCapture};
 use crate::ui::single_window::SingleWindow;
 use crate::ui::positional_audio::{self, TryIt};
@@ -178,12 +178,10 @@ struct SettingsWindow {
     /// backup file, …) — shown at the top of the affected page rather than only logged, since this
     /// window is the one place a user actively troubleshooting audio/identity issues is looking.
     last_error: Option<String>,
-    /// STEP 9 follow-up: the Appearance page's theme picker split into "Bundled"/"User" sections,
-    /// computed once here rather than on every render — `SettingsWindow::render` re-runs every page
-    /// builder unconditionally on *any* re-render, and neither list changes for the life of this window
+    /// What the Appearance page has to choose from, computed once here rather than on every render — `SettingsWindow::render` re-runs every page
+    /// builder unconditionally on *any* re-render, and it does not change for the life of this window
     /// (`load_user_themes` above is itself only ever called once, at construction).
-    theme_bundled: Vec<SharedString>,
-    theme_user: Vec<SharedString>,
+    themes: Themes,
     try_positional_audio: Entity<TryIt>,
     _subscriptions: [Subscription; 3],
 }
@@ -222,16 +220,7 @@ impl SettingsWindow {
 
         // STEP 9 follow-up: computed once (see the fields' own doc) — `load_user_themes` above has
         // already loaded everything there is to split by this point.
-        let bundled_names = &cx.global::<BundledThemeNames>().0;
-        let mut theme_bundled = Vec::new();
-        let mut theme_user = Vec::new();
-        for theme in ThemeRegistry::global(cx).sorted_themes() {
-            if bundled_names.contains(&theme.name) {
-                theme_bundled.push(theme.name.clone());
-            } else {
-                theme_user.push(theme.name.clone());
-            }
-        }
+        let themes = Themes::of(cx);
 
         // A key can also lose its action, or get one, in the dialog for the keys of users and channels.
         let settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
@@ -261,8 +250,7 @@ impl SettingsWindow {
             sound_stage: Stage::default(),
             voice_options: cx.global::<SettingsStore>().settings().voice_options,
             last_error: None,
-            theme_bundled,
-            theme_user,
+            themes,
             try_positional_audio,
             _subscriptions: [settings_subscription, cx.observe_global::<Moving>(|_, cx| cx.notify()), positional_audio::observe(cx, |_, cx| cx.notify())],
         };
@@ -1853,11 +1841,6 @@ fn network_page(this: &SettingsWindow) -> SettingPage {
     SettingPage::new("Network").icon(Icon::empty().path("icons/rumble/cable.svg")).group(connection_group).group(server_list_group)
 }
 
-/// STEP 9: reserved dropdown key for "keep following the OS light/dark appearance" — an actual
-/// `ThemeRegistry` theme name is never empty (`ThemeConfig::name` always comes from a real theme file),
-/// so this can't collide with a real theme.
-const FOLLOW_SYSTEM_THEME_KEY: &str = "";
-
 /// STEP 9 follow-up: snapshot of every theme name considered "bundled" (`ThemeRegistry`'s own 2
 /// defaults plus `ui::assets::BUILTIN_THEME_JSONS`), for the theme picker's "Bundled themes"/"User
 /// themes" sections — a plain `Global` rather than something recomputed on demand, since re-parsing
@@ -1925,90 +1908,141 @@ fn load_themes_from_dir(dir: &std::path::Path, cx: &mut App) {
     }
 }
 
-/// STEP 9: applies `name` (a `ThemeRegistry` theme name) or, if `None`, restores the OS-appearance-
-/// following default (STEP 5.1's `Theme::sync_system_appearance`, unchanged). A pinned theme survives a
-/// later OS light/dark flip: setting *both* `Theme::light_theme`/`dark_theme` to the same config means
-/// `sync_system_appearance`'s own re-derivation on the next OS change (it always re-applies whichever
-/// of the two matches the new mode) keeps landing on that same pinned config either way, instead of
-/// silently reverting to the registry default the next time the OS appearance changes. Called both at
-/// startup (`main.rs`, once the bundled and user themes are loaded) and live from this page's picker.
-pub(crate) fn apply_theme_preference(name: Option<&str>, window: Option<&mut Window>, cx: &mut App) {
+/// The theme shown in `mode`: the one chosen for it, or the default one.
+fn theme_for(mode: ThemeMode, cx: &App) -> Rc<ThemeConfig> {
+    let settings = cx.global::<SettingsStore>().settings();
     let registry = ThemeRegistry::global(cx);
-    let (light, dark) = match name.and_then(|name| registry.themes().get(name)) {
-        Some(config) => (config.clone(), config.clone()),
-        None => (registry.default_light_theme().clone(), registry.default_dark_theme().clone()),
+    let (chosen, default) = match mode {
+        ThemeMode::Light => (&settings.light_theme, registry.default_light_theme()),
+        ThemeMode::Dark => (&settings.dark_theme, registry.default_dark_theme()),
+    };
+    let chosen = chosen.as_deref().and_then(|name| registry.themes().get(name));
+    chosen.filter(|theme| theme.mode == mode).unwrap_or(default).clone()
+}
+
+/// Shows the chosen theme: at the start, once all themes are loaded, and when a choice changes.
+///
+/// `gpui-component` has a theme for light and one for dark, and takes the other one when the desktop changes. It has the
+/// same one twice while the choice is light or dark, so that such a change makes no difference.
+pub(crate) fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
+    let (light, dark) = match cx.global::<SettingsStore>().settings().theme_mode {
+        ThemeModeChoice::System => (theme_for(ThemeMode::Light, cx), theme_for(ThemeMode::Dark, cx)),
+        ThemeModeChoice::Light => (theme_for(ThemeMode::Light, cx), theme_for(ThemeMode::Light, cx)),
+        ThemeModeChoice::Dark => (theme_for(ThemeMode::Dark, cx), theme_for(ThemeMode::Dark, cx)),
     };
     let theme = Theme::global_mut(cx);
     theme.light_theme = light;
     theme.dark_theme = dark;
-    let mode = theme.mode;
-    Theme::change(mode, window, cx);
+    Theme::sync_system_appearance(window, cx);
 }
 
-/// STEP 9 follow-up: a hand-built dropdown instead of `SettingField::dropdown` — that constructor only
-/// takes a flat `Vec<(value, label)>`, no way to insert the "Bundled themes"/"User themes" section
-/// labels the user asked for. Replicates `gpui_component::setting::fields::DropdownField`'s own
-/// rendering (a `Button` + `Button::dropdown_menu_with_anchor`, the exact same widget `SettingField::
-/// dropdown` uses internally) by hand, inserting `PopupMenu::label`/`separator` between the "Follow
-/// system" entry, the bundled group, and the user group (only shown at all if non-empty).
-fn theme_field(cx: &App, bundled: Vec<SharedString>, user: Vec<SharedString>) -> SettingItem {
-    let current = cx.global::<SettingsStore>().settings().theme_name.clone();
-    let current_value: SharedString = current.clone().unwrap_or_default().into();
-    let current_label: SharedString = current.unwrap_or_else(|| "Follow system".to_string()).into();
+/// Keeps the theme of somebody who chose it when there was only one choice, which did not follow the desktop. A theme that is
+/// not there, because its file is missing, may come back at a later start.
+pub(crate) fn adopt_earlier_theme(cx: &mut App) {
+    let Some(name) = cx.global::<SettingsStore>().settings().theme_name.clone() else { return };
+    let Some(mode) = ThemeRegistry::global(cx).themes().get(name.as_str()).map(|theme| theme.mode) else { return };
+    let store = cx.global_mut::<SettingsStore>();
+    match mode {
+        ThemeMode::Light => {
+            store.set_light_theme(Some(name));
+            store.set_theme_mode(ThemeModeChoice::Light);
+        }
+        ThemeMode::Dark => {
+            store.set_dark_theme(Some(name));
+            store.set_theme_mode(ThemeModeChoice::Dark);
+        }
+    }
+}
+
+const THEME_MODE_OPTIONS: [(ThemeModeChoice, &str, &str); 3] = [
+    (ThemeModeChoice::System, "system", "Follow system"),
+    (ThemeModeChoice::Light, "light", "Light"),
+    (ThemeModeChoice::Dark, "dark", "Dark"),
+];
+
+fn theme_mode_field() -> SettingItem {
+    SettingItem::new(
+        "Mode",
+        SettingField::dropdown(
+            THEME_MODE_OPTIONS.iter().map(|(_, key, label)| (SharedString::from(*key), SharedString::from(*label))).collect(),
+            |cx: &App| {
+                let present = cx.global::<SettingsStore>().settings().theme_mode;
+                THEME_MODE_OPTIONS.iter().find(|(choice, ..)| *choice == present).map(|(_, key, _)| SharedString::from(*key)).unwrap_or_default()
+            },
+            |key: SharedString, cx: &mut App| {
+                if let Some((choice, ..)) = THEME_MODE_OPTIONS.iter().find(|(_, option, _)| *option == key.as_ref()) {
+                    cx.global_mut::<SettingsStore>().set_theme_mode(*choice);
+                    apply_theme(None, cx);
+                }
+            },
+        ),
+    )
+}
+
+/// The choice of the theme for `mode`. Not a `SettingField::dropdown`, which has no sections: this is the same button and
+/// menu, with the bundled themes apart from the user's own.
+fn theme_field(mode: ThemeMode, themes: &Themes, cx: &App) -> SettingItem {
+    let (title, id) = match mode {
+        ThemeMode::Light => ("Light theme", "light-theme-picker"),
+        ThemeMode::Dark => ("Dark theme", "dark-theme-picker"),
+    };
+    let present = theme_for(mode, cx).name.clone();
+    let [bundled, user] = [&themes.bundled, &themes.user]
+        .map(|themes| themes.iter().filter(|(_, theme_mode)| *theme_mode == mode).map(|(name, _)| name.clone()).collect::<Vec<_>>());
 
     SettingItem::new(
-        "Theme",
+        title,
         SettingField::render(move |options, _window, _cx| {
-            let current_value = current_value.clone();
-            let bundled = bundled.clone();
-            let user = user.clone();
-            Button::new("theme-picker")
+            let (present, bundled, user) = (present.clone(), bundled.clone(), user.clone());
+            Button::new(id)
                 .when(options.layout().is_vertical(), |this| this.w_full())
-                .label(current_label.clone())
+                .label(present.clone())
                 .dropdown_caret(true)
                 .outline()
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                    let mut menu = menu.item(
-                        PopupMenuItem::new("Follow system").checked(current_value == FOLLOW_SYSTEM_THEME_KEY).on_click(
-                            |_, window, cx| {
-                                cx.global_mut::<SettingsStore>().set_theme_name(None);
-                                apply_theme_preference(None, Some(window), cx);
-                            },
-                        ),
-                    );
-                    menu = menu.separator().label("Bundled themes");
+                    let mut menu = menu.label("Bundled themes");
                     for name in &bundled {
-                        menu = menu.item(theme_menu_item(name.clone(), &current_value));
+                        menu = menu.item(theme_menu_item(mode, name.clone(), &present));
                     }
                     if !user.is_empty() {
                         menu = menu.separator().label("User themes");
                         for name in &user {
-                            menu = menu.item(theme_menu_item(name.clone(), &current_value));
+                            menu = menu.item(theme_menu_item(mode, name.clone(), &present));
                         }
                     }
-                    // Real bug caught live: without this, `PopupMenu::render` (`popup_menu.rs:1358-1375`
-                    // in the pinned checkout) applies no `max_h`/`overflow_y_scroll`/scrollbar at all —
-                    // the menu just renders at its full natural height with nothing to reach whatever
-                    // doesn't fit on screen. With "Follow system" + 2 registry defaults + 22 bundled
-                    // themes + section labels (and however many user themes), this list is long enough
-                    // that it needs to actually scroll, unlike the 2-4 item dropdowns elsewhere on this
-                    // page that never needed it.
+                    // Without this, what does not fit on the screen cannot be reached.
                     menu.scrollable(true)
                 })
         }),
     )
-    .description("Pick a specific theme, or follow this OS's light/dark appearance automatically.")
 }
 
-/// One selectable theme entry, shared by the "Bundled themes" and "User themes" sections of
-/// [`theme_field`]'s dropdown.
-fn theme_menu_item(name: SharedString, current_value: &SharedString) -> PopupMenuItem {
-    let checked = &name == current_value;
-    let name_for_click = name.clone();
-    PopupMenuItem::new(name).checked(checked).on_click(move |_, window, cx| {
-        cx.global_mut::<SettingsStore>().set_theme_name(Some(name_for_click.to_string()));
-        apply_theme_preference(Some(&name_for_click), Some(window), cx);
+/// One theme in the menu of [`theme_field`].
+fn theme_menu_item(mode: ThemeMode, name: SharedString, present: &SharedString) -> PopupMenuItem {
+    PopupMenuItem::new(name.clone()).checked(name == *present).on_click(move |_, window, cx| {
+        let store = cx.global_mut::<SettingsStore>();
+        match mode {
+            ThemeMode::Light => store.set_light_theme(Some(name.to_string())),
+            ThemeMode::Dark => store.set_dark_theme(Some(name.to_string())),
+        }
+        apply_theme(Some(window), cx);
     })
+}
+
+/// The names of the themes to choose from, each with whether it is light or dark.
+#[derive(Default)]
+struct Themes {
+    bundled: Vec<(SharedString, ThemeMode)>,
+    user: Vec<(SharedString, ThemeMode)>,
+}
+
+impl Themes {
+    fn of(cx: &App) -> Self {
+        let bundled = &cx.global::<BundledThemeNames>().0;
+        let themes = ThemeRegistry::global(cx).sorted_themes().into_iter().map(|theme| (theme.name.clone(), theme.mode));
+        let (bundled, user) = themes.partition(|(name, _)| bundled.contains(name));
+        Self { bundled, user }
+    }
 }
 
 /// STEP 9 follow-up: opens [`user_themes_dir`] in the OS's default file manager
@@ -2033,9 +2067,16 @@ fn open_themes_folder_item() -> SettingItem {
 /// top-level window at all) — logged in `MISSING_FEATURES.md` instead of shipping a toggle that would
 /// silently do nothing.
 fn appearance_page(this: &SettingsWindow, _entity: Entity<SettingsWindow>, cx: &App) -> SettingPage {
+    // Only what makes a difference now.
+    let modes: &[ThemeMode] = match cx.global::<SettingsStore>().settings().theme_mode {
+        ThemeModeChoice::System => &[ThemeMode::Light, ThemeMode::Dark],
+        ThemeModeChoice::Light => &[ThemeMode::Light],
+        ThemeModeChoice::Dark => &[ThemeMode::Dark],
+    };
     let theme_group = SettingGroup::new()
         .title("Theme")
-        .item(theme_field(cx, this.theme_bundled.clone(), this.theme_user.clone()))
+        .item(theme_mode_field())
+        .items(modes.iter().map(|mode| theme_field(*mode, &this.themes, cx)))
         .item(open_themes_folder_item());
     let messages = SettingItem::new(
         "Messages",
@@ -2415,6 +2456,7 @@ fn ns_level_field(net_bridge: Rc<NetworkBridge>, cx: &App) -> SettingItem {
 #[cfg(test)]
 mod tests {
     use super::{
+        adopt_earlier_theme, apply_theme, theme_for,
         default_label_for_path, delete_identity_copy, file_name_for, identity_details,
         load_themes_from_dir, transmit_mode_from_key, transmit_mode_key, transmit_mode_options,
     };
@@ -2424,11 +2466,11 @@ mod tests {
     use crate::net::{NetworkBridge, QualityPreset, TransmitMode, VoiceOptions};
     use crate::secret_store::MockSecretStore;
     use crate::servers::SavedSecret;
-    use crate::state::{Settings, SettingsStore};
+    use crate::state::{Settings, SettingsStore, ThemeModeChoice};
     use crate::ui::roster::RosterView;
     use gpui::AppContext as _;
     use gpui::SharedString;
-    use gpui_component::ThemeRegistry;
+    use gpui_component::{Theme, ThemeMode, ThemeRegistry};
     use std::path::Path;
     use std::rc::Rc;
 
@@ -2536,6 +2578,84 @@ mod tests {
                 ThemeRegistry::global(cx).themes().len() > themes_before,
                 "the valid theme file should have been loaded into the registry"
             );
+        });
+    }
+
+    /// The bundled themes, and settings that say what `text` says.
+    fn with_themes(text: &str, cx: &mut gpui::App) -> TestThemesDir {
+        let dir = TestThemesDir::new();
+        let path = dir.0.join("settings.toml");
+        std::fs::write(&path, text).unwrap();
+        gpui_component::init(cx);
+        for themes in crate::ui::assets::BUILTIN_THEME_JSONS {
+            ThemeRegistry::global_mut(cx).load_themes_from_str(themes).unwrap();
+        }
+        cx.set_global(SettingsStore::at(path));
+        dir
+    }
+
+    /// The theme shown when the desktop is light, and when it is dark.
+    fn shown(cx: &mut gpui::App) -> [String; 2] {
+        [ThemeMode::Light, ThemeMode::Dark].map(|desktop| {
+            Theme::change(desktop, None, cx);
+            Theme::global(cx).theme_name().to_string()
+        })
+    }
+
+    #[gpui::test]
+    fn each_mode_has_its_theme(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let _dir = with_themes("", cx);
+            let defaults = [ThemeMode::Light, ThemeMode::Dark].map(|mode| theme_for(mode, cx).name.to_string());
+            apply_theme(None, cx);
+            assert_eq!(shown(cx), defaults);
+
+            let store = cx.global_mut::<SettingsStore>();
+            store.set_light_theme(Some("Gruvbox Light".into()));
+            store.set_dark_theme(Some("Kibble".into()));
+            apply_theme(None, cx);
+            assert_eq!(shown(cx), ["Gruvbox Light", "Kibble"]);
+
+            for (mode, only) in [(ThemeModeChoice::Dark, "Kibble"), (ThemeModeChoice::Light, "Gruvbox Light")] {
+                cx.global_mut::<SettingsStore>().set_theme_mode(mode);
+                apply_theme(None, cx);
+                assert_eq!(shown(cx), [only, only]);
+            }
+            // The other way round there is no such theme.
+            cx.global_mut::<SettingsStore>().set_light_theme(Some("Kibble".into()));
+            assert_eq!(theme_for(ThemeMode::Light, cx).name.as_ref(), defaults[0]);
+        });
+    }
+
+    /// The desktop is asked, and not what was shown before.
+    #[gpui::test]
+    fn following_the_system_again_shows_its_mode(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let _dir = with_themes("theme_mode = \"dark\"", cx);
+            apply_theme(None, cx);
+            assert!(Theme::global(cx).is_dark());
+            cx.global_mut::<SettingsStore>().set_theme_mode(ThemeModeChoice::System);
+            apply_theme(None, cx);
+            assert_eq!(Theme::global(cx).mode, ThemeMode::from(cx.window_appearance()));
+            assert!(!Theme::global(cx).is_dark(), "the desktop of the tests is light");
+        });
+    }
+
+    #[gpui::test]
+    fn the_theme_of_earlier_settings_stays(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            for (name, mode) in [("Molokai Dark", ThemeModeChoice::Dark), ("Aurora Light", ThemeModeChoice::Light)] {
+                let _dir = with_themes(&format!("theme_name = \"{name}\""), cx);
+                adopt_earlier_theme(cx);
+                apply_theme(None, cx);
+                assert_eq!(shown(cx), [name, name]);
+                let settings = cx.global::<SettingsStore>().settings();
+                assert_eq!((settings.theme_mode, &settings.theme_name), (mode, &None));
+            }
+            // Its file may come back.
+            let _dir = with_themes("theme_name = \"Gone\"", cx);
+            adopt_earlier_theme(cx);
+            assert_eq!(cx.global::<SettingsStore>().settings().theme_name.as_deref(), Some("Gone"));
         });
     }
 
@@ -2689,12 +2809,12 @@ mod tests {
         assert!(!present(cx).use_keychain_for_servers);
 
         // Another setting changes meanwhile.
-        cx.update(|cx| cx.global_mut::<SettingsStore>().set_theme_name(Some("Matrix".into())));
+        cx.update(|cx| cx.global_mut::<SettingsStore>().set_dark_theme(Some("Matrix".into())));
         setup.calls.answer_all(cx);
 
         assert_eq!(present(cx), setup.on_disk());
         let settings = present(cx);
-        assert!(settings.use_keychain_for_servers && settings.theme_name.as_deref() == Some("Matrix"));
+        assert!(settings.use_keychain_for_servers && settings.dark_theme.as_deref() == Some("Matrix"));
         assert_eq!(settings.favorites.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert!(settings.favorites.iter().all(|f| f.password == SavedSecret::Keychain));
         assert_eq!(setup.secrets.len(), 2);
