@@ -107,7 +107,10 @@ values each, 382 KB, Apache-2.0.
 | Upkeep | ours | alive: 0.9 in August, 0.10 in November 2026, last change on 2026-12-19, after nearly three years without a release. One main author |
 
 So: several heads to choose from by ear in "Try it" (the voice says where it is, one keeps the head with which it is right), and a slider for the size of the head.
-The database has 18 people and two artificial heads; a selection of about five is enough, 0.4 MB each. A file of one's own, measured or computed from photos, can be
+The database has 18 people and two artificial heads; a selection of about five is enough, 0.4 MB each. **Take the files from Zenodo, version 2-2 (record 12092466)**:
+Apache-2.0, checked in five of the people's files. Some older copies elsewhere, as on sofacoustics.org, still name a non-commercial license.
+Nine heads compared: from behind, between 8 and 12 kHz, a voice is from 9 dB weaker to 3 dB louder than from in front, and the delay between the ears goes from 0.70 to
+0.79 ms. So the choice matters. A file of one's own, measured or computed from photos, can be
 allowed later in the format of OpenAL Soft, for which a converter exists. This makes the wrong impression rarer; nobody can promise it disappears.
 
 Not taken up: echoes of a room (they make a voice seem farther outside the head, but harder to understand) and the change of pitch with speed.
