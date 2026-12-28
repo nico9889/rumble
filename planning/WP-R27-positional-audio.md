@@ -66,11 +66,44 @@ tried with Proton itself or with a real game.
   send a position without a context.**
 - The place (0, 0, 0) means "none". A player exactly there is moved by a hair.
 
+**Its method is old, and known to be.** An open issue of a maintainer (mumble-voip/mumble#6597, October 2024) proposes what is modern today: HRTF, that is
+filters measured at the ears of a head, which change the sound as head and ears do for each direction. In April 2026 the same maintainer wrote that it has no
+priority at the moment; a draft of a contributor exists. Older requests (#1933, #2324) were closed in favor of it.
+
+## 2a. A modern method, tried
+
+The owner asked for something more modern than upstream's method (2026-12-28). A prototype outside the repository, Rust without any crate, compared both on the same
+sound. The filters are those that OpenAL Soft carries: made from the SADIE II database of the University of York (subject D1), 1982 directions, 48 kHz, 64
+values each, 382 KB, Apache-2.0.
+
+| Noise from | Upstream, near and far ear | HRTF, near and far ear |
+| --- | --- | --- |
+| the right | 0 and -12 dB at every pitch | -2 and -7 dB for low notes, -2 and -28 dB above 4 kHz |
+| in front | -4 dB at every pitch | -7 dB for low notes, -4 dB above 8 kHz |
+| behind | the same as in front | -6 dB for low notes, **-14 dB above 8 kHz** |
+
+- In front and behind differ, and above and below too. How well one hears it depends on one's own ears: the filters are those of one head, and some people keep
+  confusing front and back. Moving the head or the camera helps.
+- One voice that moves all the time costs 0.3 % of one processor core. The delay added is that of the sound around the head, about one millisecond.
+- **Only for headphones.** From loudspeakers each ear hears both sides, and the filters only color the sound. There a plain shift between left and right is better.
+
+**Ways to have it**
+
+| | For | Against |
+| --- | --- | --- |
+| Own convolution (about 200 lines) with those filters | no dependency, no allocation, the same on every system, tried | the filters are a file of 382 KB in the program, to be named among the licenses |
+| Crate `hrtf` 0.10 (MIT, pure Rust) | ready | brings `rubato`; works in blocks with a Fourier transform; its filters are a separate file from the IRCAM database, whose license is not clear |
+| Steam Audio (`audionimbus`) | also rooms, walls, echoes | large C++ library, to be built for Flatpak and MinGW; what it adds needs the shape of the game's world, which Link does not have |
+| OpenAL Soft | what upstream considers | C++, LGPL, a whole sound system beside `cpal` |
+
+Not taken up: echoes of a room (they make a voice seem farther outside the head, but harder to understand) and the change of pitch with speed.
+
 ## 3. What the user sees
 
 - **Settings, new page "Positional audio":** the switch, off at first (D-4), and below it what is happening: "No game found", "Connected to Minecraft",
   or why it cannot work (no access to shared memory in the Flatpak, mono output). What is told to whom is said beside the switch.
-- **Distances:** full volume up to, quietest from, volume there, and bloom, with upstream's limits and the values of D-6.
+- **"Listening with"**: headphones (at first) or loudspeakers, which chooses the method (section 2a, D-6).
+- **Distances:** full volume up to, quietest from, and volume there, with upstream's limits and the values of D-7. "Bloom" only if upstream's method is taken.
 - **"Try it"**, which needs no game, no server and no switch: a voice walks around the listener once, near and then far, with the present distances. This is how
   the effect can be heard and the distances chosen.
 - While a game is connected, a small mark in the main window says that the position is being sent.
@@ -99,9 +132,10 @@ tried with Proton itself or with a real game.
   - macOS: "not available", until there is a package.
   - A thread of its own reads 50 times a second while the feature is on, and looks for a game once a second while there is none. Nobody reads while it
     is off. The network thread only takes the latest value and never waits for it.
-- `audio/position.rs` (new): the listener, the volumes for both ears and the delay, as pure functions with upstream's formulas. In `render_into` a speaker
-  with a position gets two ramps instead of one, and a short fixed memory for the delay (21 samples). The far ear is delayed, so nothing waits. No allocation,
-  no lock.
+- `audio/position.rs` (new): the listener, direction and distance as pure functions. `audio/head.rs` (new): the filters, read once from the embedded file, the
+  one for a direction mixed from its neighbors, and the convolution. In `render_into` a speaker with a position goes through it instead of being added directly:
+  mixed to one channel, a fixed memory of 136 samples, and each block goes over from the old direction to the new, so that nothing clicks. No allocation, no lock.
+- For loudspeakers: a shift between the sides with constant power, and a little less volume behind.
 - `net/`: position in the packets, context to the server when it changes, empty when the game ends or the feature is turned off, again after a
   reconnection. The bandwidth counts the 14 bytes.
 - A mono device: distance without direction, which is more than upstream does.
@@ -114,7 +148,7 @@ choose. With two rumbles on one server this tries everything but a real game.
 ## 5. Steps
 
 1. WP-L16 in librumble.
-2. `audio/position.rs` and the change in `render_into`, compared with numbers from upstream's formula.
+2. `audio/position.rs`, `audio/head.rs` and the change in `render_into`, compared with the measurements of section 2a.
 3. "Try it" and the settings page. From here on the owner can hear it.
 4. `game_link/` for Linux and Windows, `link_writer`.
 5. Sending, context, the state in the interface.
@@ -138,7 +172,7 @@ under Wine with `link_writer`.
 - **Little use:** few games, and all players need them. This is the main question, D-1.
 - No real game can be tried here. Whether a certain mod works shows only when somebody plays.
 - The units and axes are what the game says. One that does not use metres has wrong distances, with upstream too.
-- With left and right alone one cannot hear whether somebody is in front or behind. That would need a model of the head, which upstream does not have either.
+- The filters of another head do not suit everybody equally well (section 2a). Other sets could be offered later, the file format allows it.
 - The block can be read while the game is writing it, so that a position is mixed from two moments. The next reading corrects it 20 ms later, and the ramps
   hide it. Upstream lives with the same.
 - Upstream and rumble at the same time share the block. When upstream ends it removes it; rumble looks again each second.
@@ -169,14 +203,19 @@ under Wine with `link_writer`.
 
 **D-5. The name in the game.** Upstream also tells the server the *identity*: the name of the character, in some games more. Other users never see it, and
 positions work without it. Only programs of the server's administrators use it, for example to sort players into the channels of their teams.
-1. **(recommended)** rumble does not send it.
+1. **(recommended)** rumble does not send it: the user gains nothing from it and tells more than needed. It can be added when a server needs it.
 2. It is sent, as upstream, and the settings page says so.
 
-**D-6. Voices far away.** Upstream makes everybody silent beyond 15 m.
+**D-6. The method.** Added after the owner's question of 2026-12-28; section 2a.
+1. **(recommended)** HRTF with an own convolution for headphones, a plain shift for loudspeakers. No dependency. The filters of SADIE II are added to the program.
+2. The same through the crate `hrtf`: less code of our own, one more dependency with what it brings, and filters to be found with a clear license.
+3. Upstream's method: the least work, and without front and back.
+
+**D-7. Voices far away.** Upstream makes everybody silent beyond 15 m.
 1. **(recommended)** At first they get quieter down to 20 % and stay audible, so that nobody seems to have vanished. Who wants real distances sets it to 0.
 2. As upstream: silent beyond 15 m. More like the real world, but friends in another place of the game cannot be heard.
 
 ## 9. Not included
 
-Plugins, reading the memory of games, surround sound with more than two channels, a map of the players, walls and echoes, positions for whispers from
+Plugins, reading the memory of games, surround sound with more than two channels, echoes of rooms, change of pitch with speed, a map of the players, walls, positions for whispers from
 another game.
