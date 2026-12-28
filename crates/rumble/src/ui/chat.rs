@@ -77,88 +77,67 @@ pub fn init(cx: &mut App) {
 struct MessageLook {
     border: Hsla,
     code_block_bg: Hsla,
-    /// What the content stands on: the log here, the bubble after [`MessageLook::for_bubble`].
-    background: Hsla,
-    own_bubble_bg: Hsla,
-    own_bubble_fg: Hsla,
-    other_bubble_bg: Hsla,
-    other_bubble_fg: Hsla,
-    /// Secondary text (timestamps, "To #channel" badges, list markers, server notices). Set for the
-    /// log background here; [`MessageLook::for_bubble`] swaps in the variant for the bubble being drawn.
-    muted_fg: Hsla,
-    /// STEP 9.5 (review F10): `muted_fg` and `link` re-derived per bubble surface, because the theme's
-    /// `muted_foreground` is tuned for `background` and drops below 4.5:1 on a bubble (4.35:1 in the
-    /// default light theme, below in 32 of 37 bundled variants).
-    own_muted_fg: Hsla,
-    other_muted_fg: Hsla,
-    own_link: Hsla,
-    other_link: Hsla,
-    /// Bugfix (queued mid-STEP-8.1, user-reported): a `<a href>` link's text rendered with no visual
-    /// distinction from plain text at all — `Inline::Link`'s inner runs went through `text_run_for` the
-    /// same as any other text, which only ever applies bold/italic/color/strikethrough/code *from the
-    /// HTML itself*, nothing marking "this is a link". `render_inline_flow` now colors link text with
-    /// this token and underlines it (see that function's `Inline::Link` arm).
-    link: Hsla,
-    /// One's own name on the log.
-    own_name: Hsla,
-    /// What a private message stands on in the text layout, and the colours of [`MessageLook::for_private`] on it.
-    private_bg: Hsla,
-    private_fg: Hsla,
-    private_muted_fg: Hsla,
-    private_link: Hsla,
-    private_own_name: Hsla,
+    /// What the content being drawn stands on: the log here, another one after [`MessageLook::on`].
+    surface: Surface,
+    own_bubble: Surface,
+    other_bubble: Surface,
+    private_bubble: Surface,
+    /// A private message in the text layout.
+    private_line: Surface,
     is_dark: bool,
     /// The longest side an image is drawn at, in pixels. It opens at full size on a click.
     max_image_size: f32,
 }
 
+/// A background for messages, with the theme's colours made readable on it: most themes choose theirs only for the window
+/// (STEP 9.5, reviews F09-F11).
+#[derive(Clone, Copy)]
+struct Surface {
+    background: Hsla,
+    foreground: Hsla,
+    /// Timestamps, channels, list markers and notices.
+    muted: Hsla,
+    /// Links, which are underlined too.
+    link: Hsla,
+    /// One's own name in the text layout.
+    own_name: Hsla,
+    /// Behind selected text.
+    selection: Hsla,
+}
+
+impl Surface {
+    fn new(background: Hsla, theme: &gpui_component::Theme) -> Self {
+        let readable = |color| colors::readable_on(color, background, colors::TEXT);
+        let foreground = colors::readable_on(theme.foreground, background, colors::SELECTABLE_TEXT);
+        Self {
+            background,
+            foreground,
+            selection: colors::selection(theme.selection, background, foreground),
+            muted: readable(theme.muted_foreground),
+            link: readable(theme.link),
+            own_name: readable(theme.primary),
+        }
+    }
+}
+
 impl MessageLook {
     fn new(theme: &gpui_component::Theme, max_image_size: f32) -> Self {
-        // STEP 9.5 (review F09-F11): own and other bubbles used to be `accent` and `muted`, the same colour
-        // in both default themes. The own bubble is now `muted` moved toward `primary` until it is visibly
-        // different, and every text colour on a bubble is checked against that bubble (`ui::colors`).
-        let background = theme.background;
-        let other_bubble_bg = colors::over(theme.muted, background);
-        let own_bubble_bg = colors::distinct_surface(other_bubble_bg, theme.primary);
-        let private_bg = colors::distinct_surface(background, theme.secondary);
+        let bubbles = colors::Bubbles::new(theme);
         Self {
             border: theme.border,
             code_block_bg: theme.muted,
-            background,
-            own_bubble_bg,
-            own_bubble_fg: colors::readable_on(theme.foreground, own_bubble_bg, colors::TEXT),
-            other_bubble_bg,
-            other_bubble_fg: colors::readable_on(theme.foreground, other_bubble_bg, colors::TEXT),
-            muted_fg: colors::readable_on(theme.muted_foreground, background, colors::TEXT),
-            own_muted_fg: colors::readable_on(theme.muted_foreground, own_bubble_bg, colors::TEXT),
-            other_muted_fg: colors::readable_on(theme.muted_foreground, other_bubble_bg, colors::TEXT),
-            link: colors::readable_on(theme.link, background, colors::TEXT),
-            own_link: colors::readable_on(theme.link, own_bubble_bg, colors::TEXT),
-            other_link: colors::readable_on(theme.link, other_bubble_bg, colors::TEXT),
-            own_name: colors::readable_on(theme.primary, background, colors::TEXT),
-            private_bg,
-            private_fg: colors::readable_on(theme.foreground, private_bg, colors::TEXT),
-            private_muted_fg: colors::readable_on(theme.muted_foreground, private_bg, colors::TEXT),
-            private_link: colors::readable_on(theme.link, private_bg, colors::TEXT),
-            private_own_name: colors::readable_on(theme.primary, private_bg, colors::TEXT),
+            surface: Surface::new(theme.background, theme),
+            own_bubble: Surface::new(bubbles.own, theme),
+            other_bubble: Surface::new(bubbles.other, theme),
+            private_bubble: Surface::new(bubbles.private, theme),
+            private_line: Surface::new(colors::distinct_surface(theme.background, theme.secondary), theme),
             is_dark: theme.is_dark(),
             max_image_size,
         }
     }
 
-    /// The colours to draw inside one bubble: secondary text and links checked against that bubble.
-    fn for_bubble(self, own: bool) -> Self {
-        let (muted_fg, link, background) = if own {
-            (self.own_muted_fg, self.own_link, self.own_bubble_bg)
-        } else {
-            (self.other_muted_fg, self.other_link, self.other_bubble_bg)
-        };
-        Self { muted_fg, link, background, ..self }
-    }
-
-    /// The colours to draw a private message in the text layout.
-    fn for_private(self) -> Self {
-        Self { muted_fg: self.private_muted_fg, link: self.private_link, own_name: self.private_own_name, background: self.private_bg, ..self }
+    fn on(self, surface: Surface) -> Self {
+        Self { surface, ..self }
     }
 }
 
@@ -174,7 +153,7 @@ struct FlowLook {
 
 impl From<MessageLook> for FlowLook {
     fn from(look: MessageLook) -> Self {
-        Self { link: look.link, background: look.background, border: look.border, max_image_size: look.max_image_size }
+        Self { link: look.surface.link, background: look.surface.background, border: look.border, max_image_size: look.max_image_size }
     }
 }
 
@@ -506,6 +485,7 @@ struct SelectableTextRow {
     click_hrefs: Rc<Vec<String>>,
     row_id: u64,
     selection: SelectionState,
+    selection_color: Hsla,
 }
 
 impl SelectableTextRow {
@@ -516,6 +496,7 @@ impl SelectableTextRow {
         click_ranges: Vec<Range<usize>>,
         click_hrefs: Vec<String>,
         selection: SelectionState,
+        selection_color: Hsla,
     ) -> Self {
         let text = text.into();
         let styled_text = StyledText::new(text.clone()).with_runs(runs);
@@ -527,6 +508,7 @@ impl SelectableTextRow {
             click_hrefs: Rc::new(click_hrefs),
             row_id,
             selection,
+            selection_color,
         }
     }
 
@@ -582,11 +564,11 @@ impl Element for SelectableTextRow {
         cx: &mut App,
     ) {
         let text_layout = self.styled_text.layout().clone();
-        self.styled_text.paint(global_id, None, bounds, &mut (), &mut (), window, cx);
-
+        // Below the text: in many themes the colour of a selection hides what is under it.
         if let Some(range) = self.selection.range_in(self.row_id, &self.text) {
-            paint_selection_highlight(&range, &text_layout, &bounds, window, cx);
+            paint_selection_highlight(&range, &text_layout, &bounds, self.selection_color, window);
         }
+        self.styled_text.paint(global_id, None, bounds, &mut (), &mut (), window, cx);
         self.selection.row_drawn(DrawnRow { row: self.row_id, text: self.text.clone(), layout: text_layout.clone(), bounds });
 
         if self.selection.is_dragging() {
@@ -626,11 +608,10 @@ impl Element for SelectableTextRow {
 /// `Inline::paint_selection` (`text/inline.rs`, MIT-licensed, read directly from the vendored dependency
 /// source; not reachable from outside that crate). A single-line selection collapses to just the first
 /// quad, `start`/`end` sharing one line.
-fn paint_selection_highlight(range: &Range<usize>, text_layout: &TextLayout, bounds: &Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+fn paint_selection_highlight(range: &Range<usize>, text_layout: &TextLayout, bounds: &Bounds<Pixels>, color: Hsla, window: &mut Window) {
     let Some(start_position) = text_layout.position_for_index(range.start) else { return };
     let Some(end_position) = text_layout.position_for_index(range.end) else { return };
     let line_height = text_layout.line_height();
-    let color = cx.theme().selection;
 
     if start_position.y == end_position.y {
         window.paint_quad(quad(
@@ -1141,20 +1122,22 @@ impl ChatView {
         let Some(message) = self.log.get(id) else { return div().into_any_element() };
         let mut rows = Rows::new(id, &self.selection, &mut self.images);
         let row = div().w_full();
+        let previous = id.checked_sub(1).and_then(|id| self.log.get(id)).filter(|previous| message.continues(previous));
+        let place = GroupPlace {
+            is_first: previous.is_none(),
+            is_last: !self.log.get(id + 1).is_some_and(|next| next.continues(message)),
+            has_new_time: previous.is_none_or(|previous| format_timestamp(previous.timestamp) != format_timestamp(message.timestamp)),
+        };
+        // The space is before a message and not after it: its height must not change when the next one comes.
         match self.layout {
-            // The space to the next message, which also ends the log.
-            ChatLayout::Bubbles => row.pb_2().child(render_message(message, &mut rows, base_style, look, &self.roster, cx)),
-            ChatLayout::Text if message.is_system => row.pt_1().px_1().child(render_system_message(message, &mut rows, base_style, look)),
-            ChatLayout::Text => {
-                let previous = id.checked_sub(1).and_then(|id| self.log.get(id)).filter(|previous| message.continues(previous));
-                let place = GroupPlace {
-                    is_first: previous.is_none(),
-                    is_last: !self.log.get(id + 1).is_some_and(|next| next.continues(message)),
-                    has_new_time: previous.is_none_or(|previous| format_timestamp(previous.timestamp) != format_timestamp(message.timestamp)),
-                };
-                // Before a group and not after it: the height of a message must not change when the next one comes.
-                row.when(place.is_first, |row| row.pt_1()).child(render_text_message(message, place, &mut rows, base_style, line_height, look, &self.roster, cx))
+            ChatLayout::Bubbles => {
+                let row = if place.is_first { row.pt_2() } else { row.pt_0p5() };
+                row.child(render_message(message, place, &mut rows, base_style, look, &self.roster, cx))
             }
+            ChatLayout::Text if message.is_system => row.pt_1().px_1().child(render_system_message(message, &mut rows, base_style, look)),
+            ChatLayout::Text => row
+                .when(place.is_first, |row| row.pt_1())
+                .child(render_text_message(message, place, &mut rows, base_style, line_height, look, &self.roster, cx)),
         }
         .into_any_element()
     }
@@ -1306,7 +1289,10 @@ impl Render for ChatView {
                                     }))
                                 }
                             })
-                            .child(messages.size_full().pt_2().px_2().when(layout == ChatLayout::Text, |list| list.pb_1()))
+                            .child(messages.size_full().px_2().map(|list| match layout {
+                                ChatLayout::Bubbles => list.pb_2(),
+                                ChatLayout::Text => list.pt_2().pb_1(),
+                            }))
                             // After the list, so that it finds it laid out.
                             .child(
                                 canvas(
@@ -1534,17 +1520,15 @@ fn render_text_message(
 ) -> AnyElement {
     let id = rows.message;
     let is_private = message.scope == MessageScope::Private;
-    let look = if is_private { look.for_private() } else { look };
+    let look = if is_private { look.on(look.private_line) } else { look };
     let mut style = base_style.clone();
-    if is_private {
-        style.color = look.private_fg;
-    }
+    style.color = look.surface.foreground;
     let sender_color = if message.own {
-        look.own_name
+        look.surface.own_name
     } else {
-        colors::username_color(message.sender_name.as_deref().unwrap_or("Server"), look.background, look.is_dark)
+        colors::username_color(message.sender_name.as_deref().unwrap_or("Server"), look.surface.background, look.is_dark)
     };
-    let MessageHead { sender, channel } = message_head(message, id, sender_color, look.muted_fg, roster_entity, roster_entity.read(cx).roster());
+    let MessageHead { sender, channel } = message_head(message, id, sender_color, look.surface.muted, roster_entity, roster_entity.read(cx).roster());
     // The small texts stand beside the first line of the message.
     let beside_first_line = || h_flex().flex_none().h(line_height).items_center();
     h_flex()
@@ -1554,7 +1538,7 @@ fn render_text_message(
         .px_1()
         .py(px(1.))
         .when(is_private, |row| {
-            row.bg(look.background).when(place.is_first, |row| row.rounded_t_md()).when(place.is_last, |row| row.rounded_b_md())
+            row.bg(look.surface.background).when(place.is_first, |row| row.rounded_t_md()).when(place.is_last, |row| row.rounded_b_md())
         })
         .debug_selector(move || format!("chat-text-{id}"))
         .on_mouse_down(MouseButton::Right, cx.listener(move |view, _event, _window, _cx| view.record_right_clicked_message(id)))
@@ -1563,7 +1547,7 @@ fn render_text_message(
             beside_first_line()
                 .when(!place.has_new_time, |time| time.invisible())
                 .text_xs()
-                .text_color(look.muted_fg)
+                .text_color(look.surface.muted)
                 .child(format_timestamp(message.timestamp)),
         )
         .child(div().when(!place.is_first, |name| name.invisible()).flex_none().max_w(relative(0.3)).truncate().child(sender))
@@ -1588,8 +1572,11 @@ fn render_text_message(
 /// The bubble is in a full-width `h_flex` (own messages at the end, others at the start) and not a direct child of the
 /// row: in a column it would be stretched to the full width, here it is as wide as its content, up to `max_w`. `w_full()`
 /// on the header row inside keeps the time at the bubble's right edge.
+///
+/// Only the first message of a group has the header. A later one shows its time beside the text if it is another one.
 fn render_message(
     message: &ChatMessage,
+    place: GroupPlace,
     rows: &mut Rows,
     base_style: &TextStyle,
     look: MessageLook,
@@ -1611,16 +1598,22 @@ fn render_message(
     }
 
     let sender = message.sender_name.as_deref().unwrap_or("Server");
-    let (bg, fg) = if message.own { (look.own_bubble_bg, look.own_bubble_fg) } else { (look.other_bubble_bg, look.other_bubble_fg) };
-    let look = look.for_bubble(message.own);
+    let look = look.on(match message.scope {
+        MessageScope::Private => look.private_bubble,
+        _ if message.own => look.own_bubble,
+        _ => look.other_bubble,
+    });
+    let Surface { background: bg, foreground: fg, .. } = look.surface;
+    let mut style = base_style.clone();
+    style.color = fg;
     // Sender name color (STEP 5.2): a deterministic hash→hue for *other* users' names, an intentional
     // deviation from the reference client (which has no such algorithm at all — verified by searching
     // `Log.cpp`/the bundled `.qss` themes; see this STEP's summary). Left off the local user's own
     // messages, whose bubble has its own tint and uses the bubble's text colour instead. STEP 9.5 (F11):
     // the hue is kept but its lightness is clamped to 4.5:1 against the bubble (`ui::colors`).
-    let sender_color = if message.own { fg } else { colors::username_color(sender, look.other_bubble_bg, look.is_dark) };
+    let sender_color = if message.own { fg } else { colors::username_color(sender, bg, look.is_dark) };
 
-    let MessageHead { sender: sender_name_el, channel: channel_badge } = message_head(message, id, sender_color, look.muted_fg, roster_entity, roster);
+    let MessageHead { sender: sender_name_el, channel: channel_badge } = message_head(message, id, sender_color, look.surface.muted, roster_entity, roster);
 
     let whole_header = SharedString::from(format!("{}, {}", sender_and_channel(message, roster), format_date_and_time(message.timestamp)));
 
@@ -1632,6 +1625,13 @@ fn render_message(
     // doc), so a right-click here just records this message's id (not its formatted clipboard
     // text — see `ChatView::format_message_for_clipboard`'s doc for why that's built lazily, only for
     // whichever single message actually gets right-clicked) for the container's single menu to use.
+    let time = div()
+        .debug_selector(move || format!("chat-time-{id}"))
+        .flex_none()
+        .text_xs()
+        .text_color(look.surface.muted)
+        .child(format_timestamp(message.timestamp));
+    let body = render_document(rows, &message.document, &style, look);
     let bubble = div()
         // Explicit user decision, replacing the earlier fixed `px(560.0)`: the cap is relative to the
         // chat panel's own width (up to 50%, never a fixed pixel value) so it scales with the panel
@@ -1649,7 +1649,7 @@ fn render_message(
         // told apart by an actual computed layout, not by reading source.
         .debug_selector(move || format!("chat-bubble-{id}"))
         .on_mouse_down(MouseButton::Right, cx.listener(move |view, _event, _window, _cx| view.record_right_clicked_message(id)))
-        .child(
+        .child(if place.is_first {
             v_flex()
                 .w_full()
                 .gap_1()
@@ -1663,10 +1663,12 @@ fn render_message(
                         // What a narrow bubble cuts off, and the day.
                         .tooltip(move |window, cx| Tooltip::new(whole_header.clone()).build(window, cx))
                         .child(h_flex().min_w_0().gap_1().items_center().child(sender_name_el).children(channel_badge))
-                        .child(div().debug_selector(move || format!("chat-time-{id}")).flex_none().text_xs().text_color(look.muted_fg).child(format_timestamp(message.timestamp))),
+                        .child(time),
                 )
-                .child(render_document(rows, &message.document, base_style, look)),
-        );
+                .child(body)
+        } else {
+            h_flex().w_full().items_end().gap_2().child(div().min_w_0().child(body)).when(place.has_new_time, |row| row.child(time))
+        });
 
     h_flex()
         .w_full()
@@ -1688,13 +1690,13 @@ fn render_system_message(
     look: MessageLook,
 ) -> AnyElement {
     let mut muted_style = base_style.clone();
-    muted_style.color = look.muted_fg;
+    muted_style.color = look.surface.muted;
 
     h_flex()
         .w_full()
         .gap_1p5()
         .text_xs()
-        .text_color(look.muted_fg)
+        .text_color(look.surface.muted)
         .child(format_timestamp(message.timestamp))
         // STEP 9.5 (review F13): no "Server:" label any more. Almost every notice is the client's own
         // (connection errors, voice/UDP state, permission denials, roster activity); the muted inline
@@ -1714,12 +1716,14 @@ struct Rows<'a> {
     /// The number of the next row.
     next: u32,
     selection: &'a SelectionState,
+    /// The background of what is selected in them.
+    selection_color: Hsla,
     images: &'a mut DecodedImages,
 }
 
 impl<'a> Rows<'a> {
     fn new(message: u32, selection: &'a SelectionState, images: &'a mut DecodedImages) -> Self {
-        Self { message, next: 0, selection, images }
+        Self { message, next: 0, selection, selection_color: Hsla::default(), images }
     }
 
     /// The id of the next row, see [`row_id`].
@@ -1769,6 +1773,7 @@ fn selectable_rows(document: &Document) -> Vec<(u32, String)> {
 }
 
 fn render_document(rows: &mut Rows, document: &Document, base_style: &TextStyle, look: MessageLook) -> AnyElement {
+    rows.selection_color = look.surface.selection;
     v_flex()
         .gap_1()
         .children(document.0.iter().map(|block| render_block(rows, block, base_style, look)))
@@ -1818,7 +1823,7 @@ fn render_block(rows: &mut Rows, block: &Block, base_style: &TextStyle, look: Me
                 .rounded_md()
                 .p_1()
                 .children(code.split('\n').map(|line| {
-                    SelectableTextRow::new(rows.next_id(), line.to_string(), vec![style.to_run(line.len())], Vec::new(), Vec::new(), rows.selection.clone())
+                    SelectableTextRow::new(rows.next_id(), line.to_string(), vec![style.to_run(line.len())], Vec::new(), Vec::new(), rows.selection.clone(), rows.selection_color)
                 }))
                 .into_any_element()
         }
@@ -1859,7 +1864,7 @@ fn render_list(rows: &mut Rows, list: &List, base_style: &TextStyle, look: Messa
                     h_flex()
                         .gap_1()
                         .items_start()
-                        .child(div().min_w(px(20.0)).text_color(look.muted_fg).child(marker))
+                        .child(div().min_w(px(20.0)).text_color(look.surface.muted).child(marker))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -1975,7 +1980,7 @@ fn render_text_row(rows: &mut Rows, inlines: &[&Inline], base_style: &TextStyle,
             }
         }
     }
-    SelectableTextRow::new(rows.next_id(), row_text(inlines), runs, click_ranges, click_hrefs, rows.selection.clone())
+    SelectableTextRow::new(rows.next_id(), row_text(inlines), runs, click_ranges, click_hrefs, rows.selection.clone(), rows.selection_color)
 }
 
 /// The text style of message content.
@@ -2334,6 +2339,11 @@ mod tests {
         // Cap is `max_w_1_2()` — 50% of the chat panel, not a fixed pixel value (explicit user decision).
         assert!(w_long <= w_panel / 2. + px(1.), "long bubble ({w_long:?}) should be capped at 50% of the panel ({w_panel:?}), not overflow it");
         assert!(w_long >= w_panel / 2. - px(60.), "long bubble ({w_long:?}) should expand up to the cap to wrap, not stay narrow");
+
+        // They are a group, whose first message has the header.
+        assert!(cx.debug_bounds("chat-header-0").is_some() && cx.debug_bounds("chat-header-1").is_none());
+        let bubble = |cx: &mut gpui::VisualTestContext, selector| cx.debug_bounds(selector).expect("the bubble is drawn");
+        assert_eq!(bubble(cx, "chat-bubble-1").top(), bubble(cx, "chat-bubble-0").bottom() + px(2.));
 
         // The other layout takes effect on the messages that are there.
         cx.update(|_, cx| {

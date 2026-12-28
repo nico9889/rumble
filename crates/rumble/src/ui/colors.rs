@@ -20,6 +20,9 @@ use crate::chat::model::Rgb;
 pub const TEXT: f32 = 4.5;
 /// WCAG 2.x minimum for user-interface components and graphical objects (1.4.11).
 pub const NON_TEXT: f32 = 3.0;
+/// For the text of messages: so much that a selection behind it can be [`DISTINCT_SURFACE`] and leave it readable, with some room for the
+/// steps of [`selection`].
+pub const SELECTABLE_TEXT: f32 = TEXT * DISTINCT_SURFACE + 0.3;
 /// How far apart your own chat bubble and other people's must be. WCAG has no rule for this (alignment
 /// and the name already tell them apart); 1.3:1 is visibly a different shade in every bundled theme.
 pub const DISTINCT_SURFACE: f32 = 1.3;
@@ -115,6 +118,35 @@ pub fn distinct_surface(base: Hsla, toward: Hsla) -> Hsla {
         .map(|step| mix(base, target, step as f32 / 50.0))
         .find(|&c| contrast_ratio(c, base) >= DISTINCT_SURFACE)
         .unwrap_or(target)
+}
+
+/// What stands behind selected text on `surface`: the theme's `selection`, changed as far as needed for `text` to be readable
+/// on it and for it to be seen at all.
+pub fn selection(selection: Hsla, surface: Hsla, text: Hsla) -> Hsla {
+    let selection = over(selection, surface);
+    // Away from the text there is always room if there is none toward it.
+    let away = if relative_luminance(text) > relative_luminance(surface) { black() } else { white() };
+    let steps = |from, to| (0..=100).map(move |step| mix(from, to, step as f32 / 100.0));
+    let candidates = steps(selection, surface).chain([distinct_surface(surface, selection)]).chain(steps(selection, away));
+    // There is one if the text is `SELECTABLE_TEXT` on the surface.
+    candidates.chain(steps(surface, text)).find(|&color| contrast_ratio(color, surface) >= DISTINCT_SURFACE && contrast_ratio(color, text) >= TEXT).unwrap_or(selection)
+}
+
+/// The backgrounds of the chat bubbles, each visibly different from the two others.
+pub struct Bubbles {
+    pub other: Hsla,
+    pub own: Hsla,
+    /// A private message, sent or received.
+    pub private: Hsla,
+}
+
+impl Bubbles {
+    pub fn new(theme: &gpui_component::Theme) -> Self {
+        let other = over(theme.muted, theme.background);
+        let own = distinct_surface(other, theme.primary);
+        // One step further, toward a colour of its own.
+        Self { other, own, private: distinct_surface(own, theme.info) }
+    }
 }
 
 /// A user name colour (F11): a stable hue from the name, readable (at least [`TEXT`]) on `bubble`.
@@ -274,14 +306,21 @@ mod tests {
                 let theme = cx.theme().clone();
                 let name = &config.name;
                 let background = theme.background;
-                let other = over(theme.muted, background);
-                let own = distinct_surface(other, theme.primary);
-                assert!(contrast_ratio(own, other) >= DISTINCT_SURFACE, "{name}: bubbles");
-                for bubble in [own, other] {
+                let Bubbles { other, own, private } = Bubbles::new(&theme);
+                for (one, another) in [(own, other), (private, own), (private, other)] {
+                    assert!(contrast_ratio(one, another) >= DISTINCT_SURFACE, "{name}: bubbles {:.2}", contrast_ratio(one, another));
+                }
+                for bubble in [own, other, private] {
                     for token in [theme.foreground, theme.muted_foreground, theme.link] {
                         let c = readable_on(token, bubble, TEXT);
                         assert!(contrast_ratio(c, bubble) >= TEXT, "{name}: text on bubble {:.2}", contrast_ratio(c, bubble));
                     }
+                }
+                for surface in [background, own, other, private, distinct_surface(background, theme.secondary)] {
+                    let text = readable_on(theme.foreground, surface, SELECTABLE_TEXT);
+                    let selected = selection(theme.selection, surface, text);
+                    let (seen, read) = (contrast_ratio(selected, surface), contrast_ratio(selected, text));
+                    assert!(seen >= DISTINCT_SURFACE && read >= TEXT, "{name}: selection {seen:.2}, text on it {read:.2}");
                 }
                 for n in 0..360 {
                     let c = username_color(&format!("u{n}"), other, theme.is_dark());
