@@ -96,6 +96,20 @@ values each, 382 KB, Apache-2.0.
 | Steam Audio (`audionimbus`) | also rooms, walls, echoes | large C++ library, to be built for Flatpak and MinGW; what it adds needs the shape of the game's world, which Link does not have |
 | OpenAL Soft | what upstream considers | C++, LGPL, a whole sound system beside `cpal` |
 
+**Fitting it to the listener** (owner's question of 2026-12-28):
+
+| | Own convolution | Crate `hrtf` |
+| --- | --- | --- |
+| Filters of another head | yes | yes, `HrirSphere` reads any file in its own format |
+| Size of the head, that is the delay between the ears | yes: the delay is stored apart from the filter and can be scaled | no: the delay is part of the filter. Each filter could be changed before, by hand |
+| Between two measured directions | delay and filter are mixed separately | two filters with different delays are mixed, which weakens some pitches |
+| Loudspeakers | another method beside it | the same, the crate has none |
+| Upkeep | ours | alive: 0.9 in August, 0.10 in November 2026, last change on 2026-12-19, after nearly three years without a release. One main author |
+
+So: several heads to choose from by ear in "Try it" (the voice says where it is, one keeps the head with which it is right), and a slider for the size of the head.
+The database has 18 people and two artificial heads; a selection of about five is enough, 0.4 MB each. A file of one's own, measured or computed from photos, can be
+allowed later in the format of OpenAL Soft, for which a converter exists. This makes the wrong impression rarer; nobody can promise it disappears.
+
 Not taken up: echoes of a room (they make a voice seem farther outside the head, but harder to understand) and the change of pitch with speed.
 
 ## 3. What the user sees
@@ -164,7 +178,7 @@ under Wine with `link_writer`.
 - Off: nothing is read, nothing is sent.
 - On, with a game connected: users with the same context get the position with each word. The server gets it too, and the context, in which
   games write things like the address of the game server or the map.
-- The name in the game: D-5.
+- The name in the game goes to the server, as with upstream (D-5). Other users do not get it.
 - A server can suggest positional audio to its users. rumble goes on ignoring that.
 
 ## 7. Risks
@@ -201,13 +215,14 @@ under Wine with `link_writer`.
 1. **(recommended)** One: "Positional audio", off at first. Who turns it on hears the others from their place and is heard from one's own.
 2. Two: hearing, and besides it "Send my position". One can hear without being located. The context goes to the server in both cases.
 
-**D-5. The name in the game.** Upstream also tells the server the *identity*: the name of the character, in some games more. Other users never see it, and
+**D-5. The name in the game: decided on 2026-12-28, option 2** (parity with upstream). Upstream also tells the server the *identity*: the name of the character, in some games more. Other users never see it, and
 positions work without it. Only programs of the server's administrators use it, for example to sort players into the channels of their teams.
-1. **(recommended)** rumble does not send it: the user gains nothing from it and tells more than needed. It can be added when a server needs it.
-2. It is sent, as upstream, and the settings page says so.
+1. rumble does not send it: the user gains nothing from it and tells more than needed. It can be added when a server needs it.
+2. **(chosen)** It is sent, as upstream, and the settings page says so.
 
 **D-6. The method.** Added after the owner's question of 2026-12-28; section 2a.
-1. **(recommended)** HRTF with an own convolution for headphones, a plain shift for loudspeakers. No dependency. The filters of SADIE II are added to the program.
+1. **(recommended)** HRTF with an own convolution for headphones, with a choice of heads and the size of the head, and a plain shift for loudspeakers. No
+   dependency. Filters of SADIE II are added to the program.
 2. The same through the crate `hrtf`: less code of our own, one more dependency with what it brings, and filters to be found with a clear license.
 3. Upstream's method: the least work, and without front and back.
 
