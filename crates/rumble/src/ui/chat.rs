@@ -101,6 +101,12 @@ struct MessageLook {
     link: Hsla,
     /// One's own name on the log.
     own_name: Hsla,
+    /// What a private message stands on in the text layout, and the colours of [`MessageLook::for_private`] on it.
+    private_bg: Hsla,
+    private_fg: Hsla,
+    private_muted_fg: Hsla,
+    private_link: Hsla,
+    private_own_name: Hsla,
     is_dark: bool,
     /// The longest side an image is drawn at, in pixels. It opens at full size on a click.
     max_image_size: f32,
@@ -114,6 +120,7 @@ impl MessageLook {
         let background = theme.background;
         let other_bubble_bg = colors::over(theme.muted, background);
         let own_bubble_bg = colors::distinct_surface(other_bubble_bg, theme.primary);
+        let private_bg = colors::distinct_surface(background, theme.secondary);
         Self {
             border: theme.border,
             code_block_bg: theme.muted,
@@ -129,6 +136,11 @@ impl MessageLook {
             own_link: colors::readable_on(theme.link, own_bubble_bg, colors::TEXT),
             other_link: colors::readable_on(theme.link, other_bubble_bg, colors::TEXT),
             own_name: colors::readable_on(theme.primary, background, colors::TEXT),
+            private_bg,
+            private_fg: colors::readable_on(theme.foreground, private_bg, colors::TEXT),
+            private_muted_fg: colors::readable_on(theme.muted_foreground, private_bg, colors::TEXT),
+            private_link: colors::readable_on(theme.link, private_bg, colors::TEXT),
+            private_own_name: colors::readable_on(theme.primary, private_bg, colors::TEXT),
             is_dark: theme.is_dark(),
             max_image_size,
         }
@@ -142,6 +154,11 @@ impl MessageLook {
             (self.other_muted_fg, self.other_link, self.other_bubble_bg)
         };
         Self { muted_fg, link, background, ..self }
+    }
+
+    /// The colours to draw a private message in the text layout.
+    fn for_private(self) -> Self {
+        Self { muted_fg: self.private_muted_fg, link: self.private_link, own_name: self.private_own_name, background: self.private_bg, ..self }
     }
 }
 
@@ -187,6 +204,47 @@ fn message_of_row(row: u64) -> u32 {
 #[derive(Clone, Default)]
 struct SelectionState(Rc<RefCell<SelectionInner>>);
 
+/// What a press selects, by the number of clicks: as in text editors, two take a word and three the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Grain {
+    #[default]
+    Character,
+    Word,
+    Row,
+}
+
+impl Grain {
+    fn of_clicks(count: usize) -> Self {
+        match count {
+            0 | 1 => Self::Character,
+            2 => Self::Word,
+            _ => Self::Row,
+        }
+    }
+}
+
+/// The word at `offset`, or the one character there that belongs to none. Names of files, models and channels, numbers and
+/// addresses are one word, without the punctuation of the sentence around them.
+fn word_around(text: &str, offset: usize) -> Range<usize> {
+    let joins = |c: char| matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '#' | '~' | '+' | '%' | '=' | '&' | '?');
+    let in_word = |c: char| c.is_alphanumeric() || joins(c);
+    let (before, after) = text.split_at(offset);
+    let start = before.trim_end_matches(in_word).len();
+    let end = text.len() - after.trim_start_matches(in_word).len();
+    let around = |c: char| matches!(c, '.' | ':' | '-' | '?' | '=' | '&' | '+' | '%');
+    let word = &text[start..end];
+    let start = start + (word.len() - word.trim_start_matches(around).len());
+    let end = start + text[start..end].trim_end_matches(around).len();
+    if (start..=end).contains(&offset) && start < end {
+        return start..end;
+    }
+    match (after.chars().next(), before.chars().next_back()) {
+        (Some(c), _) => offset..offset + c.len_utf8(),
+        (None, Some(c)) => offset - c.len_utf8()..offset,
+        (None, None) => offset..offset,
+    }
+}
+
 #[derive(Default)]
 struct SelectionInner {
     dragging: bool,
@@ -197,6 +255,10 @@ struct SelectionInner {
     anchor: Option<TextPosition>,
     /// Where it is now. `None` until the pointer has moved far enough to be a drag.
     head: Option<TextPosition>,
+    /// What the selection grows by.
+    grain: Grain,
+    /// The word or the row that the drag began with. The selection never gets smaller than it.
+    origin: Option<(TextPosition, TextPosition)>,
     /// Everything is selected, also what is added later. Beginning a drag ends it.
     select_all: bool,
     /// The rows on screen, from top to bottom.
@@ -231,13 +293,28 @@ impl DrawnRow {
 const SELECTION_DRAG_TOLERANCE: Pixels = px(3.0);
 
 impl SelectionInner {
-    /// The place nearest to `position`: between two rows, the start of the lower one.
-    fn place_at(&self, position: Point<Pixels>) -> Option<TextPosition> {
+    /// The row nearest to `position` and the offset in it: between two rows, the start of the lower one.
+    fn row_at(&self, position: Point<Pixels>) -> Option<(&DrawnRow, usize)> {
         match self.drawn.iter().find(|row| position.y < row.bounds.bottom()) {
-            Some(row) if position.y < row.bounds.top() => Some(TextPosition { row: row.row, offset: 0 }),
-            Some(row) => Some(TextPosition { row: row.row, offset: row.offset_at(position) }),
-            None => self.drawn.last().map(|row| TextPosition { row: row.row, offset: row.text.len() }),
+            Some(row) if position.y < row.bounds.top() => Some((row, 0)),
+            Some(row) => Some((row, row.offset_at(position))),
+            None => self.drawn.last().map(|row| (row, row.text.len())),
         }
+    }
+
+    fn place_at(&self, position: Point<Pixels>) -> Option<TextPosition> {
+        self.row_at(position).map(|(row, offset)| TextPosition { row: row.row, offset })
+    }
+
+    /// Both ends of the word or row at `position`, or the one place there if characters are selected.
+    fn grain_at(&self, position: Point<Pixels>) -> Option<(TextPosition, TextPosition)> {
+        let (row, offset) = self.row_at(position)?;
+        let range = match self.grain {
+            Grain::Character => offset..offset,
+            Grain::Word => word_around(&row.text, offset),
+            Grain::Row => 0..row.text.len(),
+        };
+        Some((TextPosition { row: row.row, offset: range.start }, TextPosition { row: row.row, offset: range.end }))
     }
 
     /// The two ends in reading order, unless everything is selected.
@@ -253,14 +330,22 @@ impl SelectionState {
         self.0.borrow_mut().drawn.clear();
     }
 
-    fn start(&self, position: Point<Pixels>) {
+    /// The mouse button went down, for the `clicks`th time in quick succession.
+    fn start(&self, position: Point<Pixels>, clicks: usize) {
         let mut inner = self.0.borrow_mut();
         inner.dragging = true;
         inner.select_all = false;
         inner.pressed_at = Some(position);
         inner.pointer = Some(position);
-        inner.anchor = inner.place_at(position);
-        inner.head = None;
+        inner.grain = Grain::of_clicks(clicks);
+        inner.origin = None;
+        if inner.grain == Grain::Character {
+            inner.anchor = inner.place_at(position);
+            inner.head = None;
+        } else {
+            inner.origin = inner.grain_at(position);
+            (inner.anchor, inner.head) = inner.origin.unzip();
+        }
     }
 
     /// Selects everything ("Select All" of the log's context menu).
@@ -283,6 +368,11 @@ impl SelectionState {
             return;
         }
         inner.pointer = Some(position);
+        if let (Some((start, end)), Some((first, last))) = (inner.origin, inner.grain_at(position)) {
+            let (anchor, head) = if first < start { (end, first) } else { (start, last.max(end)) };
+            (inner.anchor, inner.head) = (Some(anchor), Some(head));
+            return;
+        }
         let place = inner.place_at(position);
         if inner.anchor.is_none() {
             inner.anchor = place;
@@ -963,24 +1053,27 @@ impl ChatView {
         }
     }
 
-    /// The selected text for the clipboard: per message a line as [`format_message_line`] writes it, with a blank line
-    /// between messages, so that a selection of several reads like a transcript.
+    /// The selected text for the clipboard. From one message it is only what is selected. From several, each begins as
+    /// [`format_message_line`] writes it, with a blank line between them, so that it reads like a transcript.
     fn format_selected_text(&self, cx: &App) -> String {
         let roster = self.roster.read(cx).roster();
         let selected = self.selection.messages(self.log.ids()).filter_map(|id| {
             let message = self.log.get(id)?;
-            Some(format_message_line(message, roster, &self.selection.selected_text(id, &message.document)?))
+            Some((message, self.selection.selected_text(id, &message.document)?))
         });
-        selected.collect::<Vec<_>>().join("\n\n")
+        let mut selected: Vec<_> = selected.collect();
+        if selected.len() == 1 {
+            return selected.remove(0).1;
+        }
+        selected.iter().map(|(message, text)| format_message_line(message, roster, text)).collect::<Vec<_>>().join("\n\n")
     }
 
     /// The per-message "Copy message" item's text — `None` if there is no message `id` any more
     /// (it was cleared or dropped between the right-click and the menu actually
     /// opening). Built lazily here, at menu-open time, rather than eagerly for every message on every
     /// render — see `right_clicked_message`'s doc for why only the id is recorded up front.
-    fn format_message_for_clipboard(&self, id: u32, cx: &App) -> Option<String> {
-        let message = self.log.get(id)?;
-        Some(format_message_line(message, self.roster.read(cx).roster(), &message.document.to_plain_text()))
+    fn format_message_for_clipboard(&self, id: u32) -> Option<String> {
+        Some(self.log.get(id)?.document.to_plain_text())
     }
 
     /// The whole log as text, for a file: a line per message or notice, with the date.
@@ -1047,12 +1140,21 @@ impl ChatView {
         let id = self.log.ids().start + index as u32;
         let Some(message) = self.log.get(id) else { return div().into_any_element() };
         let mut rows = Rows::new(id, &self.selection, &mut self.images);
-        // The space to the next message, which also ends the log.
         let row = div().w_full();
         match self.layout {
+            // The space to the next message, which also ends the log.
             ChatLayout::Bubbles => row.pb_2().child(render_message(message, &mut rows, base_style, look, &self.roster, cx)),
-            ChatLayout::Text if message.is_system => row.pb_1().child(render_system_message(message, &mut rows, base_style, look)),
-            ChatLayout::Text => row.pb_1().child(render_text_message(message, &mut rows, base_style, line_height, look, &self.roster, cx)),
+            ChatLayout::Text if message.is_system => row.pt_1().px_1().child(render_system_message(message, &mut rows, base_style, look)),
+            ChatLayout::Text => {
+                let previous = id.checked_sub(1).and_then(|id| self.log.get(id)).filter(|previous| message.continues(previous));
+                let place = GroupPlace {
+                    is_first: previous.is_none(),
+                    is_last: !self.log.get(id + 1).is_some_and(|next| next.continues(message)),
+                    has_new_time: previous.is_none_or(|previous| format_timestamp(previous.timestamp) != format_timestamp(message.timestamp)),
+                };
+                // Before a group and not after it: the height of a message must not change when the next one comes.
+                row.when(place.is_first, |row| row.pt_1()).child(render_text_message(message, place, &mut rows, base_style, line_height, look, &self.roster, cx))
+            }
         }
         .into_any_element()
     }
@@ -1144,7 +1246,7 @@ impl Render for ChatView {
                                 MouseButton::Left,
                                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                                     view.focus_handle.focus(window, cx);
-                                    view.selection.start(event.position);
+                                    view.selection.start(event.position, event.click_count);
                                     cx.notify();
                                 }),
                             )
@@ -1162,8 +1264,8 @@ impl Render for ChatView {
                                 let view = view.clone();
                                 move |menu, _window, cx| {
                                     let nothing_to_export = view.read(cx).log.messages.is_empty();
-                                    let clicked_message = view.update(cx, |view, cx| {
-                                        view.take_right_clicked_message().and_then(|id| view.format_message_for_clipboard(id, cx))
+                                    let clicked_message = view.update(cx, |view, _| {
+                                        view.take_right_clicked_message().and_then(|id| view.format_message_for_clipboard(id))
                                     });
                                     let view_for_copy = view.clone();
                                     let view_for_select_all = view.clone();
@@ -1204,7 +1306,7 @@ impl Render for ChatView {
                                     }))
                                 }
                             })
-                            .child(messages.size_full().pt_2().px_2())
+                            .child(messages.size_full().pt_2().px_2().when(layout == ChatLayout::Text, |list| list.pb_1()))
                             // After the list, so that it finds it laid out.
                             .child(
                                 canvas(
@@ -1290,10 +1392,7 @@ fn message_channel_suffix(message: &ChatMessage, roster: &Roster) -> Option<Stri
 }
 
 /// One line of clipboard-ready text for `body` — "[HH:MM] Header[ (to #channel)]: body" — combining
-/// [`message_sender_header`]/[`message_channel_suffix`]/[`format_timestamp`], shared by
-/// `ChatView::format_selected_text` (one call per selected message) and
-/// `ChatView::format_message_for_clipboard` (the per-message "Copy message" item), so the two copy
-/// paths can't drift on how a message's header is assembled.
+/// [`message_sender_header`]/[`message_channel_suffix`]/[`format_timestamp`], for a selection of several messages.
 fn format_message_line(message: &ChatMessage, roster: &Roster, body: &str) -> String {
     format!("[{}] {}: {body}", format_timestamp(message.timestamp), sender_and_channel(message, roster))
 }
@@ -1411,10 +1510,21 @@ fn message_head(
     MessageHead { sender: sender_name_el, channel: channel_badge }
 }
 
+/// Where a message stands among those that belong together, see [`ChatMessage::continues`].
+#[derive(Clone, Copy)]
+struct GroupPlace {
+    is_first: bool,
+    is_last: bool,
+    /// Whether its time differs from that of the message before it.
+    has_new_time: bool,
+}
+
 /// A message in [`ChatLayout::Text`]: the time, the name, and the text in a column of its own, so that a long message
-/// continues below its own beginning. `line_height` is that of the text.
+/// continues below its own beginning. Only the first of a group shows the name and the channel. `line_height` is that of the text.
+#[expect(clippy::too_many_arguments, reason = "all of them are what one message is drawn from")]
 fn render_text_message(
     message: &ChatMessage,
+    place: GroupPlace,
     rows: &mut Rows,
     base_style: &TextStyle,
     line_height: Pixels,
@@ -1423,6 +1533,12 @@ fn render_text_message(
     cx: &Context<ChatView>,
 ) -> AnyElement {
     let id = rows.message;
+    let is_private = message.scope == MessageScope::Private;
+    let look = if is_private { look.for_private() } else { look };
+    let mut style = base_style.clone();
+    if is_private {
+        style.color = look.private_fg;
+    }
     let sender_color = if message.own {
         look.own_name
     } else {
@@ -1435,18 +1551,30 @@ fn render_text_message(
         .w_full()
         .items_start()
         .gap_2()
+        .px_1()
+        .py(px(1.))
+        .when(is_private, |row| {
+            row.bg(look.background).when(place.is_first, |row| row.rounded_t_md()).when(place.is_last, |row| row.rounded_b_md())
+        })
         .debug_selector(move || format!("chat-text-{id}"))
         .on_mouse_down(MouseButton::Right, cx.listener(move |view, _event, _window, _cx| view.record_right_clicked_message(id)))
-        .child(beside_first_line().text_xs().text_color(look.muted_fg).child(format_timestamp(message.timestamp)))
-        .child(div().flex_none().max_w(relative(0.3)).truncate().child(sender))
+        // What the message before has said already still takes its room, so that the texts of a group are below each other.
+        .child(
+            beside_first_line()
+                .when(!place.has_new_time, |time| time.invisible())
+                .text_xs()
+                .text_color(look.muted_fg)
+                .child(format_timestamp(message.timestamp)),
+        )
+        .child(div().when(!place.is_first, |name| name.invisible()).flex_none().max_w(relative(0.3)).truncate().child(sender))
         .child(
             div()
                 .debug_selector(move || format!("chat-text-body-{id}"))
                 .flex_1()
                 .min_w_0()
-                .child(render_document(rows, &message.document, base_style, look)),
+                .child(render_document(rows, &message.document, &style, look)),
         )
-        .children(channel.map(|channel| beside_first_line().max_w(relative(0.25)).child(div().min_w_0().truncate().child(channel))))
+        .children(channel.filter(|_| place.is_first).map(|channel| beside_first_line().max_w(relative(0.25)).child(div().min_w_0().truncate().child(channel))))
         .into_any_element()
 }
 
@@ -2049,7 +2177,7 @@ impl Render for DocumentView {
                 MouseButton::Left,
                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                     view.focus_handle.focus(window, cx);
-                    view.selection.start(event.position);
+                    view.selection.start(event.position, event.click_count);
                     cx.notify();
                 }),
             )
@@ -2192,7 +2320,7 @@ mod tests {
                 Root::new(chat, window, cx)
             })
         };
-        let _chat = holder.borrow_mut().take().unwrap();
+        let chat = holder.borrow_mut().take().unwrap();
 
         // `debug_bounds` needs a `&'static str` selector, so these can't be built from a loop variable —
         // three explicit literals instead (matching `render_message`'s `"chat-bubble-{index}"` format).
@@ -2223,6 +2351,16 @@ mod tests {
         let (body, long_body) = (line(cx, "chat-text-body-0"), line(cx, "chat-text-body-2"));
         assert!(body.left() == long_body.left() && body.left() > first.left() + px(40.), "the time and the name have a place of their own");
         assert!(long_body.right() <= third.right());
+
+        // They are a group. Another one begins at some distance, and changes nothing above it.
+        assert_eq!((first.bottom(), second.bottom()), (second.top(), third.top()));
+        chat.update(cx, |chat, cx| {
+            chat.log_outgoing(MessageScope::Private, "me".into(), Some(1), None, Some(2), "psst");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(line(cx, "chat-text-2").size, third.size);
+        assert_eq!(line(cx, "chat-text-3").top(), line(cx, "chat-text-2").bottom() + px(4.));
     }
 
     /// Regression test for STEP 5.3: Shift+Enter must insert a line into the compose box instead of
@@ -2562,7 +2700,7 @@ mod tests {
     /// Bugfix regression test: `format_message_for_clipboard` (the per-message "Copy message" item's
     /// text, built lazily at menu-open time from just the recorded index — see
     /// `right_clicked_message`'s doc for why it's an index and not pre-formatted text) resolves to the
-    /// same header format `format_selected_text` uses, and `None`s out gracefully for a stale id
+    /// message without its header, and `None`s out gracefully for a stale id
     /// (e.g. the log was cleared between the right-click and the menu actually opening) instead of
     /// panicking.
     #[gpui::test]
@@ -2578,16 +2716,13 @@ mod tests {
             })
         };
 
-        let instant = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let time = format_timestamp(instant);
-
-        chat.update(cx, |chat, cx| {
+        chat.update(cx, |chat, _| {
             let mut message = test_message(MessageScope::Channel, false, Some("Alice"), Some(1), None, None);
-            message.timestamp = instant;
+            message.document = sanitize("hello");
             chat.log.push(message);
 
-            assert_eq!(chat.format_message_for_clipboard(0, cx), Some(format!("[{time}] Alice: ")));
-            assert_eq!(chat.format_message_for_clipboard(1, cx), None, "id 1 names no message — must not panic");
+            assert_eq!(chat.format_message_for_clipboard(0).as_deref(), Some("hello"));
+            assert_eq!(chat.format_message_for_clipboard(1), None, "id 1 names no message — must not panic");
         });
     }
 
@@ -2869,21 +3004,21 @@ mod tests {
     #[test]
     fn a_plain_click_with_no_movement_is_a_click_not_a_drag() {
         let selection = SelectionState::default();
-        selection.start(point(px(10.), px(10.)));
+        selection.start(point(px(10.), px(10.)), 1);
         assert!(selection.is_click(point(px(10.), px(10.))));
     }
 
     #[test]
     fn a_small_jitter_below_the_tolerance_is_still_a_click() {
         let selection = SelectionState::default();
-        selection.start(point(px(10.), px(10.)));
+        selection.start(point(px(10.), px(10.)), 1);
         assert!(selection.is_click(point(px(11.), px(10.))));
     }
 
     #[test]
     fn moving_past_the_tolerance_is_a_drag_not_a_click() {
         let selection = SelectionState::default();
-        selection.start(point(px(10.), px(10.)));
+        selection.start(point(px(10.), px(10.)), 1);
         assert!(!selection.is_click(point(px(20.), px(10.))));
     }
 
@@ -2928,6 +3063,19 @@ mod tests {
     }
 
     #[test]
+    fn a_word_is_a_whole_name_without_the_punctuation_around_it() {
+        let word = |text: &'static str, at: &str| &text[word_around(text, text.find(at).unwrap())];
+        assert_eq!(word("use claude-opus-5.6, please", "opus"), "claude-opus-5.6");
+        assert_eq!(word("(vendor/model:latest).", "model"), "vendor/model:latest");
+        assert_eq!(word("Perch\u{e9}? Cos\u{ec}.", "erch"), "Perch\u{e9}");
+        assert_eq!(word("l'ora - poi", "ora"), "ora");
+        assert_eq!(word("one two", " "), "one", "right behind a word is that word");
+        assert_eq!(word("a (b)", "("), "(");
+        assert_eq!(word("a - b", "- "), "-");
+        assert_eq!((word_around("", 0), word_around("a ", 2), word_around("wait...", 7)), (0..0, 1..2, 6..7));
+    }
+
+    #[test]
     fn a_selection_across_messages_takes_the_ones_between_whole() {
         let document = sanitize("some text");
         let selection = selected(place(1, 0, 5), place(3, 0, 4));
@@ -2948,7 +3096,7 @@ mod tests {
         assert_eq!(selection.selected_text(7, &document).as_deref(), Some("text"));
         assert_eq!(selection.messages(2..10), 2..10);
 
-        selection.start(point(px(10.), px(10.)));
+        selection.start(point(px(10.), px(10.)), 1);
         assert_eq!(selection.selected_text(7, &document), None);
 
         selection.select_all();
@@ -3017,11 +3165,11 @@ mod tests {
         cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
     }
 
-    /// The copied text without the "[12:03] alice (to #…): " before each message.
+    /// The copied text without the "[12:03] alice (to #…): " that each message has if there are several.
     fn copied_texts(chat: &Entity<ChatView>, cx: &mut gpui::VisualTestContext) -> Vec<String> {
         chat.read_with(cx, |chat, cx| {
             let text = chat.format_selected_text(cx);
-            text.split("\n\n").filter(|text| !text.is_empty()).map(|text| text.split_once(": ").expect("a header").1.to_string()).collect()
+            text.split("\n\n").filter(|text| !text.is_empty()).map(|text| text.split_once(": ").map_or(text, |(_, text)| text).to_string()).collect()
         })
     }
 
@@ -3196,6 +3344,40 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn clicks_select_a_word_or_a_row_and_a_part_is_copied_alone(cx: &mut gpui::TestAppContext) {
+        let (chat, cx) = chat_window(cx);
+        receive(&chat, "vendor/one-1.5, vendor/two-2.5<br/>another row", cx);
+        receive(&chat, "the next message", cx);
+        let start = start_of(&chat, "vendor/one-1.5, vendor/two-2.5", cx) + point(px(12.), px(0.));
+        let press = |position, click_count, cx: &mut gpui::VisualTestContext| {
+            let button = MouseButton::Left;
+            cx.simulate_event(MouseDownEvent { button, position, click_count, modifiers: Default::default(), first_mouse: false });
+        };
+        let release = |position, click_count, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(MouseUpEvent { button: MouseButton::Left, position, click_count, modifiers: Default::default() });
+        };
+        let copied = |cx: &mut gpui::VisualTestContext| chat.read_with(cx, |chat, cx| chat.format_selected_text(cx));
+        for (clicks, expected) in [(1, ""), (2, "vendor/one-1.5"), (3, "vendor/one-1.5, vendor/two-2.5"), (1, "")] {
+            press(start, clicks, cx);
+            release(start, clicks, cx);
+            assert_eq!(copied(cx), expected, "{clicks} clicks");
+        }
+
+        // The words go with the pointer, and the first one stays.
+        press(start, 2, cx);
+        let next = start_of(&chat, "another row", cx) + point(px(8.), px(0.));
+        cx.simulate_mouse_move(next, MouseButton::Left, Default::default());
+        assert_eq!(copied(cx), "vendor/one-1.5, vendor/two-2.5\nanother");
+        cx.simulate_mouse_move(start, MouseButton::Left, Default::default());
+        release(start, 2, cx);
+        assert_eq!(copied(cx), "vendor/one-1.5");
+        press(next, 2, cx);
+        cx.simulate_mouse_move(start, MouseButton::Left, Default::default());
+        release(start, 2, cx);
+        assert_eq!(copied(cx), "vendor/one-1.5, vendor/two-2.5\nanother");
+    }
+
+    #[gpui::test]
     async fn a_drag_ends_when_the_button_was_released_elsewhere(cx: &mut gpui::TestAppContext) {
         let (chat, cx) = chat_window(cx);
         for text in ["first message", "second message", "third message"] {
@@ -3238,7 +3420,7 @@ mod tests {
         assert!(row_bounds(&chat, "message 99", cx).is_some());
         chat.read_with(cx, |chat, cx| {
             assert_eq!(chat.format_selected_text(cx), "", "nothing is selected any more");
-            assert_eq!(chat.format_message_for_clipboard(50, cx), None, "a new message does not take the place of the clicked one");
+            assert_eq!(chat.format_message_for_clipboard(50), None, "a new message does not take the place of the clicked one");
         });
     }
 

@@ -20,6 +20,16 @@ Planned in `WP-R20-avatar-crop.md` and `WP-R21-text-chat.md`.
 - Both layouts share `message_head` (what a click on the name and the channel does) and `render_document`, so selection, links, images and
   the context menu are the same. The texts for copying and for screen readers did not change.
 
+Since 2026-12-28, asked for by the owner:
+
+- **Groups in the text layout.** Messages in a row of the same person to the same place, each less than five minutes after the one before
+  (`ChatMessage::continues`), show the name and the channel once, and the time only when the minute changes. What is left out still takes its
+  room, so that the texts are below each other and no height changes when a message is added. The bubbles are not grouped.
+- **Private messages in the text layout** stand on the theme's secondary colour, made visible against the log (`MessageLook::for_private`).
+- **Clicks**, in both layouts and in comments: two select a word, three the row, and dragging on goes by words or rows. Names such as
+  `vendor/model-1.5` are one word, without the punctuation around them (`word_around`).
+- **Copying** from one message, also with "Copy message", gives only its text. From several, each keeps its time, name and channel.
+
 ## Checks
 
 - 1047 tests pass, 6 of them new: the arithmetic of the part, the dialog with mouse and keyboard, the cut, the reduced copy; the existing

@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use mumble_client::mumble_proto::tcp::{permission_denied::DenyType, PermissionDenied, TextMessage};
 use mumble_client::permissions::Permissions;
@@ -69,6 +69,23 @@ pub struct ChatMessage {
     /// bubble color. Set explicitly at push time rather than compared against the local display name, to
     /// avoid a false positive if another user happens to share that name.
     pub own: bool,
+}
+
+/// After this long somebody's next message says again who writes.
+const SAME_GROUP: Duration = Duration::from_secs(5 * 60);
+
+impl ChatMessage {
+    /// Whether this message, right after `previous`, is from the same person to the same place, so that both need to say so
+    /// only once.
+    pub fn continues(&self, previous: &Self) -> bool {
+        let ends = |message: &Self| (message.scope, message.own, message.sender_session, message.channel_id, message.target_session);
+        !self.is_system
+            && !previous.is_system
+            && ends(self) == ends(previous)
+            && self.sender_name == previous.sender_name
+            // An error means that the clock was set back.
+            && self.timestamp.duration_since(previous.timestamp).is_ok_and(|pause| pause < SAME_GROUP)
+    }
 }
 
 /// How many messages the log keeps: far more than anyone scrolls back through in a session, while a busy or hostile server
@@ -363,6 +380,29 @@ mod tests {
         assert_eq!(denied(2, 0, Permissions::ENTER), "Denied: bob may not enter Root.");
         assert_eq!(denied(1, 9, Permissions::ENTER), "Denied: server's words.", "an unknown channel");
         assert_eq!(denied(1, 0, Permissions::NONE), "Denied: server's words.", "an unknown permission");
+    }
+
+    #[test]
+    fn messages_of_one_person_to_one_place_belong_together() {
+        let mut log = ChatLog::default();
+        log.push_outgoing(MessageScope::Channel, "me".into(), Some(1), Some(0), None, "text");
+        let first = log.get(0).unwrap().clone();
+        let later = |seconds| ChatMessage { timestamp: first.timestamp + Duration::from_secs(seconds), ..first.clone() };
+        assert!(later(0).continues(&first) && later(299).continues(&first));
+        assert!(!later(300).continues(&first), "after a while the name is there again");
+        assert!(!first.continues(&later(1)), "the clock was set back");
+        let others = [
+            ChatMessage { sender_session: Some(2), ..later(1) },
+            ChatMessage { sender_name: Some("renamed".into()), ..later(1) },
+            ChatMessage { own: false, ..later(1) },
+            ChatMessage { channel_id: Some(3), ..later(1) },
+            ChatMessage { scope: MessageScope::Tree, ..later(1) },
+            ChatMessage { scope: MessageScope::Private, channel_id: None, target_session: Some(2), ..later(1) },
+            ChatMessage { is_system: true, ..later(1) },
+        ];
+        for other in others {
+            assert!(!other.continues(&first) && !first.continues(&ChatMessage { timestamp: first.timestamp, ..other.clone() }), "{other:?}");
+        }
     }
 
     #[test]
