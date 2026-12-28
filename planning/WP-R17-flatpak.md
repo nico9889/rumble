@@ -36,6 +36,7 @@ audio needs on PipeWire too. The Rust extension for it has 1.100.1.
 | Graphics card | gpui draws with it. |
 | PulseAudio socket | Microphone and loudspeakers. |
 | `org.freedesktop.secrets` | The optional Keychain. |
+| `Rumble` in the Documents folder | Recordings (STEP 13). Any other folder comes from the file dialog. |
 | `org.freedesktop.Notifications` | gpui sends notifications there, not through the portal. |
 
 No access to the user's files. Opening, saving and exporting go through the system's file dialog, which gives access to the chosen

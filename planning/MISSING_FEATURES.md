@@ -92,3 +92,9 @@ menus, `ui/roster_actions.rs`):
 
 - **C++ plugins for in-game integration** (positional audio plugins and the plugin framework): excluded by design.
 - **In-game overlay**: excluded for its complexity, especially across platforms; a nice addition, not planned.
+
+## Left out of recording (STEP 13, 2026-12-28)
+
+- **FLAC, Ogg Vorbis and other formats** (upstream has them): not wanted, only more to maintain.
+- **A keyboard shortcut** to start or stop, **a pattern for the file names**, **one file and separate ones at once**, **recording only some
+  people**, **starting by itself**: not asked for.

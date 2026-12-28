@@ -1,6 +1,6 @@
 # WP-R26: recording of conversations (STEP 13)
 
-**Status: planned**, waits for the owner's decisions (section 7). Nothing is built yet.
+**Status: done**, see `STEP_13_recording.md`. The owner took the recommended option of every decision (2026-12-28).
 
 One can record what is said, in one file or with a file for each person. The server and everybody on it are told, as with the official client.
 
@@ -108,6 +108,9 @@ the connection cut in between; the program killed while it writes. Files are rea
   dialog says that everybody on the server is told.
 
 ## 7. Decisions
+
+Accepted on 2026-12-28: option 1 of each. The window of D-4 must be one that can be dragged, so it is a window of its own and not a dialog.
+Formats other than Opus and WAV are not wanted: whoever needs one converts the file.
 
 **D-1. Formats.**
 1. **(recommended)** Opus at first, WAV as the other choice. Small files or uncompressed ones for editing, no new dependency.

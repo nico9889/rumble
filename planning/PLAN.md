@@ -1895,7 +1895,7 @@ starting, since the design is still entirely to be defined.
     submenu) instead of replicating Qt line by line.
 12. **Global shortcuts**: **done** for Linux through the desktop portal (`STEP_12_global_shortcuts.md`, planned in
     `WP-R19-global-shortcuts.md`). Windows followed in STEP 10.3; macOS and X11 come with their packages.
-13. **Audio recording** of conversations.
+13. **Audio recording** of conversations: **done** (`STEP_13_recording.md`, planned in `WP-R26-recording.md`).
 14. **Text-to-Speech** for messages/events.
 15. **Positional audio** — to be redefined without the excluded plugin system.
 16. **Choosing the visible part of an avatar** and 17. **a chat made of text, without bubbles**: **done**
