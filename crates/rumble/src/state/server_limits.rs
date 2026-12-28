@@ -11,11 +11,13 @@ pub struct ServerLimits {
     pub image: Option<usize>,
     /// Whether the server leaves formatting in texts.
     pub html: bool,
+    /// Whether the server lets its users record. Older ones do not say.
+    pub recording: Option<bool>,
 }
 
 impl Default for ServerLimits {
     fn default() -> Self {
-        Self { text: None, image: None, html: true }
+        Self { text: None, image: None, html: true, recording: None }
     }
 }
 
@@ -39,6 +41,7 @@ impl ServerLimits {
         if let Some(allowed) = config.allow_html {
             self.html = allowed;
         }
+        self.recording = config.recording_allowed.or(self.recording);
     }
 
     /// The limit that a text of `whole` units, `without_images` of them outside its images, exceeds. As the server
@@ -61,7 +64,7 @@ mod tests {
     fn the_limits_follow_what_the_server_states() {
         let mut limits = ServerLimits::default();
         limits.apply(&ServerConfig { message_length: Some(50), image_message_length: Some(1000), allow_html: Some(false), ..Default::default() });
-        let stated = ServerLimits { text: Some(50), image: Some(1000), html: false };
+        let stated = ServerLimits { text: Some(50), image: Some(1000), html: false, recording: None };
         assert_eq!(limits, stated);
         limits.apply(&ServerConfig::default());
         assert_eq!(limits, stated, "a message about something else changes nothing");
@@ -71,7 +74,7 @@ mod tests {
 
     #[test]
     fn a_text_is_measured_without_and_with_its_images() {
-        let limits = ServerLimits { text: Some(50), image: Some(1000), html: true };
+        let limits = ServerLimits { text: Some(50), image: Some(1000), html: true, recording: None };
         assert_eq!(limits.exceeded_by(1000, 50), None);
         assert_eq!(limits.exceeded_by(1000, 51), Some(TooLong::Text { length: 51, limit: 50 }));
         assert_eq!(limits.exceeded_by(1001, 50), Some(TooLong::WithImages { length: 1001, limit: 1000 }));

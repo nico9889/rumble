@@ -25,6 +25,7 @@ use crate::audio::convert::{self, StereoSample};
 use crate::audio::head::PlacedVoice;
 use crate::audio::levels::{HeardAs, PacketLevel, VoiceLevels};
 use crate::audio::position::{Hearing, Vector};
+use crate::audio::tap::Tap;
 
 /// A gap this large between the next expected `frame_number` and one just received is treated as
 /// upstream's `iFrameCounter` reset after 500 silent 10ms frames (`AudioInput.cpp:1004`) — a restart,
@@ -504,11 +505,14 @@ impl JitterBuffer {
     /// keep firing correctly; the same "still render, just discard" shape `drive_connection`'s own
     /// `self_deaf` handling already uses for the local user's own deafen. A speaker's gain that changes gets to
     /// its new value across the block, because a jump is heard as a click.
-    pub fn render_into(&mut self, out: &mut [StereoSample<f32>], now: Instant, levels: &VoiceLevels) -> usize {
+    ///
+    /// `tap` gets each voice as loud as it is heard, but for the muted ones, which are not.
+    pub fn render_into(&mut self, out: &mut [StereoSample<f32>], now: Instant, levels: &VoiceLevels, mut tap: Option<&mut Tap>) -> usize {
         let mut contributors = 0;
         let mut finished = Vec::new();
         let playing = self.speakers.iter().filter(|(_, speaker)| speaker.state == SpeakerState::Playing);
         let lowered = levels.lowered(playing.map(|(&session, speaker)| (session, speaker.level.heard_as)));
+        let recorded_at = tap.as_mut().map_or(0, |tap| tap.next_heard(out.len(), now));
 
         for (&session, speaker) in self.speakers.iter_mut() {
             if !speaker.terminated && speaker.queue.is_empty() && now.duration_since(speaker.last_arrival) > self.config.spurt_timeout {
@@ -525,11 +529,19 @@ impl JitterBuffer {
                 let gain = levels.gain(session, speaker.level, lowered);
                 let is_heard_already = speaker.gain.is_some();
                 let mut ramp = Ramp::new(speaker.gain.replace(gain), gain, took);
+                let is_heard = took > 0 && !levels.is_silent(session, speaker.level.heard_as);
+                let mut recorded = tap.as_ref().filter(|_| is_heard).map(|tap| tap.block(session, recorded_at));
                 self.speaker_block.clear();
                 self.speaker_block.extend(speaker.residual.drain(..took).map(|sides| {
                     let gain = ramp.next_gain();
-                    sides.map(|sample| convert::i16_to_f32(sample) * gain)
+                    sides.map(|side| convert::i16_to_f32(side) * gain)
                 }));
+                // A recording has the voices as they came, not from the places of a game.
+                if let Some(recorded) = &mut recorded {
+                    for &sample in &self.speaker_block {
+                        recorded.push_mixed(sample);
+                    }
+                }
                 let filter = self.hearing.as_ref().zip(speaker.position).map(|(hearing, position)| hearing.filter(position));
                 if filter.is_some() && speaker.placed.is_none() {
                     let mut voice = self.spare_placed.pop().unwrap_or_else(|| Box::new(PlacedVoice::new(out.len())));
@@ -550,7 +562,10 @@ impl JitterBuffer {
                         }
                     }
                 }
-                if took > 0 && !levels.is_silent(session, speaker.level.heard_as) {
+                if let (Some(tap), Some(recorded)) = (&mut tap, recorded) {
+                    tap.keep(recorded);
+                }
+                if is_heard {
                     contributors += 1;
                 }
                 if speaker.terminated && speaker.queue.is_empty() && speaker.residual.is_empty() {
@@ -642,7 +657,7 @@ mod tests {
     /// What the next block sounds like on either side, which must be the same, and who contributed.
     fn render_with(buffer: &mut JitterBuffer, n: usize, now: Instant, levels: &VoiceLevels) -> (Vec<f32>, usize) {
         let mut out = vec![[0.0f32; 2]; n];
-        let contributors = buffer.render_into(&mut out, now, levels);
+        let contributors = buffer.render_into(&mut out, now, levels, None);
         assert!(out.iter().all(|[left, right]| left == right), "the frames of these tests are alike on both sides");
         (out.into_iter().map(|[left, _]| left).collect(), contributors)
     }
@@ -656,7 +671,7 @@ mod tests {
         buffer.push(1, 0, sides(20_000, 0), false, t0);
         buffer.push(1, 3, sides(0, -20_000), false, t0); // 10 ms are missing
         let mut out = vec![[0.0; 2]; 5 * SAMPLES_PER_10MS];
-        buffer.render_into(&mut out, t0, &VoiceLevels::default());
+        buffer.render_into(&mut out, t0, &VoiceLevels::default(), None);
         assert!(out[..2 * SAMPLES_PER_10MS].iter().all(|&s| s == [norm(20_000), 0.0]));
         assert!(out[2 * SAMPLES_PER_10MS..3 * SAMPLES_PER_10MS].iter().all(|&s| s == [0.0; 2]));
         assert!(out[3 * SAMPLES_PER_10MS..].iter().all(|&s| s == [0.0, norm(-20_000)]));
@@ -665,7 +680,7 @@ mod tests {
         let mut levels = VoiceLevels::default();
         levels.set_volume(1, 0.5);
         let mut out = vec![[0.0; 2]; 2 * SAMPLES_PER_10MS];
-        buffer.render_into(&mut out, t0, &levels);
+        buffer.render_into(&mut out, t0, &levels, None);
         assert!(out.iter().all(|[left, right]| (left * 2.0 - right).abs() < 1e-6 && *left > 0.0));
         let [_, right] = out[SAMPLES_PER_10MS];
         assert!((right - norm(20_000) * 0.75).abs() < 1e-3, "half of the way in half of the time: {right}");
@@ -686,7 +701,7 @@ mod tests {
             buffer.set_position(1, position);
             buffer.set_hearing(hearing);
             let mut out = vec![[0.0; 2]; block];
-            buffer.render_into(&mut out, t0, &VoiceLevels::default());
+            buffer.render_into(&mut out, t0, &VoiceLevels::default(), None);
             (out, buffer.speakers.get(&1).is_some_and(|speaker| speaker.placed.is_some()), buffer.spare_placed.len())
         };
         let (right, plain) = (Some([5.0, 0.0, 0.0]), norm(10_000));
@@ -1146,6 +1161,27 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_gets_each_voice_as_loud_as_it_is_heard_and_at_the_same_moment() {
+        let mut buffer = JitterBuffer::new(JitterConfig { target_samples: SAMPLES_PER_10MS, ..test_config() });
+        let t0 = Instant::now();
+        for (session, value) in [(1, 10_000), (2, 1000), (3, 500)] {
+            (0..3).for_each(|number| buffer.push(session, number, frame(1, value), false, t0));
+        }
+        let mut levels = VoiceLevels::default();
+        levels.set_volume(1, 0.5);
+        levels.set_mute(2, true);
+        let (mut tap, mut blocks, _) = Tap::new(t0);
+        let mut out = vec![[0.0; 2]; SAMPLES_PER_10MS];
+        // The first block sets up what is kept for each speaker.
+        buffer.render_into(&mut out, t0, &levels, None);
+        let (allocations, _) = crate::alloc_count::count(|| buffer.render_into(&mut out, t0, &levels, Some(&mut tap)));
+        assert_eq!(allocations, 0);
+        let mut heard: Vec<_> = std::iter::from_fn(|| blocks.pop().ok()).map(|block| (block.session, block.start, block.samples().len(), block.samples()[9])).collect();
+        heard.sort_by_key(|heard| heard.0);
+        assert_eq!(heard, [(1, 0, SAMPLES_PER_10MS, [5000; 2]), (3, 0, SAMPLES_PER_10MS, [500; 2])], "nothing of the muted one");
+    }
+
+    #[test]
     fn the_others_are_quieter_while_a_priority_speaker_talks() {
         let mut buffer = JitterBuffer::new(JitterConfig { target_samples: SAMPLES_PER_10MS, ..test_config() });
         let t0 = Instant::now();
@@ -1232,7 +1268,7 @@ mod tests {
             }
             buffer.push_concealed(1, 2, frame(2, 7)); // has its place already, or is still the first one's
             let mut out = vec![[0.0; 2]; 6 * SAMPLES_PER_10MS];
-            buffer.render_into(&mut out, t0, &VoiceLevels::default());
+            buffer.render_into(&mut out, t0, &VoiceLevels::default(), None);
             buffer.push_concealed(1, 2, frame(2, 7)); // over
             assert_eq!(buffer.speakers[&1].queued_samples, 0);
             [0, 2, 4].map(|start| out[start * SAMPLES_PER_10MS][0])
@@ -1252,7 +1288,7 @@ mod tests {
             let mut out = vec![[0.0; 2]; block];
             buffer.push(1, 0, frame(3, 100), false, t0);
             buffer.conceal_starved(block, t0, |_, _, _| panic!("there is a whole block"));
-            buffer.render_into(&mut out, t0, &VoiceLevels::default());
+            buffer.render_into(&mut out, t0, &VoiceLevels::default(), None);
             let mut asked = Vec::new();
             for _ in 0..2 {
                 buffer.conceal_starved(block, t0, |session, missing, pcm| {
@@ -1260,7 +1296,7 @@ mod tests {
                     pcm.resize(missing, [9, 9]);
                 });
                 out.fill([0.0; 2]);
-                buffer.render_into(&mut out, t0, &VoiceLevels::default());
+                buffer.render_into(&mut out, t0, &VoiceLevels::default(), None);
                 assert_eq!(out[block - 1][0], norm(9));
             }
             assert_eq!(asked, [(1, SAMPLES_PER_10MS), (1, block)], "only what is missing");
@@ -1268,7 +1304,7 @@ mod tests {
         };
         let next_block = |buffer: &mut JitterBuffer| {
             let mut out = vec![[0.0; 2]; block];
-            buffer.render_into(&mut out, t0, &VoiceLevels::default());
+            buffer.render_into(&mut out, t0, &VoiceLevels::default(), None);
             out[0][0]
         };
 

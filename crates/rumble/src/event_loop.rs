@@ -83,9 +83,17 @@ impl EventLoop {
             NetEvent::Reconnecting => {}
             NetEvent::InitialSyncComplete => {
                 self.initial_sync_done = true;
-                self.roster.update(cx, |view, _cx| view.request_own_channel_permissions());
+                let recorders = self.roster.update(cx, |view, _cx| {
+                    view.request_own_channel_permissions();
+                    view.roster().recorders_found()
+                });
+                let nobody = Parties { me: self.my_session, ..Default::default() };
+                notices.extend(recorders.into_iter().map(|event| state::roster_notice(event, nobody)));
             }
-            NetEvent::ServerConfig(config) => self.roster.update(cx, |view, _cx| view.roster_mut().limits.apply(config)),
+            NetEvent::ServerConfig(config) => self.roster.update(cx, |view, cx| {
+                view.roster_mut().limits.apply(config);
+                cx.notify();
+            }),
             NetEvent::WelcomeText(welcome_text) => self.chat.update(cx, |view, cx| {
                 view.push_sanitized_system_message(welcome_text);
                 cx.notify();
@@ -102,6 +110,8 @@ impl EventLoop {
 
             NetEvent::TalkingChanged { session, talking } => notices.extend(self.talking_changed(*session, *talking, cx)),
             NetEvent::VoiceTransportChanged { server, state, transition } => self.voice_transport_changed(server, *state, *transition, cx),
+            NetEvent::Recording(news) => notices.push(self.recording(cx.update(|cx| ui::recording::apply(news, cx)), cx)),
+            NetEvent::RecordingRefused(reason) => notices.push(self.recording(ui::recording::refused(reason), cx)),
             NetEvent::VoiceUnavailable { reason } => self.say(format!("Voice unavailable: {reason}"), cx),
             NetEvent::VoiceLimited { limit, bitrate } => self.say(voice_limited_text(*limit, *bitrate), cx),
 
@@ -153,6 +163,15 @@ impl EventLoop {
 
     fn say(&self, line: String, cx: &mut AsyncApp) {
         cx.update(|cx| say(&self.chat, line, cx));
+    }
+
+    /// The line about one's own recording is always there: it says where the files are.
+    fn recording(&self, told: ui::recording::Told, cx: &mut AsyncApp) -> Notice {
+        self.chat.update(cx, |view, cx| {
+            view.push_notice_about(told.line, told.place);
+            cx.notify();
+        });
+        told.notice
     }
 
     fn server_connected(&mut self, session: u32, reconnecting: bool, cx: &mut AsyncApp) -> Notice {

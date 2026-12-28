@@ -200,6 +200,7 @@ impl DetailsPanel {
             .children(user.avatar.value().map(picture))
             .child(heading(&user.name))
             .children(prefs.other_name(&user.name).map(|other| div().text_color(cx.theme().muted_foreground).child(other.text().to_string())))
+            .children(user.recording.then(|| h_flex().gap_1p5().items_center().child(super::recording_mark("details-recording".into(), cx)).child("Recording")))
             .into_any_element()];
         content.extend(self.text_content(&user.comment, cx));
         let mut facts = vec![("Registered", if user.user_id.is_some() { "Yes" } else { "No" }.to_string())];

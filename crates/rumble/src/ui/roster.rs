@@ -1229,6 +1229,9 @@ pub(crate) fn user_row_label(user: &crate::state::User, is_self: bool, prefs: &L
     } else if user.mute || user.self_mute {
         label.push_str(", muted");
     }
+    if user.recording {
+        label.push_str(", recording");
+    }
     if user.comment.exists() {
         label.push_str(", has a comment");
     }
@@ -1496,6 +1499,7 @@ fn render_row(row: crate::state::Row, tree: &TreeFacts, view: Entity<RosterView>
                                     div().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(other.text().to_string())
                                 })),
                         )
+                        .children(user.is_some_and(|user| user.recording).then(|| super::recording_mark(("roster-recording", u64::from(session)).into(), cx)))
                         .children(voice_icon.map(|icon| {
                             div()
                                 .id(icon.path)

@@ -11,6 +11,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 use crate::state::{SettingsStore, User};
 use crate::ui::connection_status::{self, ConnectionStatus, Phase};
+use crate::ui::recording::{self, RecordingStatus};
 use crate::ui::{RosterView, app_menu, background, talking_ui};
 use crate::desktop;
 
@@ -35,11 +36,22 @@ impl Picture {
         }
     }
 
+    fn drawing(self, recording: bool) -> Vec<u8> {
+        const MARK: &[u8] = br##"<circle cx="100" cy="28" r="23" fill="#e5293b" stroke="#fff" stroke-width="7"/></svg>"##;
+        let mut svg = self.svg().trim_ascii_end().to_vec();
+        if recording && svg.ends_with(b"</svg>") {
+            svg.truncate(svg.len() - b"</svg>".len());
+            svg.extend_from_slice(MARK);
+        }
+        svg
+    }
+
     /// Large enough for the panels of high resolution screens; the desktop makes it smaller.
-    fn icon(self, renderer: &SvgRenderer) -> Option<Icon> {
+    /// With `recording`, a red mark is on it.
+    fn icon(self, recording: bool, renderer: &SvgRenderer) -> Option<Icon> {
         /// Of the pictures' 128 pixels.
         const SCALE: f32 = 0.25;
-        let image = renderer.render_single_frame(self.svg(), SCALE).ok()?;
+        let image = renderer.render_single_frame(&self.drawing(recording), SCALE).ok()?;
         let size = image.size(0);
         let mut pixels = image.as_bytes(0)?.to_vec();
         // gpui has blue first.
@@ -102,6 +114,7 @@ impl Own {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shown {
     own: Own,
+    recording: bool,
     /// Also while a lost connection is made again.
     can_disconnect: bool,
     /// The connection, and what keeps one from being heard.
@@ -118,13 +131,14 @@ enum Command {
     Mute,
     Deafen,
     TalkingUi,
+    StopRecording,
     Disconnect,
     Quit,
 }
 
 impl Command {
     /// Those in the menu.
-    const ENTRIES: [Self; 6] = [Self::ShowOrHide, Self::Mute, Self::Deafen, Self::TalkingUi, Self::Disconnect, Self::Quit];
+    const ENTRIES: [Self; 7] = [Self::ShowOrHide, Self::Mute, Self::Deafen, Self::TalkingUi, Self::StopRecording, Self::Disconnect, Self::Quit];
 
     fn id(self) -> &'static str {
         match self {
@@ -133,6 +147,7 @@ impl Command {
             Self::Mute => "mute",
             Self::Deafen => "deafen",
             Self::TalkingUi => "talking-ui",
+            Self::StopRecording => "stop-recording",
             Self::Disconnect => "disconnect",
             Self::Quit => "quit",
         }
@@ -148,6 +163,7 @@ struct Entries {
     mute: CheckMenuItem,
     deafen: CheckMenuItem,
     talking_ui: CheckMenuItem,
+    stop_recording: MenuItem,
     disconnect: MenuItem,
 }
 
@@ -158,6 +174,7 @@ impl Entries {
             mute: CheckMenuItem::with_id(Command::Mute.id(), "Mute", true, false, None),
             deafen: CheckMenuItem::with_id(Command::Deafen.id(), "Deafen", true, false, None),
             talking_ui: CheckMenuItem::with_id(Command::TalkingUi.id(), "Talking UI", true, false, None),
+            stop_recording: MenuItem::with_id(Command::StopRecording.id(), "Stop recording", false, None),
             disconnect: MenuItem::with_id(Command::Disconnect.id(), "Disconnect", true, None),
         };
         let quit = MenuItem::with_id(Command::Quit.id(), "Quit", true, None);
@@ -169,6 +186,7 @@ impl Entries {
             &entries.deafen,
             &entries.talking_ui,
             &line(),
+            &entries.stop_recording,
             &entries.disconnect,
             &quit,
         ])?;
@@ -180,6 +198,7 @@ impl Entries {
         self.mute.set_checked(shown.own.self_mute);
         self.deafen.set_checked(shown.own.self_deaf);
         self.talking_ui.set_checked(shown.talking_ui);
+        self.stop_recording.set_enabled(shown.recording);
         self.disconnect.set_enabled(shown.can_disconnect);
     }
 }
@@ -229,6 +248,7 @@ pub(crate) fn init(roster: Entity<RosterView>, cx: &mut App) {
     cx.observe(&roster, |_, cx| refresh(cx)).detach();
     cx.observe_global::<ConnectionStatus>(refresh).detach();
     cx.observe_global::<SettingsStore>(refresh).detach();
+    cx.observe_global::<RecordingStatus>(refresh).detach();
     refresh(cx);
 }
 
@@ -277,8 +297,9 @@ pub(crate) fn refresh(cx: &mut App) {
     }
     let Some(present) = tray.present.as_mut().filter(|present| present.shown.as_ref() != Some(&shown)) else { return };
     let before = present.shown.as_ref();
-    if before.map(|before| before.own.picture()) != Some(shown.own.picture()) {
-        if let Err(e) = present.icon.set_icon(shown.own.picture().icon(&renderer)) {
+    let picture = |shown: &Shown| (shown.own.picture(), shown.recording);
+    if before.map(picture) != Some(picture(&shown)) {
+        if let Err(e) = present.icon.set_icon(shown.own.picture().icon(shown.recording, &renderer)) {
             tracing::warn!("cannot change the icon in the system tray: {e}");
         }
     }
@@ -296,7 +317,7 @@ fn present(shown: &Shown, renderer: &SvgRenderer) -> Result<Present, Box<dyn std
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_tooltip(&shown.text);
-    if let Some(picture) = shown.own.picture().icon(renderer) {
+    if let Some(picture) = shown.own.picture().icon(shown.recording, renderer) {
         icon = icon.with_icon(picture);
     }
     // On macOS the title would stand next to the icon.
@@ -315,11 +336,14 @@ fn shown(roster: &Entity<RosterView>, cx: &mut App) -> Shown {
     let own = Own::new(connected, view.self_mute(), view.self_deaf(), user);
     let channel = roster.my_channel_id().and_then(|id| roster.channel_display_name(id));
     let connection = status.status_line(channel).unwrap_or_else(|| "Not connected".to_string());
-    let text = match own.words() {
-        Some(words) => format!("{words} in {connection}"),
-        None => connection,
+    let recording = recording::is_running(cx);
+    let text = match (own.words(), recording) {
+        (Some(words), false) => format!("{words} in {connection}"),
+        (Some(words), true) => format!("Recording, {} in {connection}", words.to_lowercase()),
+        (None, false) => connection,
+        (None, true) => format!("Recording, {connection}"),
     };
-    Shown { own, can_disconnect: status.connected_target().is_some(), text, talking_ui: talking_ui::is_open(cx), window_open: background::is_open(cx) }
+    Shown { own, recording, can_disconnect: status.connected_target().is_some(), text, talking_ui: talking_ui::is_open(cx), window_open: background::is_open(cx) }
 }
 
 fn run(command: Command, cx: &mut App) {
@@ -333,6 +357,7 @@ fn run(command: Command, cx: &mut App) {
         Command::Mute => roster.update(cx, |view, cx| view.toggle_self_mute(cx)),
         Command::Deafen => roster.update(cx, |view, cx| view.toggle_self_deaf(cx)),
         Command::TalkingUi => app_menu::toggle_talking_ui(cx),
+        Command::StopRecording => app_menu::stop_recording(cx),
         Command::Disconnect => app_menu::disconnect(cx),
         Command::Quit => background::quit_requested(cx),
     }
@@ -399,7 +424,13 @@ mod tests {
     fn every_picture_can_be_drawn(cx: &mut gpui::TestAppContext) {
         let renderer = cx.update(|cx| cx.svg_renderer());
         for picture in [Picture::Offline, Picture::Quiet, Picture::Talking, Picture::Muted, Picture::Deafened] {
-            assert!(picture.icon(&renderer).is_some(), "{picture:?}");
+            assert!(picture.icon(false, &renderer).is_some(), "{picture:?}");
+            assert!(picture.icon(true, &renderer).is_some(), "{picture:?}");
+            let red_pixels = |recording| {
+                let image = renderer.render_single_frame(&picture.drawing(recording), 0.25).unwrap();
+                image.as_bytes(0).unwrap().as_chunks::<4>().0.iter().filter(|[blue, green, red, _]| *red > 200 && *green < 80 && *blue < 100).count()
+            };
+            assert!(red_pixels(true) > red_pixels(false) + 200, "{picture:?}");
         }
         let image = renderer.render_single_frame(Picture::Quiet.svg(), 0.25).unwrap();
         assert_eq!((image.size(0).width.0, image.size(0).height.0), (64, 64));

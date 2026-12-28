@@ -263,7 +263,7 @@ impl LoopbackController {
         let block_len = playback_channels * FRAME_SAMPLES;
         if playback.slots() >= block_len {
             // No user's volume applies to one's own voice; the volume of everything does.
-            self.mixer.render(&mut self.jitter, now, &mut self.playback_block, playback_channels, &VoiceLevels::default(), output);
+            self.mixer.render(&mut self.jitter, now, &mut self.playback_block, playback_channels, &VoiceLevels::default(), output, None);
             let _ = playback.push_partial_slice(&self.playback_block);
         }
     }

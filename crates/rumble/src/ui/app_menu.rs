@@ -47,11 +47,12 @@ use crate::net::NetworkBridge;
 use crate::state::SettingsStore;
 use crate::ui::connecting;
 use crate::ui::connection_status::{self, ConnectionStatus};
+use crate::ui::recording::RecordingStatus;
 use crate::ui::roster::PermissionsChanged;
 use crate::ui::roster_menu::{may_administer, user_menu, ModerationEntry, UserEntry, ROOT_CHANNEL};
-use crate::ui::{audio_wizard, server_list, settings, talking_ui, RosterView};
+use crate::ui::{audio_wizard, recording, server_list, settings, talking_ui, RosterView};
 
-actions!(rumble, [ShowAbout, ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, EditAccessTokens, ShowServerInformation, ShowBanList, ShowRegisteredUsers, ToggleHiddenChannels, ToggleEmptyChannels, FindInTree]);
+actions!(rumble, [ShowAbout, ToggleTalkingUi, OpenSettings, OpenAudioWizard, OpenServerList, Disconnect, AddThisServer, EditAccessTokens, ShowServerInformation, ShowBanList, ShowRegisteredUsers, ToggleHiddenChannels, ToggleEmptyChannels, FindInTree, Record, StopRecording]);
 
 /// An entry of the "User" menu. The main window does it, because some open a dialog there.
 #[derive(Debug, Clone, PartialEq, Action)]
@@ -124,6 +125,11 @@ pub fn init(
         move |cx| update_menu(&app_menu_bar, &roster, cx)
     })
     .detach();
+    cx.observe_global::<RecordingStatus>({
+        let (app_menu_bar, roster) = (app_menu_bar.clone(), roster.clone());
+        move |cx| update_menu(&app_menu_bar, &roster, cx)
+    })
+    .detach();
     cx.subscribe(&roster, {
         let app_menu_bar = app_menu_bar.clone();
         move |roster, _: &PermissionsChanged, cx| update_menu(&app_menu_bar, &roster, cx)
@@ -132,12 +138,12 @@ pub fn init(
 
     cx.observe(&roster, {
         let app_menu_bar = app_menu_bar.clone();
-        let mut shown = Myself::default();
+        let mut shown = (Myself::default(), None);
         // The roster changes many times a second while people talk, and a new menu closes the open one.
         move |roster, cx| {
-            let myself = Myself::new(roster.read(cx));
-            if shown != myself {
-                shown = myself;
+            let present = (Myself::new(roster.read(cx)), roster.read(cx).roster().limits.recording);
+            if shown != present {
+                shown = present;
                 update_menu(&app_menu_bar, &roster, cx);
             }
         }
@@ -186,6 +192,8 @@ pub fn init(
     });
 
     cx.on_action(|_: &Disconnect, cx: &mut App| disconnect(cx));
+    cx.on_action(|_: &Record, cx: &mut App| record(cx));
+    cx.on_action(|_: &StopRecording, cx: &mut App| stop_recording(cx));
 
     app_menu_bar
 }
@@ -227,6 +235,18 @@ pub(crate) fn disconnect(cx: &mut App) {
     }
 }
 
+fn record(cx: &mut App) {
+    if let Some(MenuState { roster, net_bridge, .. }) = cx.try_global::<MenuState>().cloned() {
+        recording::open(roster, net_bridge, cx);
+    }
+}
+
+pub(crate) fn stop_recording(cx: &mut App) {
+    if let Some(state) = cx.try_global::<MenuState>() {
+        state.net_bridge.stop_recording();
+    }
+}
+
 /// Shared by both ways the Talking UI window can be dismissed — the menu's own `ToggleTalkingUi`
 /// action (built separately in [`init`], never calls this) and the window's own close button
 /// (`ui::talking_ui::TalkingUiWindow`, which has no other way to reach `SettingsStore`/the menu's
@@ -256,6 +276,7 @@ fn build_menus(roster: &RosterView, cx: &App) -> Vec<Menu> {
     let show_talking_ui = cx.global::<SettingsStore>().settings().show_talking_ui;
     let status = connection_status::current(cx);
     let connected = status.connected_target().is_some();
+    let recording = recording::can_start(roster, cx);
     vec![
         // STEP 8: mirrors the original client's own "Server" menu (`MainWindow.ui`'s `menuServer`) —
         // placed first, same position as upstream.
@@ -269,6 +290,9 @@ fn build_menus(roster: &RosterView, cx: &App) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Access tokens…", EditAccessTokens).disabled(!connected),
                 MenuItem::action("Server information", ShowServerInformation).disabled(!connected),
+                MenuItem::separator(),
+                MenuItem::action(recording.err().unwrap_or("Record…"), Record).disabled(recording.is_err()),
+                MenuItem::action("Stop recording", StopRecording).disabled(!recording::is_running(cx)),
                 MenuItem::separator(),
                 MenuItem::action("Registered users", ShowRegisteredUsers).disabled(!(connected && may(Permissions::REGISTER))),
                 MenuItem::action("Ban list", ShowBanList).disabled(!(connected && may(Permissions::BAN))),

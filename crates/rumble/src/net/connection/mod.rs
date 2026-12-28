@@ -22,6 +22,7 @@ use crate::net::bans::BanQuestions;
 use crate::net::command::ConnectionCommand;
 use crate::net::connection_report::{Latency, ServerFacts};
 use crate::net::event::NetEvent;
+use crate::net::recorder::{Announcement, Recorder};
 use crate::net::reconnect::{DisconnectCause, LastChannel, ListenedChannel, OwnChannels};
 use crate::net::start::{AudioHandles, Carried, SelfAudioState};
 use crate::net::voice::{Transport, VoiceSetup};
@@ -58,7 +59,9 @@ pub(super) async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     report_established(&outcome, events).await;
     let mut voice = VoiceLink::start(voice_setup, &mut outcome, server_facts.max_bandwidth(), carried, audio, events).await;
     send_self_audio(&mut connection, my_session, carried.self_audio).await;
-    let own_channels = replay_roster(my_session, outcome.channel_states, outcome.user_states, voice.as_mut(), events).await;
+    carried.recorder.connected(voice.is_some(), ClockInstant::now(), events);
+    let recorder = &mut carried.recorder;
+    let own_channels = replay_roster(my_session, outcome.channel_states, outcome.user_states, voice.as_mut(), recorder, events).await;
     go_back(&mut connection, my_session, &own_channels, return_to, &listen_to).await;
 
     let mut running = RunningConnection {
@@ -80,6 +83,7 @@ pub(super) async fn drive_connection<S: AsyncRead + AsyncWrite + Unpin>(
     tracing::debug!("disconnected: {}", reason.as_deref().unwrap_or("clean disconnect"));
     running.carried.channel = running.own_channels.last();
     running.carried.listened = running.own_channels.listened();
+    running.carried.recorder.disconnected(events);
     running.removed.unwrap_or(DisconnectCause::Lost(reason))
 }
 
@@ -118,6 +122,7 @@ async fn replay_roster(
     channel_states: Vec<ChannelState>,
     user_states: Vec<UserState>,
     mut voice: Option<&mut VoiceLink<'_>>,
+    recorder: &mut Recorder,
     events: &async_channel::Sender<NetEvent>,
 ) -> OwnChannels {
     let mut own_channels = OwnChannels::default();
@@ -132,6 +137,8 @@ async fn replay_roster(
         if let Some(voice) = voice.as_mut() {
             voice.user_announced(&user_state);
         }
+        // A new session does not record yet, so there is nothing to tell the server.
+        recorder.user_state(&user_state, my_session, events);
         let _ = events.send(NetEvent::UserState(user_state)).await;
     }
     let _ = events.send(NetEvent::InitialSyncComplete).await;
@@ -261,10 +268,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RunningConnection<'_, S> {
     }
 
     async fn pump_voice(&mut self, interface_is_behind: bool) -> Result<(), SendError> {
+        let announcement = self.carried.recorder.tick(ClockInstant::now(), self.events);
+        self.announce_recording(announcement).await?;
         match self.voice.as_mut() {
-            Some(voice) => voice.pump(&mut self.connection, &self.carried.options, interface_is_behind).await,
+            Some(voice) => voice.pump(&mut self.connection, &self.carried.options, &mut self.carried.recorder, interface_is_behind).await,
             None => Ok(()),
         }
+    }
+
+    /// Tells the server, if there is something to tell, whether the local user records.
+    async fn announce_recording(&mut self, announcement: Option<Announcement>) -> Result<(), SendError> {
+        let Some(recording) = announcement else { return Ok(()) };
+        let user_state = UserState { session: Some(self.my_session), recording: Some(recording), ..Default::default() };
+        self.connection.send_raw(MessageType::UserState, &user_state).await
     }
 
     async fn voice_packet(&mut self, packet: &[u8], transport: Transport) -> Result<(), SendError> {

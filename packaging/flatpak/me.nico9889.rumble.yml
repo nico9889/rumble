@@ -15,6 +15,8 @@ finish-args:
   - --socket=x11
   - --socket=pulseaudio
   - --device=dri
+  # Where recordings go at first. Another folder comes from the file dialog of the desktop.
+  - --filesystem=xdg-documents/Rumble:create
   - --talk-name=org.freedesktop.secrets
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.kde.StatusNotifierWatcher

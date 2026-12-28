@@ -263,7 +263,7 @@ mod tests {
         let mut script = script.into_iter();
         let mut seen = Vec::new();
         keep_connected(carried, &events_tx, &commands_rx, |carried| {
-            seen.push(carried.clone());
+            seen.push(carried.without_recorder());
             let attempt = script.next().expect("no further attempt");
             async move { (carried, attempt) }
         })

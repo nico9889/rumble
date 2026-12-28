@@ -42,6 +42,8 @@ pub enum SoundEvent {
     PermissionDenied,
     TextMessage,
     PrivateTextMessage,
+    /// Somebody records, or stops.
+    Recording,
     /// STEP 6b: push-to-talk transmission cue (mirrors upstream's `bTxAudioCue`/`qsTxAudioCueOn`) —
     /// played optimistically from the key edge itself in `RumbleWindow`, same precedent as
     /// `SelfMute`/`SelfDeaf` (no server echo exists for either).
@@ -80,6 +82,7 @@ impl SoundEvent {
             SoundEvent::PermissionDenied => include_bytes!("../../assets/sounds/PermissionDenied.ogg"),
             SoundEvent::TextMessage => include_bytes!("../../assets/sounds/TextMessage.ogg"),
             SoundEvent::PrivateTextMessage => include_bytes!("../../assets/sounds/PrivateTextMessage.ogg"),
+            SoundEvent::Recording => include_bytes!("../../assets/sounds/Recording.ogg"),
             SoundEvent::PttOn => include_bytes!("../../assets/sounds/PTT_On.ogg"),
             SoundEvent::PttOff => include_bytes!("../../assets/sounds/PTT_Off.ogg"),
         }
@@ -114,6 +117,7 @@ impl SoundEvent {
         SoundEvent::PermissionDenied,
         SoundEvent::TextMessage,
         SoundEvent::PrivateTextMessage,
+        SoundEvent::Recording,
         SoundEvent::PttOn,
         SoundEvent::PttOff,
     ];

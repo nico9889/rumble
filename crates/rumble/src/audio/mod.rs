@@ -20,6 +20,7 @@ pub mod mixer;
 pub mod playback;
 pub mod position;
 pub mod recovery;
+pub mod tap;
 pub mod vad;
 
 /// Mumble's fixed voice sample rate (`mumble_client::codec::SAMPLE_RATE`) — re-exported here so every

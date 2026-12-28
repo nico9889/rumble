@@ -27,6 +27,7 @@ mod connection_report;
 pub mod listening;
 mod event;
 mod reconnect;
+mod recorder;
 mod registered_users;
 mod root_store;
 mod server_trust;

@@ -17,6 +17,7 @@ pub enum NoticeKind {
     Acted,
     Whisper,
     Moved,
+    Recording,
     ChannelMessage,
     FriendConnected,
     Connection,
@@ -52,7 +53,7 @@ impl Ways {
 
 impl NoticeKind {
     /// In the order of the settings page.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::PrivateMessage,
         Self::ChannelMessage,
         Self::Whisper,
@@ -62,6 +63,7 @@ impl NoticeKind {
         Self::Moved,
         Self::Acted,
         Self::OthersActed,
+        Self::Recording,
         Self::Listening,
         Self::Connection,
         Self::Refused,
@@ -80,6 +82,7 @@ impl NoticeKind {
             Self::Moved => "Moving to another channel",
             Self::Acted => "Being muted or kicked",
             Self::OthersActed => "Others being muted or kicked",
+            Self::Recording => "Somebody records",
             Self::Listening => "Listening to channels",
             Self::Connection => "Connection made or lost",
             Self::Refused => "Refused by the server",
@@ -101,6 +104,7 @@ impl NoticeKind {
             | Self::Moved
             | Self::Acted
             | Self::OthersActed
+            | Self::Recording
             | Self::Listening
             | Self::Connection => Ways::ALL,
         }
@@ -108,7 +112,13 @@ impl NoticeKind {
 
     fn default_ways(self) -> Ways {
         let desktop = match self {
-            Self::PrivateMessage | Self::ChannelMessage | Self::FriendConnected | Self::Moved | Self::Acted | Self::Connection => true,
+            Self::PrivateMessage
+            | Self::ChannelMessage
+            | Self::FriendConnected
+            | Self::Moved
+            | Self::Acted
+            | Self::Recording
+            | Self::Connection => true,
             Self::Whisper | Self::ChannelTraffic | Self::ServerTraffic | Self::OthersActed | Self::Listening | Self::Refused | Self::OwnMute | Self::PushToTalk => false,
         };
         // A whisper is heard anyway.
@@ -224,6 +234,7 @@ pub fn roster_notice(event: RosterEvent, parties: Parties) -> Notice {
         SoundEvent::PttOn | SoundEvent::PttOff => NoticeKind::PushToTalk,
         SoundEvent::ServerConnected | SoundEvent::ServerDisconnected => NoticeKind::Connection,
         SoundEvent::PermissionDenied => NoticeKind::Refused,
+        SoundEvent::Recording => NoticeKind::Recording,
         SoundEvent::TextMessage => NoticeKind::ChannelMessage,
         SoundEvent::PrivateTextMessage => NoticeKind::PrivateMessage,
     };
@@ -281,7 +292,7 @@ mod tests {
         let settings = NoticeSettings::default();
         let desktop: Vec<_> = NoticeKind::ALL.into_iter().filter(|kind| settings.ways(*kind).desktop).collect();
         use NoticeKind::*;
-        assert_eq!(desktop, [PrivateMessage, ChannelMessage, FriendConnected, Moved, Acted, Connection]);
+        assert_eq!(desktop, [PrivateMessage, ChannelMessage, FriendConnected, Moved, Acted, Recording, Connection]);
         let silent: Vec<_> = NoticeKind::ALL.into_iter().filter(|kind| !settings.ways(*kind).sound).collect();
         assert_eq!(silent, [Whisper]);
     }

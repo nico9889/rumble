@@ -6,6 +6,7 @@ use mumble_client::mumble_proto::tcp::{
 };
 use mumble_client::tcp::MessageType;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Instant;
 
 use super::RunningConnection;
 use crate::net::command::{ConnectionCommand, StatsScope, UserContent};
@@ -59,6 +60,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RunningConnection<'_, S> {
                 let state = ChannelState { channel_id: Some(channel_id), links_remove: others, ..Default::default() };
                 self.connection.send_raw(MessageType::ChannelState, &state).await
             }
+            ConnectionCommand::StartRecording(plan) => {
+                let announcement = self.carried.recorder.start(plan, Instant::now(), self.events);
+                self.announce_recording(announcement).await
+            }
+            // The recorder stopped when the command was remembered, so nothing is taken after this.
+            ConnectionCommand::StopRecording => self.announce_recording(Some(false)).await,
             ConnectionCommand::MoveToChannel(channel_id) => {
                 let user_state =
                     UserState { session: Some(self.my_session), channel_id: Some(channel_id), ..Default::default() };
