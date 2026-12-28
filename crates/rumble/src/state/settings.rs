@@ -143,10 +143,14 @@ pub struct Settings {
     /// connection.
     pub self_mute: bool,
     pub self_deaf: bool,
-    /// STEP 9: the picked theme's registry name (`gpui_component::ThemeRegistry::themes()`'s key), or
-    /// `None` to keep following the OS light/dark appearance automatically (STEP 5.1's existing
-    /// `sync_system_appearance` behavior, unchanged) — see `ui::settings::apply_theme_preference`'s doc for
-    /// how a pinned theme interacts with that observer.
+    /// Whether the light or the dark theme is shown.
+    pub theme_mode: ThemeModeChoice,
+    /// The names of the themes chosen for light and for dark. `None` is the default theme of `gpui-component`, and so is a name
+    /// that no theme has (any more).
+    pub light_theme: Option<String>,
+    pub dark_theme: Option<String>,
+    /// The one theme that was chosen before there was one for light and one for dark. `ui::settings::adopt_earlier_theme` turns
+    /// it into the fields above.
     pub theme_name: Option<String>,
     /// STEP 9: the main window's last known size/position, restored on next launch — `None` before the
     /// first close (falls back to `ui/main_window.rs`'s existing centered-on-screen default). Only ever a
@@ -286,6 +290,9 @@ impl Default for Settings {
             local_user_prefs: std::collections::BTreeMap::new(),
             self_mute: false,
             self_deaf: false,
+            theme_mode: ThemeModeChoice::default(),
+            light_theme: None,
+            dark_theme: None,
             theme_name: None,
             window_geometry: None,
             chat_layout: ChatLayout::default(),
@@ -301,6 +308,17 @@ impl Default for Settings {
             recording: RecordingChoices::default(),
         }
     }
+}
+
+/// See [`Settings::theme_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeModeChoice {
+    /// As the desktop is.
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 /// How the messages of the chat are drawn.
@@ -863,10 +881,22 @@ impl SettingsStore {
         self.changed();
     }
 
-    /// STEP 9: persists the Appearance page's theme picker. `main.rs`/`ui::settings` are responsible
-    /// for actually applying the theme (`gpui_component::Theme`) — this setter only records the choice.
-    pub fn set_theme_name(&mut self, name: Option<String>) {
-        self.settings.theme_name = name;
+    /// `ui::settings::apply_theme` shows what is chosen here.
+    pub fn set_theme_mode(&mut self, mode: ThemeModeChoice) {
+        self.settings.theme_mode = mode;
+        self.settings.theme_name = None;
+        self.changed();
+    }
+
+    pub fn set_light_theme(&mut self, name: Option<String>) {
+        self.settings.light_theme = name;
+        self.settings.theme_name = None;
+        self.changed();
+    }
+
+    pub fn set_dark_theme(&mut self, name: Option<String>) {
+        self.settings.dark_theme = name;
+        self.settings.theme_name = None;
         self.changed();
     }
 
@@ -1041,7 +1071,7 @@ mod tests {
         // STEP 9: follows the OS light/dark appearance until the user picks a specific theme; no
         // remembered window geometry before the first close; asks before quitting while connected,
         // matching the original's own default.
-        assert_eq!(Settings::default().theme_name, None);
+        assert_eq!(Settings::default().theme_mode, ThemeModeChoice::System);
         assert_eq!(Settings::default().window_geometry, None);
         assert_eq!(Settings::default().chat_layout, ChatLayout::Bubbles);
         assert_eq!(Settings::default().closing_while_connected, ClosingWhileConnected::Ask);
@@ -1056,7 +1086,9 @@ mod tests {
         let path = dir.0.join("settings.toml");
 
         let mut store = SettingsStore::at(path.clone());
-        store.set_theme_name(Some("Dracula".to_string()));
+        store.set_theme_mode(ThemeModeChoice::Dark);
+        store.set_light_theme(Some("Paper".to_string()));
+        store.set_dark_theme(Some("Dracula".to_string()));
         store.set_window_geometry(WindowGeometry { x: 10.0, y: 20.0, width: 900.0, height: 700.0 });
         store.set_chat_layout(ChatLayout::Text);
         store.set_closing_while_connected(ClosingWhileConnected::KeepRunning);
@@ -1064,7 +1096,9 @@ mod tests {
 
         store.save_now().unwrap();
         let reopened = SettingsStore::at(path);
-        assert_eq!(reopened.settings().theme_name.as_deref(), Some("Dracula"));
+        assert_eq!(reopened.settings().theme_mode, ThemeModeChoice::Dark);
+        assert_eq!(reopened.settings().light_theme.as_deref(), Some("Paper"));
+        assert_eq!(reopened.settings().dark_theme.as_deref(), Some("Dracula"));
         assert_eq!(reopened.settings().window_geometry, Some(WindowGeometry { x: 10.0, y: 20.0, width: 900.0, height: 700.0 }));
         assert_eq!(reopened.settings().chat_layout, ChatLayout::Text);
         assert_eq!(reopened.settings().closing_while_connected, ClosingWhileConnected::KeepRunning);

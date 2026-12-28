@@ -86,11 +86,8 @@ fn load_themes(cx: &mut App) {
     // folder — order matters here, see `snapshot_bundled_theme_names`'s own doc.
     ui::settings::snapshot_bundled_theme_names(cx);
     ui::settings::load_user_themes(cx);
-    // STEP 9: applies whatever the user last picked (or keeps following the OS light/dark
-    // appearance, unchanged from STEP 5.1, if nothing was ever picked) now that every built-in and
-    // user theme is loaded to pick from.
-    let theme_name = cx.global::<state::SettingsStore>().settings().theme_name.clone();
-    ui::settings::apply_theme_preference(theme_name.as_deref(), None, cx);
+    ui::settings::adopt_earlier_theme(cx);
+    ui::settings::apply_theme(None, cx);
 }
 
 /// Opens the backend and the devices chosen in the settings, or the default ones. `None` if there are none: rumble starts

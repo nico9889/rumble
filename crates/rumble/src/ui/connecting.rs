@@ -1025,11 +1025,11 @@ pub(crate) mod tests {
         setup.block_settings();
         setup.calls.answer_next(cx);
         assert_eq!(listed(cx).len(), 1);
-        cx.update(|cx| cx.global_mut::<SettingsStore>().set_theme_name(Some("Matrix".into())));
+        cx.update(|cx| cx.global_mut::<SettingsStore>().set_dark_theme(Some("Matrix".into())));
         setup.calls.answer_all(cx);
         assert!(failed.take().unwrap().is_err());
         assert!(listed(cx).is_empty() && setup.secrets.len() == 0);
-        cx.update(|cx| assert_eq!(cx.global::<SettingsStore>().settings().theme_name.as_deref(), Some("Matrix")));
+        cx.update(|cx| assert_eq!(cx.global::<SettingsStore>().settings().dark_theme.as_deref(), Some("Matrix")));
     }
 
     /// An accepted correction is about the server as it is saved by then.
