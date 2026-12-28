@@ -13,6 +13,7 @@ use crate::net::server_watch::{ServerAddress, ServerStatus};
 use crate::net::start::{ConnectParams, StartChoices};
 use crate::net::voice::VoiceOptions;
 use crate::net::voice_targets::Audience;
+use crate::recording::Plan;
 use crate::servers::AccessTokens;
 
 /// Commands the UI side sends into the network thread, addressed to the bridge itself (as opposed to
@@ -125,6 +126,10 @@ pub enum ConnectionCommand {
     RequestContent(ContentRequest),
     /// Asks about one user's connection. The answer is a [`NetEvent::UserStats`], or a permission error.
     RequestUserStats { session: u32, scope: StatsScope },
+    /// Records what is said, once the server has told everybody. The answer is a [`NetEvent::Recording`] or a
+    /// [`NetEvent::RecordingRefused`].
+    StartRecording(Plan),
+    StopRecording,
     MoveToChannel(u32),
     /// The server answers with the new [`NetEvent::ChannelState`], or refuses, or says nothing.
     AddChannel(NewChannel),

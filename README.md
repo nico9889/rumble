@@ -45,7 +45,7 @@ Compared with Mumble 1.5.857.
 | Priority speaker | Yes | Yes |
 | Speaking on servers older than 1.5 | Yes | No |
 | Lowering the volume of other applications | Yes | No |
-| Recording | Yes | Not yet |
+| Recording, in one file or one for each person | Yes | Yes, as Opus or WAV |
 | Positional audio | Yes | Not yet |
 | **Chat and users** | | |
 | Text messages with formatting and images | Yes | Yes |

@@ -22,6 +22,7 @@ mod keychain;
 mod migration;
 mod net;
 mod notify;
+mod recording;
 mod secret_store;
 mod secure_fs;
 mod servers;

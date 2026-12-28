@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use mumble_client::mumble_proto::tcp::{permission_denied::DenyType, PermissionDenied, TextMessage};
@@ -61,6 +62,8 @@ pub struct ChatMessage {
     /// message the same clickable way `sender_session`/`channel_id` already do for "From"/channel.
     pub target_session: Option<u32>,
     pub document: Document,
+    /// A file or a folder that a notice is about, to be opened from it.
+    pub place: Option<PathBuf>,
     /// Wall-clock time the message was folded into the log (STEP 5.1) — rendered next to the sender name
     /// in `ui::chat` via [`format_timestamp`]. Captured locally at fold time, not read off the wire: the
     /// protocol's `TextMessage` carries no timestamp of its own.
@@ -171,6 +174,7 @@ impl ChatLog {
             channel_id,
             target_session: None,
             document,
+            place: None,
             timestamp: SystemTime::now(),
             own: false,
         });
@@ -200,6 +204,7 @@ impl ChatLog {
             channel_id,
             target_session,
             document: sanitize::sanitize(html),
+            place: None,
             timestamp: SystemTime::now(),
             own: true,
         });
@@ -217,8 +222,12 @@ impl ChatLog {
     /// `mumble/src/mumble/Messages.cpp`); this does the same via `ChatLog` instead of a separate
     /// notification-only path.
     pub fn push_system_message(&mut self, text: impl Into<String>) {
-        let run = TextRun { text: text.into(), italic: true, ..TextRun::default() };
-        self.push_system(Document(vec![Block::Paragraph(vec![Inline::Text(run)])]));
+        self.push_system(plain(text));
+    }
+
+    /// [`Self::push_system_message`] about a file or a folder.
+    pub fn push_notice_about(&mut self, text: impl Into<String>, place: Option<PathBuf>) {
+        self.push(ChatMessage { place, ..notice(plain(text)) });
     }
 
     /// Bugfix (user-reported: connecting to a server never showed its welcome message): like
@@ -239,6 +248,11 @@ impl ChatLog {
     }
 }
 
+fn plain(text: impl Into<String>) -> Document {
+    let run = TextRun { text: text.into(), italic: true, ..TextRun::default() };
+    Document(vec![Block::Paragraph(vec![Inline::Text(run)])])
+}
+
 fn notice(document: Document) -> ChatMessage {
     ChatMessage {
         scope: MessageScope::Unscoped,
@@ -248,6 +262,7 @@ fn notice(document: Document) -> ChatMessage {
         channel_id: None,
         target_session: None,
         document,
+        place: None,
         timestamp: SystemTime::now(),
         own: false,
     }

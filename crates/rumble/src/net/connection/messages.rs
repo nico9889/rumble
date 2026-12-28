@@ -29,7 +29,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RunningConnection<'_, S> {
                 self.own_channels.channel_removed(channel_remove.channel_id);
                 let _ = self.events.send(NetEvent::ChannelRemove(channel_remove)).await;
             }
-            Message::UserState(user_state) => self.user_announced(user_state).await,
+            Message::UserState(user_state) => self.user_announced(user_state).await?,
             Message::UserRemove(user_remove) => self.user_removed(user_remove).await,
             Message::PermissionQuery(answer) => {
                 // One message can carry both: "forget everything", then the channel asked about last.
@@ -69,7 +69,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RunningConnection<'_, S> {
             Message::TextMessage(text_message) => {
                 let _ = self.events.send(NetEvent::TextMessage(text_message)).await;
             }
-            Message::ServerConfig(server_config) => self.configured(server_config).await,
+            Message::ServerConfig(server_config) => self.configured(server_config).await?,
             // The key exchange at the start belongs to the handshake; these are the later ones. This copy of the key
             // material is wiped when the arm ends.
             Message::CryptSetup(crypt_setup) => {
@@ -99,14 +99,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RunningConnection<'_, S> {
     }
 
     /// A user is new or changed.
-    async fn user_announced(&mut self, user_state: UserState) {
+    async fn user_announced(&mut self, user_state: UserState) -> Result<(), SendError> {
         if user_state.session == Some(self.my_session) {
             self.own_channels.user_state(&user_state);
         }
         if let Some(voice) = self.voice.as_mut() {
             voice.user_announced(&user_state);
         }
+        let announcement = self.carried.recorder.user_state(&user_state, self.my_session, self.events);
         let _ = self.events.send(NetEvent::UserState(user_state)).await;
+        self.announce_recording(announcement).await
     }
 
     async fn user_removed(&mut self, user_remove: UserRemove) {
@@ -116,6 +118,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RunningConnection<'_, S> {
         if let Some(voice) = self.voice.as_mut() {
             voice.user_removed(user_remove.session);
         }
+        self.carried.recorder.user_removed(user_remove.session);
         let _ = self.events.send(NetEvent::UserRemove(user_remove)).await;
     }
 
@@ -154,7 +157,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RunningConnection<'_, S> {
     }
 
     /// The server's settings and limits, which the voice has to respect.
-    async fn configured(&mut self, server_config: ServerConfig) {
+    async fn configured(&mut self, server_config: ServerConfig) -> Result<(), SendError> {
         tracing::debug!(allow_html = ?server_config.allow_html, "server config received");
         let before = self.server_facts.max_bandwidth();
         self.server_facts.apply(&server_config);
@@ -165,7 +168,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RunningConnection<'_, S> {
         if let Some(welcome_text) = server_config.welcome_text.as_deref().filter(|text| !text.is_empty()) {
             let _ = self.events.send(NetEvent::WelcomeText(welcome_text.to_string())).await;
         }
+        let announcement = self.carried.recorder.configured(server_config.recording_allowed, self.events);
         let _ = self.events.send(NetEvent::ServerConfig(server_config)).await;
+        self.announce_recording(announcement).await
     }
 
     /// The answer to a TCP ping proves that the server is still there, and says how many voice packets reached it.

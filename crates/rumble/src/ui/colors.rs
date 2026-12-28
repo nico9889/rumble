@@ -185,6 +185,11 @@ pub fn talking_ring(cx: &App) -> Hsla {
     readable_on_all(cx.theme().success, &roster_row_surfaces(cx), NON_TEXT)
 }
 
+/// The mark of a recording, on a roster row or in the title bar.
+pub fn recording(cx: &App) -> Hsla {
+    readable_on_all(cx.theme().danger, &roster_row_surfaces(cx), NON_TEXT)
+}
+
 /// Every surface a roster row's content sits on: the sidebar, a selected or hovered row, and the window
 /// background (the Talking UI).
 fn roster_row_surfaces(cx: &App) -> [Hsla; 5] {

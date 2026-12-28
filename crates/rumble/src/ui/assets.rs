@@ -42,6 +42,8 @@
 //! `arrow-up.svg` and `arrow-down.svg` (the order of the rules), from the same source.
 //!
 //! STEP 9.28 adds `bell.svg` (the "Notifications" settings page), from the same source.
+//!
+//! STEP 13 adds `circle-dot.svg` (somebody records) and `circle-stop.svg` (ends a recording), from the same source.
 
 use std::borrow::Cow;
 
@@ -56,6 +58,8 @@ macro_rules! rumble_icons {
 
 /// The icons of `rumble` itself.
 const RUMBLE_ICONS: &[(&str, &[u8])] = rumble_icons![
+    "circle-dot",
+    "circle-stop",
     "mic",
     "mic-off",
     "volume-2",

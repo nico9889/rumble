@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{App, Bounds, Entity, Global, Window, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, prelude::*, px, size};
 use gpui_component::button::{Button, ButtonVariants};
@@ -20,7 +21,10 @@ use crate::state::{ClosingWhileConnected, SettingsStore, WindowGeometry};
 use crate::ui::main_window::RumbleWindow;
 use crate::ui::{RosterView, app_menu, connection_status};
 use crate::global_shortcuts::{self, TalkKey};
-use crate::{desktop, tray};
+use crate::{desktop, recording, tray};
+
+/// How long quitting may take while a recording is completed.
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
 
 type WindowTask = Box<dyn FnOnce(&mut Window, &mut App)>;
 
@@ -225,6 +229,8 @@ pub(crate) fn hide(cx: &mut App) {
 pub(crate) fn quit(cx: &mut App) {
     if let Some(main) = cx.try_global::<MainWindow>() {
         main.root.read(cx).net_bridge.disconnect();
+        // The end of the connection ends a recording, whose files must be complete before rumble is gone.
+        recording::wait_until_written(LONGEST_WAIT);
     }
     cx.quit();
 }

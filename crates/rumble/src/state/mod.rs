@@ -83,6 +83,8 @@ impl ConnectionState {
             | NetEvent::WelcomeText(_)
             | NetEvent::VoiceLimited { .. }
             | NetEvent::Reconnecting
+            | NetEvent::Recording(_)
+            | NetEvent::RecordingRefused(_)
             | NetEvent::CertificateUntrusted { .. } => {}
         }
     }

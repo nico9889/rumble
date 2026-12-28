@@ -86,6 +86,7 @@ pub(crate) struct RumbleWindow {
     split: Entity<ResizableState>,
     /// UX-03 (STEP 9.5): the OS window title last set, so `render` only calls `set_window_title` on change.
     window_title: String,
+    recording_mark: Entity<ui::recording::RecordingMark>,
     /// What it hears of the window it is in.
     _window_subscriptions: [Subscription; 3],
     _subscriptions: [Subscription; 4],
@@ -122,6 +123,7 @@ impl RumbleWindow {
             let roster = roster.clone();
             move |_, cx| roster.update(cx, |_, cx| cx.notify())
         });
+        let recording_mark = cx.new(|cx| ui::recording::RecordingMark::new(net_bridge.clone(), cx));
         Self {
             connection: ConnectionState::default(),
             roster,
@@ -136,6 +138,7 @@ impl RumbleWindow {
             idle_focus,
             split: cx.new(|_| ResizableState::default()),
             window_title: String::new(),
+            recording_mark,
             _window_subscriptions: window_subscriptions,
             _subscriptions: [status_subscription, roster_subscription, settings_subscription, details_subscription],
         }
@@ -493,7 +496,9 @@ impl Render for RumbleWindow {
                         .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).child("Rumble"))
                         // The menu bar would take the width the status needs.
                         .child(div().flex_none().child(self.app_menu_bar.clone()))
-                        .children(status_element),
+                        .children(status_element)
+                        // Last, since the status takes the room that is left; it stays even in a narrow window.
+                        .child(self.recording_mark.clone()),
                 ),
             )
             .child(

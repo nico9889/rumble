@@ -14,8 +14,10 @@ use tokio::time::Instant as ClockInstant;
 
 use crate::audio::levels::{HeardAs, VoiceLevels};
 use crate::audio::mixer::Mixer;
+use crate::audio::tap::Tap;
 use crate::net::connection_report::Latency;
 use crate::net::event::NetEvent;
+use crate::net::recorder::Recorder;
 use crate::net::start::{AudioHandles, Carried};
 use crate::net::voice::{self, Destination, Transport, TransportTransition, VoiceOptions, VoicePath, VoiceSetup, VoiceTransportState};
 use crate::net::voice_targets::{Audience, VoiceTargets};
@@ -61,7 +63,9 @@ impl<'a> VoiceLink<'a> {
         setup: Option<VoiceSetup>,
         outcome: &mut HandshakeOutcome,
         limit: Option<u32>,
-        carried: &Carried,
+        // Only read. It holds the recording, which one thread at a time can have, so a shared reference could not be kept
+        // across an `.await`.
+        carried: &mut Carried,
         audio: AudioHandles,
         events: &'a async_channel::Sender<NetEvent>,
     ) -> Option<Self> {
@@ -144,9 +148,11 @@ impl<'a> VoiceLink<'a> {
         &mut self,
         connection: &mut Connection<S>,
         options: &VoiceOptions,
+        recorder: &mut Recorder,
         interface_is_behind: bool,
     ) -> Result<(), SendError> {
-        self.exchange_with_sound_card(options);
+        self.exchange_with_sound_card(options, recorder.tap());
+        self.record_outgoing(recorder);
         self.send_outgoing(connection).await?;
 
         // Follows what is really transmitted, not the push-to-talk key: the two differ with voice activation.
@@ -172,7 +178,9 @@ impl<'a> VoiceLink<'a> {
     /// consumption clock, so skipping a render when the ring is full enough makes the refill rate converge on the device
     /// rate by itself (see the module docs of `net::voice` and `audio::playback`). While the echo test uses the rings, both
     /// halves stand down: one physical ring pair, one user at a time.
-    fn exchange_with_sound_card(&mut self, options: &VoiceOptions) {
+    ///
+    /// A recording gets from `tap` what is heard.
+    fn exchange_with_sound_card(&mut self, options: &VoiceOptions, tap: Option<&mut Tap>) {
         self.outgoing.clear();
         let Some(endpoints) = self.audio.endpoints.as_ref() else { return };
         let mut guard = endpoints.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -194,7 +202,8 @@ impl<'a> VoiceLink<'a> {
         self.levels.set_whispers_only_from_friends(options.whispers_only_from_friends);
         let now = ClockInstant::now().into_std();
         self.path.conceal_starved(crate::audio::FRAME_SAMPLES, now);
-        mixer.render(self.path.jitter_mut(), now, &mut self.playback_block, playback_channels, &self.levels, self.audio.output.value());
+        let tap = tap.filter(|_| !self.self_deaf);
+        mixer.render(self.path.jitter_mut(), now, &mut self.playback_block, playback_channels, &self.levels, self.audio.output.value(), tap);
         // Deafened: still rendered (so the jitter buffer keeps draining normally and remote speakers still correctly
         // report talking/not-talking), but the mixed audio is discarded instead of played.
         if self.self_deaf {
@@ -212,6 +221,18 @@ impl<'a> VoiceLink<'a> {
         // `sonora` defines the delay as `(t_render - t_analyze) + (t_process - t_capture)`, approximated here by the audio
         // that waits in the two rings. Recomputed every tick: it drifts with device and scheduling jitter.
         self.path.set_echo_delay_ms((guard.buffered_ms() + DEVICE_IO_MARGIN_MS).round() as i32);
+    }
+
+    /// Gives a recording what the others are about to hear of the local user.
+    fn record_outgoing(&self, recorder: &mut Recorder) {
+        if self.outgoing_refused || !recorder.i_am_heard() {
+            return;
+        }
+        let Some(tap) = recorder.tap() else { return };
+        let now = ClockInstant::now().into_std();
+        for (pcm, is_terminator) in self.outgoing.iter() {
+            tap.keep_own(self.my_session, pcm, self.path.channels(), is_terminator, now);
+        }
     }
 
     /// Sends the frames of this tick. librumble's transport policy decides the way for each one, and the frame is encoded
@@ -710,6 +731,104 @@ mod tests {
             Some(&Some(HeardAs::Speech)),
             "announced by a later UserState: {talking:?}"
         );
+    }
+
+    /// A connection to a server that repeats to all who records. Once the client says that it does, session 5 talks for
+    /// 400 ms; then the user stops the recording if `stops`, and the server hangs up. Returns what the server was told.
+    async fn recorded_connection(carried: &mut Carried, events: &async_channel::Sender<NetEvent>, start: Option<ConnectionCommand>, stops: bool) -> Vec<bool> {
+        use mumble_client::codec::{Channels, Encoder, Preset};
+        use mumble_client::message::{read_message, write_message, Message};
+        use mumble_client::mumble_proto::tcp::{CryptSetup, ServerConfig, ServerSync, UserState};
+        use mumble_client::mumble_proto::udp::{audio::Header, Audio};
+        use mumble_client::tcp::MessageType;
+
+        let (client_io, mut io) = tokio::io::duplex(64 * 1024);
+        let (commands, commands_rx) = test_connection_commands();
+        start.into_iter().for_each(|start| commands.try_send(start).unwrap());
+        let user = commands.clone();
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut io).await.unwrap(); // Authenticate
+            let key = |byte: u8| Some(vec![byte; 16]);
+            let crypt = CryptSetup { key: key(1), client_nonce: key(2), server_nonce: key(3) };
+            write_message(&mut io, MessageType::CryptSetup, &crypt).await.unwrap();
+            for (session, name) in [(5, "Anna"), (7, "Me")] {
+                let user = UserState { session: Some(session), name: Some(name.into()), ..Default::default() };
+                write_message(&mut io, MessageType::UserState, &user).await.unwrap();
+            }
+            write_message(&mut io, MessageType::ServerSync, &ServerSync { session: Some(7), ..Default::default() }).await.unwrap();
+            let config = ServerConfig { recording_allowed: Some(true), ..Default::default() };
+            write_message(&mut io, MessageType::ServerConfig, &config).await.unwrap();
+            let mut told = Vec::new();
+            loop {
+                let Message::UserState(state) = read_message(&mut io).await.unwrap() else { continue };
+                let Some(recording) = state.recording else { continue };
+                told.push(recording);
+                write_message(&mut io, MessageType::UserState, &state).await.unwrap();
+                if !recording {
+                    return told;
+                }
+                let mut encoder = Encoder::new(Channels::Mono, crate::audio::SAMPLE_RATE, Preset::Voip).unwrap();
+                // 500 Hz.
+                let tone: Vec<i16> = (0..crate::audio::FRAME_SAMPLES).map(|at| if at / 48 % 2 == 0 { 8000 } else { -8000 }).collect();
+                for frame in 0..20 {
+                    let mut opus = vec![0; 960];
+                    let length = encoder.encode_i16(&tone, &mut opus).unwrap();
+                    opus.truncate(length);
+                    let frame_number = frame * crate::audio::FRAME_NUMBER_STEP;
+                    let audio = Audio { header: Some(Header::Context(0)), sender_session: 5, frame_number, opus_data: opus, ..Default::default() };
+                    let payload = mumble_client::udp::encode(&mumble_client::udp::UdpMessage::Audio(audio));
+                    mumble_client::tcp::write_frame(&mut io, MessageType::UdpTunnel as u16, &payload).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                if !stops {
+                    return told;
+                }
+                user.send(ConnectionCommand::StopRecording).await.unwrap();
+            }
+        });
+        let (connection, outcome) = Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        let voice = Some(VoiceSetup { peer: "127.0.0.1:9".parse().unwrap() });
+        let (audio, _microphone, mut speakers) = crate::net::command_loop::tests::silent_audio();
+        let listening = tokio::spawn(async move {
+            loop {
+                speakers.read_chunk(speakers.slots()).unwrap().commit_all();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        super::super::drive_connection(connection, outcome, events, commands_rx, voice, carried, audio).await;
+        listening.abort();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await.expect("the server heard all it waits for").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_recording_is_announced_and_goes_on_after_a_lost_connection_until_it_is_stopped() {
+        use crate::recording::{tests::TempFolder, Format, Layout, News, Plan};
+        let temp = TempFolder::new();
+        let (events, heard) = async_channel::unbounded();
+        let mut carried = test_carried();
+        carried.options.aec_enabled = false;
+        carried.transport.force_tcp = true;
+        let plan = Plan { layout: Layout::Mixed, format: Format::Wav, folder: temp.path().to_path_buf(), title: "Test".into() };
+        let start = ConnectionCommand::StartRecording(plan);
+
+        assert_eq!(recorded_connection(&mut carried, &events, Some(start), false).await, [true]);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(recorded_connection(&mut carried, &events, None, true).await, [true, false], "the new connection is told again");
+
+        let mut news = Vec::new();
+        while !matches!(news.last(), Some(News::Ended(_))) {
+            if let NetEvent::Recording(event) = heard.recv().await.unwrap() {
+                news.push(event);
+            }
+        }
+        let [News::Started { .. }, News::Ended(outcome)] = &news[..] else { panic!("one recording: {news:?}") };
+        assert_eq!(outcome.problem, None);
+        let [file] = &temp.files()[..] else { panic!("one file: {:?}", temp.files()) };
+        // After the header, 48 kHz with two channels: each piece is 100 ms.
+        let samples: Vec<i16> = temp.read(file)[44..].as_chunks().0.iter().map(|sample| i16::from_le_bytes(*sample)).collect();
+        let is_loud: Vec<bool> = samples.chunks(9600).map(|piece| piece.iter().any(|sample| sample.abs() > 1000)).collect();
+        assert_eq!(is_loud.chunk_by(|a, b| a == b).filter(|run| run[0]).count(), 2, "the silence between is kept: {is_loud:?}");
     }
 
     #[test]

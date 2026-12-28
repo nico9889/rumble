@@ -21,7 +21,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
@@ -36,7 +36,7 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, WindowExt};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Icon, IconName, Sizable, WindowExt};
 
 use mumble_client::mumble_proto::tcp::TextMessage;
 
@@ -893,6 +893,11 @@ impl ChatView {
         self.follow_bottom(|log| log.push_system_message(text));
     }
 
+    /// Like `push_system_message`, with a button that shows `place` in the file manager.
+    pub fn push_notice_about(&mut self, text: impl Into<String>, place: Option<PathBuf>) {
+        self.follow_bottom(|log| log.push_notice_about(text, place));
+    }
+
     /// Bugfix: like `push_system_message`, but for the server's (possibly HTML-formatted) welcome text
     /// — see `ChatLog::push_sanitized_system_message`'s doc.
     pub fn push_sanitized_system_message(&mut self, html: &str) {
@@ -1707,6 +1712,15 @@ fn render_system_message(
         // that actually carries `flex_1()` needs it — putting it on an ancestor too, instead of just
         // here, is what caused a real live regression there).
         .child(div().flex_1().min_w_0().child(render_document(rows, &message.document, &muted_style, look)))
+        .children(message.place.clone().map(|place| {
+            Button::new(("notice-place", u64::from(rows.message)))
+                .flex_none()
+                .outline()
+                .xsmall()
+                .icon(IconName::FolderOpen)
+                .label("Show in folder")
+                .on_click(move |_, _, cx| cx.reveal_path(&place))
+        }))
         .into_any_element()
 }
 
@@ -2233,6 +2247,7 @@ mod tests {
             channel_id,
             target_session,
             document: Document::default(),
+            place: None,
             timestamp: SystemTime::UNIX_EPOCH,
             own,
         }
