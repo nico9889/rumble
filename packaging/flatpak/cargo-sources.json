@@ -2,8 +2,8 @@
     {
         "type": "git",
         "url": "https://github.com/mello-bot/librumble",
-        "commit": "797e653c374a2f122cbf326a8f104602a9b51d83",
-        "dest": "flatpak-cargo/git/librumble-797e653"
+        "commit": "60cce6087a262168eb90be9e7f7dfdc15cfcd5cb",
+        "dest": "flatpak-cargo/git/librumble-60cce60"
     },
     {
         "type": "git",
@@ -5448,7 +5448,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/librumble-797e653/crates/mumble-client\" \"cargo/vendor/mumble-client\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/librumble-60cce60/crates/mumble-client\" \"cargo/vendor/mumble-client\""
         ]
     },
     {
@@ -5466,7 +5466,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/librumble-797e653/crates/mumble-crypto\" \"cargo/vendor/mumble-crypto\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/librumble-60cce60/crates/mumble-crypto\" \"cargo/vendor/mumble-crypto\""
         ]
     },
     {
@@ -5484,7 +5484,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/librumble-797e653/crates/mumble-proto\" \"cargo/vendor/mumble-proto\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/librumble-60cce60/crates/mumble-proto\" \"cargo/vendor/mumble-proto\""
         ]
     },
     {
@@ -12530,7 +12530,7 @@
     },
     {
         "type": "inline",
-        "contents": "[source.vendored-sources]\ndirectory = \"cargo/vendor\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"https://github.com/mello-bot/librumble\"]\ngit = \"https://github.com/mello-bot/librumble\"\nreplace-with = \"vendored-sources\"\nrev = \"797e653c374a2f122cbf326a8f104602a9b51d83\"\n\n[source.\"https://github.com/dignifiedquire/sonora\"]\ngit = \"https://github.com/dignifiedquire/sonora\"\nreplace-with = \"vendored-sources\"\nrev = \"6f6aaa807d4f35a68ccee6e646254d2b85c11698\"\n",
+        "contents": "[source.vendored-sources]\ndirectory = \"cargo/vendor\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"https://github.com/mello-bot/librumble\"]\ngit = \"https://github.com/mello-bot/librumble\"\nreplace-with = \"vendored-sources\"\nrev = \"60cce6087a262168eb90be9e7f7dfdc15cfcd5cb\"\n\n[source.\"https://github.com/dignifiedquire/sonora\"]\ngit = \"https://github.com/dignifiedquire/sonora\"\nreplace-with = \"vendored-sources\"\nrev = \"6f6aaa807d4f35a68ccee6e646254d2b85c11698\"\n",
         "dest": "cargo",
         "dest-filename": "config"
     }

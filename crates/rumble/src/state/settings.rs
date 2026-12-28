@@ -25,6 +25,7 @@ use super::window_geometry::WindowGeometry;
 use crate::audio::capture::CaptureChannels;
 use crate::audio::levels::valid_volume;
 use crate::audio::loopback::LoopbackOptions;
+use crate::audio::position::PositionalOptions;
 use crate::net::VoiceOptions;
 use crate::recording::{Format, Layout};
 use crate::state::{NoticeSettings, TargetKey};
@@ -174,6 +175,8 @@ pub struct Settings {
     pub udp_broken_servers: BTreeSet<String>,
     /// The volume of everything rumble plays (STEP 9.22), from 0 to `audio::levels::MAX_VOLUME`.
     pub output_volume: f32,
+    /// Where the voices of players are heard from (STEP 15).
+    pub positional_audio: PositionalOptions,
     /// What rumble tells about, and how.
     pub notices: NoticeSettings,
     /// The last choices for a recording.
@@ -293,6 +296,7 @@ impl Default for Settings {
             ping_saved_servers: true,
             udp_broken_servers: BTreeSet::new(),
             output_volume: 1.0,
+            positional_audio: PositionalOptions::default(),
             notices: NoticeSettings::default(),
             recording: RecordingChoices::default(),
         }
@@ -912,6 +916,12 @@ impl SettingsStore {
 
     pub fn set_ping_saved_servers(&mut self, enabled: bool) {
         self.settings.ping_saved_servers = enabled;
+        self.changed();
+    }
+
+    /// The caller also applies it (`ui::positional_audio`).
+    pub fn set_positional_audio(&mut self, options: PositionalOptions) {
+        self.settings.positional_audio = options;
         self.changed();
     }
 

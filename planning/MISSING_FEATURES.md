@@ -90,7 +90,8 @@ menus, `ui/roster_actions.rs`):
 
 **Out of scope:**
 
-- **C++ plugins for in-game integration** (positional audio plugins and the plugin framework): excluded by design.
+- **C++ plugins for in-game integration** (positional audio plugins and the plugin framework): excluded by design. Positional audio works with
+  games that support Mumble Link (STEP 15).
 - **In-game overlay**: excluded for its complexity, especially across platforms; a nice addition, not planned.
 
 ## Left out of recording (STEP 13, 2026-12-28)

@@ -291,6 +291,9 @@ pub struct VoiceOptions {
     /// Whether whispers from anybody but friends are left out, as upstream's `bWhisperFriends`.
     #[serde(default)]
     pub whispers_only_from_friends: bool,
+    /// Whether positional audio is on, which has its own settings: each packet can then take a position along.
+    #[serde(skip)]
+    pub with_position: bool,
 }
 
 impl VoiceOptions {
@@ -315,8 +318,11 @@ impl VoiceOptions {
         /// IPv4, UDP, the encryption header, and the fields before the audio.
         const HEADERS: u64 = 20 + 8 + 4 + 1 + 2;
         let (bitrate, frame_ms) = self.effective_bitrate_and_frame_ms();
+        /// Three numbers, their type and their length.
+        const POSITION: u64 = 14;
+        let headers = HEADERS + if self.with_position { POSITION } else { 0 };
         // One more byte for each 10 ms of audio.
-        let overhead = (HEADERS + frame_ms / 10) * 8 * 1000 / frame_ms.max(1);
+        let overhead = (headers + frame_ms / 10) * 8 * 1000 / frame_ms.max(1);
         u32::try_from(overhead).unwrap_or(u32::MAX).saturating_add(bitrate.max(0).unsigned_abs())
     }
 
@@ -387,6 +393,7 @@ impl Default for VoiceOptions {
             lower_others_with_priority: false,
             lower_listened_channels: false,
             whispers_only_from_friends: false,
+            with_position: false,
         }
     }
 }
@@ -1161,6 +1168,11 @@ impl VoicePath {
         Ok(&self.packet_scratch)
     }
 
+    /// Where the next frames say that the local user is.
+    pub fn set_position(&mut self, position: Option<[f32; 3]>) {
+        self.session.set_position(position);
+    }
+
     /// Encodes one outgoing frame as a plaintext `UDPTunnel` payload (WP-R02): the TCP fallback used
     /// while [`Self::route`] says so. Shares [`Self::encode_frame`]'s `frame_number` sequence, so a switch
     /// between transports mid-burst keeps the numbering continuous. The returned slice borrows a
@@ -1273,7 +1285,7 @@ impl VoicePath {
             {
                 IncomingOutcome::UnknownSender { sender_session }
             }
-            Ok(DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, concealed_len, is_terminator, .. }) => {
+            Ok(DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, position, concealed_len, is_terminator, .. }) => {
                 let mut pcm = self.jitter.take_pcm_buffer(voice::MAX_FRAME_SAMPLES_PER_CHANNEL);
                 let channels = self.session.decode_channels().count();
                 let (concealed, received) = self.decode_scratch.split_at(concealed_len);
@@ -1291,6 +1303,7 @@ impl VoicePath {
                 }
                 self.jitter.push(sender_session, frame_number, pcm, is_terminator, now.into_std());
                 self.jitter.set_level(sender_session, PacketLevel { heard_as: HeardAs::from_context(context), volume: volume_adjustment });
+                self.jitter.set_position(sender_session, position);
                 IncomingOutcome::Audio { sender_session, frame_number, samples, is_terminator }
             }
             Ok(DecodedVoice::Ping { timestamp }) => IncomingOutcome::Ping { timestamp },
@@ -2354,6 +2367,8 @@ mod tests {
         assert_eq!(within(ultra, 64_000), (49_000, 20));
         assert_eq!(within(ultra, 1), (8_000, 40), "never below 8 kbit/s");
         for limit in (16_000..100_000).step_by(1_000) {
+            let located = VoiceOptions { with_position: true, ..ultra };
+            assert!(located.within_bandwidth(Some(limit)).network_bandwidth() <= limit.max(18_600), "{limit}, with a position");
             assert!(ultra.within_bandwidth(Some(limit)).network_bandwidth() <= limit, "{limit}");
         }
     }

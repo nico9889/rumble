@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><title>Positional audio settings</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:28px;background:#0a0a0a;color:#fafafa;font:14px/1.45 Inter,"Noto Sans",system-ui,sans-serif;width:940px}
+.w{display:flex;border:1px solid #2a2a2a;border-radius:10px;overflow:hidden;background:#111}
+nav{width:200px;padding:14px 10px;border-right:1px solid #262626}nav div{padding:7px 10px;border-radius:6px;color:#b5b5b5}nav .on{background:#262626;color:#fff}
+main{flex:1;padding:20px 24px}h1{font-size:18px;margin:0 0 16px;font-weight:600}h2{font-size:13px;margin:18px 0 6px;color:#a3a3a3;font-weight:500}
+.g{border:1px solid #262626;border-radius:8px}.r{display:flex;align-items:center;gap:20px;padding:11px 14px}.r+.r{border-top:1px solid #222}.t{flex:1}
+small{display:block;color:#a3a3a3;font-size:12.5px;margin-top:2px}.sw{width:34px;height:20px;border-radius:10px;background:#fafafa;position:relative}.sw:after{content:"";position:absolute;right:2px;top:2px;width:16px;height:16px;border-radius:50%;background:#111}
+.b{border:1px solid #383838;border-radius:6px;padding:5px 11px;white-space:nowrap}.d{display:flex;gap:26px;justify-content:space-between}.d:after{content:"";width:7px;height:7px;border:solid #a3a3a3;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin-top:5px}
+.s{width:130px;height:4px;border-radius:2px;background:linear-gradient(90deg,#fafafa var(--p),#333 0);position:relative}.s:after{content:"";position:absolute;left:var(--p);top:-6px;width:16px;height:16px;margin-left:-8px;border-radius:50%;background:#111;border:1.5px solid #fafafa}.v{width:44px;text-align:right}
+.a{border:1px solid #6b4e16;background:#1f1808;border-radius:8px;padding:11px 14px;margin-bottom:14px}.c{display:flex;align-items:center;gap:10px;margin-top:8px}code{flex:1;background:#0a0a0a;border-radius:5px;padding:6px 10px;font-size:12.5px}
+</style>
+<div class="w"><nav><div>Identity</div><div>Servers</div><div>Audio Devices</div><div>Voice</div><div class="on">Positional audio</div><div>Shortcuts</div><div>Notifications</div><div>Network</div><div>Appearance</div></nav>
+<main><h1>Positional audio</h1>
+<div class="a">Games cannot be found without access to shared memory.<small>It is shared by all your programs, not only games. Run this command, then restart Rumble.</small><div class="c"><code>flatpak override --user --device=shm me.nico9889.rumble</code><span class="b">Copy</span></div></div>
+<h2>Game</h2><div class="g"><div class="r"><div class="t">Positional audio<small>Players in the same game hear you from where you are. The server also gets your position, the game and your name in it.</small></div><div class="sw"></div></div>
+<div class="r"><div class="t">Status</div><div style="color:#a3a3a3">No access to games</div></div></div>
+<h2>Listening</h2><div class="g"><div class="r"><div class="t">Listening with</div><div class="b d" style="width:150px">Headphones</div></div>
+<div class="r"><div class="t">Sound profile<small>Choose the one where each voice comes from the place it names.</small></div><div class="b">Try it</div><div class="b d" style="width:150px">Profile 1</div></div></div>
+<h2>Distance</h2><div class="g"><div class="r"><div class="t">Full volume up to</div><div class="s" style="--p:12%"></div><div class="v">1 m</div></div><div class="r"><div class="t">Quietest from</div><div class="s" style="--p:30%"></div><div class="v">15 m</div></div><div class="r"><div class="t">Volume of distant voices<small>At 0 %, they are silent.</small></div><div class="s" style="--p:20%"></div><div class="v">20 %</div></div></div>
+</main></div>

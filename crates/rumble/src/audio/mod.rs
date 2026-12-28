@@ -8,14 +8,17 @@ use std::time::Duration;
 
 pub mod capture;
 pub mod convert;
+pub mod demo;
 pub mod device;
 pub mod dsp;
+pub mod head;
 pub mod jitter;
 pub mod levels;
 pub mod loopback;
 pub mod meter;
 pub mod mixer;
 pub mod playback;
+pub mod position;
 pub mod recovery;
 pub mod tap;
 pub mod vad;
@@ -348,6 +351,13 @@ impl AudioController {
         self.install_output(opened, false);
         self.output_device_name = device_name;
         Ok(())
+    }
+
+    /// Where a sound of its own has to play to come out where the voices do.
+    pub fn output_device(&self) -> Result<cpal::Device, device::AudioError> {
+        let host = device::resolve_host(self.host_name.as_deref())?;
+        // The default stands in for a device that is not there now, as for the voices.
+        resolve_output(&host, self.output_device_name.as_deref()).or_else(|_| device::default_output_device(&host))
     }
 
     /// STEP 7.4: switches the audio backend ("host" in `cpal` terms — see `device::resolve_host`) and

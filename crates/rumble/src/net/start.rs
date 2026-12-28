@@ -4,6 +4,7 @@
 use zeroize::Zeroizing;
 
 use crate::audio::levels::OutputVolume;
+use crate::audio::position::PositionalAudio;
 use crate::identity::ClientCertificate;
 use crate::net::command::ConnectionCommand;
 use crate::net::connection_report::Encryption;
@@ -183,6 +184,7 @@ pub(super) struct AudioHandles {
     pub(super) endpoints: Option<std::sync::Arc<std::sync::Mutex<crate::audio::VoiceEndpoints>>>,
     pub(super) level_stats: std::sync::Arc<crate::audio::meter::LevelStats>,
     pub(super) output: OutputVolume,
+    pub(super) positional: PositionalAudio,
 }
 
 #[cfg(test)]

@@ -267,12 +267,11 @@ mod tests {
     use mumble_client::message::Message;
 
     use super::*;
-    use crate::audio::levels::OutputVolume;
     use crate::net::channel_edit::{ChannelEdit, NewChannel};
     use crate::net::command::MuteChange;
     use crate::net::connection::tests::{disconnected, drive_connection, exchange, no_audio, test_client_info, test_connection_commands, test_credentials};
     use crate::net::reconnect::DisconnectCause;
-    use crate::net::start::{AudioHandles, Carried};
+    use crate::net::start::{Carried};
     use crate::net::voice::{TransmitMode, VoiceOptions, VoiceSetup, VoiceTransportState};
     use crate::servers::AccessTokens;
 
@@ -429,7 +428,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::MoveToChannel(12)).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -470,7 +469,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SendTextMessage { channel_id: 3, html: "<b>hi</b>".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -513,7 +512,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::KickUser { session: 9, reason: "spamming".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -556,7 +555,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::MoveUserToChannel { session: 9, channel_id: 0 }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -598,7 +597,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::BanUser { session: 9, reason: "abuse".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -642,7 +641,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SetUserMute { session: 9, change: MuteChange::Mute }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -686,7 +685,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::ToggleChannelListening { channel_id: 12, listening: true }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -730,7 +729,7 @@ mod tests {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         commands_tx.send(ConnectionCommand::SendPrivateMessage { sessions: vec![9], html: "hi there".into() }).await.unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -776,7 +775,7 @@ mod tests {
             .await
             .unwrap();
 
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
@@ -829,7 +828,7 @@ mod tests {
             .unwrap();
 
         let voice_setup = VoiceSetup { peer: "127.0.0.1:0".parse().unwrap() };
-        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), Carried { options: VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, Some(voice_setup), Carried { options: VoiceOptions { transmit_mode: TransmitMode::Ptt, aec_enabled: false, ..Default::default() }, auto_reconnect: false, ..Carried::test() }, no_audio()).await;
         server.await.unwrap();
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });

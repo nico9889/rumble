@@ -15,8 +15,8 @@ later grilling session — not silently during implementation.
 - **No plugins**: Mumble's plugin machinery (reading game memory for
   positional audio, overlay hooking) is not ported. It is too complex and
   platform-specific for a "high-performance" Rust client. Positional audio
-  comes back in scope only as a future STEP (15), with a different mechanism
-  to be re-evaluated in a dedicated grilling session.
+  has a different mechanism since STEP 15: Mumble Link, a block of shared memory
+  that games fill in themselves.
 - **No in-game overlay**: remains permanently out of scope (requires heavy
   OS-specific hooks, DLL injection on Windows, compositor hooking on
   Linux). Replaced by the **Talking UI** (STEP 7, v1): a normal
@@ -1897,7 +1897,8 @@ starting, since the design is still entirely to be defined.
     `WP-R19-global-shortcuts.md`). Windows followed in STEP 10.3; macOS and X11 come with their packages.
 13. **Audio recording** of conversations: **done** (`STEP_13_recording.md`, planned in `WP-R26-recording.md`).
 14. **Text-to-Speech** for messages/events.
-15. **Positional audio** — to be redefined without the excluded plugin system.
+15. **Positional audio**, through Mumble Link and without plugins: **done** (`STEP_15_positional_audio.md`, planned in
+    `WP-R27-positional-audio.md`).
 16. **Choosing the visible part of an avatar** and 17. **a chat made of text, without bubbles**: **done**
     (`STEP_12.2_avatar_crop_and_text_chat.md`, planned in `WP-R20-avatar-crop.md` and `WP-R21-text-chat.md`).
 18. **The "User" menu, exporting the chat and the header of narrow bubbles**: **done** (`STEP_12.3_user_menu.md`).
@@ -1930,7 +1931,7 @@ Talking UI, already in v1 — STEP 7).
 | Images in chat | Constrained to the box width, no overflow; fullscreen zoom/pan viewer on click (fix compared to the original) |
 | Notification sounds | `rodio`, stream separate from voice; replacement pack in `assets/sounds/`, wired incrementally STEP by STEP |
 | Overlay | Permanently out of scope, replaced by Talking UI (v1) |
-| Positional audio | Out of scope for v1 (depends on excluded plugins), future STEP 15 |
+| Positional audio | Mumble Link only, off at first; own HRTF filters for headphones, no dependency; the Flatpak does not get `--device=shm`, the settings page shows the command (owner decisions, 2026-12-28; STEP 15) |
 | Plugins | Permanently excluded |
 | Git | Independent local repo, minimum one commit per STEP |
 | Unit tests | At least partial coverage per STEP, honestly declared in the summary; UI/hardware areas exemptible |

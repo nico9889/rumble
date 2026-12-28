@@ -32,6 +32,7 @@ mod message_box;
 mod message_dialog;
 mod number_field;
 mod pick_image;
+pub(crate) mod positional_audio;
 pub(crate) mod recording;
 mod records_table;
 mod registered_users;

@@ -16,6 +16,7 @@ mod chat;
 mod config_file;
 mod desktop;
 mod event_loop;
+mod game_link;
 mod global_shortcuts;
 mod identity;
 mod keychain;
@@ -270,6 +271,7 @@ fn main() -> ExitCode {
         net_bridge.seed_auto_reconnect(settings_snapshot.auto_reconnect);
         net_bridge.output_volume().set(settings_snapshot.output_volume);
         let net_bridge = Rc::new(net_bridge);
+        ui::positional_audio::init(&net_bridge, cx);
         // Best-effort: a missing/unavailable audio output device must not prevent the app from
         // starting, only silence notification sounds. `Rc`-wrapped so both the event loop and
         // `RosterView`'s mute/deafen toolbar (which plays its `SelfMute`/`SelfDeaf`-family sounds

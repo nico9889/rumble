@@ -319,6 +319,7 @@ pub(in crate::net) mod tests {
 
     use super::*;
     use crate::audio::levels::OutputVolume;
+    use crate::audio::position::PositionalAudio;
     use crate::net::listening::listening_volume;
     use crate::net::reconnect::{LastChannel, ListenedChannel};
     use crate::net::voice::{TransportStart, VoiceOptions};
@@ -361,7 +362,7 @@ pub(in crate::net) mod tests {
     }
 
     pub(in crate::net) fn no_audio() -> AudioHandles {
-        AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }
+        AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default(), positional: PositionalAudio::default() }
     }
 
     /// Dead-connection detection: a server that keeps the socket open but stops answering TCP pings is
@@ -474,7 +475,7 @@ pub(in crate::net) mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::InitialSyncComplete);
@@ -511,7 +512,7 @@ pub(in crate::net) mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::WelcomeText("<b>hi</b>".to_string()));
@@ -544,7 +545,7 @@ pub(in crate::net) mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         // No WelcomeText in between — straight to InitialSyncComplete.
@@ -583,7 +584,7 @@ pub(in crate::net) mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
 
         assert_eq!(
             events_rx.recv().await.unwrap(),
@@ -644,7 +645,7 @@ pub(in crate::net) mod tests {
 
         let (events_tx, events_rx) = async_channel::unbounded();
         let (_commands_tx, commands_rx) = test_connection_commands();
-        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() }).await;
+        drive_connection(connection, outcome, &events_tx, commands_rx, None, Carried { auto_reconnect: false, ..Carried::test() }, no_audio()).await;
 
         assert_eq!(events_rx.recv().await.unwrap(), NetEvent::ServerConnected { session: 7 });
         match events_rx.recv().await.unwrap() {
@@ -740,7 +741,7 @@ pub(in crate::net) mod tests {
             auto_reconnect: false,
             ..Carried::test()
         };
-        let audio = AudioHandles { endpoints: None, level_stats: std::sync::Arc::default(), output: OutputVolume::default() };
+        let audio = no_audio();
         drive_connection(connection, outcome, &events_tx, commands_rx, None, local, audio).await;
         drop(events_tx);
         let mut events = Vec::new();

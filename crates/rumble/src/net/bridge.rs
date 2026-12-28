@@ -3,6 +3,7 @@
 use std::thread;
 
 use crate::audio::levels::OutputVolume;
+use crate::audio::position::PositionalAudio;
 use crate::audio::loopback::LoopbackOptions;
 use crate::net::access_rules::RulesChange;
 use crate::net::bans::BanChange;
@@ -36,6 +37,7 @@ pub struct NetworkBridge {
     /// The keys held now, stamped into every connect like `self_audio`.
     held: std::cell::Cell<HeldKeys>,
     output: OutputVolume,
+    positional: PositionalAudio,
 }
 
 impl NetworkBridge {
@@ -62,7 +64,8 @@ impl NetworkBridge {
         // (`LevelStats` is cheap `Default`, see its own doc), same "degrade, don't propagate `Option`
         // everywhere" precedent already used for `voice_endpoints`/`mixer` elsewhere.
         let output = OutputVolume::default();
-        let audio = AudioHandles { endpoints: voice_endpoints, level_stats: level_stats.unwrap_or_default(), output: output.clone() };
+        let positional = PositionalAudio::default();
+        let audio = AudioHandles { endpoints: voice_endpoints, level_stats: level_stats.unwrap_or_default(), output: output.clone(), positional: positional.clone() };
 
         let thread = thread::Builder::new()
             .name("rumble-net".to_string())
@@ -85,6 +88,7 @@ impl NetworkBridge {
                 auto_reconnect: std::cell::Cell::new(false),
                 held: std::cell::Cell::default(),
                 output,
+                positional,
             },
             event_rx,
         )
@@ -246,11 +250,17 @@ impl NetworkBridge {
         &self.output
     }
 
+    /// Where the network thread gets the settings of positional audio and what the game says.
+    pub fn positional_audio(&self) -> &PositionalAudio {
+        &self.positional
+    }
+
     /// STEP 7.1: applies new voice/DSP settings immediately. Sends to *both* command channels — see
     /// `NetCommand::UpdateVoiceOptions`'s doc for why one send can't reach both consumers: `command_loop`
     /// remembers `options` for the next connection, and (if a connection is active right now) its
     /// `VoicePath` picks it up on this same tick via `ConnectionCommand::UpdateVoiceOptions`.
     pub fn set_voice_options(&self, options: VoiceOptions) {
+        let options = VoiceOptions { with_position: self.positional.is_enabled(), ..options };
         let _ = self.commands.try_send(NetCommand::UpdateVoiceOptions(options));
         let _ = self.connection_commands.try_send(ConnectionCommand::UpdateVoiceOptions(options));
     }

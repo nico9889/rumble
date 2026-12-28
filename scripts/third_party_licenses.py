@@ -69,6 +69,7 @@ def main(target, out):
     if missing:
         sys.exit("No license text for:\n  " + "\n  ".join(missing))
     standard["MIT"].append("The Rust standard library, by The Rust Project contributors")
+    standard["Apache-2.0"].append("The sound profiles of positional audio, changed from the SADIE II database, Copyright 2018, University of York")
 
     lines = ["Rumble contains the libraries below. The source of each is at the address beside it.", ""]
     for package in libraries:

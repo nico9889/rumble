@@ -46,7 +46,7 @@ Compared with Mumble 1.5.857.
 | Speaking on servers older than 1.5 | Yes | No |
 | Lowering the volume of other applications | Yes | No |
 | Recording, in one file or one for each person | Yes | Yes, as Opus or WAV |
-| Positional audio | Yes | Not yet |
+| Positional audio | Yes | Yes, with games and mods that support Mumble Link |
 | **Chat and users** | | |
 | Text messages with formatting and images | Yes | Yes |
 | Comments, avatars, friends, nicknames | Yes | Yes |
@@ -100,6 +100,9 @@ Rumble would not exist without the work of others:
   [WebRTC](https://webrtc.org), and [nnnoiseless](https://github.com/jneem/nnnoiseless), a Rust port of
   [RNNoise](https://github.com/xiph/rnnoise): echo cancellation, noise suppression and gain.
 - [Opus](https://opus-codec.org): the voice codec.
+- [SADIE II](https://zenodo.org/records/12092466), by Cal Armstrong, Lewis Thresh and Gavin Kearney, University of York: the
+  measured heads behind the sound profiles of positional audio.
+- [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M): the voice that demonstrates them.
 
 The other libraries are listed in [`Cargo.toml`](crates/rumble/Cargo.toml).
 
@@ -107,5 +110,6 @@ The other libraries are listed in [`Cargo.toml`](crates/rumble/Cargo.toml).
 
 Rumble is distributed under the [GNU General Public License](LICENSE), version 3 or later. The parts ported from Mumble
 are Copyright (C) 2005-2022 The Mumble Developers, under the BSD 3-clause license; its full text, which must be kept, is
-in [LICENSE-BSD-Mumble](LICENSE-BSD-Mumble). The Flatpak and the zip for Windows contain these texts and the licenses of
+in [LICENSE-BSD-Mumble](LICENSE-BSD-Mumble). The sound profiles come from SADIE II, under the
+[Apache License 2.0](crates/rumble/assets/head_profiles/LICENSE.txt). The Flatpak and the zip for Windows contain these texts and the licenses of
 all the libraries.
