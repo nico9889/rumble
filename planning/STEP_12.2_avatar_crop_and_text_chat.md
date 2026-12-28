@@ -22,10 +22,14 @@ Planned in `WP-R20-avatar-crop.md` and `WP-R21-text-chat.md`.
 
 Since 2026-12-28, asked for by the owner:
 
-- **Groups in the text layout.** Messages in a row of the same person to the same place, each less than five minutes after the one before
+- **Groups.** Messages in a row of the same person to the same place, each less than five minutes after the one before
   (`ChatMessage::continues`), show the name and the channel once, and the time only when the minute changes. What is left out still takes its
-  room, so that the texts are below each other and no height changes when a message is added. The bubbles are not grouped.
-- **Private messages in the text layout** stand on the theme's secondary colour, made visible against the log (`MessageLook::for_private`).
+  room, so that the texts are below each other and no height changes when a message is added. In the bubbles, a later message
+  of a group has no header; if its minute is another one, the time is beside the text.
+- **Private messages in the text layout** stand on the theme's secondary colour, made visible against the log. A private bubble has a
+  background of its own, different from the bubbles of others and from one's own (`colors::Bubbles`).
+- **Selected text** is drawn above its background, which some themes have opaque. The background is the theme's, changed as far as needed to be
+  seen and to leave the text readable on it (`colors::selection`); a test checks both in every theme.
 - **Clicks**, in both layouts and in comments: two select a word, three the row, and dragging on goes by words or rows. Names such as
   `vendor/model-1.5` are one word, without the punctuation around them (`word_around`).
 - **Copying** from one message, also with "Copy message", gives only its text. From several, each keeps its time, name and channel.
