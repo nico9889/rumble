@@ -101,8 +101,12 @@ pub(super) fn mark(cx: &App) -> Option<Mark> {
 /// A game can write anything as its name.
 fn shown_name(game: &Game) -> String {
     const LONGEST: usize = 40;
-    let name: String = game.name.chars().filter(|character| !character.is_control()).take(LONGEST).collect();
-    if name.trim().is_empty() { "a game".into() } else { name.trim().into() }
+    let name: String = game.name.chars().filter(|character| !character.is_control()).collect();
+    match name.trim() {
+        "" => "a game".into(),
+        long if long.chars().count() > LONGEST => long.chars().take(LONGEST).chain(['…']).collect(),
+        name => name.into(),
+    }
 }
 
 /// What the page says about the state, and what else there is to know about it.
@@ -314,7 +318,7 @@ mod tests {
         assert_eq!(text(LinkState::Searching), "No game found");
         assert_eq!(text(game("Minetest", b"x")), "Connected to Minetest");
         assert_eq!(text(game("\n \u{7}", b"x")), "Connected to a game");
-        assert_eq!(text(game(&"a".repeat(256), b"x")), format!("Connected to {}", "a".repeat(40)));
+        assert_eq!(text(game(&"a".repeat(256), b"x")), format!("Connected to {}…", "a".repeat(40)));
         assert!(status_text(&game("Minetest", b"")).1.is_some_and(|detail| detail.contains("not sent")));
     }
 

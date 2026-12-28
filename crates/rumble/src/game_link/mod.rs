@@ -110,6 +110,9 @@ struct Reader {
     /// What each block said when a game was last looked for. A game is there when this changes: an old one leaves its
     /// block behind.
     ticks: HashMap<BlockName, Option<u32>>,
+    /// The blocks where nobody writes, open until the next search. On Windows a block is there only while somebody has it open, and
+    /// a game may look for it only once, when it starts.
+    kept: Found,
     buffer: Vec<u8>,
 }
 
@@ -125,12 +128,13 @@ struct Linked {
 impl Reader {
     fn new(positional: PositionalAudio, states: async_channel::Sender<LinkState>) -> Self {
         let buffer = vec![0; layout::Characters::Unix.block_bytes()];
-        Self { positional, states, state: LinkState::Off, linked: None, ticks: HashMap::new(), buffer }
+        Self { positional, states, state: LinkState::Off, linked: None, ticks: HashMap::new(), kept: Found::new(), buffer }
     }
 
     fn turn_off(&mut self) {
         self.linked = None;
         self.ticks.clear();
+        self.kept.clear();
         self.positional.set_link(None);
         self.tell(LinkState::Off);
     }
@@ -149,11 +153,13 @@ impl Reader {
     }
 
     fn step_with(&mut self, now: Instant, blocks: impl FnOnce() -> Result<Found, Unavailable>) -> Duration {
+        // Open until the search is done, see `kept`.
+        let mut _ended = None;
         if self.linked.is_some() {
             if self.follow(now) {
                 return READ_EVERY;
             }
-            self.linked = None;
+            _ended = self.linked.take();
             // What the block says now is old.
             self.ticks.clear();
             self.positional.set_link(None);
@@ -174,15 +180,18 @@ impl Reader {
     /// Links the first of `blocks` that somebody writes to.
     fn link_one(&mut self, blocks: Found, now: Instant) -> bool {
         self.ticks.retain(|name, _| blocks.iter().any(|(there, _)| there == name));
-        for (name, block) in blocks {
+        self.kept = blocks;
+        for index in 0..self.kept.len() {
+            let (name, block) = &self.kept[index];
             let Ok(length) = block.read(&mut self.buffer) else { continue };
             let tick = layout::tick(&self.buffer[..length]);
             // Only a second look can tell whether it changes.
-            let before = self.ticks.insert(name, tick);
+            let before = self.ticks.insert(name.clone(), tick);
             if tick.is_none() || before.is_none_or(|before| before == tick) {
                 continue;
             }
             let game = Arc::new(layout::game(&self.buffer[..length]));
+            let (_, block) = self.kept.swap_remove(index);
             self.linked = Some(Linked { block, tick, changed_at: now, said: layout::about_game(&self.buffer[..length]).map(<[u8]>::to_vec), game });
             return self.follow(now);
         }
