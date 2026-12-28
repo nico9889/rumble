@@ -1,6 +1,6 @@
 # WP-R27: positional audio (STEP 15)
 
-**Status: planned**, waits for the owner's decisions (section 8). Nothing is built yet.
+**Status: planned**, decided on 2026-12-28 (section 8) except for the names in the settings. Nothing is built yet.
 
 While a game runs that supports it, each voice comes from where that player stands in the game: from the left or the right, and quieter with the
 distance.
@@ -195,6 +195,10 @@ under Wine with `link_writer`.
 - Upstream and rumble at the same time share the block. When upstream ends it removes it; rumble looks again each second.
 
 ## 8. Decisions
+
+**The owner's answers, 2026-12-28:** D-1 option 1, D-2 option 2, D-3 option 1, D-4 option 1, D-5 option 2, D-6 option 1, D-7 option 1.
+Still open: what the choice of the head is called ("Choice of head" was refused), whether the slider for its size is needed, and the page of its own.
+Draft of the page: `mockups/positional-audio.html`.
 
 **D-1. Is it worth it.**
 1. **(recommended)** Yes, through Mumble Link only. No dependency, almost no unsafe code, nothing runs while it is off. But it helps only with the few games
