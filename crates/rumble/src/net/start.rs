@@ -7,6 +7,7 @@ use crate::audio::levels::OutputVolume;
 use crate::identity::ClientCertificate;
 use crate::net::command::ConnectionCommand;
 use crate::net::connection_report::Encryption;
+use crate::net::recorder::Recorder;
 use crate::net::reconnect::{LastChannel, ListenedChannel};
 use crate::net::voice::{TransportStart, VoiceOptions};
 use crate::servers::AccessTokens;
@@ -96,7 +97,7 @@ pub struct StartChoices {
 /// What one connection starts with and hands to the next when it drops (STEP 9.21): the voice/DSP options, the
 /// self-mute/deafen state, the voice transport's start (Force TCP, the server's remembered UDP mark and its memory
 /// key), whether to reconnect, the channels the user was in and listened to, and the keys held.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct Carried {
     pub(super) options: VoiceOptions,
     pub(super) self_audio: SelfAudioState,
@@ -108,6 +109,8 @@ pub(super) struct Carried {
     /// How the running connection is protected. Set anew by each one.
     pub(super) encryption: Option<Encryption>,
     pub(super) held: HeldKeys,
+    /// A recording goes on across connections.
+    pub(super) recorder: Recorder,
 }
 
 impl Carried {
@@ -123,6 +126,24 @@ impl Carried {
             tokens: AccessTokens::default(),
             encryption: None,
             held: HeldKeys::default(),
+            recorder: Recorder::default(),
+        }
+    }
+
+    /// A copy to look at later. There is only one recorder.
+    #[cfg(test)]
+    pub(super) fn without_recorder(&self) -> Self {
+        Self {
+            options: self.options,
+            self_audio: self.self_audio,
+            transport: self.transport.clone(),
+            auto_reconnect: self.auto_reconnect,
+            channel: self.channel.clone(),
+            listened: self.listened.clone(),
+            tokens: self.tokens.clone(),
+            encryption: self.encryption.clone(),
+            held: self.held,
+            recorder: Recorder::default(),
         }
     }
 
@@ -138,6 +159,8 @@ impl Carried {
             ConnectionCommand::SetPushToTalk(held) => self.held.push_to_talk = *held,
             ConnectionCommand::SetPushToMute(held) => self.held.push_to_mute = *held,
             ConnectionCommand::SetAudience(audience) => self.held.whisper = audience.is_some(),
+            // Told to the server by the connection, if there is one.
+            ConnectionCommand::StopRecording => self.recorder.stop(),
             _ => {}
         }
     }

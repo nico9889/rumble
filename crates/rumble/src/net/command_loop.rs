@@ -9,6 +9,7 @@ use crate::net::command::{ConnectionCommand, NetCommand};
 use crate::net::connect::run_connection;
 use crate::net::event::NetEvent;
 use crate::net::reconnect::DisconnectCause;
+use crate::net::recorder::Recorder;
 use crate::net::server_trust::TrustDecision;
 use crate::net::server_watch;
 use crate::net::start::{AudioHandles, Carried, ConnectParams, StartChoices};
@@ -154,7 +155,7 @@ fn unannounced_end(end: Result<(), tokio::task::JoinError>) -> Option<NetEvent> 
 pub(super) fn first_choices(params: &ConnectParams, options: VoiceOptions, choices: StartChoices) -> Carried {
     let StartChoices { self_audio, force_tcp, auto_reconnect, held } = choices;
     let transport = TransportStart { server: params.server_key(), force_tcp, udp_known_broken: params.udp_known_broken };
-    Carried { options, self_audio, transport, auto_reconnect, channel: None, listened: Vec::new(), tokens: params.tokens.clone(), encryption: None, held }
+    Carried { options, self_audio, transport, auto_reconnect, channel: None, listened: Vec::new(), tokens: params.tokens.clone(), encryption: None, held, recorder: Recorder::default() }
 }
 
 /// Aborts whichever connection task `previous` names (if any) and its stale `ConnectionCommand`
@@ -181,7 +182,7 @@ fn spawn_connection(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::net) mod tests {
     use std::sync::Arc;
 
     use super::*;
@@ -190,7 +191,7 @@ mod tests {
     use crate::servers::AccessTokens;
 
     /// The two rings of a sound card that nobody reads or writes, in the shape `command_loop` gets them.
-    fn silent_audio() -> (AudioHandles, rtrb::Producer<i16>, rtrb::Consumer<f32>) {
+    pub(in crate::net) fn silent_audio() -> (AudioHandles, rtrb::Producer<i16>, rtrb::Consumer<f32>) {
         let (microphone, capture) = rtrb::RingBuffer::new(crate::audio::FRAME_SAMPLES * 8);
         let (playback, speakers) = rtrb::RingBuffer::new(crate::audio::FRAME_SAMPLES * 64);
         let endpoints = crate::audio::VoiceEndpoints { playback, playback_channels: 1, capture, capture_channels: 1, echo_test: false };

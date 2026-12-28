@@ -26,11 +26,22 @@ use crate::audio::capture::CaptureChannels;
 use crate::audio::levels::valid_volume;
 use crate::audio::loopback::LoopbackOptions;
 use crate::net::VoiceOptions;
+use crate::recording::{Format, Layout};
 use crate::state::{NoticeSettings, TargetKey};
 
 /// The default hold-to-talk key (STEP 6b's own former `RUMBLE_PTT_KEY` default) — produces no text, so
 /// it never interferes with the chat compose box.
 const DEFAULT_PTT_KEY: &str = "f8";
+
+/// How a conversation was recorded the last time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingChoices {
+    pub layout: Layout,
+    pub format: Format,
+    /// `None` for the one in the user's documents.
+    pub folder: Option<PathBuf>,
+}
 
 /// `#[serde(default)]` at the container level (not per-field) fills in *any* field missing from an
 /// older/partial TOML file — e.g. a STEP 7-era file with only `show_talking_ui` — from [`Settings::
@@ -165,6 +176,8 @@ pub struct Settings {
     pub output_volume: f32,
     /// What rumble tells about, and how.
     pub notices: NoticeSettings,
+    /// The last choices for a recording.
+    pub recording: RecordingChoices,
 }
 
 /// One remote user's client-side-only preferences (STEP 8.1) — none of this is sent to the server or
@@ -281,6 +294,7 @@ impl Default for Settings {
             udp_broken_servers: BTreeSet::new(),
             output_volume: 1.0,
             notices: NoticeSettings::default(),
+            recording: RecordingChoices::default(),
         }
     }
 }
@@ -672,6 +686,11 @@ impl SettingsStore {
     /// Sets the Talking UI's persisted visibility.
     pub fn set_show_talking_ui(&mut self, show: bool) {
         self.settings.show_talking_ui = show;
+        self.changed();
+    }
+
+    pub fn change_recording(&mut self, change: impl FnOnce(&mut RecordingChoices)) {
+        change(&mut self.settings.recording);
         self.changed();
     }
 

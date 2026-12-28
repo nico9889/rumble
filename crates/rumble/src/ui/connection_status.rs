@@ -164,7 +164,9 @@ impl ConnectionStatus {
             | NetEvent::VoiceTransportChanged { .. }
             | NetEvent::TalkingChanged { .. }
             | NetEvent::WelcomeText(_)
-            | NetEvent::VoiceLimited { .. } => {}
+            | NetEvent::VoiceLimited { .. }
+            | NetEvent::Recording(_)
+            | NetEvent::RecordingRefused(_) => {}
         }
     }
 

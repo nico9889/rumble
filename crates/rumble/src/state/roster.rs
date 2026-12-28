@@ -5,9 +5,8 @@
 //! The sound-triage logic is a direct port of the original Qt client's decision tree
 //! (`MainWindow::msgUserState`/`msgUserRemove` in `mumble/src/mumble/Messages.cpp`), trimmed to just the
 //! "which `SoundEvent` fires" decision — the original's log *text* isn't reproduced here (that's
-//! STEP 5's chat/log UI), and a few original branches don't apply: `Recording`/plain suppression aren't
-//! in this STEP's [`SoundEvent`](crate::sound::SoundEvent) set (no recording feature yet — PLAN.md's
-//! post-v1 STEP 13), and the `pDst == pSrc` ("moved by themselves" vs "moved by a third party") split in
+//! STEP 5's chat/log UI), and a few original branches don't apply: plain suppression isn't
+//! in this STEP's [`SoundEvent`](crate::sound::SoundEvent) set, and the `pDst == pSrc` ("moved by themselves" vs "moved by a third party") split in
 //! the original's channel-move branch only changes log *text*, never the chosen `MsgType`/sound, so it's
 //! dropped here without changing behavior.
 //!
@@ -86,6 +85,8 @@ pub struct User {
     pub self_mute: bool,
     pub self_deaf: bool,
     pub priority_speaker: bool,
+    /// Whether the user says that they record what they hear.
+    pub recording: bool,
     /// The channels this user listens to without being there, with the volume of each. The server says the volume only
     /// of the local user's own.
     pub listening_channels: BTreeMap<u32, f32>,
@@ -126,6 +127,7 @@ impl User {
             self_mute: false,
             self_deaf: false,
             priority_speaker: false,
+            recording: false,
             listening_channels: BTreeMap::new(),
             avatar: Blob::default(),
             comment: Blob::default(),
@@ -463,6 +465,9 @@ impl Roster {
         if let Some(v) = us.priority_speaker {
             user.priority_speaker = v;
         }
+        if let Some(v) = us.recording {
+            user.recording = v;
+        }
         if let Some(hash) = &us.hash {
             let hash = if hash.is_empty() { None } else { Some(hash.clone()) };
             match &user.cert_hash {
@@ -570,6 +575,23 @@ impl Roster {
         self.with_channels_above(used.chain(others).chain([0]))
     }
 
+    /// The others who record in the local user's channel or in one linked with it.
+    fn recorders_here(&self) -> BTreeSet<u32> {
+        let Some(mine) = self.my_channel_id() else { return BTreeSet::new() };
+        let recorders = self.users.values().filter(|user| user.recording && Some(user.session) != self.my_session);
+        recorders.filter(|user| self.channel_or_linked(mine, user.channel_id)).map(|user| user.session).collect()
+    }
+
+    /// Who is found recording on arrival, for the end of the initial burst.
+    pub fn recorders_found(&self) -> Vec<RosterEvent> {
+        self.recorders_here().into_iter().map(|session| self.found_recording(session)).collect()
+    }
+
+    fn found_recording(&self, session: u32) -> RosterEvent {
+        let name = self.actor_name(Some(session));
+        RosterEvent { sound: SoundEvent::Recording, message: Some(format!("{name} is recording in this channel.")) }
+    }
+
     /// `true` if `a` and `b` are the same channel, or linked.
     fn channel_or_linked(&self, a: u32, b: u32) -> bool {
         a == b || self.linked_with(a).contains(&b)
@@ -603,6 +625,7 @@ impl Roster {
             return Vec::new();
         }
         let before = self.users.get(&session).cloned();
+        let recorders_before = self.recorders_here();
 
         self.apply_user_state(us);
 
@@ -853,6 +876,18 @@ impl Roster {
                 };
                 events.push(RosterEvent { sound, message: Some(message) });
             }
+        }
+
+        // The local user's own recording is told by whoever makes it, who knows where the files are.
+        for recorder in self.recorders_here().difference(&recorders_before) {
+            events.push(if us.recording == Some(true) && *recorder == session && existed_before {
+                RosterEvent { sound: SoundEvent::Recording, message: Some(format!("{} started recording.", dst.name)) }
+            } else {
+                self.found_recording(*recorder)
+            });
+        }
+        if us.recording == Some(false) && recorders_before.contains(&session) {
+            events.push(RosterEvent { sound: SoundEvent::Recording, message: Some(format!("{} stopped recording.", dst.name)) });
         }
 
         events
@@ -1642,6 +1677,57 @@ mod tests {
         let sounds =
             roster.apply_user_state_with_events(&UserState { listening_channel_remove: vec![1], ..user_state(1) });
         assert_eq!(sounds_of(&sounds), vec![SoundEvent::ChannelListeningRemove]);
+    }
+
+    fn lines_of(events: &[RosterEvent]) -> Vec<&str> {
+        events.iter().filter_map(|event| event.message.as_deref()).collect()
+    }
+
+    fn recording(session: u32, on: bool) -> UserState {
+        UserState { recording: Some(on), actor: Some(session), ..user_state(session) }
+    }
+
+    fn moved(session: u32, channel_id: u32) -> UserState {
+        UserState { channel_id: Some(channel_id), actor: Some(session), ..user_state(session) }
+    }
+
+    #[test]
+    fn who_records_near_me_is_told_when_it_starts_stops_or_is_found() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { name: Some("Anna".into()), channel_id: Some(0), ..user_state(2) });
+        let events = roster.apply_user_state_with_events(&recording(2, true));
+        assert_eq!((lines_of(&events), sounds_of(&events)), (vec!["Anna started recording."], vec![SoundEvent::Recording]));
+        assert!(roster.users[&2].recording);
+        assert!(roster.apply_user_state_with_events(&recording(2, true)).is_empty(), "said twice");
+        assert_eq!(lines_of(&roster.recorders_found()), ["Anna is recording in this channel."]);
+
+        roster.apply_user_state_with_events(&moved(1, 1));
+        assert!(roster.recorders_found().is_empty());
+        let back = roster.apply_user_state_with_events(&moved(1, 0));
+        assert_eq!(lines_of(&back), ["You joined Root.", "Anna is recording in this channel."]);
+        assert_eq!(lines_of(&roster.apply_user_state_with_events(&recording(2, false))), ["Anna stopped recording."]);
+        assert!(!roster.users[&2].recording);
+    }
+
+    #[test]
+    fn who_records_elsewhere_is_told_only_in_a_linked_channel_or_on_entering() {
+        let mut roster = synced_roster();
+        roster.apply_user_state(&UserState { name: Some("Anna".into()), channel_id: Some(1), ..user_state(2) });
+        assert!(roster.apply_user_state_with_events(&recording(2, true)).is_empty());
+        let enters = roster.apply_user_state_with_events(&moved(2, 0));
+        assert_eq!(lines_of(&enters), ["Anna entered channel.", "Anna is recording in this channel."]);
+        assert_eq!(lines_of(&roster.apply_user_state_with_events(&moved(2, 1))), ["Anna moved to Other."]);
+        assert!(roster.apply_user_state_with_events(&recording(2, false)).is_empty());
+        roster.channels.get_mut(&0).unwrap().links.insert(1);
+        roster.channels.get_mut(&1).unwrap().links.insert(0);
+        assert_eq!(lines_of(&roster.apply_user_state_with_events(&recording(2, true))), ["Anna started recording."]);
+    }
+
+    #[test]
+    fn my_own_recording_is_marked_and_not_told() {
+        let mut roster = synced_roster();
+        assert!(roster.apply_user_state_with_events(&recording(1, true)).is_empty());
+        assert!(roster.users[&1].recording);
     }
 
     #[test]

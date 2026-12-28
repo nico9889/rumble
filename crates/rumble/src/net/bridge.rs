@@ -17,6 +17,7 @@ use crate::net::server_watch::{ServerAddress, ServerStatus};
 use crate::net::start::{AudioHandles, ConnectParams, HeldKeys, SelfAudioState, StartChoices};
 use crate::net::voice::VoiceOptions;
 use crate::net::voice_targets::Audience;
+use crate::recording::Plan;
 use crate::servers::AccessTokens;
 
 /// Owns the dedicated Tokio runtime thread (PLAN.md's "Async runtime" constraint) and the command
@@ -394,6 +395,15 @@ impl NetworkBridge {
     /// no `JitterBuffer`) exists.
     pub fn set_local_mute(&self, session: u32, muted: bool) {
         let _ = self.connection_commands.try_send(ConnectionCommand::SetLocalMute { session, muted });
+    }
+
+    /// Sent while disconnected, it does nothing.
+    pub fn start_recording(&self, plan: Plan) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::StartRecording(plan));
+    }
+
+    pub fn stop_recording(&self) {
+        let _ = self.connection_commands.try_send(ConnectionCommand::StopRecording);
     }
 
     pub fn set_friend(&self, session: u32, friend: bool) {

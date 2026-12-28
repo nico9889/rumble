@@ -16,6 +16,7 @@ use std::time::Instant;
 use crate::audio::convert::{StereoSample, middle, stereo_to_interleaved};
 use crate::audio::jitter::{JitterBuffer, Ramp};
 use crate::audio::levels::VoiceLevels;
+use crate::audio::tap::Tap;
 
 /// Reusable accumulators, allocated once and reused every block, so a render call itself allocates nothing beyond what
 /// `Vec::reserve` needs on the very first call.
@@ -35,9 +36,21 @@ impl Mixer {
     /// volume, clamps to `[-1.0, 1.0]`, and lays the block out in `out` for a device with `channels` channels, which can be
     /// others in the next block. Returns how many speakers contributed. The volume comes before the echo canceller's
     /// reference ([`Self::last_rendered_mono`]), which must be what the loudspeaker plays.
-    pub fn render(&mut self, jitter: &mut JitterBuffer, now: Instant, out: &mut Vec<f32>, channels: usize, levels: &VoiceLevels, output: f32) -> usize {
+    ///
+    /// A recording's `tap` gets the voices before they are mixed.
+    #[expect(clippy::too_many_arguments, reason = "the parts of one tick, each with its own owner")]
+    pub fn render(
+        &mut self,
+        jitter: &mut JitterBuffer,
+        now: Instant,
+        out: &mut Vec<f32>,
+        channels: usize,
+        levels: &VoiceLevels,
+        output: f32,
+        tap: Option<&mut Tap>,
+    ) -> usize {
         self.stereo.fill([0.0; 2]);
-        let contributors = jitter.render_into(&mut self.stereo, now, levels);
+        let contributors = jitter.render_into(&mut self.stereo, now, levels, tap);
         let mut ramp = Ramp::new(self.output.replace(output), output, self.stereo.len());
         for (sides, mono) in self.stereo.iter_mut().zip(&mut self.mono) {
             let gain = ramp.next_gain();
@@ -81,7 +94,7 @@ mod tests {
         let mut mixer = Mixer::new(SAMPLES_PER_10MS);
         let mut jitter = JitterBuffer::new(immediate_config());
         let mut out = Vec::new();
-        let contributors = mixer.render(&mut jitter, Instant::now(), &mut out, 2, &VoiceLevels::default(), 1.0);
+        let contributors = mixer.render(&mut jitter, Instant::now(), &mut out, 2, &VoiceLevels::default(), 1.0, None);
         assert_eq!(contributors, 0);
         assert!(out.iter().all(|&s| s == 0.0));
         assert_eq!(out.len(), SAMPLES_PER_10MS * 2);
@@ -96,7 +109,7 @@ mod tests {
         jitter.push(2, 0, frame(8000), false, t0);
 
         let mut out = Vec::new();
-        mixer.render(&mut jitter, t0, &mut out, 1, &VoiceLevels::default(), 1.0);
+        mixer.render(&mut jitter, t0, &mut out, 1, &VoiceLevels::default(), 1.0, None);
         let expected = crate::audio::convert::i16_to_f32(8000) * 2.0;
         assert!((out[0] - expected).abs() < 1e-6);
     }
@@ -111,7 +124,7 @@ mod tests {
         }
 
         let mut out = Vec::new();
-        mixer.render(&mut jitter, t0, &mut out, 1, &VoiceLevels::default(), 1.0);
+        mixer.render(&mut jitter, t0, &mut out, 1, &VoiceLevels::default(), 1.0, None);
         assert!(out.iter().all(|&s| s == 1.0), "four full-scale speakers must hard-clip to 1.0, never wrap or exceed it");
     }
 
@@ -122,8 +135,8 @@ mod tests {
         let buffers = |mixer: &Mixer| (mixer.stereo.as_ptr(), mixer.mono.as_ptr());
         let before = buffers(&mixer);
         let mut out = Vec::new();
-        mixer.render(&mut jitter, Instant::now(), &mut out, 1, &VoiceLevels::default(), 1.0);
-        mixer.render(&mut jitter, Instant::now(), &mut out, 1, &VoiceLevels::default(), 1.0);
+        mixer.render(&mut jitter, Instant::now(), &mut out, 1, &VoiceLevels::default(), 1.0, None);
+        mixer.render(&mut jitter, Instant::now(), &mut out, 1, &VoiceLevels::default(), 1.0, None);
         assert_eq!(buffers(&mixer), before);
     }
 
@@ -141,7 +154,7 @@ mod tests {
         let mut out = Vec::new();
         let mut levels = VoiceLevels::default();
         levels.set_mute(1, true);
-        mixer.render(&mut jitter, t0, &mut out, 1, &levels, 1.0);
+        mixer.render(&mut jitter, t0, &mut out, 1, &levels, 1.0, None);
         let expected = crate::audio::convert::i16_to_f32(1000);
         assert!((out[0] - expected).abs() < 1e-6, "only the unmuted speaker should be in the mix");
     }
@@ -159,7 +172,7 @@ mod tests {
         let mut out = Vec::new();
         let mut levels = VoiceLevels::default();
         levels.set_volume(1, 0.5);
-        mixer.render(&mut jitter, t0, &mut out, 1, &levels, 1.0);
+        mixer.render(&mut jitter, t0, &mut out, 1, &levels, 1.0, None);
         let expected = crate::audio::convert::i16_to_f32(8000) * 0.5;
         assert!((out[0] - expected).abs() < 1e-6);
     }
@@ -172,12 +185,12 @@ mod tests {
         jitter.push(1, 0, frame(8000), false, t0);
         jitter.push(1, 1, frame(8000), false, t0);
         let mut out = Vec::new();
-        mixer.render(&mut jitter, t0, &mut out, 1, &VoiceLevels::default(), 0.5);
+        mixer.render(&mut jitter, t0, &mut out, 1, &VoiceLevels::default(), 0.5, None);
         let half = crate::audio::convert::i16_to_f32(8000) * 0.5;
         assert!(out.iter().all(|&s| s == half));
         assert_eq!(mixer.last_rendered_mono(), out);
 
-        mixer.render(&mut jitter, t0, &mut out, 1, &VoiceLevels::default(), 0.0);
+        mixer.render(&mut jitter, t0, &mut out, 1, &VoiceLevels::default(), 0.0, None);
         assert!(out[0] < half && out[0] > half * 0.9, "a new volume is reached without a step");
         assert_eq!(out.last(), Some(&0.0));
     }
@@ -194,7 +207,7 @@ mod tests {
         // The device changes meanwhile.
         for (channels, expected) in [(2, vec![left, 0.0]), (1, vec![left / 2.0]), (4, vec![left, 0.0, 0.0, 0.0])] {
             let mut out = Vec::new();
-            mixer.render(&mut jitter, t0, &mut out, channels, &VoiceLevels::default(), 1.0);
+            mixer.render(&mut jitter, t0, &mut out, channels, &VoiceLevels::default(), 1.0, None);
             assert_eq!(out.len(), SAMPLES_PER_10MS * channels);
             assert!(out.chunks(channels).all(|frame| frame == expected), "{channels} channels");
             assert!(mixer.last_rendered_mono().iter().all(|&sample| sample == left / 2.0));

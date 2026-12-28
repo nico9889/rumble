@@ -32,6 +32,7 @@ mod message_box;
 mod message_dialog;
 mod number_field;
 mod pick_image;
+pub(crate) mod recording;
 mod records_table;
 mod registered_users;
 mod rich_text_editor;
@@ -172,6 +173,17 @@ pub(crate) fn voice_icon(talking: Option<HeardAs>, is_self: bool) -> Option<Loca
     Some(LocalPrefIcon { path, label })
 }
 
+/// The mark beside the name of whoever records.
+pub(crate) fn recording_mark(id: gpui::ElementId, cx: &App) -> impl IntoElement + use<> {
+    gpui::div()
+        .id(id)
+        .flex_none()
+        .aria_label("Recording")
+        .child(Icon::empty().path(RECORDING_ICON).text_color(colors::recording(cx)))
+        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Recording").build(window, cx))
+}
+
+pub(crate) const RECORDING_ICON: &str = "icons/rumble/circle-dot.svg";
 const WHISPER_ICON: &str = "icons/rumble/speech.svg";
 const SHOUT_ICON: &str = "icons/rumble/megaphone.svg";
 

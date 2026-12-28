@@ -1103,6 +1103,11 @@ impl VoicePath {
         self.was_talking
     }
 
+    /// How many channels the packets of the local user's voice have, interleaved.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
     /// How the others hear the local user, `None` while nothing is sent.
     pub fn talking_as(&self) -> Option<HeardAs> {
         self.is_transmitting().then_some(match self.destination {
@@ -2744,7 +2749,7 @@ mod tests {
             let mut block = vec![[0.0; 2]; crate::audio::FRAME_SAMPLES];
             for _ in 0..4 {
                 block.fill([0.0; 2]);
-                path.jitter_mut().render_into(&mut block, now, &levels);
+                path.jitter_mut().render_into(&mut block, now, &levels, None);
             }
             block.as_flattened().iter().fold(0.0_f32, |loudest, sample| loudest.max(sample.abs()))
         };
@@ -2783,7 +2788,7 @@ mod tests {
                     ..Default::default()
                 }));
                 path.handle_incoming(&packet, Transport::Tunnel, ClockInstant::from_std(now));
-                mixer.render(path.jitter_mut(), now, &mut block, 2, &crate::audio::levels::VoiceLevels::default(), 1.0);
+                mixer.render(path.jitter_mut(), now, &mut block, 2, &crate::audio::levels::VoiceLevels::default(), 1.0, None);
             }
             [0, 1].map(|side| block.iter().skip(side).step_by(2).map(|sample| sample * sample).sum::<f32>())
         };
@@ -2829,7 +2834,7 @@ mod tests {
                 }
             }
             path.conceal_starved(crate::audio::FRAME_SAMPLES, now);
-            mixer.render(path.jitter_mut(), now, &mut block, 2, &crate::audio::levels::VoiceLevels::default(), 1.0);
+            mixer.render(path.jitter_mut(), now, &mut block, 2, &crate::audio::levels::VoiceLevels::default(), 1.0, None);
             block.iter().map(|sample| sample * sample).sum()
         };
         (0..60).map(render).collect()
@@ -2917,7 +2922,7 @@ mod tests {
                 let (n, contributors) =
                     crate::alloc_count::count(|| {
                         path.conceal_starved(crate::audio::FRAME_SAMPLES, now);
-                        mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0)
+                        mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0, None)
                     });
                 if measured {
                     render.add(n);
@@ -2976,7 +2981,7 @@ mod tests {
                 tick += 1;
                 let (n, changes) = crate::alloc_count::count(|| {
                     path.handle_incoming(&packet, Transport::Udp, ClockInstant::from_std(now));
-                    mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0);
+                    mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0, None);
                     path.jitter_mut().take_talking_changes()
                 });
                 talking.extend(changes);
@@ -2992,7 +2997,7 @@ mod tests {
                 let now = t0 + Duration::from_millis(crate::audio::FRAME_MS * tick);
                 tick += 1;
                 let (n, changes) = crate::alloc_count::count(|| {
-                    mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0);
+                    mixer.render(path.jitter_mut(), now, &mut block, 2, &levels, 1.0, None);
                     path.jitter_mut().take_talking_changes()
                 });
                 edges += n;

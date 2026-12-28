@@ -294,6 +294,7 @@ fn render_talker(user: &User, is_self: bool, prefs: &LocalUserPrefs, cx: &App) -
         )
         // STEP 9.5 (F08): bold as well as ringed, so the state isn't carried by colour alone.
         .child(div().font_weight(gpui::FontWeight::BOLD).child(user.name.clone()))
+        .children(user.recording.then(|| super::recording_mark(("recording", u64::from(user.session)).into(), cx)))
         .children(super::voice_icon(user.talking, is_self).map(|icon| {
             div()
                 .id(("voice", u64::from(user.session)))
@@ -328,6 +329,7 @@ mod tests {
             self_mute: false,
             self_deaf: false,
             priority_speaker: false,
+            recording: false,
             listening_channels: Default::default(),
             avatar: Default::default(),
             comment: Default::default(),

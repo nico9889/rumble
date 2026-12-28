@@ -30,6 +30,10 @@ use crate::net::voice::{TransportTransition, VoiceTransportState};
 /// [`InitialSyncComplete`]: NetEvent::InitialSyncComplete
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetEvent {
+    /// A recording began or ended.
+    Recording(crate::recording::News),
+    /// There is no recording, for this reason.
+    RecordingRefused(String),
     /// `session` is the local user's own session ID (`HandshakeOutcome::session`), needed by the state
     /// layer to tell "this is me" apart from other users in the roster.
     ServerConnected { session: u32 },
