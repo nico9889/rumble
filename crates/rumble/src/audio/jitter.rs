@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 
 use crate::audio::SAMPLES_PER_10MS;
 use crate::audio::convert::{self, StereoSample};
+use crate::audio::head::PlacedVoice;
 use crate::audio::levels::{HeardAs, PacketLevel, VoiceLevels};
+use crate::audio::position::{Hearing, Vector};
 
 /// A gap this large between the next expected `frame_number` and one just received is treated as
 /// upstream's `iFrameCounter` reset after 500 silent 10ms frames (`AudioInput.cpp:1004`) — a restart,
@@ -118,6 +120,10 @@ struct SpeakerStream {
     gain: Option<f32>,
     /// What this speaker's latest packet says about how to play it.
     level: PacketLevel,
+    /// Where the speaker is in their game, from their latest packet.
+    position: Option<Vector>,
+    /// Only for a speaker who is heard from a position.
+    placed: Option<Box<PlacedVoice>>,
     /// The `frame_number` the next contiguous sample belongs to — the render cursor. `None` until the
     /// first sample has actually been consumed: a brand-new speaker's very first packets can arrive in
     /// any order (there's nothing yet to be "late" relative to), so the cursor is seeded from whichever
@@ -147,6 +153,8 @@ impl SpeakerStream {
             heard: 0,
             gain: None,
             level: PacketLevel::default(),
+            position: None,
+            placed: None,
             next_frame_number: None,
             target_samples: config.target_samples,
             first_arrival: now,
@@ -337,6 +345,12 @@ pub struct JitterBuffer {
     /// cap. STEP 9.9 (WP-R03 D-5): the voice path sets it to its session's decoder cap, as a second
     /// line of defence behind its rule that only announced sessions are pushed here.
     max_speakers: Option<NonZeroUsize>,
+    /// How voices with a position are heard; `None` plays them like the others.
+    hearing: Option<Hearing>,
+    /// Reused across blocks: one speaker's block before it gets a place.
+    speaker_block: Vec<StereoSample<f32>>,
+    /// Kept for the next speaker with a position.
+    spare_placed: Vec<Box<PlacedVoice>>,
     /// Counts pushed packets; each speaker records it at its latest packet ([`SpeakerStream::heard`]).
     heard: u64,
 }
@@ -349,6 +363,9 @@ impl JitterBuffer {
             talking_changes: Vec::new(),
             spare_pcm: Vec::with_capacity(MAX_SPARE_PCM_BUFFERS),
             max_speakers: None,
+            hearing: None,
+            speaker_block: Vec::new(),
+            spare_placed: Vec::new(),
             heard: 0,
         }
     }
@@ -465,6 +482,18 @@ impl JitterBuffer {
         }
     }
 
+    /// Where `sender_session` is from the next block on. As [`Self::set_level`], a little early.
+    pub fn set_position(&mut self, sender_session: u32, position: Option<Vector>) {
+        if let Some(speaker) = self.speakers.get_mut(&sender_session) {
+            speaker.position = position;
+        }
+    }
+
+    /// How voices with a position are heard from the next block on. `None` plays them like the others.
+    pub fn set_hearing(&mut self, hearing: Option<Hearing>) {
+        self.hearing = hearing;
+    }
+
     /// Accumulates every currently-playing speaker's next `out.len()` samples into `out` (added, not
     /// overwritten — the caller zeroes it first; normalized via `convert::i16_to_f32`, so `1.0 ==
     /// i16::MAX` as `audio::mixer`'s doc promises), applying the spurt timeout and removing any
@@ -494,11 +523,31 @@ impl JitterBuffer {
 
                 let took = speaker.residual.len().min(out.len());
                 let gain = levels.gain(session, speaker.level, lowered);
+                let is_heard_already = speaker.gain.is_some();
                 let mut ramp = Ramp::new(speaker.gain.replace(gain), gain, took);
-                for (slot, sample) in out.iter_mut().zip(speaker.residual.drain(..took)) {
+                self.speaker_block.clear();
+                self.speaker_block.extend(speaker.residual.drain(..took).map(|sides| {
                     let gain = ramp.next_gain();
-                    for (side, sample) in slot.iter_mut().zip(sample) {
-                        *side += convert::i16_to_f32(sample) * gain;
+                    sides.map(|sample| convert::i16_to_f32(sample) * gain)
+                }));
+                let filter = self.hearing.as_ref().zip(speaker.position).map(|(hearing, position)| hearing.filter(position));
+                if filter.is_some() && speaker.placed.is_none() {
+                    let mut voice = self.spare_placed.pop().unwrap_or_else(|| Box::new(PlacedVoice::new(out.len())));
+                    voice.reset(is_heard_already);
+                    speaker.placed = Some(voice);
+                }
+                match speaker.placed.as_mut() {
+                    Some(voice) => {
+                        if !voice.render(&self.speaker_block, filter, out) {
+                            self.spare_placed.extend(speaker.placed.take());
+                        }
+                    }
+                    None => {
+                        for (slot, sides) in out.iter_mut().zip(&self.speaker_block) {
+                            for (slot, side) in slot.iter_mut().zip(sides) {
+                                *slot += side;
+                            }
+                        }
                     }
                 }
                 if took > 0 && !levels.is_silent(session, speaker.level.heard_as) {
@@ -517,7 +566,8 @@ impl JitterBuffer {
         }
 
         for session in finished {
-            self.speakers.remove(&session);
+            let placed = self.speakers.remove(&session).and_then(|speaker| speaker.placed);
+            self.spare_placed.extend(placed);
             note_talking(&mut self.talking_changes, session, None);
         }
 
@@ -543,6 +593,7 @@ impl JitterBuffer {
 
     pub fn remove_speaker(&mut self, session: u32) {
         if let Some(speaker) = self.speakers.remove(&session) {
+            self.spare_placed.extend(speaker.placed);
             for pcm in speaker.queue.into_values() {
                 recycle(&mut self.spare_pcm, pcm);
             }
@@ -618,6 +669,39 @@ mod tests {
         assert!(out.iter().all(|[left, right]| (left * 2.0 - right).abs() < 1e-6 && *left > 0.0));
         let [_, right] = out[SAMPLES_PER_10MS];
         assert!((right - norm(20_000) * 0.75).abs() < 1e-3, "half of the way in half of the time: {right}");
+    }
+
+    /// A speaker's position moves only that speaker, begins and ends without a click, and leaves nothing behind.
+    #[test]
+    fn a_speaker_with_a_position_is_heard_from_there() {
+        use crate::audio::position::{Listener, PositionalOptions, Rendering};
+
+        let block = 2 * SAMPLES_PER_10MS;
+        let listener = Listener::new([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]).unwrap();
+        let hearing = Hearing { listener, rendering: Rendering::new(PositionalOptions::default()), channels: 2 };
+        let mut buffer = JitterBuffer::new(test_config());
+        let t0 = Instant::now();
+        let mut play = |number: u64, position: Option<Vector>, hearing: Option<Hearing>, is_last: bool| {
+            buffer.push(1, number * 2, frame(2, 10_000), is_last, t0);
+            buffer.set_position(1, position);
+            buffer.set_hearing(hearing);
+            let mut out = vec![[0.0; 2]; block];
+            buffer.render_into(&mut out, t0, &VoiceLevels::default());
+            (out, buffer.speakers.get(&1).is_some_and(|speaker| speaker.placed.is_some()), buffer.spare_placed.len())
+        };
+        let (right, plain) = (Some([5.0, 0.0, 0.0]), norm(10_000));
+        let (before, ..) = play(0, right, None, false);
+        assert!(before.iter().all(|&sample| sample == [plain; 2]), "without a game of one's own, a position means nothing");
+        let (moving, is_placed, _) = play(1, right, Some(hearing), false);
+        assert!(is_placed && (moving[0][0] - plain).abs() < 0.01, "it goes there gradually");
+        let (there, ..) = play(2, right, Some(hearing), false);
+        let [far, near] = there[block - 1];
+        assert!(far < 0.9 * near && near < plain, "{far} {near}");
+        let (back, is_placed, spare) = play(3, None, Some(hearing), false);
+        assert_eq!((back[block - 1], is_placed, spare), ([plain; 2], false, 1));
+        play(4, right, Some(hearing), false);
+        let (_, is_placed, spare) = play(5, right, Some(hearing), true);
+        assert_eq!((is_placed, spare), (false, 1), "it ended");
     }
 
     /// Speech shorter than the target plays: at once when its end is known, a little later when the end marker got lost.
