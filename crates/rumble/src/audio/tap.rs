@@ -22,13 +22,15 @@ pub struct Block {
     pub session: u32,
     /// When it begins, in samples since the start of the recording.
     pub start: u64,
+    /// How many [`Tap::note`]s came before it.
+    pub notes: u64,
     length: usize,
     samples: [StereoSample<i16>; FRAME_SAMPLES],
 }
 
 impl Block {
-    fn new(session: u32, start: u64) -> Self {
-        Self { session, start, length: 0, samples: [[0; 2]; FRAME_SAMPLES] }
+    fn new(session: u32, start: u64, notes: u64) -> Self {
+        Self { session, start, notes, length: 0, samples: [[0; 2]; FRAME_SAMPLES] }
     }
 
     pub fn samples(&self) -> &[StereoSample<i16>] {
@@ -72,6 +74,7 @@ pub struct Tap {
     heard: u64,
     /// Where the local user's voice goes on, `None` while they are silent.
     own: Option<u64>,
+    notes: u64,
 }
 
 impl Tap {
@@ -83,7 +86,13 @@ impl Tap {
     fn with_room_for(blocks: usize, begun: Instant) -> (Self, rtrb::Consumer<Block>, LeftOut) {
         let (producer, consumer) = rtrb::RingBuffer::new(blocks);
         let left_out = LeftOut::default();
-        (Self { blocks: producer, left_out: left_out.clone(), begun, heard: 0, own: None }, consumer, left_out)
+        (Self { blocks: producer, left_out: left_out.clone(), begun, heard: 0, own: None, notes: 0 }, consumer, left_out)
+    }
+
+    /// Something about the people changes here, which the writer hears of on another way: the blocks before it are of the
+    /// old state and those after it of the new one.
+    pub fn note(&mut self) {
+        self.notes += 1;
     }
 
     /// Whether nobody takes the blocks any more.
@@ -100,7 +109,7 @@ impl Tap {
 
     /// An empty block for `session`, to be filled and given to [`Self::keep`].
     pub fn block(&self, session: u32, start: u64) -> Block {
-        Block::new(session, start)
+        Block::new(session, start, self.notes)
     }
 
     pub fn keep(&mut self, block: Block) {
@@ -120,7 +129,7 @@ impl Tap {
         self.own = (!is_last).then_some(start + length);
         let chunks = interleaved.chunks(FRAME_SAMPLES * channels);
         for (start, chunk) in (start..).step_by(FRAME_SAMPLES).zip(chunks) {
-            let mut block = Block::new(session, start);
+            let mut block = Block::new(session, start, self.notes);
             for sample in chunk.chunks_exact(channels) {
                 block.push([sample[0], *sample.last().expect("a chunk has a sample for each channel")]);
             }

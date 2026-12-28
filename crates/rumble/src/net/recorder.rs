@@ -117,7 +117,7 @@ impl Recorder {
             // The first one counts, as in the roster.
             person.certificate.get_or_insert_with(|| hash.clone());
         }
-        if let (State::On { recording, .. }, true) = (&self.state, state.name.is_some() || state.hash.is_some()) {
+        if let (State::On { recording, .. }, true) = (&mut self.state, state.name.is_some() || state.hash.is_some()) {
             recording.arrived(session, person.clone());
         }
         if session != my_session {
@@ -146,7 +146,7 @@ impl Recorder {
         let news = events.clone();
         // The channel has no limit, so this never waits.
         match Recording::start(plan, move |event| drop(news.try_send(NetEvent::Recording(event)))) {
-            Ok(recording) => {
+            Ok(mut recording) => {
                 for (session, person) in &self.people {
                     recording.arrived(*session, person.clone());
                 }
@@ -162,7 +162,7 @@ impl Recorder {
 
     pub(super) fn user_removed(&mut self, session: u32) {
         self.people.remove(&session);
-        if let State::On { recording, .. } = &self.state {
+        if let State::On { recording, .. } = &mut self.state {
             recording.left(session);
         }
     }

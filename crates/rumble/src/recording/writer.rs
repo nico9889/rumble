@@ -1,6 +1,6 @@
 //! The thread that writes a recording: puts the voices in their places and hands them to the files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -73,21 +73,33 @@ fn write_all(
     problem: &mut Option<String>,
 ) -> io::Result<()> {
     let mut flushed = Instant::now();
+    // How many notices are applied.
+    let mut noted = 0;
     loop {
         // Asked first: whatever was sent before the end is then found below.
         let is_over = blocks.is_abandoned();
-        // As is what was said about a person before their voice.
-        let ready = blocks.slots();
-        for notice in notices.try_iter() {
+        // Then these, so that the voices from before each of them are among those below.
+        let mut waiting: VecDeque<_> = notices.try_iter().collect();
+        let mut apply = |files: &mut Files, notice| {
             match notice {
                 Notice::Here { session, person } => files.arrived(session, person),
                 Notice::Gone { session } => files.left(session),
                 Notice::Problem(reason) => *problem = Some(reason),
             }
-        }
+        };
+        let ready = blocks.slots();
         for block in blocks.read_chunk(ready).expect("they are ready") {
+            // The same session can be somebody else before and after a notice.
+            while noted < block.notes {
+                noted += 1;
+                if let Some(notice) = waiting.pop_front().or_else(|| notices.try_recv().ok()) {
+                    apply(files, notice);
+                }
+            }
             files.write(&block)?;
         }
+        noted += waiting.len() as u64;
+        waiting.into_iter().for_each(|notice| apply(files, notice));
         if is_over {
             return Ok(());
         }
@@ -435,6 +447,26 @@ mod tests {
         assert_eq!(*outcome, Outcome { place: Some(place.clone()), problem: None, left_out: Duration::ZERO });
         let anna = decode_opus(&std::fs::read(place.join("Anna.opus")).unwrap());
         assert!(anna.len() >= 48_000 && level(&anna[..48_000]) > 5000.0);
+    }
+
+    #[test]
+    fn a_voice_is_of_whoever_had_the_session_when_it_was_heard() {
+        let temp = TempFolder::new();
+        // All at once, so that the writer finds the voices and the notices together.
+        let news = record(plan(Layout::Separate, Format::Wav, temp.path()), |recording| {
+            for (index, name) in ["Anna", "Marco", "Anna"].into_iter().enumerate() {
+                recording.arrived(3, person(name));
+                let block = block(&recording.tap, 3, index as u64 * 960, index as i16 + 1);
+                recording.tap.keep(block);
+                recording.left(3);
+            }
+        });
+        let News::Ended(Outcome { place: Some(place), .. }) = &news[1] else { panic!("{news:?}") };
+        let read = |name: &str| decode(&std::fs::read(place.join(name)).unwrap());
+        assert_eq!(std::fs::read_dir(place).unwrap().count(), 2);
+        let (anna, marco) = (read("Anna.wav"), read("Marco.wav"));
+        assert_eq!((anna[0], anna[960], anna[1920]), ([1, -1], [0, 0], [3, -3]));
+        assert_eq!((marco[0], marco[960], marco[1920]), ([0, 0], [2, -2], [0, 0]));
     }
 
     #[test]

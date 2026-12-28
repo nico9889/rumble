@@ -195,7 +195,7 @@ impl Render for RecordWindow {
             .on_change(|index, _, cx| cx.global_mut::<SettingsStore>().change_recording(|choices| choices.format = FORMATS[*index]));
         let whole_path = SharedString::from(folder.display().to_string());
         let note = |icon: Icon, text: SharedString| {
-            h_flex().gap_2().items_start().text_sm().child(icon.flex_none().mt(px(2.)).text_color(cx.theme().muted_foreground)).child(div().flex_1().min_w_0().child(text))
+            h_flex().gap_2().items_start().text_sm().child(icon.flex_none().mt(px(4.)).text_color(cx.theme().muted_foreground)).child(div().flex_1().min_w_0().child(text))
         };
         v_flex()
             .size_full()
@@ -259,7 +259,15 @@ fn folder(cx: &App) -> PathBuf {
     }
     let dirs = directories::UserDirs::new();
     let documents = dirs.as_ref().map(|dirs| dirs.document_dir().unwrap_or(dirs.home_dir()));
-    documents.unwrap_or(Path::new("")).join("Rumble")
+    let folder = documents.unwrap_or(Path::new("")).join("Rumble");
+    if cfg!(target_os = "linux") && Path::new("/.flatpak-info").exists() && !folder.is_dir() {
+        // The sandbox makes this folder if it may use it. Without it, its home is gone when rumble ends, but for the data.
+        let (qualifier, organization, application) = crate::app_identity::PROJECT_DIRS_IDENTIFIER;
+        if let Some(dirs) = directories::ProjectDirs::from(qualifier, organization, application) {
+            return dirs.data_dir().join("recordings");
+        }
+    }
+    folder
 }
 
 /// A path as one recognizes it: from the documents or the home folder on, or only its name where the desktop's file chooser

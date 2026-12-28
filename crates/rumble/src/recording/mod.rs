@@ -114,20 +114,21 @@ impl Recording {
     }
 
     /// `session` is `person` from now on.
-    pub fn arrived(&self, session: u32, person: Person) {
+    pub fn arrived(&mut self, session: u32, person: Person) {
         self.notify(Notice::Here { session, person });
     }
 
-    pub fn left(&self, session: u32) {
+    pub fn left(&mut self, session: u32) {
         self.notify(Notice::Gone { session });
     }
 
     /// Ends it for a reason that the user did not choose.
-    pub fn end_because(self, problem: String) {
+    pub fn end_because(mut self, problem: String) {
         self.notify(Notice::Problem(problem));
     }
 
-    fn notify(&self, notice: Notice) {
+    fn notify(&mut self, notice: Notice) {
+        self.tap.note();
         // A writer that is gone has told why, and `tap` shows it.
         let _ = self.notices.send(notice);
     }
