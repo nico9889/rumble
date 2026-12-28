@@ -274,7 +274,7 @@ impl PositionalAudio {
     }
 }
 
-/// A view of a [`PositionalAudio`] for a thread that plays. It never waits: while the other side writes, it keeps what it
+/// A view of a [`PositionalAudio`] for a thread that plays. [`Self::update`] never waits: while the other side writes, it keeps what it
 /// had.
 #[derive(Debug)]
 pub struct Latest {

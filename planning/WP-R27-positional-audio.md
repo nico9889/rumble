@@ -1,6 +1,6 @@
 # WP-R27: positional audio (STEP 15)
 
-**Status: planned**, decided on 2026-12-28 (section 8) except for the names in the settings. Nothing is built yet.
+**Status: done**, decided on 2026-12-28 (section 8). What was built, and where it differs from this plan: `STEP_15_positional_audio.md`.
 
 While a game runs that supports it, each voice comes from where that player stands in the game: from the left or the right, and quieter with the
 distance.
@@ -197,8 +197,8 @@ under Wine with `link_writer`.
 ## 8. Decisions
 
 **The owner's answers, 2026-12-28:** D-1 option 1, D-2 option 2, D-3 option 1, D-4 option 1, D-5 option 2, D-6 option 1, D-7 option 1.
-Still open: what the choice of the head is called ("Choice of head" was refused), whether the slider for its size is needed, and the page of its own.
-Draft of the page: `mockups/positional-audio.html`.
+The page, `mockups/positional-audio.html`, was approved too: a page of its own, "Sound profile" for the choice of the head, no slider for its size. A
+recorded voice demonstrates the profiles, not the text-to-speech of the system.
 
 **D-1. Is it worth it.**
 1. **(recommended)** Yes, through Mumble Link only. No dependency, almost no unsafe code, nothing runs while it is off. But it helps only with the few games
