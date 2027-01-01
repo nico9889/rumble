@@ -163,6 +163,7 @@ impl ConnectionStatus {
             | NetEvent::VoiceUnavailable { .. }
             | NetEvent::VoiceTransportChanged { .. }
             | NetEvent::TalkingChanged { .. }
+            | NetEvent::SpeakingWhileMuted
             | NetEvent::WelcomeText(_)
             | NetEvent::VoiceLimited { .. }
             | NetEvent::Recording(_)

@@ -603,6 +603,26 @@ impl Destination {
     }
 }
 
+/// Whether the local user speaks without being heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unheard {
+    Silent,
+    /// The present speech began while it was heard, or the user knows that it is not.
+    Known,
+    /// The present speech began while muted.
+    Speaks,
+}
+
+impl Unheard {
+    fn next(self, speaks: bool, muted: bool) -> Self {
+        match (speaks, muted, self) {
+            (false, ..) => Self::Silent,
+            (true, true, Self::Silent | Self::Speaks) => Self::Speaks,
+            (true, false, _) | (true, true, Self::Known) => Self::Known,
+        }
+    }
+}
+
 /// The per-connection voice pipeline: one `VoiceSession`, librumble's transport policy and resync rule
 /// (WP-L05, ADR-0052), and outgoing `frame_number` sequencing. Does not
 /// own the `UdpSocket`, which `net::connection` keeps next to it — so its `select!` can wait on the socket.
@@ -678,8 +698,11 @@ pub struct VoicePath {
     /// (see `drain_capture`'s own doc: "useful even while nothing is being sent, e.g. watching the bar
     /// react before pressing PTT"), same reasoning applies while muted.
     self_mute: bool,
+    /// The server lets nobody hear the local user, who is muted or suppressed there.
+    silenced_by_server: bool,
     /// The push-to-mute key is held: silent like [`Self::self_mute`], but nobody is told.
     push_to_mute: bool,
+    unheard: Unheard,
     destination: Destination,
     /// What [`Self::destination`] becomes once the present speech has ended.
     next_destination: Destination,
@@ -796,7 +819,9 @@ impl VoicePath {
                 packet_scratch: BytesMut::with_capacity(MAX_UDP_PACKET_SIZE),
                 capture_scratch: Vec::new(),
                 self_mute: false,
+                silenced_by_server: false,
                 push_to_mute: false,
+                unheard: Unheard::Silent,
                 destination: Destination::default(),
                 next_destination: Destination::default(),
                 packet_target: 0,
@@ -810,6 +835,15 @@ impl VoicePath {
     /// sends the `UserState` delta to the server.
     pub fn set_self_mute(&mut self, muted: bool) {
         self.self_mute = muted;
+    }
+
+    pub fn set_silenced_by_server(&mut self, silenced: bool) {
+        self.silenced_by_server = silenced;
+    }
+
+    /// Whether the local user has begun to speak although they are muted, by themself or by the server.
+    pub fn speaks_while_muted(&self) -> bool {
+        self.unheard == Unheard::Speaks
     }
 
     /// Silences the microphone while the push-to-mute key is held.
@@ -997,7 +1031,8 @@ impl VoicePath {
         // borrowed alongside `&mut self` methods, and put back at the end with its capacity intact.
         let mut scratch = std::mem::take(&mut self.capture_scratch);
         self.packet_target = self.destination.number();
-        let muted = self.self_mute || self.push_to_mute;
+        let knows_it = self.push_to_mute;
+        let muted = self.self_mute || self.silenced_by_server || knows_it;
         // Stands if no frame is complete yet.
         let mut transmitting = !muted
             && match (self.destination, self.transmit_mode) {
@@ -1022,18 +1057,17 @@ impl VoicePath {
             self.dsp.suppress_noise(&mut scratch);
             // Bugfix: self-muted always wins, regardless of what `should_transmit` would otherwise
             // decide — mirrors the original client's own `bMute` gate (see `self_mute`'s own doc).
-            // `should_transmit` itself (and its `set_vad` publish) is skipped entirely while muted, not
-            // just its result discarded, so the VAD reading simply freezes rather than tracking mic
-            // input nobody's decision depends on anymore.
-            transmitting = !muted && {
-                // Asked also when a key decides, so that the voice activation keeps following the microphone.
-                let mode_allows = self.should_transmit(&scratch, ptt_down);
-                match self.destination {
-                    Destination::Channel => mode_allows,
-                    Destination::Audience { .. } => true,
-                    Destination::Nobody => false,
-                }
+            // Asked also while muted or when a key decides, so that the voice activation keeps following the microphone.
+            let mode_allows = self.should_transmit(&scratch, ptt_down);
+            let speaks = match self.destination {
+                Destination::Channel => mode_allows,
+                Destination::Audience { .. } => true,
+                Destination::Nobody => false,
             };
+            transmitting = !muted && speaks;
+            // Continuous transmission does not say when somebody speaks.
+            let begins = speaks && (self.transmit_mode != TransmitMode::Continuous || self.destination != Destination::Channel);
+            self.unheard = self.unheard.next(begins, muted && !knows_it);
             self.dsp.remove_noise(&mut scratch);
             // Without the gain, and also while nothing is sent: a level meter is useful before pressing push-to-talk too.
             self.level_stats.set_mic_peak(peak_amplitude(&scratch));
@@ -1099,6 +1133,7 @@ impl VoicePath {
             self.push_terminator(frames);
         }
         self.was_talking = false;
+        self.unheard = Unheard::Silent;
         self.destination = self.next_destination;
     }
 
@@ -1838,6 +1873,45 @@ mod tests {
         assert_eq!(drain(&mut path, &mut consumer, false, Instant::now()), [(vec![0; crate::audio::FRAME_SAMPLES], true)]);
         assert_eq!(target_of(&mut path), 4);
         assert!(drain(&mut path, &mut consumer, false, Instant::now()).is_empty());
+    }
+
+    /// Muting often ends a sentence, whose last sounds are no reason for a reminder.
+    #[test]
+    fn speech_that_begins_while_muted_is_noticed() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<i16>::new(crate::audio::FRAME_SAMPLES * 4);
+        let mut path = test_voice_path();
+        let mut speaks = |path: &mut VoicePath, key: bool| {
+            producer.push_entire_slice(&[9_000; crate::audio::FRAME_SAMPLES]).unwrap();
+            drain(path, &mut consumer, key, Instant::now());
+            path.speaks_while_muted()
+        };
+        assert!(!speaks(&mut path, true), "heard");
+        path.set_self_mute(true);
+        assert!(!speaks(&mut path, true), "the same speech");
+        assert!(!speaks(&mut path, false));
+        assert!(speaks(&mut path, true));
+        assert!(speaks(&mut path, true), "as long as it lasts");
+        path.set_self_mute(false);
+        assert!(!speaks(&mut path, true));
+
+        assert!(!speaks(&mut path, false));
+        path.set_silenced_by_server(true);
+        assert!(speaks(&mut path, true));
+        assert!(!path.is_transmitting());
+        path.set_silenced_by_server(false);
+
+        assert!(!speaks(&mut path, false));
+        path.set_push_to_mute(true);
+        assert!(!speaks(&mut path, true), "whoever holds this key knows it");
+        path.set_push_to_mute(false);
+
+        path.transmit_mode = TransmitMode::Continuous;
+        path.set_self_mute(true);
+        assert!(!speaks(&mut path, false));
+        assert!(!speaks(&mut path, false), "it says nothing about speech");
+        path.set_destination(WHISPER);
+        speaks(&mut path, false);
+        assert!(speaks(&mut path, false), "a key does");
     }
 
     /// The microphone delivers its audio in pieces that are no whole frames.
@@ -3108,7 +3182,9 @@ mod tests {
             packet_scratch: BytesMut::with_capacity(MAX_UDP_PACKET_SIZE),
             capture_scratch: Vec::new(),
             self_mute: false,
+            silenced_by_server: false,
                 push_to_mute: false,
+                unheard: Unheard::Silent,
                 destination: Destination::default(),
                 next_destination: Destination::default(),
                 packet_target: 0,

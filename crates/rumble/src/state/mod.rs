@@ -80,6 +80,7 @@ impl ConnectionState {
             | NetEvent::VoiceUnavailable { .. }
             | NetEvent::VoiceTransportChanged { .. }
             | NetEvent::TalkingChanged { .. }
+            | NetEvent::SpeakingWhileMuted
             | NetEvent::WelcomeText(_)
             | NetEvent::VoiceLimited { .. }
             | NetEvent::Reconnecting

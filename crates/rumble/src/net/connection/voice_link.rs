@@ -66,7 +66,12 @@ pub(super) struct VoiceLink<'a> {
     reported_limit: Option<(u32, u32)>,
     /// How the user was last told to be talking: only a change is an event.
     reported_talking: Option<HeardAs>,
+    /// When the user was last reminded that they are muted.
+    reminded_at: Option<ClockInstant>,
 }
+
+/// The least time between two reminders that the user is muted, as in the official client.
+const REMINDER_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl<'a> VoiceLink<'a> {
     /// `None` if the connection is to have no voice, or if it could not start, which the interface is told.
@@ -150,6 +155,7 @@ impl<'a> VoiceLink<'a> {
             reported_transport: None,
             reported_limit: None,
             reported_talking: None,
+            reminded_at: None,
         };
         // The transport the connection starts with, reported once now and then on every change.
         link.report_transport(None).await;
@@ -167,6 +173,7 @@ impl<'a> VoiceLink<'a> {
         interface_is_behind: bool,
     ) -> Result<(), SendError> {
         self.tell_game(connection).await?;
+        self.path.set_silenced_by_server(!recorder.i_am_heard());
         self.exchange_with_sound_card(options, recorder.tap());
         self.record_outgoing(recorder);
         self.send_outgoing(connection).await?;
@@ -176,6 +183,13 @@ impl<'a> VoiceLink<'a> {
         if now_talking != self.reported_talking {
             self.reported_talking = now_talking;
             let _ = self.events.send(NetEvent::TalkingChanged { session: self.my_session, talking: now_talking }).await;
+        }
+        // Who is deafened does not take part now.
+        let now = ClockInstant::now();
+        let is_due = self.reminded_at.is_none_or(|last| now.duration_since(last) > REMINDER_PAUSE);
+        if self.path.speaks_while_muted() && !self.self_deaf && is_due {
+            self.reminded_at = Some(now);
+            let _ = self.events.send(NetEvent::SpeakingWhileMuted).await;
         }
         // The jitter buffer collects these whether or not a render ran in this tick. They wait there while the interface
         // is behind.
@@ -628,6 +642,49 @@ mod tests {
         assert_eq!(rx.len(), 1);
         assert!(matches!(rx.try_recv(), Ok(NetEvent::VoiceUnavailable { .. })));
         assert!(!refuse_outgoing_voice(&VoiceSessionError::UnrecognizedPacket, &mut refused, &tx).await);
+    }
+
+    /// How often somebody is reminded who holds the push-to-talk key for twelve seconds.
+    async fn reminders(self_audio: SelfAudioState, muted_by_server: bool) -> usize {
+        use mumble_client::message::write_message;
+        use mumble_client::mumble_proto::tcp::{CryptSetup, ServerSync, UserState};
+        use mumble_client::tcp::MessageType;
+
+        let (client_io, mut io) = tokio::io::duplex(64 * 1024);
+        let (audio, mut microphone, _speakers) = crate::net::command_loop::tests::silent_audio();
+        let server = tokio::spawn(async move {
+            mumble_client::tcp::read_frame(&mut io).await.unwrap(); // Version
+            mumble_client::tcp::read_frame(&mut io).await.unwrap(); // Authenticate
+            let key = |byte: u8| Some(vec![byte; 16]);
+            let crypt = CryptSetup { key: key(1), client_nonce: key(2), server_nonce: key(3) };
+            write_message(&mut io, MessageType::CryptSetup, &crypt).await.unwrap();
+            let me = UserState { session: Some(7), name: Some("Me".into()), mute: Some(muted_by_server), ..Default::default() };
+            write_message(&mut io, MessageType::UserState, &me).await.unwrap();
+            write_message(&mut io, MessageType::ServerSync, &ServerSync { session: Some(7), ..Default::default() }).await.unwrap();
+            for _ in 0..600 {
+                // Full while nobody takes anything.
+                let _ = microphone.push_entire_slice(&[9_000; crate::audio::FRAME_SAMPLES]);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        let (connection, outcome) = Connection::from_stream(client_io, &test_client_info(), &test_credentials()).await.unwrap();
+        let (events, heard) = async_channel::unbounded();
+        let (_commands, commands_rx) = test_connection_commands();
+        let voice = Some(VoiceSetup { peer: "127.0.0.1:9".parse().unwrap() });
+        let mut carried = Carried { self_audio, held: HeldKeys { push_to_talk: true, ..Default::default() }, ..test_carried() };
+        carried.options.transmit_mode = TransmitMode::Ptt;
+        drive_connection(connection, outcome, &events, commands_rx, voice, carried, audio).await;
+        server.await.unwrap();
+        std::iter::from_fn(|| heard.try_recv().ok()).filter(|event| *event == NetEvent::SpeakingWhileMuted).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_speaks_while_muted_is_reminded_every_five_seconds() {
+        let muted = SelfAudioState { mute: true, ..Default::default() };
+        assert_eq!(reminders(muted, false).await, 3);
+        assert_eq!(reminders(SelfAudioState::default(), true).await, 3, "the server lets nobody hear them");
+        assert_eq!(reminders(SelfAudioState::default(), false).await, 0);
+        assert_eq!(reminders(SelfAudioState { deaf: true, ..muted }, false).await, 0);
     }
 
     /// STEP 9.9 (WP-R03 D-5), end to end through `drive_connection`: voice plays only from sessions the
