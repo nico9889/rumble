@@ -95,6 +95,8 @@ pub enum NetEvent {
     /// talk-spurt boundaries (`JitterBuffer::take_talking_changes` — first frame in, or a
     /// terminator/timeout out). Sent again when somebody goes on in another way, `None` when they end.
     TalkingChanged { session: u32, talking: Option<HeardAs> },
+    /// The local user speaks and nobody hears it, because they are muted. Sent again while it goes on.
+    SpeakingWhileMuted,
     /// Bugfix (user-reported: "connecting to a server never shows its welcome message"): the server's
     /// welcome text, from whichever of `ServerSync.welcome_text` (handshake, `HandshakeOutcome` —
     /// already decoded by `librumble`, just never read by `rumble`) or `ServerConfig.welcome_text`

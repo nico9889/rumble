@@ -27,6 +27,7 @@ pub enum NoticeKind {
     Listening,
     Refused,
     OwnMute,
+    SpeakingWhileMuted,
     PushToTalk,
 }
 
@@ -53,7 +54,7 @@ impl Ways {
 
 impl NoticeKind {
     /// In the order of the settings page.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::PrivateMessage,
         Self::ChannelMessage,
         Self::Whisper,
@@ -68,6 +69,7 @@ impl NoticeKind {
         Self::Connection,
         Self::Refused,
         Self::OwnMute,
+        Self::SpeakingWhileMuted,
         Self::PushToTalk,
     ];
 
@@ -87,6 +89,7 @@ impl NoticeKind {
             Self::Connection => "Connection made or lost",
             Self::Refused => "Refused by the server",
             Self::OwnMute => "Your own mute and deafen",
+            Self::SpeakingWhileMuted => "Speaking while muted",
             Self::PushToTalk => "Push to talk",
         }
     }
@@ -96,7 +99,7 @@ impl NoticeKind {
         match self {
             Self::PrivateMessage | Self::ChannelMessage => Ways { chat: false, ..Ways::ALL },
             Self::Refused => Ways { desktop: false, ..Ways::ALL },
-            Self::OwnMute | Self::PushToTalk => Ways { sound: true, ..Ways::default() },
+            Self::OwnMute | Self::SpeakingWhileMuted | Self::PushToTalk => Ways { sound: true, ..Ways::default() },
             Self::Whisper
             | Self::FriendConnected
             | Self::ChannelTraffic
@@ -119,7 +122,7 @@ impl NoticeKind {
             | Self::Acted
             | Self::Recording
             | Self::Connection => true,
-            Self::Whisper | Self::ChannelTraffic | Self::ServerTraffic | Self::OthersActed | Self::Listening | Self::Refused | Self::OwnMute | Self::PushToTalk => false,
+            Self::Whisper | Self::ChannelTraffic | Self::ServerTraffic | Self::OthersActed | Self::Listening | Self::Refused | Self::OwnMute | Self::SpeakingWhileMuted | Self::PushToTalk => false,
         };
         // A whisper is heard anyway.
         Ways { chat: true, sound: self != Self::Whisper, desktop }.and(self.offered())
@@ -232,6 +235,7 @@ pub fn roster_notice(event: RosterEvent, parties: Parties) -> Notice {
         | SoundEvent::OtherSelfMute => NoticeKind::OthersActed,
         SoundEvent::SelfMute | SoundEvent::SelfUnmute | SoundEvent::SelfDeaf | SoundEvent::SelfUndeaf => NoticeKind::OwnMute,
         SoundEvent::PttOn | SoundEvent::PttOff => NoticeKind::PushToTalk,
+        SoundEvent::SpeakingWhileMuted => NoticeKind::SpeakingWhileMuted,
         SoundEvent::ServerConnected | SoundEvent::ServerDisconnected => NoticeKind::Connection,
         SoundEvent::PermissionDenied => NoticeKind::Refused,
         SoundEvent::Recording => NoticeKind::Recording,

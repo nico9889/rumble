@@ -322,8 +322,11 @@ impl RumbleWindow {
         self.roster.update(cx, |view, cx| view.speak_to(targets, cx));
     }
 
-    /// The sound of push to talk.
+    /// The sound of push to talk, which a muted user does not get: nothing is sent.
     fn play(&self, sound: SoundEvent, cx: &App) {
+        if self.roster.read(cx).self_mute() {
+            return;
+        }
         let notices = &cx.global::<state::SettingsStore>().settings().notices;
         if let Some(engine) = self.sound_engine.as_ref().as_ref().filter(|_| notices.ways(NoticeKind::PushToTalk).sound) {
             engine.play(sound, notices.volume);

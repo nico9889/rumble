@@ -109,6 +109,7 @@ impl EventLoop {
             NetEvent::TextMessage(text_message) => notices.extend(self.text_message(text_message, cx)),
 
             NetEvent::TalkingChanged { session, talking } => notices.extend(self.talking_changed(*session, *talking, cx)),
+            NetEvent::SpeakingWhileMuted => notices.push(Notice::new(NoticeKind::SpeakingWhileMuted, SoundEvent::SpeakingWhileMuted)),
             NetEvent::VoiceTransportChanged { server, state, transition } => self.voice_transport_changed(server, *state, *transition, cx),
             NetEvent::Recording(news) => notices.push(self.recording(cx.update(|cx| ui::recording::apply(news, cx)), cx)),
             NetEvent::RecordingRefused(reason) => notices.push(self.recording(ui::recording::refused(reason), cx)),

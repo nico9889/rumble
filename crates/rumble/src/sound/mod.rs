@@ -49,6 +49,8 @@ pub enum SoundEvent {
     /// `SelfMute`/`SelfDeaf` (no server echo exists for either).
     PttOn,
     PttOff,
+    /// The local user speaks while muted.
+    SpeakingWhileMuted,
 }
 
 impl SoundEvent {
@@ -85,6 +87,7 @@ impl SoundEvent {
             SoundEvent::Recording => include_bytes!("../../assets/sounds/Recording.ogg"),
             SoundEvent::PttOn => include_bytes!("../../assets/sounds/PTT_On.ogg"),
             SoundEvent::PttOff => include_bytes!("../../assets/sounds/PTT_Off.ogg"),
+            SoundEvent::SpeakingWhileMuted => include_bytes!("../../assets/sounds/SpeakingWhileMuted.ogg"),
         }
     }
 
@@ -120,6 +123,7 @@ impl SoundEvent {
         SoundEvent::Recording,
         SoundEvent::PttOn,
         SoundEvent::PttOff,
+        SoundEvent::SpeakingWhileMuted,
     ];
 }
 
