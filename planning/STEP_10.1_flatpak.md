@@ -12,6 +12,8 @@ The owner tried it on Fedora and released it as 1.0.0 the same day.
 - `scripts/move-to-flatpak.sh` copies settings, identities and accepted certificates of an installation without Flatpak.
 - The version starts at 1.0.0 and is computed from the commits since the last tag by `scripts/next_version.py`. Builds that are not a
   release end with "-dev". It is also what servers are told.
+- Since 2027-01-01 every delivery of packages is a release with its tag `v<version>` on `main`, `v1.1.39` being the first after `v1.0.0`. Before, several
+  new features in a row kept the same version, since only the first one since the last tag changes it.
 
 ## How
 
