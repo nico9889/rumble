@@ -191,7 +191,7 @@ window (empty, `Application::new().with_assets(Assets).run(...)`),
 base module layout (`net`, `audio`, `ui`, `state`, `sound`, stubs for now).
 `.ogg` assets copied into `crates/rumble/assets/sounds/` (34 files, from a
 sound pack generated for Mumble with its standard sounds as the reference, softer on purpose; `PluginMessage.ogg` temporarily remains
-unused, no plugin event to port).
+unused, no plugin event to port). `scripts/generate_sounds.py` makes them.
 
 ### STEP 2 — Network bridge
 Dedicated Tokio runtime hosting `Connection` (network + possibly voice),
